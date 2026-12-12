@@ -12,7 +12,7 @@ use ime_ai::{DualModeAiOrchestrator, OpenAiCompatibleConfig, UserMemory};
 
 pub mod emoji;
 use ime_core::user_dict::UserWordRecord;
-use ime_core::{AppScene, Candidate, FuzzyPinyinConfig, ImeCoreEngine, SegmentSpan};
+use ime_core::{AppScene, Candidate, FuzzyPinyinConfig, ImeCoreEngine, SegmentSpan, ShuangpinScheme};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -24,6 +24,9 @@ pub struct ImePersistentConfig {
     pub ai_config: OpenAiCompatibleConfig,
     #[serde(default)]
     pub fuzzy_config: FuzzyPinyinConfig,
+    /// 双拼方案。旧配置没有这个字段时按全拼处理（`serde(default)`）
+    #[serde(default)]
+    pub shuangpin: ShuangpinScheme,
 }
 
 impl ImePersistentConfig {
@@ -491,6 +494,17 @@ impl KeySession {
             return;
         }
         self.active_scene = scene;
+        if !self.input_buffer.is_empty() {
+            self.recompute_candidates();
+        }
+    }
+
+    /// 切换双拼方案。组合中会立即按新方案重算候选
+    pub fn set_shuangpin(&mut self, scheme: ShuangpinScheme) {
+        if self.core.shuangpin == scheme {
+            return;
+        }
+        self.core.shuangpin = scheme;
         if !self.input_buffer.is_empty() {
             self.recompute_candidates();
         }
@@ -1648,6 +1662,7 @@ impl KeySession {
     /// 动态应用并保存 AI 模型与模糊音配置
     pub fn apply_persistent_config(&mut self, cfg: &ImePersistentConfig) {
         self.core.fuzzy_config = cfg.fuzzy_config.clone();
+        self.core.shuangpin = cfg.shuangpin;
         self.ai.cloud_client.config = cfg.ai_config.clone();
         if !self.input_buffer.is_empty() {
             self.recompute_candidates();

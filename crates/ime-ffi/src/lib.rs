@@ -37,7 +37,7 @@ use ime_ai::{
     ChooserDelivery, ChooserEvent, ChooserHandle, ChooserMemoryPolicy, DualModeAiOrchestrator,
     HostChooser, OpenAiCompatibleConfig,
 };
-use ime_core::{AppScene, ImeCoreEngine};
+use ime_core::{AppScene, ImeCoreEngine, ShuangpinScheme};
 use ime_lexicon::CompiledLexicon;
 use ime_llm::{LlmOptions, LlmScorer};
 use ime_session::{CompositionSnapshot, KeyAction, KeySession, VirtualKey};
@@ -162,6 +162,8 @@ struct SettingsIn {
     chooser_memory: Option<ChooserMemoryPolicy>,
     /// 常用词候选后面跟上对应的表情（默认开）
     emoji: Option<bool>,
+    /// 双拼方案：none | xiaohe（小鹤）。省略表示保持不变
+    shuangpin: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -608,6 +610,10 @@ impl ImeEngine {
         }
         if let Some(page_size) = settings.page_size {
             session.set_page_size(page_size);
+        }
+        if let Some(scheme) = settings.shuangpin {
+            // set_shuangpin 内部会在组合中重算候选
+            session.set_shuangpin(ShuangpinScheme::parse(&scheme));
         }
         if let Some(scene) = settings.scene {
             session.set_scene(scene);
