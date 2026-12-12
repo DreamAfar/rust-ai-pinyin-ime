@@ -54,12 +54,17 @@ struct InputSettingsView: View {
             }
 
             Section {
-                Picker("输入方案", selection: settings.binding(\.shuangpin)) {
-                    ForEach(IMESettings.ShuangpinScheme.allCases, id: \.self) { scheme in
-                        Text(scheme.title).tag(scheme)
+                // 八个方案放不进分段控件，改成二级列表，每一项带一行键位说明
+                NavigationLink {
+                    ShuangpinSchemePicker(selection: settings.binding(\.shuangpin))
+                } label: {
+                    HStack {
+                        Text("输入方案")
+                        Spacer()
+                        Text(settings.settings.shuangpin.title)
+                            .foregroundStyle(.secondary)
                     }
                 }
-                .pickerStyle(.segmented)
                 .accessibilityIdentifier("picker-shuangpin")
 
                 if let detail = settings.settings.shuangpin.detail {
@@ -70,7 +75,7 @@ struct InputSettingsView: View {
             } header: {
                 Text("输入方案")
             } footer: {
-                Text("双拼每个音节固定两个键，打同样多的字按键更少。选小鹤双拼后，键盘按小鹤键位解释输入的字母；候选、个人词库与 AI 选词照常工作。")
+                Text("双拼每个音节固定两个键，打同样多的字按键更少。换方案后键盘按对应键位解释输入的字母；候选、个人词库与 AI 选词照常工作。")
             }
 
             Section {
@@ -222,5 +227,44 @@ struct InputSettingsView: View {
             }
         }
         .accessibilityIdentifier("toggle-\(title)")
+    }
+}
+
+/// 双拼方案列表：每一项一行键位说明，选中的打勾。
+/// 全拼在最上面，其余七个方案与 Windows 版一一对应。
+private struct ShuangpinSchemePicker: View {
+    @Binding var selection: IMESettings.ShuangpinScheme
+
+    var body: some View {
+        List {
+            ForEach(IMESettings.ShuangpinScheme.pickerOrder, id: \.self) { scheme in
+                Button {
+                    selection = scheme
+                } label: {
+                    HStack(alignment: .top, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(scheme.title)
+                                .foregroundStyle(.primary)
+                            if let detail = scheme.detail {
+                                Text(detail)
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer(minLength: 8)
+                        if scheme == selection {
+                            Image(systemName: "checkmark")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(.tint)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("shuangpin-\(scheme.rawValue)")
+            }
+        }
+        .navigationTitle("输入方案")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

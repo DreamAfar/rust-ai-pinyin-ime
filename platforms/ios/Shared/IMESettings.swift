@@ -13,22 +13,63 @@ struct IMESettings: Codable, Equatable {
         case local
     }
 
-    /// 双拼方案。`none` 是全拼；`xiaohe` 是小鹤双拼（zh=v、ch=i、sh=u）
+    /// 双拼方案。`none` 是全拼，其余七个方案的键位表与 Windows 版同源
+    /// （`crates/ime-core/src/shuangpin.rs`），`rawValue` 就是 Rust 侧 `ShuangpinScheme::parse`
+    /// 认识的 id，改这里要同步改那边。
     enum ShuangpinScheme: String, Codable, CaseIterable {
         case none
         case xiaohe
+        case ziranma
+        case mspy
+        case sogou
+        case ziguang
+        case abc
+        case pyjj
+
+        /// 设置界面里的顺序：全拼在最前，其余按常用度排
+        static var pickerOrder: [Self] {
+            [.none, .xiaohe, .ziranma, .mspy, .sogou, .ziguang, .abc, .pyjj]
+        }
 
         var title: String {
             switch self {
             case .none: return "全拼"
             case .xiaohe: return "小鹤双拼"
+            case .ziranma: return "自然码"
+            case .mspy: return "微软双拼"
+            case .sogou: return "搜狗双拼"
+            case .ziguang: return "紫光双拼"
+            case .abc: return "智能ABC双拼"
+            case .pyjj: return "拼音加加"
             }
         }
 
         var detail: String? {
             switch self {
             case .none: return nil
-            case .xiaohe: return "zh=v、ch=i、sh=u；每个音节固定两个键，如 hd 打 hai、yz 打 you"
+            case .xiaohe:
+                return "zh=v、ch=i、sh=u；双字母韵母照全拼打，如 hd 打 hai、yz 打 you"
+            case .ziranma:
+                return "zh=v、ch=i、sh=u；老牌方案，重码少，小鹤就是在它基础上调的"
+            case .mspy:
+                return "zh=v、ch=i、sh=u；ing 在分号键、ü 在 Y 键，零声母用 O 开头"
+            case .sogou:
+                return "与微软双拼基本一致：ing 在分号键、ü 在 Y 键，零声母用 O 开头"
+            case .ziguang:
+                return "zh=u、ch=a、sh=i；ing 在分号键，零声母用 O 开头"
+            case .abc:
+                return "zh=a、ch=e、sh=v；零声母用 O 开头，老用户多"
+            case .pyjj:
+                return "zh=v、ch=u、sh=i；零声母用韵母首字母开头"
+            }
+        }
+
+        /// 该方案是否把某个韵母放在分号键上（微软 / 搜狗 / 紫光的 `ing`）。
+        /// 这类方案要把 `;` 当编码字母送进输入缓冲，不能当标点处理。
+        var usesSemicolon: Bool {
+            switch self {
+            case .mspy, .sogou, .ziguang: return true
+            default: return false
             }
         }
     }
