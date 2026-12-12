@@ -4,6 +4,7 @@ pub mod corrector;
 pub mod decoder;
 pub mod lattice;
 pub mod pinyin;
+pub mod shuangpin;
 pub mod supplement;
 pub mod user_dict;
 
@@ -13,6 +14,7 @@ pub use decoder::{
 };
 pub use lattice::{BilingualLattice, EdgeKind, LatticeEdge};
 pub use pinyin::{FuzzyPinyinConfig, PhonotacticDetector, ShuangpinScheme};
+pub use shuangpin::SCHEMES as SHUANGPIN_SCHEMES;
 pub use user_dict::{FileStamp, UserDict};
 
 use ime_lexicon::CompiledLexicon;
@@ -56,6 +58,77 @@ impl UserDictPersistence {
     fn set_known_stamp(&self, stamp: Option<FileStamp>) {
         *self.stamp.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
     }
+}
+
+/// 双拼模式下把预编辑栏的音节区间统一成「每 2 键一组」。
+///
+/// 正常匹配到汉字的片段本来就是 2 键一组，但半截编码、没匹配上的英文串、混输尾巴
+/// 会被按单个字母拆开 —— 用户看到 `w s m`、`h n`、`ti q z` 这种样子，就是「编码被分开了」。
+/// 这里把首尾相接的连续片段合并成一段，再按 2 个字母重新切。
+///
+/// 对已经正确的片段是幂等的（每段本来就只有 2 键，重新切还是它自己）。
+fn regroup_shuangpin_spans(spans: &mut Vec<SegmentSpan>, input: &str) {
+    if spans.is_empty() {
+        return;
+    }
+    let bytes = input.as_bytes();
+    let mut out: Vec<SegmentSpan> = Vec::with_capacity(spans.len());
+    let mut i = 0;
+    while i < spans.len() {
+        // 一段首尾相接的连续区间（`pinned_segments` 之间可能不连续，所以要分段处理）
+        let mut j = i;
+        while j + 1 < spans.len() && spans[j].end == spans[j + 1].start {
+            j += 1;
+        }
+        let start = spans[i].start;
+        let end = spans[j].end;
+        let chars: Vec<char> = spans[i..=j]
+            .iter()
+            .flat_map(|s| s.text.chars())
+            .collect();
+
+        // 先把区间按 2 个字母一组切出来
+        let mut groups: Vec<(usize, usize)> = Vec::new();
+        let mut cur = start;
+        while cur < end {
+            let mut s = cur;
+            let mut picked = 0;
+            while s < end && picked < 2 {
+                if bytes[s] == b'\'' {
+                    s += 1;
+                    continue;
+                }
+                picked += 1;
+                s += 1;
+            }
+            groups.push((cur, s));
+            cur = s;
+        }
+
+        // 文字按顺序分配：够数就一一对应，剩下的并进最后一组（如 `ti q z` -> `ti` / `qz`）
+        for (k, &(gs, ge)) in groups.iter().enumerate() {
+            let text = if k + 1 == groups.len() && chars.len() > groups.len() {
+                chars[k..].iter().collect::<String>()
+            } else {
+                chars.get(k).map(|c| c.to_string()).unwrap_or_default()
+            };
+            let code = input
+                .get(gs..ge)
+                .unwrap_or("")
+                .trim_matches('\'')
+                .to_string();
+            // 拼音：只在这一组恰好等于某个原有片段时沿用它的拼音，否则按原始按键原样显示
+            let pinyin = spans[i..=j]
+                .iter()
+                .find(|s| s.start == gs && s.end == ge)
+                .map(|s| s.pinyin.clone())
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| code.clone());
+            out.push(SegmentSpan::with_pinyin(gs, ge, text, code, pinyin));
+        }
+        i = j + 1;
+    }
+    *spans = out;
 }
 
 /// 写盘线程的主循环：合并积压的快照只写最新的一份；失败只报告一次，直到下一次写成功
@@ -155,10 +228,7 @@ impl ImeCoreEngine {
         if f.en_eng { bits |= 1 << 6; }
         if f.an_ang { bits |= 1 << 7; }
         if f.typo_correction { bits |= 1 << 8; }
-        let sp = match self.shuangpin {
-            ShuangpinScheme::None => 0,
-            ShuangpinScheme::Xiaohe => 1,
-        };
+        let sp = self.shuangpin.fingerprint_index();
         bits | (sp << 16)
     }
 
@@ -308,6 +378,17 @@ impl ImeCoreEngine {
             &self.decoder_config,
             pinned_segments,
         );
+        let candidates = if self.shuangpin == ShuangpinScheme::None {
+            candidates
+        } else {
+            candidates
+                .into_iter()
+                .map(|mut c| {
+                    regroup_shuangpin_spans(&mut c.syllable_spans, input);
+                    c
+                })
+                .collect()
+        };
         DecodeOutput {
             input: input.to_string(),
             candidates,
@@ -723,12 +804,12 @@ impl ImeCoreEngine {
                     || (urec.code_key != raw_slice && urec.commit_count >= 1 && urec.dynamic_score >= 1.5))
                     && seen.insert(urec.text.clone())
                 {
-                    let span = SegmentSpan {
-                        start: start_pos,
-                        end: end_clamped,
-                        text: urec.text.clone(),
-                        code_key: raw_slice.to_string(),
-                    };
+                    let span = SegmentSpan::plain(
+                        start_pos,
+                        end_clamped,
+                        urec.text.clone(),
+                        raw_slice.to_string(),
+                    );
                     let hint = crate::corrector::lookup_hint_flat(raw_slice, &urec.text).map(str::to_string);
                     out.push(Candidate {
                         text: urec.text.clone(),
@@ -763,12 +844,7 @@ impl ImeCoreEngine {
                     EdgeKind::AbbrevPinyin => format!("(简拼 {})", e.code_key),
                 }
             };
-            let span = SegmentSpan {
-                start: e.start,
-                end: e.end,
-                text: e.text.clone(),
-                code_key: e.code_key.clone(),
-            };
+            let span = SegmentSpan::plain(e.start, e.end, e.text.clone(), e.code_key.clone());
             let hint = e.pronunciation_hint.map(str::to_string);
             out.push(Candidate {
                 text: e.text.clone(),
@@ -794,12 +870,12 @@ impl ImeCoreEngine {
             (raw_slice.to_ascii_lowercase(), "[英文原词]"),
         ] {
             if seen.insert(en_variant.clone()) {
-                let span = SegmentSpan {
-                    start: start_pos,
-                    end: end_clamped,
-                    text: en_variant.clone(),
-                    code_key: raw_slice.to_string(),
-                };
+                let span = SegmentSpan::plain(
+                    start_pos,
+                    end_clamped,
+                    en_variant.clone(),
+                    raw_slice.to_string(),
+                );
                 out.push(Candidate {
                     text: en_variant.clone(),
                     preedit: raw_slice.to_string(),
@@ -1855,6 +1931,262 @@ mod tests {
                 texts.iter().any(|t| t.contains(expected)),
                 "双拼 {input} 的候选中应包含「{expected}」，实际: {texts:?}"
             );
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // 双拼切分：原始按键 / 拼音 两条显示线都必须「每 2 键一组」且逐组对齐
+    // -----------------------------------------------------------------
+
+    /// 切分测试用的音节序列：覆盖零声母、`ü` 系列、`zh/ch/sh`、`ing`（分号键）、
+    /// 三字母韵母与常见双音节/三音节词。
+    const SPLIT_TEST_WORDS: &[&[&str]] = &[
+        &["xian"],
+        &["hai"],
+        &["xiao", "hai"],
+        &["you", "wen", "ti"],
+        &["shuang", "pin"],
+        &["zhong", "guo"],
+        &["wo", "ai", "ni"],
+        &["a"],
+        &["an"],
+        &["ang"],
+        &["ai"],
+        &["ao"],
+        &["ou"],
+        &["e"],
+        &["ei"],
+        &["en"],
+        &["eng"],
+        &["er"],
+        &["nv"],
+        &["lv"],
+        &["jue"],
+        &["que"],
+        &["xue"],
+        &["yue"],
+        &["jun"],
+        &["qun"],
+        &["xun"],
+        &["yun"],
+        &["yuan"],
+        &["yong"],
+        &["bing"],
+        &["ping"],
+        &["ming"],
+        &["ting"],
+        &["jing"],
+        &["ying"],
+        &["zhi"],
+        &["chi"],
+        &["shi"],
+        &["ri"],
+        &["zhuang"],
+        &["chuang"],
+        &["kuai"],
+        &["liu"],
+        &["nian"],
+        &["hui"],
+        &["dui"],
+        &["lun"],
+    ];
+
+    /// 把一串全拼音节按指定方案编码成用户实际敲的输入串
+    fn encode_word(scheme: &crate::shuangpin::Scheme, word: &[&str]) -> String {
+        word.iter()
+            .map(|syl| {
+                let code = scheme
+                    .encode(syl)
+                    .unwrap_or_else(|| panic!("{} 编不出音节「{syl}」", scheme.label));
+                String::from_utf8(code.to_vec()).unwrap()
+            })
+            .collect()
+    }
+
+    /// 断言一个候选的音节区间：
+    /// ① 区间首尾相接、从 0 开始、正好覆盖 `consumed_len`；
+    /// ② 原始输入编码的切分 —— 每组正好 2 键，拼回去等于输入的对应前缀；
+    /// ③ 按拼音的编码 —— 每个音节都有合法全拼，且能按当前方案编回同一组 2 键。
+    fn assert_spans_are_key_pairs(
+        cand: &Candidate,
+        input: &str,
+        scheme: ShuangpinScheme,
+        table: &crate::shuangpin::Scheme,
+    ) {
+        let spans = &cand.syllable_spans;
+        if spans.is_empty() {
+            return;
+        }
+        let ctx = format!(
+            "方案 {} 输入 `{input}` 候选「{}」（{}）",
+            table.label, cand.text, cand.tag
+        );
+
+        // ① 区间连续
+        let mut expect = 0usize;
+        for (idx, sp) in spans.iter().enumerate() {
+            assert_eq!(sp.start, expect, "{ctx} 第 {idx} 个音节区间不连续：{:?}", spans);
+            expect = sp.end;
+        }
+        assert_eq!(expect, cand.consumed_len, "{ctx} 音节区间未覆盖 consumed_len");
+
+        // ② 原始输入编码的切分
+        let joined: String = spans.iter().map(|s| s.code_key.as_str()).collect();
+        let raw: String = input[..cand.consumed_len]
+            .chars()
+            .filter(|c| *c != '\'')
+            .collect();
+        assert_eq!(joined, raw, "{ctx} 音节编码拼不回输入");
+        for sp in spans {
+            let keys = sp
+                .code_key
+                .bytes()
+                .filter(|b| b.is_ascii_alphanumeric() || *b == b';')
+                .count();
+            assert_eq!(
+                keys, 2,
+                "{ctx} 的音节码 `{}` 不是 2 键（编码被拆开了）",
+                sp.code_key
+            );
+        }
+
+        // ③ 按拼音的编码（只对纯中文候选；英文原样候选的「拼音」就是按键本身）
+        if cand.text.chars().any(|c| c.is_ascii()) {
+            return;
+        }
+        assert_eq!(
+            spans.len(),
+            cand.text.chars().count(),
+            "{ctx} 音节数与候选字数不一致"
+        );
+        for sp in spans {
+            assert!(
+                crate::pinyin::is_valid_syllable(&sp.pinyin),
+                "{ctx} 的音节码 `{}` 对应的拼音 `{}` 不合法",
+                sp.code_key,
+                sp.pinyin
+            );
+            let code = table
+                .encode(&sp.pinyin)
+                .unwrap_or_else(|| panic!("{ctx} 的拼音 `{}` 编不出键位", sp.pinyin));
+            assert_eq!(
+                sp.code_key,
+                String::from_utf8_lossy(&code),
+                "{ctx} 的拼音 `{}` 编回来不是 `{}`",
+                sp.pinyin,
+                sp.code_key
+            );
+        }
+    }
+
+    /// 全部方案 × 全部测试音节：每个候选的切分都必须每 2 键一组。
+    #[test]
+    fn every_scheme_splits_every_syllable_into_two_keys() {
+        let mut engine = build_test_engine();
+        let mut checked = 0usize;
+        for scheme in ShuangpinScheme::ALL {
+            engine.set_shuangpin(*scheme);
+            let table = scheme.scheme().expect("方案键位表");
+            for word in SPLIT_TEST_WORDS {
+                let input = encode_word(table, word);
+                let out = engine.decode(&input, AppScene::General, "");
+                assert!(
+                    !out.candidates.is_empty(),
+                    "{} 输入 `{input}`（{}）不应没有候选",
+                    table.label,
+                    word.join("'")
+                );
+                for cand in &out.candidates {
+                    assert_spans_are_key_pairs(cand, &input, *scheme, table);
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 500, "只检查了 {checked} 个候选，覆盖不足");
+    }
+
+    /// 预编辑栏两种显示模式必须逐组对齐：`xn` ↔ `xian`、`hd` ↔ `hai`。
+    #[test]
+    fn shuangpin_preedit_shows_keys_and_pinyin_in_step() {
+        let mut engine = build_test_engine();
+        engine.set_shuangpin(ShuangpinScheme::Xiaohe);
+        let out = engine.decode("xnhd", AppScene::General, "");
+        let top = out
+            .candidates
+            .iter()
+            .find(|c| c.text == "小孩")
+            .unwrap_or_else(|| panic!("xnhd 应出「小孩」，实际 {:?}", out.candidates.first()));
+        let keys: Vec<&str> = top.syllable_spans.iter().map(|s| s.display_text(false)).collect();
+        let pys: Vec<&str> = top.syllable_spans.iter().map(|s| s.display_text(true)).collect();
+        assert_eq!(keys, vec!["xn", "hd"]);
+        assert_eq!(pys, vec!["xiao", "hai"]);
+    }
+
+    /// 分号键方案（微软/搜狗/紫光的 `ing`）：`;` 必须作为编码字母留在音节里，
+    /// 不能被当成标点切开或丢掉。
+    #[test]
+    fn semicolon_schemes_keep_the_semicolon_key_inside_a_syllable() {
+        let mut engine = build_test_engine();
+        for scheme in [ShuangpinScheme::Mspy, ShuangpinScheme::Sogou, ShuangpinScheme::Ziguang] {
+            assert!(scheme.uses_semicolon(), "{} 应当用分号键", scheme.label());
+            engine.set_shuangpin(scheme);
+            let table = scheme.scheme().unwrap();
+            for syl in ["bing", "ping", "ming", "ting", "jing", "ying"] {
+                let input = encode_word(table, &[syl]);
+                assert!(input.ends_with(';'), "{syl} 在 {} 里应落在分号键上：{input}", table.label);
+                let out = engine.decode(&input, AppScene::General, "");
+                assert!(
+                    out.candidates.iter().any(|c| c.text == syl_char(syl)),
+                    "{} 输入 `{input}` 应出「{}」，实际 {:?}",
+                    table.label,
+                    syl_char(syl),
+                    out.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+                );
+                for cand in &out.candidates {
+                    assert_spans_are_key_pairs(cand, &input, scheme, table);
+                }
+            }
+        }
+    }
+
+    /// 这几个音节在测试里对应的高频单字（只用于上面那条分号键测试的断言）
+    fn syl_char(syl: &str) -> &'static str {
+        match syl {
+            "bing" => "并",
+            "ping" => "平",
+            "ming" => "名",
+            "ting" => "听",
+            "jing" => "经",
+            "ying" => "应",
+            _ => "",
+        }
+    }
+
+    /// 诊断用：打印双拼候选的切分与拼音（`cargo test -p ime-core probe_shuangpin_splits -- --ignored --nocapture`）
+    #[test]
+    #[ignore]
+    fn probe_shuangpin_splits() {
+        let mut engine = build_test_engine();
+        engine.set_shuangpin(ShuangpinScheme::Xiaohe);
+        for input in [
+            "xnhd", "hdyz", "yzwfti", "ulpbuipw", "woaa", "nihc", "nh", "wsm", "vsgo", "xm",
+            "ul", "er", "aa", "vsi", "sh", "shi", "hn", "hnh", "xnhdxn", "tiqz",
+        ] {
+            let out = engine.decode(input, AppScene::General, "");
+            let top = out.candidates.first();
+            match top {
+                Some(c) => {
+                    let codes: Vec<&str> =
+                        c.syllable_spans.iter().map(|s| s.code_key.as_str()).collect();
+                    let pys: Vec<&str> =
+                        c.syllable_spans.iter().map(|s| s.pinyin.as_str()).collect();
+                    println!(
+                        "{input:10} -> {codes:?} / {pys:?}  text={} preedit={}",
+                        c.text, c.preedit
+                    );
+                }
+                None => println!("{input:10} -> <无候选>"),
+            }
         }
     }
 

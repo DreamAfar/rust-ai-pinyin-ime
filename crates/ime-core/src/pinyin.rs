@@ -269,128 +269,125 @@ impl FuzzyPinyinConfig {
 }
 
 /// 双拼方案。默认关闭（全拼输入）。
+///
+/// 键位表本身在 [`crate::shuangpin`] 里，这里只负责「配置里存哪个名字」和
+/// 「界面显示什么」，具体编解码都委托给对应的 `Scheme`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ShuangpinScheme {
     #[default]
     None,
     Xiaohe,
+    Ziranma,
+    Mspy,
+    Sogou,
+    Ziguang,
+    Abc,
+    Pyjj,
 }
 
 impl ShuangpinScheme {
+    /// 设置界面里可选的方案（不含「全拼」）
+    pub const ALL: &'static [ShuangpinScheme] = &[
+        Self::Xiaohe,
+        Self::Ziranma,
+        Self::Mspy,
+        Self::Sogou,
+        Self::Ziguang,
+        Self::Abc,
+        Self::Pyjj,
+    ];
+
     /// 设置界面显示名。
     pub fn label(self) -> &'static str {
-        match self {
-            Self::None => "全拼（未启用双拼）",
-            Self::Xiaohe => "小鹤双拼",
+        match self.scheme() {
+            Some(s) => s.label,
+            None => "全拼（未启用双拼）",
         }
     }
 
-    /// 从设置界面保存的字符串还原方案（兼容旧配置里可能出现的别名）。
+    /// 设置界面里的一行说明
+    pub fn note(self) -> &'static str {
+        match self.scheme() {
+            Some(s) => s.note,
+            None => "按全拼输入，每个音节敲完整拼音",
+        }
+    }
+
+    /// 配置里存的名字
+    pub fn id(self) -> &'static str {
+        match self.scheme() {
+            Some(s) => s.id,
+            None => "none",
+        }
+    }
+
+    /// 对应的键位表
+    pub fn scheme(self) -> Option<&'static crate::shuangpin::Scheme> {
+        use crate::shuangpin as sp;
+        match self {
+            Self::None => None,
+            Self::Xiaohe => Some(&sp::XIAOHE),
+            Self::Ziranma => Some(&sp::ZIRANMA),
+            Self::Mspy => Some(&sp::MSPY),
+            Self::Sogou => Some(&sp::SOGOU),
+            Self::Ziguang => Some(&sp::ZIGUANG),
+            Self::Abc => Some(&sp::ABC),
+            Self::Pyjj => Some(&sp::PYJJ),
+        }
+    }
+
+    /// 从设置界面/宿主保存的字符串还原方案（兼容旧配置里的中文名与别名）。
     pub fn parse(s: &str) -> Self {
-        match s {
+        match s.trim() {
             "xiaohe" | "xiaohé" | "小鹤" | "小鹤双拼" => Self::Xiaohe,
+            "ziranma" | "自然码" | "自然码双拼" => Self::Ziranma,
+            "mspy" | "微软" | "微软双拼" | "microsoft" => Self::Mspy,
+            "sogou" | "搜狗" | "搜狗双拼" => Self::Sogou,
+            "ziguang" | "紫光" | "紫光双拼" | "紫光华宇" => Self::Ziguang,
+            "abc" | "智能abc" | "智能ABC" | "智能ABC双拼" => Self::Abc,
+            "pyjj" | "加加" | "拼音加加" | "jj" => Self::Pyjj,
             _ => Self::None,
         }
     }
 
-    /// 将双拼 2 字母键码精确展开为全拼音节。
-    ///
-    /// 键位表来自小鹤双拼标准方案：zh=v、ch=i、sh=u；韵母按固定键位映射，
-    /// 零声母音节使用固定两键编码（aa/ai/an/ah/ao/ee/ei/en/eg/er/oo/ou）。
-    /// 一键多韵母时逐一查标准音节表，并单独处理零声母与 ü 的书写规则。
+    /// 这个方案的键位里是否用到分号键（微软/搜狗/紫光的 `ing`）。
+    /// 用到时宿主要把分号当编码字母送进输入缓冲，而不是当标点上屏。
+    pub fn uses_semicolon(self) -> bool {
+        self.scheme().is_some_and(|s| s.uses_semicolon())
+    }
+
+    /// 在配置指纹里占的编号（`0` = 全拼，`1..` = `ALL` 里的位置 + 1）
+    pub fn fingerprint_index(self) -> u32 {
+        match self {
+            Self::None => 0,
+            other => Self::ALL
+                .iter()
+                .position(|s| *s == other)
+                .map_or(0, |pos| pos as u32 + 1),
+        }
+    }
+
+    /// 将双拼 2 字母键码精确展开为全拼音节（多个韵母共用一个键时取第一个合法音节）。
     pub fn decode_pair(self, pair: &str) -> Option<&'static str> {
-        if self == Self::None {
-            return None;
-        }
-        let bytes = pair.as_bytes();
-        if bytes.len() != 2 || !bytes.iter().all(u8::is_ascii_lowercase) {
-            return None;
-        }
+        self.decode_all(pair).into_iter().next()
+    }
 
-        // 零声母必须优先匹配：`an` 是「安」，而不是 声母 a + 韵母 n(iao)。
-        if let Some(&syl) = XIAOHE_ZERO_INITIAL
-            .iter()
-            .find(|(code, _)| code.as_bytes() == bytes)
-            .map(|(_, syl)| syl)
-        {
-            return Some(syl);
-        }
-
-        let initial = match bytes[0] {
-            b'v' => "zh",
-            b'i' => "ch",
-            b'u' => "sh",
-            b'a'..=b'z' => std::str::from_utf8(&bytes[0..1]).ok()?,
-            _ => return None,
+    /// 将双拼 2 字母键码展开成所有合法音节。
+    pub fn decode_all(self, pair: &str) -> Vec<&'static str> {
+        let Some(scheme) = self.scheme() else {
+            return Vec::new();
         };
-        let finals = XIAOHE_FINALS[(bytes[1] - b'a') as usize];
-        for &fin in finals {
-            let mut combined = String::with_capacity(6);
-            combined.push_str(initial);
-            combined.push_str(fin);
-            // j/q/x/y 后 ü 写作 u（ju/qu/xu/yu、juan/quan/xuan/yuan、jue/xue/yue）
-            if matches!(initial, "j" | "q" | "x" | "y") && combined.contains('v') {
-                combined = combined.replace('v', "u");
-            }
-            // 词库以 lve/nve 为标准音节键
-            let canonical = match combined.as_str() {
-                "lue" => "lve",
-                "nue" => "nve",
-                other => other,
-            };
-            if let Some(&static_syl) = syllable_set().get(canonical) {
-                return Some(static_syl);
-            }
+        let bytes = pair.as_bytes();
+        if bytes.len() != 2 {
+            return Vec::new();
         }
-        None
+        let second_ok = bytes[1].is_ascii_lowercase() || bytes[1] == b';';
+        if !bytes[0].is_ascii_lowercase() || !second_ok {
+            return Vec::new();
+        }
+        scheme.decode(bytes[0], bytes[1])
     }
 }
-
-/// 小鹤双拼零声母编码：`aa -> a`、`ah -> ang`、`eg -> eng` 等。
-const XIAOHE_ZERO_INITIAL: &[(&str, &str)] = &[
-    ("aa", "a"),
-    ("ai", "ai"),
-    ("an", "an"),
-    ("ah", "ang"),
-    ("ao", "ao"),
-    ("ee", "e"),
-    ("ei", "ei"),
-    ("en", "en"),
-    ("eg", "eng"),
-    ("er", "er"),
-    ("oo", "o"),
-    ("ou", "ou"),
-];
-
-/// 小鹤双拼韵母键位表，按 `'a'..='z'` 索引。一键多韵母时按使用频率排序。
-const XIAOHE_FINALS: &[&[&str]; 26] = &[
-    &["a"],       // a
-    &["in"],      // b
-    &["ao"],      // c
-    &["ai"],      // d
-    &["e"],       // e
-    &["en"],      // f
-    &["eng"],     // g
-    &["ang"],     // h
-    &["i"],       // i
-    &["an"],      // j
-    &["ing", "uai"], // k
-    &["iang", "uang"], // l
-    &["ian"],     // m
-    &["iao"],     // n
-    &["o", "uo"], // o
-    &["ie"],      // p
-    &["iu"],      // q
-    &["uan", "van"], // r（üan 在 j/q/x/y 后写作 uan）
-    &["ong", "iong"], // s
-    &["ue", "ve"], // t
-    &["u"],       // u
-    &["ui", "v"], // v（ü）
-    &["ei"],      // w
-    &["ia", "ua"], // x
-    &["un", "vn"], // y（ün 在 j/q/x/y 后写作 un）
-    &["ou"],      // z
-];
 
 /// 26×26 汉语拼音音系学合法性探测器（Phonotactic Violation Detector）
 ///
@@ -508,8 +505,11 @@ pub fn extract_syllable_spans(
         if shuangpin != ShuangpinScheme::None {
             if i + 1 < n {
                 let sub = &input[i..i + 2];
-                if sub.bytes().all(|b| b.is_ascii_lowercase()) {
-                    if let Some(decoded) = shuangpin.decode_pair(sub) {
+                // 第二个键可能是分号（微软/搜狗/紫光的 ing）
+                let bytes_ok = sub.as_bytes()[0].is_ascii_lowercase()
+                    && (sub.as_bytes()[1].is_ascii_lowercase() || sub.as_bytes()[1] == b';');
+                if bytes_ok {
+                    for decoded in shuangpin.decode_all(sub) {
                         spans.push(SyllableSpan {
                             start: i,
                             end: i + 2,
