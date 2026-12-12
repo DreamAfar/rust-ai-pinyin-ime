@@ -8,11 +8,13 @@ final class IdleToolbarView: UIView {
     private let statusLabel = UILabel()
     private let voiceButton = SafeHitButton(type: .system)
     private let splitButton = SafeHitButton(type: .system)
+    private let memoryButton = SafeHitButton(type: .system)
     private let dismissButton = UIButton(type: .system)
 
     var onToggleSettings: (() -> Void)?
     var onToggleVoice: (() -> Void)?
     var onToggleSplit: (() -> Void)?
+    var onToggleMemory: (() -> Void)?
     var onDismiss: (() -> Void)?
 
     private var isPanelOpen = false
@@ -20,6 +22,8 @@ final class IdleToolbarView: UIView {
     private var isVoiceActive = false
     private var showsSplitToggle = false
     private var isSplitActive = false
+    private var showsMemoryButton = false
+    private var isMemoryOn = false
     private var normalStatus = ""
     private var panelNotice: String?
     /// 当前状态文字是不是「一次性提示」（见 `setStatus(_:transient:)`）
@@ -53,6 +57,10 @@ final class IdleToolbarView: UIView {
 
         splitButton.addAction(UIAction { [weak self] _ in self?.onToggleSplit?() }, for: .touchUpInside)
         addSubview(splitButton)
+
+        // 诊断用：点一下在状态文字里显示键盘的 phys_footprint / 额度，再点一下收回去
+        memoryButton.addAction(UIAction { [weak self] _ in self?.onToggleMemory?() }, for: .touchUpInside)
+        addSubview(memoryButton)
 
         dismissButton.tintColor = KeyboardTheme.keyText
         dismissButton.addAction(UIAction { [weak self] _ in
@@ -125,6 +133,14 @@ final class IdleToolbarView: UIView {
         applyAppearance()
     }
 
+    /// 内存按钮：`visible` 决定显不显示，`active` 决定它是不是正亮着（状态文字里已经在显示占用）
+    func setMemoryControl(visible: Bool, active: Bool) {
+        guard visible != showsMemoryButton || active != isMemoryOn else { return }
+        showsMemoryButton = visible
+        isMemoryOn = active
+        applyAppearance()
+    }
+
     func setPanelOpen(_ open: Bool, notice: String? = nil) {
         guard open != isPanelOpen || notice != panelNotice else {
             // 面板状态没变：只保证文字是正常态，绝不碰淡出计时 ——
@@ -149,6 +165,7 @@ final class IdleToolbarView: UIView {
 
             voiceButton.isHidden = true
             splitButton.isHidden = true
+            memoryButton.isHidden = true
 
             dismissButton.setImage(KeyboardSymbolCache.image(named: "xmark.circle", pointSize: 17), for: .normal)
             dismissButton.accessibilityLabel = "关闭设置"
@@ -183,6 +200,18 @@ final class IdleToolbarView: UIView {
                 splitButton.accessibilityValue = isSplitActive ? "当前为两侧分离" : "当前为整排合并"
             }
 
+            memoryButton.isHidden = !showsMemoryButton
+            if showsMemoryButton {
+                memoryButton.setImage(KeyboardSymbolCache.image(named: "memorychip", pointSize: 15.5), for: .normal)
+                memoryButton.tintColor = isMemoryOn ? KeyboardTheme.pinnedText : KeyboardTheme.keyText
+                memoryButton.accessibilityLabel = isMemoryOn ? "隐藏内存占用" : "显示内存占用"
+                if isMemoryOn {
+                    memoryButton.accessibilityValue = KeyboardMemory.accessibilityText
+                } else {
+                    memoryButton.accessibilityValue = nil
+                }
+            }
+
             dismissButton.setImage(KeyboardSymbolCache.image(named: "keyboard.chevron.compact.down", pointSize: 16), for: .normal)
             dismissButton.accessibilityLabel = "收起键盘"
 
@@ -203,12 +232,14 @@ final class IdleToolbarView: UIView {
         let rightWidth: CGFloat = 48
         let splitWidth: CGFloat = 42
         let voiceWidth: CGFloat = 42
+        let memoryWidth: CGFloat = 40
         let leftWidth: CGFloat = 42
         let deadZone: CGFloat = isPanelOpen ? 0 : (bounds.height >= 46 ? 6 : 3)
         // 视觉上与文字、右侧收起按钮严格同高垂直居中；未展开面板时底部留出 6pt 防误触死区，避免敲击正下方首行键时误触
         settingsButton.bottomDeadZone = deadZone
         voiceButton.bottomDeadZone = deadZone
         splitButton.bottomDeadZone = deadZone
+        memoryButton.bottomDeadZone = deadZone
         settingsButton.frame = CGRect(
             x: horizontalInset + 4,
             y: 0,
@@ -243,6 +274,17 @@ final class IdleToolbarView: UIView {
             trailingLimitX = voiceButton.frame.minX
         } else {
             voiceButton.frame = .zero
+        }
+        if !memoryButton.isHidden {
+            memoryButton.frame = CGRect(
+                x: trailingLimitX - memoryWidth,
+                y: 0,
+                width: memoryWidth,
+                height: bounds.height
+            )
+            trailingLimitX = memoryButton.frame.minX
+        } else {
+            memoryButton.frame = .zero
         }
         let labelX = settingsButton.frame.maxX + 4
         statusLabel.frame = CGRect(

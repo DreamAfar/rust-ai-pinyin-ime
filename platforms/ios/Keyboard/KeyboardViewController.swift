@@ -140,6 +140,30 @@ final class KeyboardViewController: UIInputViewController {
     /// 本次 viewWillAppear 的时刻（诊断记录里算呼出各阶段的耗时）
     private var appearStartedAt: TimeInterval = 0
 
+    // MARK: - 内存占用显示（诊断）
+
+    /// 状态栏是否显示内存占用。点工具栏上的芯片按钮切换。
+    ///
+    /// 不放进 `IMESettings`：那是 App 写进 App Group 的共享配置，加字段要处理旧 JSON 的
+    /// `Codable` 兼容；这个开关纯属本机诊断，没有跨 App 同步的必要。
+    /// 调试构建默认开着（以前是 `#if DEBUG` 无条件显示），正式构建默认关着。
+    private var showsMemoryUsage: Bool = {
+        let key = KeyboardViewController.showsMemoryUsageKey
+        if UserDefaults.standard.object(forKey: key) == nil {
+            #if DEBUG
+            return true
+            #else
+            return false
+            #endif
+        }
+        return UserDefaults.standard.bool(forKey: key)
+    }()
+    private static let showsMemoryUsageKey = "keyboard.showsMemoryUsage"
+    /// 内存数字每秒都在变，而 `render()` 只在按键时才跑：开着显示时单独挂一个 1 秒的定时器
+    private var memoryTicker: Timer?
+    /// 最近一次 `render()` 算出来的状态文字（不含内存后缀），给定时器复用
+    private var baseStatusText = ""
+
     private enum RestorePolicy {
         /// 冷启动首帧前：零磁盘 I/O、零宿主 XPC，留到 viewDidAppear 首帧之后恢复
         case deferAll
@@ -243,6 +267,14 @@ final class KeyboardViewController: UIInputViewController {
             self.render()
         }
         rootView.toolbar.onDismiss = { [weak self] in self?.dismissKeyboard() }
+        rootView.toolbar.onToggleMemory = { [weak self] in
+            guard let self else { return }
+            self.feedback.keyDown()
+            self.showsMemoryUsage.toggle()
+            UserDefaults.standard.set(self.showsMemoryUsage, forKey: Self.showsMemoryUsageKey)
+            self.syncMemoryTicker()
+            self.render()
+        }
 
         registerForTraitChanges([UITraitHorizontalSizeClass.self, UITraitVerticalSizeClass.self]) { (self: Self, _) in
             guard self.isViewLoaded else { return }
@@ -384,6 +416,8 @@ final class KeyboardViewController: UIInputViewController {
         rootView.unfolded = unfolded
         rootView.updateHeight(landscape: landscape, unfolded: unfolded, width: view.bounds.width)
         setSettingsExpanded(false)
+        // 上次退出时内存显示是开着的：把 1 秒的刷新定时器接回来
+        syncMemoryTicker()
         if isWarm {
             // 热呼出（引擎已驻留，AppGroup 路径已缓存）：同步刷新设置与个人词库变更；
             // 暂存组合只在精确命中同一 documentID 时当场恢复（零宿主 XPC），跨输入框回退匹配留到首帧之后
@@ -454,6 +488,9 @@ final class KeyboardViewController: UIInputViewController {
         appearSetupPending = false
         resignedWhileVisible = false
         hostInterrupted = true
+        // 键盘收起来了：内存显示的 1 秒定时器停掉，别在后台空转
+        memoryTicker?.invalidate()
+        memoryTicker = nil
         voiceStorage?.cancel()
         rootView.keyboard.cancelActiveTouches()
         saveCurrentComposition()
@@ -708,15 +745,18 @@ final class KeyboardViewController: UIInputViewController {
                 rootView.layoutIfNeeded()
             }
         }
-        #if DEBUG
-        // 内存占用每次都变，设成常驻：否则每帧都重置淡出计时，提示永远不会消失
-        status += Self.memoryStatus
-        statusIsTransient = false
-        #endif
+        let showSettings = !composing && !voiceActive && rootView.isSettingsExpanded
+        // 工具栏上的内存芯片按钮：随时能点，点开就在状态文字后面挂上「内存 已用/额度」
+        rootView.toolbar.setMemoryControl(visible: !showSettings, active: showsMemoryUsage)
+        baseStatusText = status
+        if showsMemoryUsage {
+            // 内存占用每秒都在变，设成常驻：否则每帧都重置淡出计时，这行字永远不会消失
+            status += " · " + KeyboardMemory.statusText
+            statusIsTransient = false
+        }
         rootView.toolbar.setStatus(status, transient: statusIsTransient)
         rootView.toolbar.setVoiceControl(visible: settings.voiceInput && !composing, active: voiceActive)
         rootView.toolbar.setSplitControl(visible: unfolded, isSplit: split)
-        let showSettings = !composing && !voiceActive && rootView.isSettingsExpanded
         rootView.toolbar.setPanelOpen(showSettings, notice: panelNotice)
         if showSettings {
             rootView.settingsPanel.apply(makeSettingsPanelState(landscape: landscape, isUnfolded: unfolded))
@@ -738,18 +778,22 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    #if DEBUG
-    /// 调试构建在状态栏末尾显示「已用 / 上限」（MB）。已用就是系统判定键盘扩展是否超限的 phys_footprint，
-    /// 上限 = 已用 + os_proc_available_memory()。真机上一眼能看出离被系统杀掉还有多远；模拟器没有上限，只显示已用
-    private static var memoryStatus: String {
-        let megabyte = 1024.0 * 1024.0
-        let used = Double(RustEngine.memoryFootprint) / megabyte
-        let available = Double(max(0, os_proc_available_memory())) / megabyte
-        return available > 0
-            ? String(format: " · %.0f/%.0fMB", used, used + available)
-            : String(format: " · %.0fMB", used)
+    /// 内存占用每秒都在变，而 `render()` 只在按键时才跑：开着显示时单独挂一个 1 秒的定时器，
+    /// 只重设状态文字（不整屏重排）。用 `.common` 模式，手指按在候选上滚动时也照常刷新。
+    private func syncMemoryTicker() {
+        memoryTicker?.invalidate()
+        memoryTicker = nil
+        guard showsMemoryUsage else { return }
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self, self.showsMemoryUsage else { return }
+            self.rootView.toolbar.setStatus(
+                self.baseStatusText + " · " + KeyboardMemory.statusText,
+                transient: false
+            )
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        memoryTicker = timer
     }
-    #endif
 
     /// 展开 / 收起候选网格。InputController 要知道：网格开着时到达的 AI 结果先压着，收起后再刷新
     private func setGridExpanded(_ expanded: Bool) {

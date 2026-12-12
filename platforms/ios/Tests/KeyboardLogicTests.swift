@@ -78,6 +78,63 @@ final class KeyboardLogicTests: XCTestCase {
         XCTAssertEqual(tracker.text, "好")
     }
 
+    // MARK: - 内存占用显示
+
+    /// 状态栏那行「内存 已用/额度」的数字来源：已用必须是真的 phys_footprint，
+    /// 额度拿不到时（模拟器、非扩展宿主）要退化成只显示已用，不能显示 `0/0`
+    func testKeyboardMemoryStatusText() {
+        XCTAssertGreaterThan(KeyboardMemory.usedBytes, 1_000_000, "phys_footprint 应该是个真实数值")
+        XCTAssertTrue(KeyboardMemory.statusText.hasPrefix("内存 "))
+        if KeyboardMemory.limitBytes == 0 {
+            XCTAssertFalse(KeyboardMemory.statusText.contains("/"), "拿不到额度时不该出现 `已用/额度`")
+            XCTAssertFalse(KeyboardMemory.accessibilityText.isEmpty)
+        } else {
+            XCTAssertGreaterThanOrEqual(KeyboardMemory.limitBytes, KeyboardMemory.usedBytes)
+            XCTAssertTrue(KeyboardMemory.statusText.contains("/"))
+        }
+    }
+
+    // MARK: - 删除键滑动删除
+
+    /// 造一个只有一个删除键的跟踪器，键帽占满 0..100 × 0..54
+    private func deleteTracker() -> KeyboardTouchTracker {
+        let rect = CGRect(x: 0, y: 0, width: 100, height: 54)
+        let frame = KeyboardGeometry.KeyFrame(row: 0, index: 0, frame: rect, touchFrame: rect)
+        return KeyboardTouchTracker(specs: [KeySpec(.backspace)], frames: [frame])
+    }
+
+    /// 从键帽中心往右快滑：还原不能被「速度放大」拉成好几步，
+    /// 否则一划就把更早以前删掉的字也捞回来 —— 用户看到的是「有时会恢复成之前删除的文字」
+    func testDeleteSlideRestoreIsNotSpeedBoosted() {
+        var tracker = deleteTracker()
+        _ = tracker.begin(id: 1, at: CGPoint(x: 50, y: 27))
+        // 第一下先进入滑动删除模式（这一段的位移也计入，会立刻还回一个字）
+        _ = tracker.move(id: 1, to: CGPoint(x: 62, y: 27), at: 0.100)
+        // 再一次快速右滑 60pt / 10ms = 6000pt/s，远超放大上限；旧代码这里会算成十几步
+        let moved = tracker.move(id: 1, to: CGPoint(x: 122, y: 27), at: 0.110)
+        XCTAssertGreaterThan(moved.deleteSteps, 0, "往右滑应该是还原")
+        XCTAssertLessThanOrEqual(
+            moved.deleteSteps, KeyboardTouchTracker.deleteSlideMaxRestorePerEvent,
+            "一次事件的还原量必须被限住，不能按速度放大"
+        )
+    }
+
+    /// 往左滑（删除）仍然吃速度放大：同样位移，快滑要能一次多删几个字
+    func testDeleteSlideDeletionKeepsSpeedBoost() {
+        var slow = deleteTracker()
+        _ = slow.begin(id: 1, at: CGPoint(x: 50, y: 27))
+        _ = slow.move(id: 1, to: CGPoint(x: 38, y: 27), at: 0.100)
+        let slowOut = slow.move(id: 1, to: CGPoint(x: 18, y: 27), at: 0.400)
+
+        var fast = deleteTracker()
+        _ = fast.begin(id: 1, at: CGPoint(x: 50, y: 27))
+        _ = fast.move(id: 1, to: CGPoint(x: 38, y: 27), at: 0.100)
+        let fastOut = fast.move(id: 1, to: CGPoint(x: 18, y: 27), at: 0.103)
+
+        XCTAssertLessThan(slowOut.deleteSteps, 0)
+        XCTAssertLessThan(fastOut.deleteSteps, slowOut.deleteSteps, "同样位移，划得越快删得越多")
+    }
+
     // MARK: - CandidatePager
 
     private func view(page: Int, size: Int, total: Int, prefix: String = "c") -> IMEView {
