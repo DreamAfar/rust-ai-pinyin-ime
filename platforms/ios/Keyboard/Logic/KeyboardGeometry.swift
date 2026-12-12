@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 
 /// 折叠屏姿态判定（不依赖 UIKit，便于单元测试覆盖各机型与姿态）
 enum KeyboardPosture {
