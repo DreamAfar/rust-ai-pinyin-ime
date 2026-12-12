@@ -17,8 +17,8 @@ pub use tsf_com::{
 };
 
 pub use ime_session::{
-    detect_scene_from_process, CandidateWindowViewModel, ImePersistentConfig, KeyAction,
-    KeySession, VirtualKey,
+    detect_scene_from_process, CandidateLayout, CandidateWindowViewModel, ImePersistentConfig,
+    KeyAction, KeySession, VirtualKey,
 };
 
 /// 历史名称：Windows 侧沿用 `TsfKeySession`，与 `ime_session::KeySession` 完全相同

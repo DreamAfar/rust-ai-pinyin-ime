@@ -48,6 +48,13 @@ mod win32_installer {
     const CS_HREDRAW: u32 = 0x0002;
     const CS_VREDRAW: u32 = 0x0001;
 
+    /// 界面布局的固定逻辑画布尺寸：所有自绘坐标均在此坐标系内，
+    /// 最终按窗口实际客户区等比拉伸，避免高 DPI 下控件被截断。
+    const LOGICAL_W: i32 = 820;
+    const LOGICAL_H: i32 = 560;
+    /// Per-Monitor DPI Awareness V2（Win10 1703+），值为 -4 作为 isize 传入
+    const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+
     const WM_DESTROY: u32 = 0x0002;
     const WM_PAINT: u32 = 0x000F;
     const WM_ERASEBKGND: u32 = 0x0014;
@@ -121,6 +128,8 @@ mod win32_installer {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn SetProcessDPIAware() -> i32;
+        fn SetProcessDpiAwarenessContext(context: isize) -> i32;
+        fn GetDpiForSystem() -> u32;
         fn OpenDesktopW(lpsz_desktop: *const u16, dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> isize;
         fn SetThreadDesktop(h_desktop: isize) -> i32;
         fn RegisterClassExW(lpwcx: *const WNDCLASSEXW) -> u16;
@@ -163,7 +172,10 @@ mod win32_installer {
         fn SelectObject(hdc: HDC, h: HGDIOBJ) -> HGDIOBJ;
         fn DeleteObject(ho: HGDIOBJ) -> i32;
         fn DeleteDC(hdc: HDC) -> i32;
-        fn BitBlt(hdc: HDC, x: i32, y: i32, cx: i32, cy: i32, hdc_src: HDC, x1: i32, y1: i32, rop: u32) -> i32;
+        fn StretchBlt(
+            hdc: HDC, x: i32, y: i32, cx: i32, cy: i32,
+            hdc_src: HDC, x1: i32, y1: i32, cx1: i32, cy1: i32, rop: u32,
+        ) -> i32;
         fn CreateSolidBrush(color: u32) -> HBRUSH;
         fn CreatePen(i_style: i32, c_width: i32, color: u32) -> HPEN;
         fn RoundRect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32, width: i32, height: i32) -> i32;
@@ -596,10 +608,21 @@ mod win32_installer {
 
     unsafe fn render(hwnd: HWND, hdc_win: HDC) {
         unsafe {
-            let mut rc = RECT::default();
-            GetClientRect(hwnd, &mut rc);
-            let width = rc.right - rc.left;
-            let height = rc.bottom - rc.top;
+            let mut client = RECT::default();
+            GetClientRect(hwnd, &mut client);
+            let client_w = (client.right - client.left).max(1);
+            let client_h = (client.bottom - client.top).max(1);
+
+            // 在固定逻辑画布上排版，最后一次性拉伸到真实客户区：
+            // 高 DPI / 窗口缩放时布局比例不变，底部按钮不会被截断。
+            let width = LOGICAL_W;
+            let height = LOGICAL_H;
+            let rc = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            };
 
             let hdc = CreateCompatibleDC(hdc_win);
             let bmp = CreateCompatibleBitmap(hdc_win, width, height);
@@ -812,7 +835,10 @@ mod win32_installer {
                 st.btn_uninstall = btn_uninst;
             });
 
-            BitBlt(hdc_win, 0, 0, width, height, hdc, 0, 0, 0x00CC0020);
+            StretchBlt(
+                hdc_win, 0, 0, client_w, client_h,
+                hdc, 0, 0, width, height, 0x00CC0020,
+            );
             SelectObject(hdc, old_bmp);
             DeleteObject(bmp);
             DeleteDC(hdc);
@@ -835,8 +861,15 @@ mod win32_installer {
                     0
                 }
                 WM_LBUTTONDOWN => {
-                    let x = (lparam & 0xFFFF) as i16 as i32;
-                    let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                    let phys_x = (lparam & 0xFFFF) as i16 as i32;
+                    let phys_y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                    // 绘制在逻辑画布上完成后拉伸到客户区，点击坐标需反向换算回去
+                    let mut client = RECT::default();
+                    GetClientRect(hwnd, &mut client);
+                    let client_w = (client.right - client.left).max(1);
+                    let client_h = (client.bottom - client.top).max(1);
+                    let x = phys_x * LOGICAL_W / client_w;
+                    let y = phys_y * LOGICAL_H / client_h;
 
                     STATE.with(|cell| {
                         let mut st = cell.borrow_mut();
@@ -892,7 +925,11 @@ mod win32_installer {
             if h_desk != 0 {
                 SetThreadDesktop(h_desk);
             }
-            SetProcessDPIAware();
+            // 优先声明 Per-Monitor V2 DPI 感知（需在创建窗口前调用），失败则回退到系统级感知。
+            // 不声明时 Windows 会虚拟化坐标并拉伸位图，导致文字/按钮错位。
+            if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+                SetProcessDPIAware();
+            }
 
             let h_instance = GetModuleHandleW(null());
             let class_name = to_wstring("RustAiImeInstallerWndClass");
@@ -912,12 +949,21 @@ mod win32_installer {
             };
             RegisterClassExW(&wcx);
 
-            let win_w = 820;
-            let win_h = 560;
+            // 按系统 DPI 等比放大窗口，保证 100% 缩放下为 820x560，125%/150% 下仍完整显示。
+            let dpi = GetDpiForSystem().max(96);
+            let scale = dpi as f32 / 96.0;
             let scr_w = GetSystemMetrics(0);
             let scr_h = GetSystemMetrics(1);
-            let win_x = ((scr_w - win_w) / 2).max(40);
-            let win_y = ((scr_h - win_h) / 2).max(40);
+            let max_w = (scr_w - 48).max(LOGICAL_W);
+            let max_h = (scr_h - 96).max(LOGICAL_H);
+            let win_w = ((LOGICAL_W as f32 * scale).round() as i32)
+                .min(max_w)
+                .max(LOGICAL_W);
+            let win_h = ((LOGICAL_H as f32 * scale).round() as i32)
+                .min(max_h)
+                .max(LOGICAL_H);
+            let win_x = ((scr_w - win_w) / 2).max(24);
+            let win_y = ((scr_h - win_h) / 2).max(24);
 
             let title = to_wstring("Rust AI 拼音输入法 - Windows 安装向导 (Setup)");
             let hwnd = CreateWindowExW(

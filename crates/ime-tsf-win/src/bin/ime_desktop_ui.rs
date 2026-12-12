@@ -1085,6 +1085,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut core = ImeCoreEngine::new(lexicon);
     let persistent_cfg = ime_tsf_win::ImePersistentConfig::load_or_default();
     core.fuzzy_config = persistent_cfg.fuzzy_config.clone();
+    core.set_shuangpin(persistent_cfg.shuangpin);
     let ai = DualModeAiOrchestrator::new(persistent_cfg.ai_config.clone());
     if !args.iter().any(|a| a == "--self-test") {
         core.enable_persistence(ime_core::UserDict::default_storage_path());
