@@ -24,7 +24,7 @@ mod win32_installer {
     use std::ffi::OsStr;
     use std::fs;
     use std::os::windows::ffi::OsStrExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::ptr::null;
 
@@ -213,6 +213,49 @@ mod win32_installer {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
     }
 
+    /// 结束「被改过名的旧进程」。
+    ///
+    /// 安装器覆盖失败时会把旧 exe 改名成 `RustAI拼音输入法_全局版.<pid>.old` 再写新文件，
+    /// 那个进程仍在跑，但映像名已经变了 —— `taskkill /IM RustAI拼音输入法_全局版.exe`
+    /// 按原名匹配不到它。它又握着单实例互斥量，于是新 exe 一启动就发现「已有实例」、
+    /// 立刻退出，用户升级完看到的还是旧界面、旧引擎，而且每装一次就多叠一个 `.old`。
+    ///
+    /// 这里按通配符把这类残留进程补刀掉。只匹配 `.old` 结尾的改名副本，
+    /// 不碰任何正常名字的进程，避免误杀。
+    fn stop_renamed_instances() {
+        for image in [
+            "RustAI拼音输入法_全局版.*.old",
+            "ime-global-service.*.old",
+            "AI拼音输入法桌面体验台.*.old",
+        ] {
+            let _ = Command::new("taskkill").args(["/F", "/IM", image]).output();
+        }
+    }
+
+    /// 尽力删除安装目录里残留的 `*.old`（上一个版本改名留下的）。
+    /// 仍被进程映射着的删不掉，返回 Err 忽略即可，下次安装会再试。
+    fn sweep_old_copies(dir: &Path) {
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(".old") {
+                let _ = fs::remove_file(&path);
+            }
+        }
+        let data_dir = dir.join("data").join("compiled");
+        if let Ok(entries) = fs::read_dir(data_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("merged_lexicon.") && name.ends_with(".old") {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+
     #[derive(Clone, Copy)]
     struct Fonts {
         title: HFONT,
@@ -342,6 +385,8 @@ mod win32_installer {
             for image in ["AI拼音输入法桌面体验台.exe", "ime-desktop-ui.exe"] {
                 let _ = Command::new("taskkill").args(["/F", "/IM", image]).output();
             }
+            // 上面按原名杀，抓不到被改过名的旧进程（见 stop_renamed_instances 的说明）
+            stop_renamed_instances();
 
             // 1. Copy global service executable
             let global_src = self
@@ -352,15 +397,38 @@ mod win32_installer {
                 ])
                 .ok_or_else(|| "未找到全局输入法程序 (RustAI拼音输入法_全局版.exe)".to_string())?;
             let global_dst = target_dir.join("RustAI拼音输入法_全局版.exe");
+            let mut still_locked = false;
             if fs::copy(&global_src, &global_dst).is_err() {
-                let old_bak = target_dir.join(format!("RustAI拼音输入法_全局版.{}.old", std::process::id()));
-                let _ = fs::remove_file(&old_bak);
-                let _ = fs::rename(&global_dst, &old_bak);
-                fs::copy(&global_src, &global_dst)
-                    .map_err(|e| format!("复制全局输入法服务失败: {e}"))?;
+                // taskkill 到进程真正退出之间有个窗口期，杀完立刻复制常常还是失败。
+                // 先短暂重试几轮，能不改名就别改名 —— 改名会让旧进程继续跑在 `.old` 上。
+                let mut copied = false;
+                for _ in 0..10 {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    if fs::copy(&global_src, &global_dst).is_ok() {
+                        copied = true;
+                        break;
+                    }
+                }
+                if !copied {
+                    let old_bak = target_dir.join(format!("RustAI拼音输入法_全局版.{}.old", std::process::id()));
+                    let _ = fs::remove_file(&old_bak);
+                    let _ = fs::rename(&global_dst, &old_bak);
+                    fs::copy(&global_src, &global_dst)
+                        .map_err(|e| format!("复制全局输入法服务失败: {e}"))?;
+                    still_locked = true;
+                }
             }
+            // 装好新文件后再扫一遍，把上一个版本留下的 .old 清掉（此时已不再被占用）
+            sweep_old_copies(target_dir);
             self.status_logs
                 .push("✔ 已安装全局输入法守护服务: RustAI拼音输入法_全局版.exe".to_string());
+            if still_locked {
+                self.status_logs.push(
+                    "⚠ 有进程仍占用旧程序，已把它改名为 .old 后继续安装。\
+                     该进程会在本次安装结束后继续运行旧代码，请重启电脑（或结束它）后再使用，否则看到的是旧界面。"
+                        .to_string(),
+                );
+            }
 
             // 2. Copy TSF COM InprocServer32 DLL (`ime_tsf_win.dll`) if available
             if let Some(dll_src) = self.find_source_file(&[
