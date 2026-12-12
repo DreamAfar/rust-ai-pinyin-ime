@@ -234,8 +234,9 @@ final class IdleToolbarView: UIView {
         let voiceWidth: CGFloat = 42
         let memoryWidth: CGFloat = 40
         let leftWidth: CGFloat = 42
-        let deadZone: CGFloat = isPanelOpen ? 0 : (bounds.height >= 46 ? 6 : 3)
-        // 视觉上与文字、右侧收起按钮严格同高垂直居中；未展开面板时底部留出 6pt 防误触死区，避免敲击正下方首行键时误触
+        let deadZone: CGFloat = isPanelOpen ? 0 : (bounds.height >= 46 ? 4 : 2)
+        // 视觉上与文字、右侧收起按钮严格同高垂直居中；未展开面板时底部留一点防误触死区，避免敲击正下方首行键时误触。
+        // 6pt 偏大，点得稍偏下就落空（用户感觉「点了没反应」），收到 4pt 兼顾防误触与可点性。
         settingsButton.bottomDeadZone = deadZone
         voiceButton.bottomDeadZone = deadZone
         splitButton.bottomDeadZone = deadZone

@@ -100,10 +100,11 @@ final class KeyboardViewController: UIInputViewController {
     /// 本地模型上一次状态回调时是否已加载：只在「刚加载好」那一下请求按 AI 重排
     private var localModelWasLoaded = false
     /// 快捷设置面板打开的时刻。刚打开的一小段时间内忽略面板上的点按：
-    /// 面板盖住了字母键，快速打字时紧跟着的几下不能误改 AI 模式或开关
+    /// 面板盖住了字母键，快速打字时紧跟着的几下不能误改 AI 模式或开关。
+    /// 0.15s 足够挡住「按键还没抬起来」的余指；原来 0.4s 太钝，会把用户故意快速点开的开关、返回一起吞掉。
     private var settingsOpenedAt: CFTimeInterval = 0
     private var settingsOpenGeneration: UInt64 = 0
-    private static let panelTouchLockout: CFTimeInterval = 0.4
+    private static let panelTouchLockout: CFTimeInterval = 0.15
 
     private var panelAcceptsTouches: Bool {
         CACurrentMediaTime() - settingsOpenedAt >= Self.panelTouchLockout
@@ -471,6 +472,9 @@ final class KeyboardViewController: UIInputViewController {
                 "appear.ready",
                 "+\(KeyboardTrace.ms(since: self.appearStartedAt))ms settings=\(settingsMs)ms engine=\(engineMs)ms ai=\(self.settings.aiMode.rawValue) model=\(loaderState)"
             )
+            // 预热候选网格与快捷设置面板：首次创建（UICollectionView / SwiftUI 链接宿主）很贵，
+            // 放在这里不阻塞首帧。之后展开/收起候选、展开/返回设置都只剩一次显隐切换，点一下就有反应。
+            self.rootView.prewarmHeavyPanels()
         }
     }
 

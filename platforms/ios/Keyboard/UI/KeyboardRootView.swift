@@ -272,6 +272,23 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         if keyboard.isHidden { preview.hide() }
     }
 
+    /// 预热重型面板（候选网格的 UICollectionView、快捷设置面板及其 SwiftUI 链接宿主）。
+    ///
+    /// 它们都是懒创建的。若等到用户点「展开候选 / 快捷设置」时才首次创建，几百毫秒的初始化
+    /// 会占住主线程，把紧随其后的第二次点击（收起候选 / 返回）一起延迟、甚至被系统合并掉，
+    /// 表现就是「快速点两下，第二下没反应，要点好几次」。这里在键盘出现后的空闲帧先建好并隐藏，
+    /// 点击时只剩一次显隐切换，两个方向都能立即响应。
+    func prewarmHeavyPanels() {
+        if gridIfLoaded == nil {
+            _ = grid
+        }
+        if settingsPanelIfLoaded == nil {
+            _ = settingsPanel
+        }
+        // 刚建出来的视图默认可见，交给统一状态机按当前输入态设回 isHidden。
+        updateVisibility()
+    }
+
     /// 内存紧张时释放当前不可见的重型面板（UICollectionView 与 SwiftUI 宿主），降低扩展常驻内存
     func releaseHiddenPanels() {
         if let existing = gridIfLoaded, existing.isHidden {
