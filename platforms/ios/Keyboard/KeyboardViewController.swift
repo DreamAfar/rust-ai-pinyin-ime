@@ -161,8 +161,6 @@ final class KeyboardViewController: UIInputViewController {
     private static let showsMemoryUsageKey = "keyboard.showsMemoryUsage"
     /// 内存数字每秒都在变，而 `render()` 只在按键时才跑：开着显示时单独挂一个 1 秒的定时器
     private var memoryTicker: Timer?
-    /// 最近一次 `render()` 算出来的状态文字（不含内存后缀），给定时器复用
-    private var baseStatusText = ""
 
     private enum RestorePolicy {
         /// 冷启动首帧前：零磁盘 I/O、零宿主 XPC，留到 viewDidAppear 首帧之后恢复
@@ -746,12 +744,13 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
         let showSettings = !composing && !voiceActive && rootView.isSettingsExpanded
-        // 工具栏上的内存芯片按钮：随时能点，点开就在状态文字后面挂上「内存 已用/额度」
+        // 工具栏上的内存芯片按钮：随时能点，点开就把状态行换成「内存 已用/额度」
         rootView.toolbar.setMemoryControl(visible: !showSettings, active: showsMemoryUsage)
-        baseStatusText = status
         if showsMemoryUsage {
-            // 内存占用每秒都在变，设成常驻：否则每帧都重置淡出计时，这行字永远不会消失
-            status += " · " + KeyboardMemory.statusText
+            // 内存读数开着时状态行只显示占用/额度，不再挂「中文 · AI 选词已关闭」这类一次性状态：
+            // 那半句把这一行挤得很长，尤其 34/77MB 本来一眼就能读完（工具栏状态行是给内存读数让位的）。
+            // 关掉内存读数后走上面的状态文字，原来的中文/AI 状态照常恢复。
+            status = KeyboardMemory.statusText
             statusIsTransient = false
         }
         rootView.toolbar.setStatus(status, transient: statusIsTransient)
@@ -786,8 +785,9 @@ final class KeyboardViewController: UIInputViewController {
         guard showsMemoryUsage else { return }
         let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             guard let self, self.showsMemoryUsage else { return }
+            // 与 render() 一致：内存读数开着时状态行只显示占用/额度，不带中文/AI 状态前缀
             self.rootView.toolbar.setStatus(
-                self.baseStatusText + " · " + KeyboardMemory.statusText,
+                KeyboardMemory.statusText,
                 transient: false
             )
         }
@@ -857,6 +857,9 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func pickCandidate(at index: Int) {
+        // 候选词块不是键盘按键，touchDown 不走 keyboardViewDidTouchDownKey，原先点候选上屏没有任何反馈。
+        // 候选栏和展开网格两条路径都汇到这里，统一在这里补一次按键音 + 震动（受设置里的按键音/触感开关控制）。
+        feedback.keyDown()
         // 界面先收起，InputController 等选完词再知道：收起会放出压着的 AI 刷新，不能抢在选词之前改掉下标
         rootView.isGridExpanded = false
         input.selectCandidate(at: index)

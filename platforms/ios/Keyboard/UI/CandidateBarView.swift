@@ -30,6 +30,13 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
     }
 
+    /// 候选栏上方的拼音（编码）行高度，由 `KeyboardRootView` 在布局时给。
+    /// 展开按钮的可点区域要覆盖「拼音行 + 候选行」整行，跟空闲工具栏的收起键盘按钮一样大，
+    /// 不能只有候选词那么高（那样图标和词一样大，手指很难点中）。
+    var topRowExtraHeight: CGFloat = 0 {
+        didSet { if topRowExtraHeight != oldValue { setNeedsLayout() } }
+    }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         scrollView.showsHorizontalScrollIndicator = false
@@ -62,7 +69,7 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
 
     func setExpanded(_ expanded: Bool) {
         expandButton.setImage(
-            KeyboardSymbolCache.image(named: expanded ? "chevron.up" : "chevron.down", pointSize: 15, weight: .semibold),
+            KeyboardSymbolCache.image(named: expanded ? "chevron.up" : "chevron.down", pointSize: 16, weight: .semibold),
             for: .normal
         )
         expandButton.accessibilityLabel = expanded ? "收起候选" : "展开候选"
@@ -87,9 +94,11 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
     override func layoutSubviews() {
         super.layoutSubviews()
         let buttonX = bounds.maxX - Self.expandButtonWidth - horizontalInset
-        expandButton.frame = CGRect(x: buttonX, y: 0, width: Self.expandButtonWidth, height: bounds.height)
-        expandSeparator.frame = CGRect(x: buttonX, y: bounds.height * 0.25, width: 1 / max(1, traitCollection.displayScale),
-                                       height: bounds.height * 0.5)
+        // 热区从候选栏向上盖住拼音行，高度 = 拼音行 + 候选行，与收起键盘按钮等高。
+        let fullHeight = bounds.height + topRowExtraHeight
+        expandButton.frame = CGRect(x: buttonX, y: -topRowExtraHeight, width: Self.expandButtonWidth, height: fullHeight)
+        expandSeparator.frame = CGRect(x: buttonX, y: -topRowExtraHeight + fullHeight * 0.25,
+                                       width: 1 / max(1, traitCollection.displayScale), height: fullHeight * 0.5)
         let newFrame = CGRect(x: horizontalInset, y: 0, width: buttonX - horizontalInset, height: bounds.height)
         summaryLabel.frame = newFrame.insetBy(dx: 12, dy: 0)
         if scrollView.frame != newFrame {

@@ -229,6 +229,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         toolbar.horizontalInset = barInset
         stripIfLoaded?.horizontalInset = barInset
         barIfLoaded?.horizontalInset = barInset
+        // 展开候选按钮的热区要盖住拼音行 + 候选行，告诉候选栏上方还有多高（拼音行 + 1pt 间距）
+        barIfLoaded?.topRowExtraHeight = stripHeight + 1
         gridIfLoaded?.horizontalInset = barInset
         symbolPanelIfLoaded?.horizontalInset = barInset
         settingsPanelIfLoaded?.horizontalInset = barInset
