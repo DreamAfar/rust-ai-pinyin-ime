@@ -515,9 +515,21 @@ struct KeyboardTouchTracker {
         let dx = point.x - state.anchorPoint.x
         let dy = point.y - state.anchorPoint.y
 
-        if state.deleteSwipe == .none {
+        // 已经在横向滑动删除 / 还原时，从这里开始只认横向。
+        //
+        // 以前这里还会继续判竖向，后果是手指右滑途中往下沉一点、或者右滑到头往回带一下
+        // （dx 变小，dy 相对占优）就满足 `dy >= abs(dx)`，被当成「下滑撤销整批」，
+        // 手势立刻锁死、之后的右滑全都不响应 —— 用户感觉像手指被松开了。
+        // 横向滑动一旦开始就是不可逆的意图，竖向必须让路。
+        if !state.deleteSliding {
+            if state.deleteSwipe != .none {
+                // 已经触发清空 / 撤销：这一下不再产生别的动作，直到抬手
+                return out
+            }
             let threshold = deleteVerticalActivateDistance
-            if -dy >= threshold, -dy >= abs(dx) {
+            // 竖向要明显比横向陡（约 56°）才算数：斜着滑、或者按住后手往下沉，
+            // 都不该触发清空 / 撤销
+            if -dy >= threshold, -dy > abs(dx) * 1.5 {
                 state.deleteSwipe = .up
                 tracked[id] = state
                 out.clearAll = true
@@ -525,7 +537,7 @@ struct KeyboardTouchTracker {
                 out.hidePreview = true
                 return out
             }
-            if dy >= threshold, dy >= abs(dx) {
+            if dy >= threshold, dy > abs(dx) * 1.5 {
                 state.deleteSwipe = .down
                 tracked[id] = state
                 out.undoAll = true
@@ -533,9 +545,6 @@ struct KeyboardTouchTracker {
                 out.hidePreview = true
                 return out
             }
-        } else {
-            // 已经触发清空 / 撤销：这一下不再产生别的动作，直到抬手
-            return out
         }
 
         if !state.deleteSliding {

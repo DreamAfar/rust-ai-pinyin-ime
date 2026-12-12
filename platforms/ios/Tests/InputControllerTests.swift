@@ -575,6 +575,51 @@ final class InputControllerTests: XCTestCase {
         XCTAssertTrue(output.operations.isEmpty)
     }
 
+    /// 双拼的预编辑串是「全拼音节」，一个按键对应好几个显示字符。
+    /// 右滑还原必须还回原来那**一个**按键，不能按显示串的字符差集去补。
+    ///
+    /// 回归守护：旧实现记的是 `preeditText` 的字符差集 —— 敲 `wo` 显示 `wwoo`，
+    /// 删一个键后显示 `ww`，差出 `oo` 两个「按键」，还原时重新键入就变成 `woo`，
+    /// 编码整个错乱；删到哪一步、删了几步不同，错乱结果也不同（用户看到的「每次都不一样」）。
+    func testSlideDeleteRestoresOneKeyWhenDisplayIsLongerThanKeys() {
+        engine.preeditMapper = { $0.map { ch in "\(ch)\(ch)" }.joined() }
+        type("wo")
+        XCTAssertEqual(controller.view.preeditText, "wwoo")
+
+        XCTAssertTrue(controller.slideDelete(-1))
+        XCTAssertEqual(engine.buffer, "w")
+        XCTAssertEqual(controller.view.preeditText, "ww")
+
+        XCTAssertTrue(controller.slideDelete(1))
+        XCTAssertEqual(engine.buffer, "wo", "还原的是原来那一个按键，不是显示串差出来的两个字符")
+        XCTAssertEqual(controller.view.preeditText, "wwoo")
+        XCTAssertTrue(output.operations.isEmpty)
+    }
+
+    /// 来回滑动多次，编码必须每次都回到原样（用户报的就是「来回几次就乱，每次都不一样」）
+    func testRepeatedSlideDeleteAndRestoreKeepsCompositionStable() {
+        engine.preeditMapper = { $0.map { ch in "\(ch)\(ch)" }.joined() }
+        type("wom")
+        let original = controller.view.preeditText
+        XCTAssertEqual(engine.buffer, "wom")
+
+        for round in 0..<4 {
+            XCTAssertTrue(controller.slideDelete(-1), "第 \(round) 轮左滑")
+            XCTAssertTrue(controller.slideDelete(1), "第 \(round) 轮右滑")
+            XCTAssertEqual(engine.buffer, "wom", "第 \(round) 轮来回后按键串应原样回来")
+            XCTAssertEqual(controller.view.preeditText, original, "第 \(round) 轮来回后预编辑串应原样回来")
+        }
+
+        // 一次删三步、再分三次还回来，也必须回到原样
+        XCTAssertTrue(controller.slideDelete(-3))
+        XCTAssertFalse(engine.isComposing, "三个键删完组合就空了")
+        XCTAssertTrue(controller.slideDelete(1))
+        XCTAssertTrue(controller.slideDelete(1))
+        XCTAssertTrue(controller.slideDelete(1))
+        XCTAssertEqual(engine.buffer, "wom")
+        XCTAssertEqual(controller.view.preeditText, original)
+    }
+
     func testSwipeUpClearsCompositionAndDocumentThenSwipeDownRestoresBoth() {
         output.hostText = "前文"
         controller.hostTextDidChange()

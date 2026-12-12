@@ -44,6 +44,60 @@ final class DeletionJournalTests: XCTestCase {
         XCTAssertTrue(journal.isEmpty)
     }
 
+    /// 逐步删除的组合快照：右滑一步回退一步，回退到第几步就恢复第几步之前的状态
+    func testCompositionStepsRestoreOneStepAtATime() {
+        // 双拼敲 `wom`（组合 `wo'men`）后连删三次，每次删之前拍快照
+        var journal = DeletionJournal()
+        journal.record(.compositionStep("{\"b\":\"wom\"}"))
+        journal.record(.compositionStep("{\"b\":\"wo\"}"))
+        journal.record(.compositionStep("{\"b\":\"w\"}"))
+
+        XCTAssertEqual(journal.undoCharacters(1).composition, "{\"b\":\"w\"}", "右滑一步回到删最后一个键之前")
+        XCTAssertEqual(journal.undoCharacters(1).composition, "{\"b\":\"wo\"}")
+        XCTAssertEqual(journal.undoCharacters(1).composition, "{\"b\":\"wom\"}")
+        XCTAssertTrue(journal.undoCharacters(1).isEmpty, "删光了就没有可还原的了")
+    }
+
+    /// 一次右滑跨好几步：恢复最旧那条快照，不是最前面弹出的那条
+    func testMultiStepUndoKeepsTheOldestSnapshot() {
+        var journal = DeletionJournal()
+        journal.record(.compositionStep("oldest"))
+        journal.record(.compositionStep("middle"))
+        journal.record(.compositionStep("newest"))
+        XCTAssertEqual(journal.undoCharacters(3).composition, "oldest")
+        XCTAssertTrue(journal.isEmpty)
+    }
+
+    /// 先删组合里的键、组合空了再删输入框的字：一次全还原时，文字和组合都要回来
+    func testStepSnapshotsAndTextInTheSameBurst() {
+        var journal = DeletionJournal()
+        journal.record(.compositionStep("{\"b\":\"wo\"}"))
+        journal.record(.compositionStep("{\"b\":\"w\"}"))
+        journal.record(.text("好"))
+
+        // 右滑一步：只把输入框那个字还回来，组合还没到
+        let one = journal.undoCharacters(1)
+        XCTAssertEqual(one.text, "好")
+        XCTAssertNil(one.composition)
+
+        // 再右滑两步：跨过两次退格，组合回到 `wo`
+        let two = journal.undoCharacters(2)
+        XCTAssertEqual(two.text, "")
+        XCTAssertEqual(two.composition, "{\"b\":\"wo\"}")
+        XCTAssertTrue(journal.isEmpty)
+    }
+
+    /// 下滑撤销整批时同样取最旧那条快照
+    func testBurstUndoTakesTheOldestSnapshot() {
+        var journal = DeletionJournal()
+        journal.record(.compositionStep("oldest"))
+        journal.record(.compositionStep("newest"))
+        journal.record(.text("好"))
+        let plan = journal.undoLastBurst()
+        XCTAssertEqual(plan.text, "好")
+        XCTAssertEqual(plan.composition, "oldest")
+    }
+
     func testOverflowDropsOldestEntries() {
         var journal = DeletionJournal()
         for _ in 0..<(DeletionJournal.maxEntries + 25) { journal.record(.text("x")) }

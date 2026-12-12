@@ -6,7 +6,15 @@ import Foundation
 /// - `.text`：从宿主输入框里删掉的一个字符。`deleteBackward()` 不告诉调用方删了什么，
 ///   只能在删之前从本地上文（或代理）里取最后一个字符记下来；
 /// - `.key`：从拼音串里删掉的一个按键，还原时重新键入即可回到原来的组合；
+/// - `.compositionStep`：一次退格前的完整组合快照。**双拼下必须用它**，见下面的说明；
 /// - `.composition`：被一键清空的拼音组合快照（引擎 `compositionSnapshot()`），撤销时交回引擎恢复。
+///
+/// 为什么双拼不能靠 `.key`：`IMEView.preeditText` 是「已按音节加分隔」的**全拼显示串**
+/// （敲 `wom` 显示 `wo'men`），不是按键串。删掉一个按键会让显示串少好几个字符，
+/// 按字符差集反推就会记下 `m`/`e`/`n` 三个「按键」，右滑恢复时重新键入这三个键，
+/// 按键串变成 `women` —— 双拼下这是一串完全不同的编码，候选自然全变，而且删到哪个位置、
+/// 删了几步不同，错乱结果也不同（用户看到的就是「每次都不一样」）。
+/// 记快照则与显示串无关：还原时把整串组合状态交回引擎，编码一个字节都不会错。
 ///
 /// 从按下列删键到抬手算一个批次：右滑按字符逐个还原（`undoCharacters`），
 /// 下滑撤销整批（`undoLastBurst`）。纯值类型，不依赖 UIKit，方便直接单测。
@@ -16,6 +24,8 @@ struct DeletionJournal {
         case text(Character)
         /// 从拼音串里删掉的一个按键
         case key(Character)
+        /// 一次退格前的完整组合快照（`engine.compositionSnapshot()`）
+        case compositionStep(String)
         /// 被清空的拼音组合快照
         case composition(String)
     }
@@ -67,10 +77,14 @@ struct DeletionJournal {
 
     /// 还原最后 `count` 个字符：最后删的最先回来（记录顺序 = 删除顺序，所以按弹出顺序拼接即可）。
     /// 碰到 `.composition` 就停住——整批清空的快照没法拆开还原，留给下滑撤销。
+    ///
+    /// 一批里可能同时有文字和组合：弹出过程中收集到的最旧那条组合快照就是「这几步删除之前」的状态，
+    /// 恢复它即可，不需要（也不能）按字符逐个反推。
     mutating func undoCharacters(_ count: Int) -> Restore {
         guard count > 0 else { return Restore() }
         var text = ""
         var keys = ""
+        var composition: String?
         var popped = 0
         while popped < count, let item = items.last {
             if case .composition = item.entry { break }
@@ -78,11 +92,13 @@ struct DeletionJournal {
             switch item.entry {
             case .text(let ch): text.append(ch)
             case .key(let ch): keys.append(ch)
+            // 越往后弹越早，后弹的覆盖先弹的 —— 留下最旧那条
+            case .compositionStep(let snapshot): composition = snapshot
             case .composition: break
             }
             popped += 1
         }
-        return Restore(text: text, keys: keys)
+        return Restore(text: text, keys: keys, composition: composition)
     }
 
     /// 撤销最后一个批次（下滑）：本次手势里删掉 / 清空的全部还原
@@ -96,6 +112,7 @@ struct DeletionJournal {
             switch item.entry {
             case .text(let ch): text.append(ch)
             case .key(let ch): keys.append(ch)
+            case .compositionStep(let snapshot): composition = snapshot
             case .composition(let snapshot): composition = snapshot
             }
         }

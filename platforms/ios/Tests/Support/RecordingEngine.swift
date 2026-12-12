@@ -43,6 +43,9 @@ final class RecordingEngine: IMEEngine {
     }
     var candidateCount = 3
     var pageSize = 10
+    /// 让预编辑串和按键串不是 1:1（模拟双拼：敲一个键，预编辑栏里显示整个音节）。
+    /// 默认 nil，`preeditText` 就是缓冲区原文
+    var preeditMapper: ((String) -> String)?
     private var pageIndex = 0
     private var cursorPos = 0
 
@@ -222,7 +225,7 @@ final class RecordingEngine: IMEEngine {
     private func view() -> IMEView {
         var v = IMEView()
         v.visible = true
-        v.preeditText = buffer
+        v.preeditText = preeditMapper?(buffer) ?? buffer
         v.cursorBytePos = cursorPos
         v.pageIndex = pageIndex
         v.pageSize = pageSize

@@ -153,6 +153,22 @@ jobs:
           xcodegen generate
           ls -d AIPinyin.xcodeproj
 
+      # 单测断言要跑模拟器，这里只编不跑：先把「测试代码能不能过编译」这条守住
+      # （Swift 没有类型检查就不算验证过）。真跑断言请本地
+      # `xcodebuild test -scheme AIPinyin -destination 'platform=iOS Simulator,name=iPhone 17'`。
+      # 只报告不挡出包：这是附加检查，不该因为它把安装包卡住
+      - name: 编译单元测试 target（不运行）
+        continue-on-error: true
+        working-directory: platforms/ios
+        run: |
+          set -o pipefail
+          xcodebuild build-for-testing \
+            -project AIPinyin.xcodeproj \
+            -scheme AIPinyin \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tail -60
+
       - name: 写入 App Store Connect API Key
         if: env.HAS_SIGNING == 'true'
         env:

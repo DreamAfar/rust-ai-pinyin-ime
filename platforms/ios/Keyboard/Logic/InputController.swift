@@ -285,8 +285,18 @@ final class InputController {
     func backspace() {
         let before = view.preeditText
         let wasComposing = engine?.isComposing == true
+        // 双拼下 `preeditText` 是全拼音节串（敲 `wom` 显示 `wo'men`），一个按键对应好几个显示字符，
+        // 从字符差集反推按键必然多算。删之前拍一份组合快照，右滑恢复时整串交回引擎。
+        let snapshot = wasComposing ? engine?.compositionSnapshot() : nil
         send(.backspace) { deleteBackwardRecording() }
-        if wasComposing {
+        guard wasComposing else { return }
+        // 引擎没吃这次退格（走了 passThrough，删的是输入框里的字，已经记过 `.text`）：
+        // 再补一条组合快照就会凭空多出一步可还原的量
+        guard view.preeditText != before else { return }
+        if let snapshot {
+            journal.record(.compositionStep(snapshot))
+        } else {
+            // 引擎没给快照：退回按字符差集记按键，全拼下这条路是对的
             recordRemovedKeys(from: before, to: view.preeditText)
         }
     }
@@ -403,7 +413,17 @@ final class InputController {
             apply(result)
         }
         if let snapshot = plan.composition, let engine {
-            apply(engine.restoreComposition(snapshot))
+            switch engine.restoreComposition(snapshot) {
+            case .update(let restored):
+                setView(restored)
+            case .commit(let text, let restored):
+                insert(text)
+                setView(restored)
+            case .passThrough:
+                // 快照没能恢复（引擎换了、快照过期）：把视图对齐引擎现状，
+                // 免得界面停在一个引擎里已经不存在的组合上
+                setView(engine.currentView())
+            }
         }
         notifyChange()
         return true

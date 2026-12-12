@@ -278,6 +278,70 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertTrue(still.deleteSessionEnded)
     }
 
+    /// 已经进入横向滑动后，手指往下沉、或者右滑到头往回带，都不能被当成「下滑撤销」：
+    /// 那会让整个手势锁死，之后的右滑全都不响应（用户感觉像手指被松开了）。
+    func testHorizontalDeleteSlideIgnoresVerticalDrift() {
+        let bounds = CGRect(x: 0, y: 0, width: 402, height: 216)
+        let rows = KeyboardLayout.rows(for: .letters, chineseMode: true, showsGlobe: false)
+        var metrics = KeyboardGeometry.Metrics.portrait
+        metrics.rowGap = max(4, (bounds.height / CGFloat(rows.count) * 0.2).rounded())
+        let frames = KeyboardGeometry.layout(rows: rows, in: bounds, metrics: metrics)
+        let specs = rows.flatMap { $0 }
+        var tracker = KeyboardTouchTracker(specs: specs, frames: frames)
+        let index = specs.firstIndex { $0.action == .backspace }!
+        let start = CGPoint(x: frames[index].frame.midX, y: frames[index].frame.midY)
+        var clock: TimeInterval = 0
+
+        _ = tracker.begin(id: 1, at: start)
+
+        // 1. 先左滑 60pt 进入滑动删除（每 5pt / 50ms）
+        var moved: CGFloat = 0
+        while moved > -60 {
+            moved = max(-60, moved - 5)
+            clock += 0.05
+            _ = tracker.move(id: 1, to: CGPoint(x: start.x + moved, y: start.y), at: clock)
+        }
+
+        // 2. 右滑回来的同时手指往下沉 40pt（远超竖向阈值）。
+        //    旧实现会在 dx 变小、dy 占优时判成「下滑撤销」，把整批撤销掉并锁死手势。
+        var restored = 0
+        while moved < -30 {
+            moved = min(-30, moved + 5)
+            clock += 0.05
+            let sink = (moved + 60) / 30 * 40   // 从 0 沉到 40pt
+            let out = tracker.move(id: 1, to: CGPoint(x: start.x + moved, y: start.y + sink), at: clock)
+            XCTAssertFalse(out.undoAll, "横向滑动中不该被识别成下滑撤销")
+            XCTAssertFalse(out.clearAll, "横向滑动中不该被识别成上滑清空")
+            restored += out.deleteSteps   // 右滑 deleteSteps 为正
+        }
+        XCTAssertGreaterThan(restored, 0, "右滑仍然要能还原，实际还原 \(restored) 个")
+
+        // 3. 手势还活着：继续右滑仍然有响应
+        clock += 0.05
+        let stillAlive = tracker.move(id: 1, to: CGPoint(x: start.x - 10, y: start.y + 40), at: clock)
+        XCTAssertFalse(stillAlive.undoAll, "手势不该已经被锁死")
+        XCTAssertGreaterThanOrEqual(stillAlive.deleteSteps, 0, "继续右滑仍然是还原方向")
+    }
+
+    /// 按住后斜着滑（横向还没到激活距离，纵向已过阈值但不够陡）不该触发清空 / 撤销
+    func testShallowDiagonalSlideDoesNotTriggerVerticalActions() {
+        let bounds = CGRect(x: 0, y: 0, width: 402, height: 216)
+        let rows = KeyboardLayout.rows(for: .letters, chineseMode: true, showsGlobe: false)
+        var metrics = KeyboardGeometry.Metrics.portrait
+        metrics.rowGap = max(4, (bounds.height / CGFloat(rows.count) * 0.2).rounded())
+        let frames = KeyboardGeometry.layout(rows: rows, in: bounds, metrics: metrics)
+        let specs = rows.flatMap { $0 }
+        var tracker = KeyboardTouchTracker(specs: specs, frames: frames)
+        let index = specs.firstIndex { $0.action == .backspace }!
+        let start = CGPoint(x: frames[index].frame.midX, y: frames[index].frame.midY)
+
+        _ = tracker.begin(id: 1, at: start)
+        // dx=14、dy=18：过了竖向阈值，但横向位移更大 → 这是横向滑动，不是下滑
+        let out = tracker.move(id: 1, to: CGPoint(x: start.x + 14, y: start.y + 18), at: 0.05)
+        XCTAssertFalse(out.undoAll, "斜着滑不该被当成下滑撤销")
+        XCTAssertFalse(out.clearAll)
+    }
+
     func testPostureDetectsIPhoneDuoFoldedVsUnfolded() {
         // 直板机竖屏（iPhone 18 Pro 402pt / Pro Max 440pt）
         XCTAssertFalse(KeyboardPosture.isUnfolded(horizontalIsRegular: false, verticalIsCompact: false, width: 402))

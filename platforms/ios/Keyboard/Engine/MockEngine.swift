@@ -207,6 +207,22 @@ final class MockEngine: IMEEngine {
         clearInput()
     }
 
+    /// 极简快照：只有按键串。删除键右滑还原靠它把整串组合交回来，
+    /// 不参与断言的 pinned / activeSyllable 状态刻意不存（假引擎没有双拼，按键串就够了）
+    func compositionSnapshot() -> String? {
+        isComposing ? buffer : nil
+    }
+
+    func restoreComposition(_ snapshot: String) -> IMEResult {
+        guard !snapshot.isEmpty, snapshot.allSatisfy(\.isASCII) else { return .passThrough }
+        isEnglishMode = false
+        buffer = snapshot
+        resegment()
+        activeSyllable = nil
+        inputChanged()
+        return .update(currentView())
+    }
+
     func deliverChoice(id: UInt64, text: String?) {
         guard id == pendingRequestID else { return }
         pendingRequestID = nil
