@@ -4524,7 +4524,199 @@ unsafe fn create_settings_resources() {
 // 绘图辅助
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// GDI+ 抗锯齿绘图
+//
+// 圆角卡片、开关、胶囊标签原来都用 GDI 的 RoundRect / Ellipse 画。GDI 的几何图形
+// 没有抗锯齿：圆角和斜边是硬阶梯，再被系统按 DPI 拉伸一遍就成了「马赛克」。
+// 这里把 s_round / s_ellipse 换成 GDI+ 的 AntiAlias 填充路径 —— 调用点一处不用改，
+// 因为全文件的圆角和圆点都只经过这两个函数（36 处圆角、十几处圆点）。
+//
+// gdiplus.dll 用 LoadLibrary + GetProcAddress 动态取，与上面 enable_win11_round_corners
+// 同一套路，不引入链接期依赖；取不到就退回原来的 GDI 实现，不会崩。
+// ---------------------------------------------------------------------------
+
+/// Gdiplus::SmoothingModeAntiAlias
+const GP_SMOOTHING_ANTIALIAS: i32 = 4;
+/// Gdiplus::PixelOffsetModeHalf：让 1px 描边落在像素中心，否则会糊成两条浅线
+const GP_PIXEL_OFFSET_HALF: i32 = 4;
+/// Gdiplus::UnitPixel
+const GP_UNIT_PIXEL: i32 = 2;
+/// Gdiplus::FillModeAlternate
+const GP_FILL_ALTERNATE: i32 = 0;
+
+#[repr(C)]
+struct GdiplusStartupInput {
+    gdiplus_version: u32,
+    debug_event_callback: *const std::ffi::c_void,
+    debug_event_callback_user_data: *const std::ffi::c_void,
+    suppress_background_thread: i32,
+    suppress_external_codecs: i32,
+}
+
+struct GdiPlus {
+    startup: unsafe extern "system" fn(*mut usize, *const GdiplusStartupInput, *mut std::ffi::c_void) -> i32,
+    create_from_hdc: unsafe extern "system" fn(isize, *mut *mut std::ffi::c_void) -> i32,
+    delete_graphics: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32,
+    set_smoothing_mode: unsafe extern "system" fn(*mut std::ffi::c_void, i32) -> i32,
+    set_pixel_offset_mode: unsafe extern "system" fn(*mut std::ffi::c_void, i32) -> i32,
+    create_path: unsafe extern "system" fn(i32, *mut *mut std::ffi::c_void) -> i32,
+    add_path_arc: unsafe extern "system" fn(*mut std::ffi::c_void, f32, f32, f32, f32, f32, f32) -> i32,
+    add_path_line: unsafe extern "system" fn(*mut std::ffi::c_void, f32, f32, f32, f32) -> i32,
+    close_path_figure: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32,
+    delete_path: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32,
+    create_solid_fill: unsafe extern "system" fn(u32, *mut *mut std::ffi::c_void) -> i32,
+    delete_brush: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32,
+    fill_path: unsafe extern "system" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void) -> i32,
+    create_pen: unsafe extern "system" fn(u32, f32, i32, *mut *mut std::ffi::c_void) -> i32,
+    delete_pen: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32,
+    draw_path: unsafe extern "system" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void) -> i32,
+    fill_ellipse: unsafe extern "system" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, f32, f32, f32, f32) -> i32,
+}
+
+/// COLORREF（0x00BBGGRR）→ GDI+ 的 ARGB（0xAARRGGBB）
+const fn gp_argb(c: u32) -> u32 {
+    0xFF00_0000 | ((c & 0x0000_00FF) << 16) | (c & 0x0000_FF00) | ((c >> 16) & 0x0000_00FF)
+}
+
+/// 按名字取导出函数；名字拼错或系统太旧都返回 None
+unsafe fn gp_sym<T: Copy>(h_module: isize, name: &str) -> Option<T> {
+    let mut bytes = Vec::with_capacity(name.len() + 1);
+    bytes.extend_from_slice(name.as_bytes());
+    bytes.push(0);
+    let p = GetProcAddress(h_module, bytes.as_ptr());
+    if p.is_null() {
+        return None;
+    }
+    Some(std::mem::transmute_copy(&p))
+}
+
+unsafe fn gdiplus() -> Option<&'static GdiPlus> {
+    static API: std::sync::OnceLock<Option<GdiPlus>> = std::sync::OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let dll = to_wide("gdiplus.dll");
+        let h = LoadLibraryW(dll.as_ptr());
+        if h == 0 {
+            return None;
+        }
+        let api = GdiPlus {
+            startup: gp_sym(h, "GdiplusStartup")?,
+            create_from_hdc: gp_sym(h, "GdipCreateFromHDC")?,
+            delete_graphics: gp_sym(h, "GdipDeleteGraphics")?,
+            set_smoothing_mode: gp_sym(h, "GdipSetSmoothingMode")?,
+            set_pixel_offset_mode: gp_sym(h, "GdipSetPixelOffsetMode")?,
+            create_path: gp_sym(h, "GdipCreatePath")?,
+            add_path_arc: gp_sym(h, "GdipAddPathArc")?,
+            add_path_line: gp_sym(h, "GdipAddPathLine")?,
+            close_path_figure: gp_sym(h, "GdipClosePathFigure")?,
+            delete_path: gp_sym(h, "GdipDeletePath")?,
+            create_solid_fill: gp_sym(h, "GdipCreateSolidFill")?,
+            delete_brush: gp_sym(h, "GdipDeleteBrush")?,
+            fill_path: gp_sym(h, "GdipFillPath")?,
+            create_pen: gp_sym(h, "GdipCreatePen1")?,
+            delete_pen: gp_sym(h, "GdipDeletePen")?,
+            draw_path: gp_sym(h, "GdipDrawPath")?,
+            fill_ellipse: gp_sym(h, "GdipFillEllipse")?,
+        };
+        let input = GdiplusStartupInput {
+            gdiplus_version: 1,
+            debug_event_callback: std::ptr::null(),
+            debug_event_callback_user_data: std::ptr::null(),
+            suppress_background_thread: 0,
+            suppress_external_codecs: 0,
+        };
+        let mut token: usize = 0;
+        if (api.startup)(&mut token, &input, std::ptr::null_mut()) != 0 {
+            return None;
+        }
+        // token 不释放：GDI+ 要活到进程结束，释放它反而会让后续绘制失效
+        Some(api)
+    })
+    .as_ref()
+}
+
+/// 按 HDC 取一个临时 Graphics，开好抗锯齿
+unsafe fn gp_graphics(api: &GdiPlus, hdc: isize) -> Option<*mut std::ffi::c_void> {
+    let mut g: *mut std::ffi::c_void = std::ptr::null_mut();
+    if (api.create_from_hdc)(hdc, &mut g) != 0 || g.is_null() {
+        return None;
+    }
+    (api.set_smoothing_mode)(g, GP_SMOOTHING_ANTIALIAS);
+    (api.set_pixel_offset_mode)(g, GP_PIXEL_OFFSET_HALF);
+    Some(g)
+}
+
+/// 圆角矩形路径。radius 沿用 GDI RoundRect 的语义（圆角椭圆的直径），所以半径取一半，
+/// 这样换成 GDI+ 之后圆角大小与原来一致，只是边缘平滑了
+unsafe fn gp_round_rect_path(
+    api: &GdiPlus,
+    l: f32,
+    t: f32,
+    r: f32,
+    b: f32,
+    radius: f32,
+) -> *mut std::ffi::c_void {
+    let mut path: *mut std::ffi::c_void = std::ptr::null_mut();
+    if (api.create_path)(GP_FILL_ALTERNATE, &mut path) != 0 || path.is_null() {
+        return std::ptr::null_mut();
+    }
+    let w = r - l;
+    let h = b - t;
+    let mut rad = radius / 2.0;
+    if rad > w / 2.0 {
+        rad = w / 2.0;
+    }
+    if rad > h / 2.0 {
+        rad = h / 2.0;
+    }
+    if rad <= 0.5 {
+        (api.add_path_line)(path, l, t, r, t);
+        (api.add_path_line)(path, r, t, r, b);
+        (api.add_path_line)(path, r, b, l, b);
+        (api.add_path_line)(path, l, b, l, t);
+        (api.close_path_figure)(path);
+        return path;
+    }
+    let d = rad * 2.0;
+    (api.add_path_line)(path, l + rad, t, r - rad, t);
+    (api.add_path_arc)(path, r - d, t, d, d, -90.0, 90.0);
+    (api.add_path_line)(path, r, t + rad, r, b - rad);
+    (api.add_path_arc)(path, r - d, b - d, d, d, 0.0, 90.0);
+    (api.add_path_line)(path, r - rad, b, l + rad, b);
+    (api.add_path_arc)(path, l, b - d, d, d, 90.0, 90.0);
+    (api.add_path_line)(path, l, b - rad, l, t + rad);
+    (api.add_path_arc)(path, l, t, d, d, 180.0, 90.0);
+    (api.close_path_figure)(path);
+    path
+}
+
 unsafe fn s_round(hdc: isize, l: i32, t: i32, r: i32, b: i32, radius: i32, fill: u32, border: u32) {
+    if let Some(api) = gdiplus() {
+        if let Some(g) = gp_graphics(api, hdc) {
+            let path = gp_round_rect_path(api, l as f32, t as f32, r as f32, b as f32, radius as f32);
+            if !path.is_null() {
+                let mut br: *mut std::ffi::c_void = std::ptr::null_mut();
+                if (api.create_solid_fill)(gp_argb(fill), &mut br) == 0 && !br.is_null() {
+                    (api.fill_path)(g, br, path);
+                    (api.delete_brush)(br);
+                }
+                // 描边与填充同色时画了也看不出来，省掉一次路径绘制
+                if border != fill {
+                    let mut pen: *mut std::ffi::c_void = std::ptr::null_mut();
+                    if (api.create_pen)(gp_argb(border), 1.0, GP_UNIT_PIXEL, &mut pen) == 0
+                        && !pen.is_null()
+                    {
+                        (api.draw_path)(g, pen, path);
+                        (api.delete_pen)(pen);
+                    }
+                }
+                (api.delete_path)(path);
+            }
+            (api.delete_graphics)(g);
+            return;
+        }
+    }
+    // gdiplus.dll 取不到：退回原来的 GDI 实现
     let br = CreateSolidBrush(fill);
     let pen = CreatePen(PS_SOLID, 1, border);
     let ob = SelectObject(hdc, br);
@@ -4537,6 +4729,25 @@ unsafe fn s_round(hdc: isize, l: i32, t: i32, r: i32, b: i32, radius: i32, fill:
 }
 
 unsafe fn s_ellipse(hdc: isize, l: i32, t: i32, r: i32, b: i32, fill: u32) {
+    if let Some(api) = gdiplus() {
+        if let Some(g) = gp_graphics(api, hdc) {
+            let mut br: *mut std::ffi::c_void = std::ptr::null_mut();
+            if (api.create_solid_fill)(gp_argb(fill), &mut br) == 0 && !br.is_null() {
+                (api.fill_ellipse)(
+                    g,
+                    br,
+                    l as f32,
+                    t as f32,
+                    (r - l) as f32,
+                    (b - t) as f32,
+                );
+                (api.delete_brush)(br);
+            }
+            (api.delete_graphics)(g);
+            return;
+        }
+    }
+    // gdiplus.dll 取不到：退回原来的 GDI 实现
     let br = CreateSolidBrush(fill);
     let pen = CreatePen(PS_SOLID, 1, fill);
     let ob = SelectObject(hdc, br);
