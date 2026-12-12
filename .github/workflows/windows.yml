@@ -113,9 +113,16 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          # ParseFile 通过 [ref] 回填，变量必须先存在，否则报
+          # 「[ref] cannot be applied to a variable that does not exist」
+          $tokens = $null
+          $errors = $null
           $null = [System.Management.Automation.Language.Parser]::ParseFile(
-            "$PWD\scripts\build_installer.ps1", [ref]$null, [ref]$errors)
-          if ($errors) { $errors | ForEach-Object { Write-Error $_ }; exit 1 }
+            (Join-Path $PWD 'scripts/build_installer.ps1'), [ref]$tokens, [ref]$errors)
+          if ($errors) {
+            $errors | ForEach-Object { Write-Host "::error::$($_.Message)（第 $($_.Extent.StartLineNumber) 行）" }
+            exit 1
+          }
           Write-Host 'scripts/build_installer.ps1 语法正常'
 
       # ---- 以下两步只报告不拦：存量告警太多（149 条 clippy、rustfmt 未统一），
