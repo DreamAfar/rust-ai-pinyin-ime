@@ -170,7 +170,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             > "$RUNNER_TEMP/testbuild.log" 2>&1
           status=$?
-          grep -E "error: |TEST BUILD (FAILED|SUCCEEDED)" "$RUNNER_TEMP/testbuild.log" | sort -u | head -60 || true
+          grep -E "error: |TEST BUILD (FAILED|SUCCEEDED)" "$RUNNER_TEMP/testbuild.log" | sort -u | head -120 || true
           tail -20 "$RUNNER_TEMP/testbuild.log"
           exit $status
 

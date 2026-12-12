@@ -302,6 +302,23 @@ struct KeyboardTouchTracker {
     private var trackpadLastX: CGFloat = 0
     private var trackpadRemainderX: CGFloat = 0
 
+    /// 显式初始化器。
+    ///
+    /// 下面几个内部状态是 `private`，自动合成的逐成员初始化器会跟着变成 `private`，
+    /// 只有同一个文件里能调 —— 单元测试 target 里 `KeyboardTouchTracker(specs:frames:)`
+    /// 就编译不过（报「argument passed to call that takes no arguments」）。
+    /// 生产代码只用 `KeyboardTouchTracker()`，那个默认初始化器是 internal，所以一直没暴露。
+    /// 这里把测试需要的那几个参数显式开放出来，参数都有默认值，`KeyboardTouchTracker()` 照旧可用。
+    init(
+        specs: [KeySpec] = [],
+        frames: [KeyboardGeometry.KeyFrame] = [],
+        trackpadStepWidth: CGFloat = KeyboardTouchTracker.defaultTrackpadStepWidth
+    ) {
+        self.specs = specs
+        self.frames = frames
+        self.trackpadStepWidth = trackpadStepWidth
+    }
+
     var isTrackpadActive: Bool { activeTrackpadTouchID != nil }
 
     var pressedKeyIndices: Set<Int> {
