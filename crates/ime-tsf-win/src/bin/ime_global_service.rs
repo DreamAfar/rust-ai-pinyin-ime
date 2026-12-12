@@ -1236,6 +1236,106 @@ unsafe fn get_work_area_for_point(x: i32, y: i32) -> RECT {
     get_work_area()
 }
 
+// ---------------------------------------------------------------------------
+// 设置窗的 DPI 缩放
+//
+// 整个进程仍然是 DPI 未感知的：候选框和状态栏沿用原来的坐标体系，一行不动。
+// 只有设置窗在创建的那一刻把线程临时切到 PER_MONITOR_AWARE_V2，让它按物理像素渲染 ——
+// 否则 Windows 会把这张 96 DPI 的位图整体拉伸，文字、1px 边框、圆角一起被插值放大，
+// 那就是「马赛克」的来源。
+//
+// 缩放只作用在设置窗的绘制上：坐标经 sc() 换算；字体在 WM_CREATE 时就按物理像素建好，
+// 所以 s_text 只需要缩放矩形、不需要再缩放字体。绘制结束后缩放复位，
+// 共用的绘图函数因此不会误伤候选框与状态栏。
+// ---------------------------------------------------------------------------
+
+/// 设置窗所在显示器的 DPI（96 = 100% 缩放）
+static SETTINGS_DPI: AtomicUsize = AtomicUsize::new(96);
+
+thread_local! {
+    /// 当前绘制上下文的缩放系数。只有设置窗绘制期间是 DPI/96，其余时间保持 1.0
+    static UI_SCALE: std::cell::Cell<f64> = const { std::cell::Cell::new(1.0) };
+}
+
+fn ui_scale() -> f64 {
+    UI_SCALE.with(|c| c.get())
+}
+
+fn set_ui_scale(v: f64) {
+    UI_SCALE.with(|c| c.set(v));
+}
+
+/// 设置窗逻辑坐标 → 物理像素
+fn sc(v: i32) -> i32 {
+    let s = ui_scale();
+    if s == 1.0 {
+        v
+    } else {
+        (v as f64 * s).round() as i32
+    }
+}
+
+/// 设置窗的缩放系数。鼠标命中测试用：不受当前绘制上下文影响
+fn settings_scale() -> f64 {
+    SETTINGS_DPI.load(Ordering::Relaxed) as f64 / 96.0
+}
+
+/// 按设置窗 DPI 换算，不看当前绘制上下文。
+/// 创建子控件、建字体时用这个 —— 那些时刻线程局部量可能还没被设成设置窗的比例。
+fn sc_settings(v: i32) -> i32 {
+    let s = settings_scale();
+    if s == 1.0 {
+        v
+    } else {
+        (v as f64 * s).round() as i32
+    }
+}
+
+/// 物理像素 → 设置窗逻辑坐标（鼠标消息里给的是物理像素）
+fn to_logical(v: i32) -> i32 {
+    let s = settings_scale();
+    if s == 1.0 {
+        v
+    } else {
+        (v as f64 / s).round() as i32
+    }
+}
+
+const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+
+/// 临时切换当前线程的 DPI 感知上下文，返回原来的值（0 = 系统太旧，不支持，调用方忽略即可）
+unsafe fn set_thread_dpi_context(ctx: isize) -> isize {
+    let dll = to_wide("user32.dll");
+    let h = LoadLibraryW(dll.as_ptr());
+    if h == 0 {
+        return 0;
+    }
+    match gp_sym::<unsafe extern "system" fn(isize) -> isize>(h, "SetThreadDpiAwarenessContext") {
+        Some(f) => f(ctx),
+        None => 0,
+    }
+}
+
+/// 系统（主显示器）的 DPI。设置窗还没创建时用它先把尺寸算出来
+unsafe fn get_dpi_for_system() -> u32 {
+    let dll = to_wide("user32.dll");
+    let h = LoadLibraryW(dll.as_ptr());
+    if h == 0 {
+        return 96;
+    }
+    match gp_sym::<unsafe extern "system" fn() -> u32>(h, "GetDpiForSystem") {
+        Some(f) => {
+            let d = f();
+            if d >= 48 {
+                d
+            } else {
+                96
+            }
+        }
+        None => 96,
+    }
+}
+
 /// DPI 未感知进程通过 `GetSystemMetrics` 只能看到虚拟化后的坐标（如 1536×960），
 /// 而 TSF/DPI 感知宿主上报的是物理像素（实测主屏 3072×1920，坐标 `(1290,1564)`）。
 /// `EnumDisplaySettingsW` 不受 DPI 虚拟化影响，可用于还原这组缩放比例。
@@ -1496,10 +1596,10 @@ unsafe fn measure_text_width(hdc: isize, text: &str) -> i32 {
 
 unsafe fn fill_rect_color(hdc: isize, left: i32, top: i32, right: i32, bottom: i32, color: u32) {
     let rc = RECT {
-        left,
-        top,
-        right,
-        bottom,
+        left: sc(left),
+        top: sc(top),
+        right: sc(right),
+        bottom: sc(bottom),
     };
     let brush = CreateSolidBrush(color);
     FillRect(hdc, &rc, brush);
@@ -4504,7 +4604,7 @@ fn fmt_thousands(n: usize) -> String {
 unsafe fn create_settings_resources() {
     let ui = to_wide("Microsoft YaHei UI");
     let icon = to_wide("Segoe MDL2 Assets");
-    let mk = |h: i32, w: i32, face: &Vec<u16>| CreateFontW(h, 0, 0, 0, w, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+    let mk = |h: i32, w: i32, face: &Vec<u16>| CreateFontW(sc_settings(h), 0, 0, 0, w, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
     let res = SettingsRes {
         f_body: mk(-14, 400, &ui),
         f_body_bold: mk(-14, 700, &ui),
@@ -4691,6 +4791,7 @@ unsafe fn gp_round_rect_path(
 }
 
 unsafe fn s_round(hdc: isize, l: i32, t: i32, r: i32, b: i32, radius: i32, fill: u32, border: u32) {
+    let (l, t, r, b, radius) = (sc(l), sc(t), sc(r), sc(b), sc(radius));
     if let Some(api) = gdiplus() {
         if let Some(g) = gp_graphics(api, hdc) {
             let path = gp_round_rect_path(api, l as f32, t as f32, r as f32, b as f32, radius as f32);
@@ -4729,6 +4830,7 @@ unsafe fn s_round(hdc: isize, l: i32, t: i32, r: i32, b: i32, radius: i32, fill:
 }
 
 unsafe fn s_ellipse(hdc: isize, l: i32, t: i32, r: i32, b: i32, fill: u32) {
+    let (l, t, r, b) = (sc(l), sc(t), sc(r), sc(b));
     if let Some(api) = gdiplus() {
         if let Some(g) = gp_graphics(api, hdc) {
             let mut br: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -4764,10 +4866,10 @@ unsafe fn s_text(hdc: isize, font: isize, color: u32, l: i32, t: i32, r: i32, b:
     SetTextColor(hdc, color);
     let w: Vec<u16> = s.encode_utf16().collect();
     let mut rc = RECT {
-        left: l,
-        top: t,
-        right: r,
-        bottom: b,
+        left: sc(l),
+        top: sc(t),
+        right: sc(r),
+        bottom: sc(b),
     };
     DrawTextW(hdc, w.as_ptr(), w.len() as i32, &mut rc, flags | DT_NOPREFIX);
     SelectObject(hdc, old);
@@ -4807,10 +4909,13 @@ fn nav_hit(x: i32, y: i32) -> Option<usize> {
 // ---------------------------------------------------------------------------
 
 unsafe fn paint_settings(hwnd: isize) {
+    // 这一整段按设置窗的 DPI 缩放绘制；退出前复位，别影响同一线程上候选框与状态栏的绘制
+    let prev_scale = ui_scale();
+    set_ui_scale(settings_scale());
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let hdc_screen = BeginPaint(hwnd, &mut ps);
     let hdc = CreateCompatibleDC(hdc_screen);
-    let hbm = CreateCompatibleBitmap(hdc_screen, SET_CW, SET_CH);
+    let hbm = CreateCompatibleBitmap(hdc_screen, sc(SET_CW), sc(SET_CH));
     let old_bm = SelectObject(hdc, hbm);
     SetBkMode(hdc, TRANSPARENT);
     let r = sres();
@@ -4897,11 +5002,12 @@ unsafe fn paint_settings(hwnd: isize) {
     fill_rect_color(hdc, SIDEBAR_W, FOOTER_Y, SET_CW, SET_CH, C_CARD);
     fill_rect_color(hdc, SIDEBAR_W, FOOTER_Y, SET_CW, FOOTER_Y + 1, C_BORDER);
 
-    BitBlt(hdc_screen, 0, 0, SET_CW, SET_CH, hdc, 0, 0, SRCCOPY);
+    BitBlt(hdc_screen, 0, 0, sc(SET_CW), sc(SET_CH), hdc, 0, 0, SRCCOPY);
     SelectObject(hdc, old_bm);
     DeleteObject(hbm);
     DeleteDC(hdc);
     EndPaint(hwnd, &ps);
+    set_ui_scale(prev_scale);
 }
 
 unsafe fn paint_page_ai(hdc: isize, r: &SettingsRes) {
@@ -5999,7 +6105,7 @@ unsafe extern "system" fn wnd_proc_settings(
             let mk = |cls: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: isize, page: u8, font: isize| -> isize {
                 let c_w = to_wide(cls);
                 let t_w = to_wide(text);
-                let hc = CreateWindowExW(0, c_w.as_ptr(), t_w.as_ptr(), WS_CHILD | style, x, y, w, h, hwnd, id, h_inst, null());
+                let hc = CreateWindowExW(0, c_w.as_ptr(), t_w.as_ptr(), WS_CHILD | style, sc_settings(x), sc_settings(y), sc_settings(w), sc_settings(h), hwnd, id, h_inst, null());
                 SendMessageW(hc, WM_SETFONT, font as usize, 0);
                 if let Ok(mut g) = SETTINGS_PAGE_CTRLS.lock() {
                     g.push((hc, page));
@@ -6161,10 +6267,16 @@ unsafe extern "system" fn wnd_proc_settings(
                 .unwrap_or(false);
             let mut over_nav = false;
             if child == hwnd {
+                // ScreenToClient 的结果取决于线程的 DPI 上下文。设置窗是 PER_MONITOR_AWARE_V2，
+                // 而线程默认是未感知的，这里要临时切过去才能拿到物理客户区坐标
+                let prev = set_thread_dpi_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
                 let mut pt = POINT { x: 0, y: 0 };
                 GetCursorPos(&mut pt);
                 ScreenToClient(hwnd, &mut pt);
-                over_nav = nav_hit(pt.x, pt.y).is_some();
+                if prev != 0 {
+                    set_thread_dpi_context(prev);
+                }
+                over_nav = nav_hit(to_logical(pt.x), to_logical(pt.y)).is_some();
             }
             if over_button || over_nav {
                 SetCursor(LoadCursorW(0, IDC_HAND as *const u16));
@@ -6174,15 +6286,16 @@ unsafe extern "system" fn wnd_proc_settings(
             }
         }
         WM_MOUSEMOVE => {
-            let x = (l_param & 0xFFFF) as i16 as i32;
-            let y = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+            // 设置窗是按物理像素渲染的，鼠标消息给的是物理坐标；命中测试用逻辑坐标
+            let x = to_logical((l_param & 0xFFFF) as i16 as i32);
+            let y = to_logical(((l_param >> 16) & 0xFFFF) as i16 as i32);
             let hover = nav_hit(x, y).map(|i| i as i32).unwrap_or(-1);
             if NAV_HOVER.swap(hover, Ordering::Relaxed) != hover {
                 let rc = RECT {
                     left: 0,
                     top: 0,
-                    right: SIDEBAR_W,
-                    bottom: SET_CH,
+                    right: sc_settings(SIDEBAR_W),
+                    bottom: sc_settings(SET_CH),
                 };
                 InvalidateRect(hwnd, &rc, 0);
             }
@@ -6202,8 +6315,8 @@ unsafe extern "system" fn wnd_proc_settings(
             0
         }
         WM_LBUTTONDOWN => {
-            let x = (l_param & 0xFFFF) as i16 as i32;
-            let y = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+            let x = to_logical((l_param & 0xFFFF) as i16 as i32);
+            let y = to_logical(((l_param >> 16) & 0xFFFF) as i16 as i32);
             if let Some(idx) = nav_hit(x, y) {
                 if idx != SETTINGS_PAGE.load(Ordering::Relaxed) {
                     set_settings_page(hwnd, idx);
@@ -6765,21 +6878,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
 
         let settings_style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+        // 设置窗单独按物理像素渲染：先把线程切到 PER_MONITOR_AWARE_V2 再创建窗口，
+        // 窗口的 DPI 感知在创建那一刻定下来，候选框与状态栏不受影响；建完立刻切回去。
+        let prev_dpi_ctx = set_thread_dpi_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let set_dpi = get_dpi_for_system();
+        SETTINGS_DPI.store(set_dpi as usize, Ordering::Relaxed);
         let mut wr = RECT {
             left: 0,
             top: 0,
-            right: SET_CW,
-            bottom: SET_CH,
+            right: sc_settings(SET_CW),
+            bottom: sc_settings(SET_CH),
         };
         AdjustWindowRectEx(&mut wr, settings_style, 0, WS_EX_APPWINDOW);
         let (set_ow, set_oh) = (wr.right - wr.left, wr.bottom - wr.top);
+        // 居中要用物理分辨率：这个进程未感知 DPI，GetSystemMetrics 给的是虚拟化后的尺寸
+        let (phys_w, phys_h) = primary_physical_size().unwrap_or((screen_w, screen_h));
         let hwnd_settings = CreateWindowExW(
             WS_EX_APPWINDOW,
             settings_class.as_ptr(),
             to_wide("Rust AI 拼音输入法 · 设置").as_ptr(),
             settings_style,
-            (screen_w - set_ow) / 2,
-            (screen_h - set_oh) / 2,
+            (phys_w - set_ow) / 2,
+            (phys_h - set_oh) / 2,
             set_ow,
             set_oh,
             0,
@@ -6787,6 +6907,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             h_instance,
             null(),
         );
+        if prev_dpi_ctx != 0 {
+            set_thread_dpi_context(prev_dpi_ctx);
+        }
         if h_icon_big != 0 {
             SendMessageW(hwnd_settings, WM_SETICON, 1, h_icon_big);
         }
