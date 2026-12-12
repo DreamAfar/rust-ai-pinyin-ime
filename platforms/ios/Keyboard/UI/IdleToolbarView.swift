@@ -22,6 +22,14 @@ final class IdleToolbarView: UIView {
     private var isSplitActive = false
     private var normalStatus = ""
     private var panelNotice: String?
+    /// 当前状态文字是不是「一次性提示」（见 `setStatus(_:transient:)`）
+    private var isTransientStatus = false
+    /// 提示自动淡出的待办；文字一变就换新的，旧的取消
+    private var hideStatusWork: DispatchWorkItem?
+
+    /// 一次性提示停留多久后淡出
+    private static let transientStatusDuration: TimeInterval = 1.0
+    private static let transientStatusFadeDuration: TimeInterval = 0.25
 
     var horizontalInset: CGFloat = 0 {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
@@ -64,11 +72,43 @@ final class IdleToolbarView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func setStatus(_ text: String) {
+    /// 设置状态栏文字。
+    ///
+    /// - `transient == true`：一次性提示（「中文 · AI选词已关闭」「基础词库，去 App 下载」等），
+    ///   显示 `transientStatusDuration` 秒后淡出，把工具栏还给左边的齿轮和右边的收起键。
+    ///   否则这行字会一直挂在候选栏位置上，既占地方又像是在报错。
+    /// - `transient == false`：进行中的实时状态（触控板「左右滑动移动光标」、语音输入中），一直显示。
+    ///
+    /// 只有文字真的变了才重排计时：`render()` 每次按键都会调这里，
+    /// 每次都重置的话提示永远等不到淡出。
+    func setStatus(_ text: String, transient: Bool = false) {
+        let changed = text != normalStatus || transient != isTransientStatus
         normalStatus = text
+        isTransientStatus = transient
         if !isPanelOpen {
             statusLabel.text = text
         }
+        guard changed else { return }
+        scheduleStatusHide()
+    }
+
+    /// 按当前文字的性质安排淡出：面板展开中、或者这是实时状态时立刻恢复不透明并取消计时
+    private func scheduleStatusHide() {
+        hideStatusWork?.cancel()
+        hideStatusWork = nil
+        guard !isPanelOpen, isTransientStatus else {
+            statusLabel.alpha = 1
+            return
+        }
+        statusLabel.alpha = 1
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.isPanelOpen, self.isTransientStatus else { return }
+            UIView.animate(withDuration: Self.transientStatusFadeDuration) {
+                self.statusLabel.alpha = 0
+            }
+        }
+        hideStatusWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.transientStatusDuration, execute: work)
     }
 
     func setSplitControl(visible: Bool, isSplit: Bool) {
@@ -87,6 +127,8 @@ final class IdleToolbarView: UIView {
 
     func setPanelOpen(_ open: Bool, notice: String? = nil) {
         guard open != isPanelOpen || notice != panelNotice else {
+            // 面板状态没变：只保证文字是正常态，绝不碰淡出计时 ——
+            // `render()` 每次按键都会调这里，重置计时的话提示永远等不到淡出
             if !open { statusLabel.text = normalStatus }
             return
         }
@@ -97,6 +139,11 @@ final class IdleToolbarView: UIView {
 
     private func applyAppearance() {
         if isPanelOpen {
+            // 面板展开时这行字是面板标题 / 操作提示，要一直看得见
+            hideStatusWork?.cancel()
+            hideStatusWork = nil
+            statusLabel.alpha = 1
+
             settingsButton.setImage(KeyboardSymbolCache.image(named: "chevron.left", pointSize: 16), for: .normal)
             settingsButton.accessibilityLabel = "返回键盘"
 
@@ -142,6 +189,11 @@ final class IdleToolbarView: UIView {
             statusLabel.text = normalStatus
             statusLabel.font = .systemFont(ofSize: 13, weight: .regular)
             statusLabel.textColor = KeyboardTheme.secondaryText
+            // 只有「还没排过淡出」才排（首次设置、从面板退回键盘）。
+            // 展开 / 收起键盘、语音按钮显隐这类纯外观刷新不该把已经淡出的提示重新点亮。
+            if hideStatusWork == nil {
+                scheduleStatusHide()
+            }
         }
         setNeedsLayout()
     }

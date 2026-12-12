@@ -161,7 +161,14 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         heightConstraint = heightSpacer.heightAnchor.constraint(
             equalToConstant: Self.preferredHeight(landscape: false, width: frame.width))
         super.init(frame: frame)
-        backgroundColor = KeyboardTheme.background
+        // 背景交给系统，自己不再画一层纯色。
+        //
+        // iOS 26/27 会在第三方键盘下方补一条约 7pt 的半透明区域（系统用它做键盘与内容的分隔），
+        // 我们这块再铺 `KeyboardTheme.background` 就会和那一条拼出两种颜色，接缝一眼可见。
+        // 改成透明后按键直接浮在系统键盘背景（模糊）上，和系统原生键盘的观感一致；
+        // 候选网格、符号面板、快捷设置面板、语音面板各自仍画自己的底色，不受影响。
+        backgroundColor = .clear
+        isOpaque = false
         for view in [toolbar, keyboard, preview] as [UIView] {
             addSubview(view)
         }

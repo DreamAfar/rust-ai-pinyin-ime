@@ -682,16 +682,23 @@ final class KeyboardViewController: UIInputViewController {
             }
             setGridExpanded(false)
         }
+        // 状态文字分两类：
+        // - 一次性提示（「中文 · AI选词已关闭」「基础词库，去 App 下载」）：显示 1 秒后自动淡出，
+        //   不然这行字会一直挂在候选栏位置上报错一样地待着；
+        // - 进行中的实时状态（触控板、语音输入、DEBUG 内存占用）：一直显示。
+        var statusIsTransient = true
         let mode = chinese ? "中文" : "英文"
         var status = aiStatus.isEmpty ? mode : "\(mode) · \(aiStatus)"
         if let note = lexiconNote { status = "\(mode) · \(note)" }
         if rootView.keyboard.isTrackpadActive {
             status = "左右滑动移动光标"
+            statusIsTransient = false
         }
         let voiceActive = voiceStorage?.isActive == true && !composing
         rootView.isVoiceActive = voiceActive
         if voiceActive, let vc = voiceStorage {
             status = "语音输入中"
+            statusIsTransient = false
             let panel = rootView.voicePanel
             panel.apply(.init(phase: vc.phase, transcript: vc.transcript, landscape: landscape))
             if let cap = vc.captureView, cap.superview !== panel.captureContainer {
@@ -702,9 +709,11 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
         #if DEBUG
+        // 内存占用每次都变，设成常驻：否则每帧都重置淡出计时，提示永远不会消失
         status += Self.memoryStatus
+        statusIsTransient = false
         #endif
-        rootView.toolbar.setStatus(status)
+        rootView.toolbar.setStatus(status, transient: statusIsTransient)
         rootView.toolbar.setVoiceControl(visible: settings.voiceInput && !composing, active: voiceActive)
         rootView.toolbar.setSplitControl(visible: unfolded, isSplit: split)
         let showSettings = !composing && !voiceActive && rootView.isSettingsExpanded
