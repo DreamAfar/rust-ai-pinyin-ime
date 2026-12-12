@@ -12,7 +12,8 @@ pub mod tsf_com;
 pub use tsf_com::{
     activate_tsf_profile_for_current_user, ensure_appcontainer_dir_acl,
     invalidate_tsf_active_cache, is_our_tip_active_in_tsf, is_shell_appcontainer_host,
-    is_tsf_com_registered, send_tsf_ipc, TsfIpcRequest, TsfIpcResponse, TSF_IPC_PORT,
+    is_tsf_com_registered, registered_tip_dll_path, registered_tip_dll_path_x86, send_tsf_ipc,
+    TsfIpcRequest, TsfIpcResponse, TSF_IPC_PORT,
     WM_APP_TSF_SHIFT_ARMED, WM_APP_TSF_TIP_STATE,
 };
 

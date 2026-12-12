@@ -961,6 +961,59 @@ unsafe extern "system" fn edit_session_release(this: *mut c_void) -> u32 {
     }
 }
 
+/// 宿主自己用 Win32 Caret API 画出来的插入符，换算到屏幕坐标。
+///
+/// 调用点必须在**宿主的 GUI 线程**上（`edit_session_do` 由 `ITfContext::RequestEditSession`
+/// 同步投递到该线程执行，正好满足），这样 `GetCurrentThreadId()` 就是宿主线程，
+/// `hwndCaret` / `rcCaret` 才是宿主的插入点。
+///
+/// `MapWindowPoints` 一次搬运整个矩形（两个点），比只搬一个角更稳：
+/// 顺带把客户区原点和 DPI 缩放都算进去。
+unsafe fn system_caret_screen_point() -> Option<(i32, i32)> {
+    #[repr(C)]
+    struct GuiThreadInfo {
+        cb_size: u32,
+        flags: u32,
+        hwnd_active: isize,
+        hwnd_focus: isize,
+        hwnd_capture: isize,
+        hwnd_menu_owner: isize,
+        hwnd_move_size: isize,
+        hwnd_caret: isize,
+        rc_caret: [i32; 4],
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetGUIThreadInfo(id_thread: u32, pgui: *mut GuiThreadInfo) -> i32;
+        fn MapWindowPoints(
+            hwnd_from: isize,
+            hwnd_to: isize,
+            lp_points: *mut i32,
+            c_points: u32,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    let mut gti: GuiThreadInfo = std::mem::zeroed();
+    gti.cb_size = std::mem::size_of::<GuiThreadInfo>() as u32;
+    if GetGUIThreadInfo(GetCurrentThreadId(), &mut gti) == 0 || gti.hwnd_caret == 0 {
+        return None;
+    }
+    // rcCaret 就是 4 个 i32，可以整体当 2 个点搬
+    let mut pts = gti.rc_caret;
+    // 返回 0 只表示「没有点发生位移」，不是失败，所以不判返回值
+    MapWindowPoints(gti.hwnd_caret, 0 /* HWND_DESKTOP */, pts.as_mut_ptr(), 2);
+    // 高度为 0 的光标矩形无法用来定位候选窗
+    if pts[3] <= pts[1] {
+        return None;
+    }
+    Some((pts[0], pts[3]))
+}
+
 unsafe extern "system" fn edit_session_do(this: *mut TsfEditSessionCom, ec: u32) -> HRESULT {
     let obj = &*this;
     let ctx = obj.context;
@@ -968,7 +1021,14 @@ unsafe extern "system" fn edit_session_do(this: *mut TsfEditSessionCom, ec: u32)
         return E_FAIL;
     }
 
-    // 1. 查询当前选区/光标的精确屏幕坐标 (`ITfContextView::GetTextExt`)
+    // 1. 查询当前选区/光标的精确屏幕坐标 (`ITfContextView::GetTextExt`)；
+    //    量不到时再按「宿主自己画的插入符」退一层。
+    //
+    //    只留 `GetTextExt` 一条路是不够的：自绘输入框（WPS、Qt、RichEdit、部分 Electron）
+    //    对折叠成 0 宽的选区会返回失败或 0 高度矩形，这条路就什么都拿不到，
+    //    服务端只能靠猜（鼠标位置 / 屏幕角落），用户看到的就是「候选窗不跟光标走」。
+    //    星语（Weasel 系）在这里的退路是 `GetGUIThreadInfo` 的 `hwndCaret`，这里照做。
+    let mut caret_point: Option<(i32, i32)> = None;
     let mut sel = TF_SELECTION {
         range: null_mut(),
         style_ase: 0,
@@ -982,16 +1042,23 @@ unsafe extern "system" fn edit_session_do(this: *mut TsfEditSessionCom, ec: u32)
         if ((*(*ctx).lp_vtbl).get_active_view)(ctx, &mut view) == S_OK && !view.is_null() {
             let mut rc = RECT::default();
             let mut clipped = 0i32;
-            if ((*(*view).lp_vtbl).get_text_ext)(view, ec, sel.range, &mut rc, &mut clipped) == S_OK {
-                if rc.left > 0 || rc.bottom > 0 {
-                    if let Ok(mut guard) = LAST_CARET_RECT.lock() {
-                        *guard = (rc.left, rc.bottom);
-                    }
-                }
+            // 高度为 0 说明宿主没给这段排版，不能当作有效光标
+            if ((*(*view).lp_vtbl).get_text_ext)(view, ec, sel.range, &mut rc, &mut clipped) == S_OK
+                && rc.bottom > rc.top
+            {
+                caret_point = Some((rc.left, rc.bottom));
             }
             ((*(*view).lp_vtbl).base.release)(view as *mut c_void);
         }
         ((*(*sel.range).lp_vtbl).base.release)(sel.range as *mut c_void);
+    }
+    if caret_point.is_none() {
+        caret_point = system_caret_screen_point();
+    }
+    if let Some((x, y)) = caret_point {
+        if let Ok(mut guard) = LAST_CARET_RECT.lock() {
+            *guard = (x, y);
+        }
     }
 
     if obj.query_caret_only || obj.commit_text.is_empty() {
@@ -2504,6 +2571,91 @@ pub fn is_tsf_com_registered() -> bool {
     {
         false
     }
+}
+
+/// 已注册的 TIP DLL 路径（`HKLM\SOFTWARE\Classes\CLSID\{...}\InprocServer32` 的默认值）。
+///
+/// 用来区分「安装器部署的正式安装」和「服务自己往 %LOCALAPPDATA% 里丢的临时副本」：
+/// 前者由 Inno Setup 装进 `System32\IME\RustAIPinyin` 并注册，服务不该再覆盖它 ——
+/// 否则每次启动都会把注册表指回用户目录，安装器装的那份就白装了。
+pub fn registered_tip_dll_path() -> Option<String> {
+    unsafe { read_registered_inproc_server(0) }
+}
+
+/// 32 位 TIP 的注册路径。32 位 `regsvr32` 写的是 `HKLM\SOFTWARE\Classes\WOW6432Node\CLSID\...`，
+/// 64 位进程要带 `KEY_WOW64_32KEY` 才看得见。
+pub fn registered_tip_dll_path_x86() -> Option<String> {
+    const KEY_WOW64_32KEY: u32 = 0x0100;
+    unsafe { read_registered_inproc_server(KEY_WOW64_32KEY) }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn read_registered_inproc_server(extra_access: u32) -> Option<String> {
+    const HKEY_LOCAL_MACHINE: isize = -2147483646isize;
+    const KEY_READ: u32 = 0x20019;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            h_key: isize,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+        fn RegQueryValueExW(
+            h_key: isize,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(h_key: isize) -> i32;
+    }
+    let sub = to_wide(
+        "SOFTWARE\\Classes\\CLSID\\{8E7A9C12-4F5B-4D8A-9E2C-1B3D5F7A9E01}\\InprocServer32",
+    );
+    let mut hk: isize = 0;
+    if RegOpenKeyExW(
+        HKEY_LOCAL_MACHINE,
+        sub.as_ptr(),
+        0,
+        KEY_READ | extra_access,
+        &mut hk,
+    ) != 0
+        || hk == 0
+    {
+        return None;
+    }
+    let mut buf = [0u16; 512];
+    let mut cb: u32 = (buf.len() * 2) as u32;
+    let mut reg_type: u32 = 0;
+    let rc = RegQueryValueExW(
+        hk,
+        std::ptr::null(),
+        std::ptr::null_mut(),
+        &mut reg_type,
+        buf.as_mut_ptr() as *mut u8,
+        &mut cb,
+    );
+    RegCloseKey(hk);
+    if rc != 0 || cb < 2 {
+        return None;
+    }
+    let len = (cb as usize / 2).min(buf.len());
+    let s = String::from_utf16_lossy(&buf[..len])
+        .trim_end_matches('\0')
+        .to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+unsafe fn read_registered_inproc_server(_extra_access: u32) -> Option<String> {
+    None
 }
 
 #[repr(C)]

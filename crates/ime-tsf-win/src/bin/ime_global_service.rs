@@ -20,7 +20,8 @@ use ime_core::{AppScene, ImeCoreEngine, ShuangpinScheme};
 use ime_lexicon::CompiledLexicon;
 use ime_tsf_win::{
     activate_tsf_profile_for_current_user, ensure_appcontainer_dir_acl,
-    invalidate_tsf_active_cache, is_shell_appcontainer_host, is_tsf_com_registered, send_tsf_ipc,
+    invalidate_tsf_active_cache, is_shell_appcontainer_host, is_tsf_com_registered,
+    registered_tip_dll_path, registered_tip_dll_path_x86, send_tsf_ipc,
     CandidateAppearance, CandidateLayout, CandidateWindowViewModel, ImePersistentConfig, KeyAction,
     PreeditMode, TsfIpcRequest, TsfIpcResponse, TsfKeySession, VirtualKey, TSF_IPC_PORT,
     WM_APP_TSF_SHIFT_ARMED, WM_APP_TSF_TIP_STATE,
@@ -193,7 +194,30 @@ unsafe fn get_window_class_name(hwnd: isize) -> String {
 /// 检测当前前台窗口是否为全屏游戏或全屏独占应用：
 /// 在全屏游戏中按 `Shift`（冲刺/下蹲）时，若置顶桌面状态栏调用 `SetWindowPos(HWND_TOPMOST)`，
 /// 会触发 Windows DWM 强制中断独占全屏并切回桌面。因此全屏应用下必须隐藏状态栏并放行 `Shift`。
+///
+/// 带短时缓存：这个判定在**每一次按键**上会被问 3~4 遍（键盘钩子、状态栏可见性、候选窗同步、
+/// TSF IPC 处理），而里面的 `SHQueryUserNotificationState` 是一次 shell 调用（实测 0.5~3ms），
+/// 加上 `GetWindowRect` / `GetMonitorInfo` / `GetWindowLong` 一圈，打字时就成了每键固定的卡顿来源。
+///
+/// 缓存窗口 120ms，并按前台窗口句柄失效：换窗口立刻重算；同一个窗口从窗口态切成独占全屏
+/// 最多晚 120ms 被发现，用户感知不到（状态栏本来就慢半拍才该藏）。
 unsafe fn is_foreground_fullscreen_app() -> bool {
+    static FULLSCREEN_CACHE: Mutex<(isize, u64, bool)> = Mutex::new((0, 0, false));
+    let fg = GetForegroundWindow();
+    let now = mono_ms();
+    if let Ok(g) = FULLSCREEN_CACHE.try_lock() {
+        if g.0 == fg && g.1 != 0 && now.saturating_sub(g.1) < 120 {
+            return g.2;
+        }
+    }
+    let value = is_foreground_fullscreen_app_uncached();
+    if let Ok(mut g) = FULLSCREEN_CACHE.try_lock() {
+        *g = (fg, now, value);
+    }
+    value
+}
+
+unsafe fn is_foreground_fullscreen_app_uncached() -> bool {
     let mut quns: i32 = 0;
     if SHQueryUserNotificationState(&mut quns) == 0 {
         // QUNS_RUNNING_D3D_FULL_SCREEN = 3, QUNS_PRESENTATION_MODE = 4
@@ -2411,49 +2435,24 @@ fn debug_log_caret(msg: &str) {
 
 /// 探测当前焦点窗口的输入插入符坐标（若目标应用未暴露 Win32 Caret 则回退至鼠标附近安全位置）
 unsafe fn resolve_caret_screen_pos(default_pos: (i32, i32)) -> (i32, i32) {
-    let screen_w = GetSystemMetrics(SM_CXSCREEN).max(1024);
-    let screen_h = GetSystemMetrics(SM_CYSCREEN).max(768);
-
     let hwnd_fg = GetForegroundWindow();
     let fg_exe = get_foreground_exe_name();
     if hwnd_fg != 0 && is_shell_appcontainer_host(&fg_exe) {
-        // Win11 搜索 (`SearchHost.exe`) 与开始菜单 (`StartMenuExperienceHost.exe`) 位于 DWM Immersive 层级，
-        // 需将悬浮候选框定位在其毛玻璃面板外侧紧邻处（右侧或上方），防止被 Immersive 面板遮挡
-        let mut fg_rc = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        let mut m_pt = POINT { x: 0, y: 0 };
-        let _ = GetCursorPos(&mut m_pt);
-        if GetWindowRect(hwnd_fg, &mut fg_rc) != 0 {
-            let fg_w = fg_rc.right - fg_rc.left;
-            let fg_h = fg_rc.bottom - fg_rc.top;
-            if fg_w > 100 && fg_h > 100 && (fg_w < screen_w - 80 || fg_h < screen_h - 80) {
-                if m_pt.y > 0
-                    && m_pt.y < (fg_rc.top + fg_rc.bottom) / 2
-                    && fg_rc.top >= CAND_H + 14
-                {
-                    let x = fg_rc.left.clamp(20, (screen_w - CAND_W - 20).max(20));
-                    let y = (fg_rc.top - CAND_H - 8).max(12);
-                    return clamp_to_work_area(x, y, CAND_W, CAND_H);
-                }
-                if fg_rc.right + CAND_W + 16 <= screen_w {
-                    let x = fg_rc.right + 10;
-                    let y = (fg_rc.bottom - CAND_H - 12).clamp(20, (screen_h - CAND_H - 60).max(20));
-                    return clamp_to_work_area(x, y, CAND_W, CAND_H);
-                }
-                if fg_rc.top >= CAND_H + 14 {
-                    let x = fg_rc.left.clamp(20, (screen_w - CAND_W - 20).max(20));
-                    let y = (fg_rc.top - CAND_H - 8).max(12);
-                    return clamp_to_work_area(x, y, CAND_W, CAND_H);
-                }
-            }
-        }
-        let x = ((screen_w + 780) / 2 + 12).clamp(20, (screen_w - CAND_W - 20).max(20));
-        let y = (screen_h - CAND_H - 68).max(20);
-        return clamp_to_work_area(x, y, CAND_W, CAND_H);
+        // Win11 的开始菜单 (`StartMenuExperienceHost.exe`) 与搜索 (`SearchHost.exe`) 跑在 DWM 的
+        // Immersive 带（`ZBID_IMMERSIVE_MODE`）里，**高于所有普通 topmost 窗口**。
+        // 这意味着只要候选窗和面板区域重叠，无论 `SetWindowPos(HWND_TOPMOST)` 怎么设都一定被盖住 ——
+        // 唯一可行的办法是让窗口避开面板。
+        //
+        // 之前这里想用 `GetWindowRect(hwnd_fg)` 找出面板边界再躲到面板外侧，但 immersive 宿主的
+        // 顶层窗口本身就是**整屏**的（rect 就是 0,0,屏宽,屏高），`fg_w < screen_w - 80` 之类的判断
+        // 全部落空，最后掉到「屏幕底部正中」的兜底 —— 那正好落在面板内部，于是被整块盖住。
+        //
+        // 面板的真实可见区域拿不到（immersive 窗口不暴露，UI Automation 对搜索面板也不给几何），
+        // 但 Win11 的面板是**水平居中 + 贴着任务栏**的，屏幕顶部那一条因此稳定空出来。
+        // 放到顶部居中：一定可见，而且离开始菜单的搜索框不算远。
+        let wa = get_work_area();
+        let x = wa.left + ((wa.right - wa.left) - CAND_W) / 2;
+        return clamp_to_work_area(x, wa.top + 8, CAND_W, CAND_H);
     }
 
     if hwnd_fg != 0 {
@@ -3586,6 +3585,12 @@ unsafe extern "system" fn low_level_keyboard_proc(
                             need_activate_win_search = true;
                         }
                         st.cand_pos = resolve_caret_screen_pos(st.cand_pos);
+                        // 开始菜单 / 搜索走的是钩子路径（TIP 对 shell 宿主放行），
+                        // 这条路上没有任何 TSF 光标可用，日志里要能单独看到
+                        debug_log_caret(&format!(
+                            "hook key exe={} -> cand_pos=({},{})",
+                            fg_exe, st.cand_pos.0, st.cand_pos.1
+                        ));
                         let ch = (b'a' + (vk as u8 - 0x41)) as char;
                         let _ = st.session.process_key(VirtualKey::Char(ch));
                         st.eaten_vks[vk as usize] = true;
@@ -6415,7 +6420,22 @@ unsafe fn load_ime_hicon(size: i32) -> isize {
 }
 
 /// 查找并确保 `ime_tsf_win.dll` 及图标已部署到 `%LOCALAPPDATA%\RustAiPinyinIME\`
+///
+/// 但**安装器装过就别动**：Inno Setup 会把组件装进 `System32\IME\RustAIPinyin` 并注册，
+/// 这里若照旧复制到用户目录再注册，等于把安装器的成果覆盖掉，
+/// 而且会把 DLL 指回用户可写路径 —— 管理员进程和 UWP/AppContainer 宿主就加载不到了。
 fn ensure_tsf_dll_installed() -> Option<PathBuf> {
+    // 注册表已指向一个「不在 %LOCALAPPDATA% 下、且确实存在」的 DLL → 这是安装器部署的，
+    // 直接用，不复制、不改注册表。用户目录里那份是旧行为留下的：见到它仍按老路覆盖升级。
+    if let Some(registered) = registered_tip_dll_path() {
+        let path = PathBuf::from(&registered);
+        let under_local_app_data = std::env::var_os("LOCALAPPDATA")
+            .map(|p| path.starts_with(PathBuf::from(p)))
+            .unwrap_or(false);
+        if path.exists() && !under_local_app_data {
+            return Some(path);
+        }
+    }
     let target_dir = std::env::var("LOCALAPPDATA")
         .map(|p| PathBuf::from(p).join("RustAiPinyinIME"))
         .unwrap_or_else(|_| PathBuf::from("."));
@@ -6467,6 +6487,16 @@ fn ensure_tsf_dll_installed() -> Option<PathBuf> {
 /// 查找并部署 32 位 TSF 组件 `ime_tsf_win_x86.dll`（WPS Office 等 32 位程序只能加载 32 位 TSF DLL，
 /// 需使用 `SysWOW64\regsvr32.exe` 注册到 `HKCR\WOW6432Node\CLSID`）
 fn ensure_tsf_x86_dll_installed() -> Option<PathBuf> {
+    // 同 ensure_tsf_dll_installed：安装器部署过 32 位组件（SysWOW64\IME）就直接用那份
+    if let Some(registered) = registered_tip_dll_path_x86() {
+        let path = PathBuf::from(&registered);
+        let under_local_app_data = std::env::var_os("LOCALAPPDATA")
+            .map(|p| path.starts_with(PathBuf::from(p)))
+            .unwrap_or(false);
+        if path.exists() && !under_local_app_data {
+            return Some(path);
+        }
+    }
     let target_dir = std::env::var("LOCALAPPDATA")
         .map(|p| PathBuf::from(p).join("RustAiPinyinIME"))
         .unwrap_or_else(|_| PathBuf::from("."));
