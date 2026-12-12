@@ -161,13 +161,18 @@ jobs:
         continue-on-error: true
         working-directory: platforms/ios
         run: |
-          set -o pipefail
+          # 只 tail 会把 `error:` 行截掉，编译失败时看不到原因。先落盘再筛。
+          set +e
           xcodebuild build-for-testing \
             -project AIPinyin.xcodeproj \
             -scheme AIPinyin \
             -destination 'generic/platform=iOS Simulator' \
             CODE_SIGNING_ALLOWED=NO \
-            2>&1 | tail -60
+            > "$RUNNER_TEMP/testbuild.log" 2>&1
+          status=$?
+          grep -E "error: |TEST BUILD (FAILED|SUCCEEDED)" "$RUNNER_TEMP/testbuild.log" | sort -u | head -60 || true
+          tail -20 "$RUNNER_TEMP/testbuild.log"
+          exit $status
 
       - name: 写入 App Store Connect API Key
         if: env.HAS_SIGNING == 'true'
