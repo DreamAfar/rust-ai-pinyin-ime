@@ -26,7 +26,7 @@ targets:
     sources:
       - App
       - Shared
-      - path: Aux/OnDeviceTranscriber.swift
+      - path: Auxiliary/OnDeviceTranscriber.swift
     scheme:
       testTargets: [AIPinyinTests, AIPinyinUITests]
     info:
@@ -71,7 +71,7 @@ targets:
     type: framework
     platform: iOS
     sources:
-      - Aux
+      - Auxiliary
       - Shared/AuxBridgeProtocol.swift
       - path: ../../crates/ime-llm/shim/ime_llm_shim.cpp
     dependencies:
@@ -210,7 +210,7 @@ targets:
       - Keyboard/Logic
       - Keyboard/AI
       - Shared
-      - Aux/OnDeviceTranscriber.swift
+      - Auxiliary/OnDeviceTranscriber.swift
       # 宿主 App 里不依赖界面的部分（设置存取、下载状态机、自动下载策略）
       - App/Core
       - App/AppModel.swift
