@@ -477,9 +477,12 @@ impl UserDict {
         }
         let fuzzy = crate::pinyin::FuzzyPinyinConfig::default();
         let mut initials = Vec::with_capacity(char_count);
-        if split_into_k_syllables(&norm, char_count, &fuzzy, false, &mut initials)
-            || split_into_k_syllables(&norm, char_count, &fuzzy, true, &mut initials)
-        {
+        // 只接受「整段都能切成完整音节」的编码。
+        // 早先这里还会用宽松模式（允许单辅音充当音节）再试一次，结果连双拼编码也被拆出了简拼：
+        // 双拼敲「方案」留下的 code_key 是 `fhan`，被宽松拆成 `f` + `han` 得出简拼 `fh`，
+        // 和「符合」（fu+he，真实简拼就是 `fh`）撞车，于是敲 `fh` 时「方案」被当成简拼精确命中顶到首选。
+        // 同理 `uuru`（双拼「输入框」）会被拆成 `u`+`u`+`ru` 得到 `uur`。
+        if split_into_k_syllables(&norm, char_count, &fuzzy, false, &mut initials) {
             return String::from_utf8(initials).ok();
         }
         None

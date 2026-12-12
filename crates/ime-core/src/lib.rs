@@ -2162,6 +2162,65 @@ mod tests {
         }
     }
 
+    /// 简拼只能从「整段能切成完整音节」的编码推导。
+    /// 早先还会用宽松模式（允许单辅音当音节）兜底，于是双拼编码也被拆出了简拼：
+    /// `fhan`（双拼敲「方案」留下的 4 键）被拆成 `f`+`han` 得到 `fh`，与「符合」的真实简拼撞车，
+    /// 结果敲 `fh` 就把「方案」顶到首选。双拼编码不是全拼，不该参与简拼推导。
+    #[test]
+    fn derive_jianpin_key_rejects_shuangpin_codes() {
+        // 全拼编码照常推导
+        assert_eq!(UserDict::derive_jianpin_key("fangan", "方案").as_deref(), Some("fa"));
+        assert_eq!(UserDict::derive_jianpin_key("fuhe", "符合").as_deref(), Some("fh"));
+        assert_eq!(UserDict::derive_jianpin_key("zhongguo", "中国").as_deref(), Some("zg"));
+        // 双拼编码（小鹤 `fh`=fang、`uu ru`=shu ru）不能被宽松拆成简拼
+        assert_eq!(UserDict::derive_jianpin_key("fhan", "方案"), None);
+        assert_eq!(UserDict::derive_jianpin_key("uuru", "输入框"), None);
+        // 简拼本身留下的编码（长度等于字数）仍然可用
+        assert_eq!(UserDict::derive_jianpin_key("wzj", "五子棋").as_deref(), Some("wzj"));
+    }
+
+    /// 个人词库里存着双拼输入留下的编码（`fhan -> 方案`、`uuru`/`uurukl -> 输入框`）。
+    /// 敲 `fh`（小鹤 `fh`=fang，只有 1 个音节）时，这些更长的词不能靠简拼/前缀召回顶到首选，
+    /// 否则用户打单字却拿到词组，用起来像在打简拼。
+    #[test]
+    fn shuangpin_memory_does_not_lift_longer_words_over_exact_length() {
+        let mut engine = build_test_engine();
+        engine.set_shuangpin(ShuangpinScheme::Xiaohe);
+        // 模拟历史：双拼敲「方案」留下 `fhan`，敲「输入框」留下 `uuru` 与 `uurukl`
+        for _ in 0..9 {
+            engine.user_dict.record_commit("fhan", "方案", None);
+        }
+        for _ in 0..2 {
+            engine.user_dict.record_commit("uuru", "输入框", None);
+        }
+        for _ in 0..4 {
+            engine.user_dict.record_commit("uurukl", "输入框", None);
+        }
+
+        // 1 个音节：首选必须是单字
+        let out = engine.decode("fh", AppScene::General, "");
+        let top = &out.candidates[0];
+        assert_eq!(
+            top.text.chars().count(),
+            1,
+            "敲 fh（1 个音节）首选应是单字，实际是 {:?}",
+            top.text
+        );
+        assert!(
+            out.candidates.iter().take(6).all(|c| c.text != "方案"),
+            "「方案」不该被召回进前 6 位：{:?}",
+            out.candidates.iter().take(6).map(|c| &c.text).collect::<Vec<_>>()
+        );
+
+        // 2 个音节：首选应是两字词，三字的「输入框」不能顶到首位
+        let out = engine.decode("uuru", AppScene::General, "");
+        assert_eq!(
+            out.candidates[0].text, "输入",
+            "敲 uuru（2 个音节）首选应是「输入」，实际是 {:?}",
+            out.candidates[0].text
+        );
+    }
+
     /// 诊断用：打印双拼候选的切分与拼音（`cargo test -p ime-core probe_shuangpin_splits -- --ignored --nocapture`）
     #[test]
     #[ignore]
