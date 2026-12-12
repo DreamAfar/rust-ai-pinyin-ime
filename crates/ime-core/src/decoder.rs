@@ -2175,11 +2175,15 @@ impl BilingualDecoder {
         // 却出现 `hai'you'zhe`）。这里按「每音节 2 键」再过滤一次，并把覆盖整串编码的
         // 严格候选稳定排到前面；个人记忆候选保持置顶。
         if lattice.shuangpin != crate::pinyin::ShuangpinScheme::None {
-            let expected_syls = (n / 2).max(1);
-            // 奇数键表示末音节只敲了一半（如 `wsm` = 1 整对 + 1 个散键），最多容纳 2 个音节。
-            // 这里用向上取整做过滤上限：按 n/2 向下取整会把字面兜底候选（preedit 是 `w's'm`）
+            // 双拼每音节固定 2 键，但**末尾音节可以只敲 1 键**（`wom` = `wo` + 半截 `men`）。
+            // 能容纳的音节数必须向上取整：按 n/2 向下取整，`wom` 只算 1 个音节，
+            // 「我们」（2 音节、消耗全部 3 键）会被判成「超出音节数的伪候选」，
+            // 一路压到二十几个生僻单字后面 —— 用户敲完 `wom` 首选还是「我」，
+            // 跟所有主流双拼输入法都不一样。
+            let expected_syls = n.div_ceil(2).max(1);
+            // 同一套取整同时作为过滤上限：按 n/2 向下取整会把字面兜底候选（preedit 是 `w's'm`）
             // 整条滤掉，候选窗变成空的，用户敲到一半时一个候选都看不到。
-            let max_syls = (n.div_ceil(2)).max(1);
+            let max_syls = expected_syls;
             // 过滤后如果一条都不剩，说明这串按键在双拼下根本解不出音节（如 `hn`、`oj`），
             // 剩下的是字面兜底候选 —— 宁可留着字面串，也不能把候选窗清空：
             // 空候选对用户等于输入法失灵，连自己敲了什么、能不能上屏都看不到。
@@ -2199,9 +2203,12 @@ impl BilingualDecoder {
             }
             candidates.sort_by_key(|c| {
                 let syl_cnt = c.preedit.split('\'').filter(|s| !s.is_empty()).count();
+                // 「严格完整」= 覆盖用户敲的全部按键，且音节数正好是这套按键能容纳的音节数。
+                // 用 `consumed_len == n` 而不是 `expected_syls * 2`：奇数键时后者要求 2*ceil(n/2) 个键，
+                // 比实际输入多 1，于是把唯一一个真正覆盖整串的词判成不完整。
                 let strict_full = !c.text.is_ascii()
                     && syl_cnt == expected_syls
-                    && c.consumed_len == expected_syls * 2;
+                    && c.consumed_len == n;
                 let memory = c.tag.starts_with("[记忆");
                 if strict_full || memory {
                     0u8

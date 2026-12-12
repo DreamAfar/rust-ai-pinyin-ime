@@ -2894,6 +2894,55 @@ mod tests {
         }
     }
 
+    /// 双拼奇数键（整音节 + 下一个音节的声母）必须能组出覆盖全部按键的双字词，并排到首选。
+    ///
+    /// 回归守护：晶格图早就靠「末尾半音节补全」造出了 `wom -> 我们`（`cost` 8.16，全表最低），
+    /// 但解码器最后的双拼排序用 `expected_syls = n / 2` 向下取整 —— 3 个键只算 1 个音节，
+    /// 「我们」占 2 个音节就被判成「超出音节数的伪候选」，一路压到二十几个生僻单字后面。
+    /// 用户敲完 `wom` 首选还是「我」，和所有主流双拼输入法都不一样。
+    #[test]
+    fn shuangpin_odd_key_tail_composes_word_and_wins_top() {
+        let mut engine = build_test_engine();
+        engine.set_shuangpin(ShuangpinScheme::Xiaohe);
+
+        // 声母键 `m` 在所有方案里都是 `men` 的首键（`men` = `m` + `en`），所以七种方案都该出「我们」
+        for scheme in ShuangpinScheme::ALL {
+            engine.set_shuangpin(scheme);
+            let label = scheme.scheme().map(|t| t.label).unwrap_or("全拼");
+            let out = engine.decode("wom", AppScene::General, "");
+            let top = out.candidates.first().expect("`wom` 不该没有候选");
+            assert_eq!(top.text, "我们", "{label} 双拼敲 `wom` 首选应是「我们」");
+            assert_eq!(top.consumed_len, 3, "{label} 「我们」应消费全部 3 个按键");
+            // 覆盖整串的双字词必须排在「只消费 2 键」的前缀单字之前
+            let first_short = out
+                .candidates
+                .iter()
+                .position(|c| c.consumed_len < 3)
+                .unwrap_or(out.candidates.len());
+            assert!(
+                first_short >= 1,
+                "{label} 「我们」之后才该出现前缀单字"
+            );
+        }
+
+        // 完整音节 / 偶数键的行为不能变
+        engine.set_shuangpin(ShuangpinScheme::Xiaohe);
+        for (input, expected) in [
+            ("wo", "我"),
+            ("womd", "我买"),
+            ("w", "我"),
+            // 5 键 = 2 整音节 + 1 个散键，同一条规则也要能组出三字词
+            ("nihcm", "你好吗"),
+        ] {
+            let out = engine.decode(input, AppScene::General, "");
+            assert_eq!(
+                out.candidates.first().map(|c| c.text.as_str()),
+                Some(expected),
+                "双拼 {input:?} 的首选应仍是 {expected}"
+            );
+        }
+    }
+
     /// 诊断用：打印双拼候选的切分与拼音
     /// （`cargo test -p ime-core probe_shuangpin_splits -- --ignored --nocapture`）
     #[test]
@@ -2904,20 +2953,46 @@ mod tests {
         for input in [
             "xnhd", "hdyz", "yzwfti", "ulpbuipw", "woaa", "nihc", "nh", "wsm", "vsgo", "xm",
             "ul", "er", "aa", "vsi", "sh", "shi", "hn", "hnh", "xnhdxn", "tiqz",
+            "wom", "nid", "tam", "womd", "zhg", "nihcm", "woxhn",
         ] {
             let out = engine.decode(input, AppScene::General, "");
-            match out.candidates.first() {
-                Some(c) => {
-                    let codes: Vec<&str> =
-                        c.syllable_spans.iter().map(|s| s.code_key.as_str()).collect();
-                    let pys: Vec<&str> =
-                        c.syllable_spans.iter().map(|s| s.pinyin.as_str()).collect();
+            println!("{input:10} -> {} 个候选", out.candidates.len());
+            for c in out.candidates.iter().take(6) {
+                let codes: Vec<&str> =
+                    c.syllable_spans.iter().map(|s| s.code_key.as_str()).collect();
+                let pys: Vec<&str> =
+                    c.syllable_spans.iter().map(|s| s.pinyin.as_str()).collect();
+                println!(
+                    "    {} [{}] codes={codes:?} pys={pys:?} preedit={} consumed={} cost={:.2}",
+                    c.text, c.tag, c.preedit, c.consumed_len, c.l1_cost
+                );
+            }
+        }
+    }
+
+    /// 诊断用：打印双拼晶格图里某个输入的所有边
+    /// （`cargo test -p ime-core probe_shuangpin_lattice_edges -- --ignored --nocapture`）
+    #[test]
+    #[ignore = "诊断用：需要本地词库"]
+    fn probe_shuangpin_lattice_edges() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(&root).expect("load lexicon");
+        let fuzzy = FuzzyPinyinConfig::default();
+        for input in ["wom", "nid", "tam"] {
+            let lat = BilingualLattice::build(input, &lexicon, &fuzzy, ShuangpinScheme::Xiaohe);
+            println!("=== {input} ===");
+            for (i, bucket) in lat.edges_from.iter().enumerate() {
+                for e in bucket {
                     println!(
-                        "{input:10} -> {codes:?} / {pys:?}  text={} preedit={}",
-                        c.text, c.preedit
+                        "  [{i}] {}..{} {:?} text={} key={} cost={:.2} syls={}",
+                        e.start, e.end, e.kind, e.text, e.code_key, e.base_cost, e.syllable_count
                     );
                 }
-                None => println!("{input:10} -> <无候选>"),
             }
         }
     }
