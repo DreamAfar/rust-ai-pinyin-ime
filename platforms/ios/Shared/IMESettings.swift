@@ -44,6 +44,20 @@ struct IMESettings: Codable, Equatable {
             }
         }
 
+        /// 空格键右上角角标用的短名：键帽宽度有限，放不下 `title` 里的「双拼」后缀
+        var badgeTitle: String {
+            switch self {
+            case .none: return "全拼"
+            case .xiaohe: return "小鹤"
+            case .ziranma: return "自然码"
+            case .mspy: return "微软"
+            case .sogou: return "搜狗"
+            case .ziguang: return "紫光"
+            case .abc: return "ABC"
+            case .pyjj: return "加加"
+            }
+        }
+
         var detail: String? {
             switch self {
             case .none: return nil

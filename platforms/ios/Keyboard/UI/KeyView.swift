@@ -73,11 +73,15 @@ final class KeyView: UIView {
         var isProminent = false
         /// 上档键锁定 / 单次大写、当前语言等「开启」状态，用字母键底色
         var isOn = false
+        /// 键帽右上角的小角标（空格键显示当前输入方案，如「全拼」「小鹤」）
+        var cornerBadge: String? = nil
+        var cornerBadgeFontSize: CGFloat = 9.5
     }
 
     private let subLabel = UILabel()
     private let label = UILabel()
     private let icon = UIImageView()
+    private let cornerLabel = UILabel()
     private(set) var face: Face?
 
     var isPressed = false {
@@ -92,6 +96,7 @@ final class KeyView: UIView {
             subLabel.alpha = alpha
             label.alpha = alpha
             icon.alpha = alpha
+            cornerLabel.alpha = alpha
         }
     }
 
@@ -116,9 +121,17 @@ final class KeyView: UIView {
         label.minimumScaleFactor = 0.6
         label.baselineAdjustment = .alignCenters
         icon.contentMode = .center
+
+        cornerLabel.textAlignment = .right
+        cornerLabel.adjustsFontSizeToFitWidth = true
+        cornerLabel.minimumScaleFactor = 0.7
+        cornerLabel.baselineAdjustment = .alignCenters
+        cornerLabel.isHidden = true
+
         addSubview(subLabel)
         addSubview(label)
         addSubview(icon)
+        addSubview(cornerLabel)
 
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: KeyView, _: UITraitCollection) in
             view.updateColors()
@@ -143,12 +156,20 @@ final class KeyView: UIView {
             || newFace.fontSize != face?.fontSize
             || newFace.subFontSize != face?.subFontSize
             || newFace.symbolName != face?.symbolName
+            || newFace.cornerBadge != face?.cornerBadge
+            || newFace.cornerBadgeFontSize != face?.cornerBadgeFontSize
         face = newFace
 
         subLabel.text = newFace.subTitle
         subLabel.isHidden = newFace.subTitle == nil
         if newFace.subTitle != nil {
             subLabel.font = KeyTypography.font(ofSize: newFace.subFontSize, weight: .regular, for: newFace.subTitle)
+        }
+
+        cornerLabel.text = newFace.cornerBadge
+        cornerLabel.isHidden = newFace.cornerBadge == nil
+        if let badge = newFace.cornerBadge {
+            cornerLabel.font = KeyTypography.font(ofSize: newFace.cornerBadgeFontSize, weight: .medium, for: badge)
         }
 
         label.isHidden = newFace.title == nil
@@ -179,6 +200,19 @@ final class KeyView: UIView {
             label.frame = bounds.insetBy(dx: 2, dy: 0)
         }
         icon.frame = bounds
+        if let badge = face?.cornerBadge {
+            let size = (badge as NSString).size(withAttributes: [
+                .font: KeyTypography.font(ofSize: face?.cornerBadgeFontSize ?? 9.5, weight: .medium, for: badge),
+            ])
+            let badgeWidth = min(bounds.width * 0.5, ceil(size.width) + 2)
+            let badgeHeight = ceil(size.height)
+            // 贴右上角；键矮（横屏）时上边距再压一点
+            let top: CGFloat = bounds.height < 36 ? 1.5 : 3
+            cornerLabel.frame = CGRect(x: max(1, bounds.width - badgeWidth - 4), y: top,
+                                       width: badgeWidth, height: badgeHeight)
+        } else {
+            cornerLabel.frame = .zero
+        }
         layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
     }
 
@@ -198,6 +232,7 @@ final class KeyView: UIView {
         }
         backgroundColor = background
         subLabel.textColor = KeyboardTheme.keyHintText
+        cornerLabel.textColor = KeyboardTheme.keyHintText
         if let title = face.title, let suffix = face.badgeSuffix {
             let text = NSMutableAttributedString(
                 string: title,

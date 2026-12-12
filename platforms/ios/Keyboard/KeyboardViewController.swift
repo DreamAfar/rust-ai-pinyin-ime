@@ -688,6 +688,9 @@ final class KeyboardViewController: UIInputViewController {
         config.landscape = landscape
         config.split = split
         config.isComposing = composing
+        // 空格键右上角角标：中文下报当前拼音方案（全拼 / 小鹤…），英文下报「英文」。
+        // 设置还没从磁盘读回来时先留空，免得把默认的全拼名闪一下再改
+        config.schemeBadge = chinese ? (hasLoadedSettings ? settings.shuangpin.badgeTitle : nil) : "英文"
         rootView.keyboard.apply(config)
 
         rootView.isComposing = composing

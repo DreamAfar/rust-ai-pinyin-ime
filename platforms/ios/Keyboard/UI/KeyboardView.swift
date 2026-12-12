@@ -44,6 +44,8 @@ final class KeyboardView: UIView {
         var landscape = false
         var split = false
         var isComposing = false
+        /// 空格键右上角角标：当前输入方案（中英文模式下都可给，nil 表示不显示）
+        var schemeBadge: String? = nil
     }
 
     weak var delegate: KeyboardViewDelegate?
@@ -151,7 +153,12 @@ final class KeyboardView: UIView {
         }
         var spaceOrdinal = 0
         for (i, spec) in specs.enumerated() {
-            keyViews[i].configure(face(for: spec),
+            var face = face(for: spec)
+            if spec.action == .space, !newConfig.split || spaceOrdinal == 0 {
+                // 分离键盘有两个空格键，角标只挂在左边那个
+                face.cornerBadge = newConfig.schemeBadge
+            }
+            keyViews[i].configure(face,
                                   accessibilityLabel: accessibilityTitle(for: spec),
                                   accessibilityHint: accessibilityHint(for: spec))
             // 地球键的无障碍与触摸统一由覆盖其上的原生 globeButton 承担，避免重复朗读/命中
@@ -254,6 +261,7 @@ final class KeyboardView: UIView {
         let subTitle = spec.swipeUpAction.flatMap { subLabelTitle(for: $0) }
         var face = KeyView.Face(title: nil, subTitle: subTitle, symbolName: nil,
                                 fontSize: small, subFontSize: sub, isFunction: spec.isFunctionKey)
+        face.cornerBadgeFontSize = config.landscape ? 8.5 : 9.5
         switch spec.action {
         case .letter(let c):
             face.title = config.shift == .off ? String(c) : c.uppercased()
