@@ -34,13 +34,13 @@ enum KeyboardMemory {
         return available > 0 ? usedBytes + available : 0
     }
 
-    /// 状态栏上的一行字：`内存 86/177MB`；拿不到额度时只显示已用
+    /// 状态栏上的一行字：`内存 已用86/上限177MB`；拿不到额度时只显示已用
     static var statusText: String {
         let used = Double(usedBytes) / megabyte
         let limit = Double(limitBytes) / megabyte
         return limit > 0
-            ? String(format: "内存 %.0f/%.0fMB", used, limit)
-            : String(format: "内存 %.0fMB", used)
+            ? String(format: "内存 已用%.0f/上限%.0fMB", used, limit)
+            : String(format: "内存 已用%.0fMB", used)
     }
 
     /// 无障碍朗读用的完整描述
