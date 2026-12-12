@@ -1606,9 +1606,16 @@ unsafe fn fill_rect_color(hdc: isize, left: i32, top: i32, right: i32, bottom: i
     DeleteObject(brush);
 }
 
+/// 按当前 UI 缩放填充一个矩形。`rc` 传逻辑坐标（仅设置窗使用）
 unsafe fn fill_rect_struct(hdc: isize, rc: &RECT, color: u32) {
+    let rc = RECT {
+        left: sc(rc.left),
+        top: sc(rc.top),
+        right: sc(rc.right),
+        bottom: sc(rc.bottom),
+    };
     let brush = CreateSolidBrush(color);
-    FillRect(hdc, rc, brush);
+    FillRect(hdc, &rc, brush);
     DeleteObject(brush);
 }
 
@@ -5443,9 +5450,29 @@ unsafe fn get_window_text_string(h: isize) -> String {
 }
 
 unsafe fn settings_draw_item(dis: &DRAWITEMSTRUCT) {
+    // 自绘控件上报的 rcItem 是物理像素（设置窗是 PER_MONITOR_AWARE_V2），
+    // 而下面的排版全部按 96 DPI 的逻辑像素写 —— 22px 行高、18px 副标题、右侧留 64px。
+    // 两者直接混用就是上一版的裁剪 bug：200% 下字体已经是 28px，行高却还是 22px。
+    //
+    // 这里统一换成逻辑坐标，并把绘制上下文切到设置窗的比例，
+    // 由 s_round / s_ellipse / s_text / fill_rect_struct 负责放大回物理像素。
+    let prev_scale = ui_scale();
+    set_ui_scale(settings_scale());
+    let rc = RECT {
+        left: to_logical(dis.rc_item.left),
+        top: to_logical(dis.rc_item.top),
+        right: to_logical(dis.rc_item.right),
+        bottom: to_logical(dis.rc_item.bottom),
+    };
+    settings_draw_item_inner(dis, &rc);
+    set_ui_scale(prev_scale);
+}
+
+/// 真正画一个自绘控件。`rc` 是逻辑坐标（96 DPI 基准）
+unsafe fn settings_draw_item_inner(dis: &DRAWITEMSTRUCT, rc: &RECT) {
     let r = sres();
     let hdc = dis.hdc;
-    let rc = dis.rc_item;
+    let rc = *rc;
     let id = dis.ctl_id as isize;
     let pressed = dis.item_state & ODS_SELECTED != 0;
     let text = get_window_text_string(dis.hwnd_item);
