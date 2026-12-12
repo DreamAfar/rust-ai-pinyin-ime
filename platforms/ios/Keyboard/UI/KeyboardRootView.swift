@@ -140,8 +140,10 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
 
     // MARK: - 尺寸
 
-    /// 顶部（空闲时的工具栏，打字时的拼音条 + 候选栏）高度固定，按键区拿剩下的全部高度
-    static func topHeight(landscape: Bool) -> CGFloat { landscape ? 40 : 50 }
+    /// 顶部（空闲时的工具栏，打字时的拼音条 + 候选栏）高度固定，按键区拿剩下的全部高度。
+    /// 候选行 = 顶部 − 拼音行 − 1：竖屏 56−18−1 = 37（字号 20 的行高约 24，高亮气泡上下各留约 2.5pt），
+    /// 横屏 46−15−1 = 30。加高只落在候选行上，按键区高度（四行键）不变。
+    static func topHeight(landscape: Bool) -> CGFloat { landscape ? 46 : 56 }
     static func stripHeight(landscape: Bool) -> CGFloat { landscape ? 15 : 18 }
 
     /// 一行键的高度（含上下行距），和系统键盘一样：竖屏 54，宽 414 以上的大屏手机（Plus、Max）56，横屏 40；
@@ -152,7 +154,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         return width >= 414 ? 56 : 54
     }
 
-    /// 键盘总高度：顶部加四行键。竖屏 266（大屏 274，展开内屏 258），比系统键盘高 8pt 左右，多出来的是拼音条
+    /// 键盘总高度：顶部加四行键。竖屏 272（大屏 280，展开内屏 264），比系统键盘高 14pt 左右，多出来的是拼音条和候选行
     static func preferredHeight(landscape: Bool, unfolded: Bool = false, width: CGFloat) -> CGFloat {
         topHeight(landscape: landscape) + 4 * rowPitch(landscape: landscape, unfolded: unfolded, width: width)
     }
