@@ -5,7 +5,7 @@ use ime_ai::{
     OpenAiCompatibleConfig, ScoreError, UserMemory,
 };
 use ime_core::{AppScene, Candidate};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -100,7 +100,10 @@ struct GateState {
 /// 假打分器：给 `favourite` 最高分。可选地在每次打分时停在闸门前，直到测试放行或被取消。
 struct FakeScorer {
     favourite: Mutex<String>,
-    gated: bool,
+    /// 是否在 `score()` 里等到 `release()` 才返回。运行时可切换：需要断言「请求还在途」的用例
+    /// 必须先把门关上，否则不阻塞的打分器可能抢在断言之前算完 —— 结果一旦写进缓存，
+    /// `take_wanted()` 就把等待标记清掉了，`inprocess_result_pending()` 随之变假。
+    gated: AtomicBool,
     /// 是否响应 `cancel()`（否则模拟一个不配合取消的慢打分器）
     cooperative: bool,
     gate: Mutex<GateState>,
@@ -118,7 +121,7 @@ impl FakeScorer {
         let (tx, rx) = mpsc::channel();
         let scorer = Arc::new(Self {
             favourite: Mutex::new(favourite.to_string()),
-            gated,
+            gated: AtomicBool::new(gated),
             cooperative,
             gate: Mutex::new(GateState::default()),
             gate_cv: Condvar::new(),
@@ -129,6 +132,10 @@ impl FakeScorer {
             fail: false,
         });
         (scorer, rx)
+    }
+
+    fn set_gated(&self, on: bool) {
+        self.gated.store(on, Ordering::SeqCst);
     }
 
     fn release(&self, n: usize) {
@@ -150,7 +157,7 @@ impl CandidateScorer for FakeScorer {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let ticket = self.gate.lock().unwrap().epoch;
         let _ = self.started.lock().unwrap().send((context.to_string(), candidates.to_vec()));
-        if self.gated {
+        if self.gated.load(Ordering::SeqCst) {
             let mut gate = self.gate.lock().unwrap();
             loop {
                 if self.cooperative && gate.epoch != ticket {
@@ -587,7 +594,7 @@ fn failing_scorer_leaves_rule_result_in_place() {
     let (tx, started) = mpsc::channel();
     let scorer = Arc::new(FakeScorer {
         favourite: Mutex::new("誓言".to_string()),
-        gated: false,
+        gated: AtomicBool::new(false),
         cooperative: true,
         gate: Mutex::new(GateState::default()),
         gate_cv: Condvar::new(),
@@ -911,12 +918,20 @@ fn cached_pick_for_another_pool_is_not_a_hit() {
     assert_eq!(rerank(&mut ai, "shiyan", CONTEXT)[0].text, "誓言");
 
     // 同样的上文 + 拼音，候选池变了（用户固定了一段）：原先的结果不在新池里，必须为新池重新请求，
-    // 而不是「命中缓存、但结果用不上、也不再问模型」
+    // 而不是「命中缓存、但结果用不上、也不再问模型」。
+    //
+    // 这里先把门关上：不阻塞的打分器可能在下面那行断言之前就算完并写进缓存，
+    // 缓存一写，`take_wanted()` 就清掉等待标记，`inprocess_result_pending()` 随即变假。
+    // 关上门之后「请求在途」是确定状态，断言才有意义。
+    scorer.set_gated(true);
     *scorer.favourite.lock().unwrap() = "试验".to_string();
     let other = ai.rerank("shiyan", CONTEXT, AppScene::General, shiyan_candidates_other_pool()).candidates;
     assert_eq!(other[0].text, "食盐");
     assert!(ai.inprocess_result_pending(), "新的候选池应当重新请求");
     assert_eq!(started.recv_timeout(WAIT).unwrap().1, OTHER_POOL);
+    // 放行这一次，并把门重新打开 —— 后面两轮打分只需要结果，不需要再制造「在途」状态
+    scorer.release(1);
+    scorer.set_gated(false);
     notified.recv_timeout(WAIT).unwrap();
     let other = ai.rerank("shiyan", CONTEXT, AppScene::General, shiyan_candidates_other_pool()).candidates;
     assert_eq!(other[0].text, "试验");
