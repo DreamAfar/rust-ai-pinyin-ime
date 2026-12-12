@@ -173,6 +173,24 @@ impl Default for OpenAiCompatibleConfig {
 }
 
 impl OpenAiCompatibleConfig {
+    /// 清洗历史配置中可能残留的远程云端地址：若 `api_base` 不是合法的本机回环 HTTP 地址，
+    /// 则重置为默认本地配置并关闭大模型开关，防止升级后尝试外连或反复报错。
+    ///
+    /// 这是「AI 只走本机」这条产品约束的执行点：调用方读到配置后先跑一次，
+    /// 手改配置文件塞进远程地址也会被拦回本地。
+    pub fn sanitize_local_only(&mut self) {
+        self.provider = AiProvider::LocalQwen;
+        if !is_loopback_http_url(&self.api_base) {
+            self.api_base = AiProvider::LocalQwen.default_base_url().to_string();
+            self.model = AiProvider::LocalQwen.default_model().to_string();
+            self.enabled = false;
+        }
+        if self.model.trim().is_empty() {
+            self.model = AiProvider::LocalQwen.default_model().to_string();
+        }
+        self.timeout_ms = self.timeout_ms.clamp(200, 5000);
+    }
+
     /// 将当前输入框内容同步至当前 provider 的档案，并切换到新的 provider
     pub fn switch_provider(&mut self, next_provider: AiProvider) {
         self.save_current_to_profile();
@@ -206,6 +224,68 @@ impl OpenAiCompatibleConfig {
             },
         );
     }
+}
+
+/// 判断给定 URL 是否为合法的本机回环 HTTP 地址（严格拦截 `https://`、远程域名、公网/局域网 IP 及 `@` 伪装主机）
+pub fn is_loopback_http_url(url: &str) -> bool {
+    parse_loopback_http_url(url).is_ok()
+}
+
+/// 校验并提取本机回环 HTTP 地址的 `host[:port]/path` 部分（不含 `http://`）
+pub fn parse_loopback_http_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("无效的本机服务地址（包含空白或控制字符）: {trimmed}"));
+    }
+    let rest = trimmed
+        .strip_prefix("http://")
+        .ok_or_else(|| "仅支持本机回环 HTTP 服务（例如 http://127.0.0.1:18434/v1），已禁止远程或 HTTPS 云端地址".to_string())?;
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('?')
+        || authority.contains('#')
+    {
+        return Err(format!("无效的本机服务地址: {trimmed}"));
+    }
+    let (host, port_opt) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_bracket.split_once(']') else {
+            return Err(format!("无效的 IPv6 地址: {trimmed}"));
+        };
+        if ipv6 != "::1" {
+            return Err(format!(
+                "仅允许本机回环地址 (127.0.0.1 / localhost / [::1])，已拒绝: {trimmed}"
+            ));
+        }
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err(format!("无效的端口格式: {trimmed}"));
+        };
+        ("[::1]", port)
+    } else if let Some((h, p)) = authority.split_once(':') {
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+
+    if let Some(port_str) = port_opt {
+        let parsed_port = port_str.parse::<u16>().ok().filter(|&p| p > 0);
+        if parsed_port.is_none() {
+            return Err(format!("无效的端口号 ({port_str}): {trimmed}"));
+        }
+    }
+
+    let is_local_host =
+        host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host == "[::1]";
+    if !is_local_host {
+        return Err(format!(
+            "仅允许连接本机回环地址 (127.0.0.1 / localhost)，已拒绝远程地址: {trimmed}"
+        ));
+    }
+    Ok(rest.to_string())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

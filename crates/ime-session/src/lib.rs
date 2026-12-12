@@ -17,6 +17,125 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// 候选栏排列样式（默认横排；旧配置文件缺少该字段时自动按横排处理）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CandidateLayout {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+impl CandidateLayout {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Horizontal => "横排",
+            Self::Vertical => "竖列",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Horizontal => Self::Vertical,
+            Self::Vertical => Self::Horizontal,
+        }
+    }
+}
+
+/// 预编辑区显示什么
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PreeditMode {
+    /// 用户敲下的原始按键（双拼下是 `xn hd`）
+    #[default]
+    RawKeys,
+    /// 按键对应的全拼（双拼下是 `xian hai`）
+    Pinyin,
+}
+
+impl PreeditMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RawKeys => "原始按键",
+            Self::Pinyin => "拼音编码",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::RawKeys => Self::Pinyin,
+            Self::Pinyin => Self::RawKeys,
+        }
+    }
+}
+
+/// 候选栏外观与预编辑显示（「候选与界面」页的四组设置）
+///
+/// 所有字段都在 [`Self::clamp`] 里有上下限，配置文件被手改成离谱的值也不会把候选窗撑坏。
+/// 平台宿主可以只读取自己用得到的字段（iOS 键盘按自己的版式绘制，只取 `page_size` 与预编辑两项）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CandidateAppearance {
+    /// 每页候选词数量
+    pub page_size: usize,
+    /// 候选词字体（字体族名；空串表示用默认的「Microsoft YaHei UI」）
+    pub font_family: String,
+    /// 候选词字号（像素）
+    pub font_size: i32,
+    /// 窗口不透明度（60 – 100，%）
+    pub opacity: u8,
+    /// 窗口圆角半径
+    pub corner_radius: i32,
+    /// 候选行行高
+    pub row_height: i32,
+    /// 候选行之间的间距
+    pub row_spacing: i32,
+    /// 预编辑区字号
+    pub preedit_font_size: i32,
+    /// 是否显示预编辑区（拼音那一行）
+    pub show_preedit: bool,
+    /// 预编辑区显示原始按键还是拼音编码
+    pub preedit_mode: PreeditMode,
+}
+
+impl Default for CandidateAppearance {
+    fn default() -> Self {
+        Self {
+            page_size: 5,
+            font_family: "Microsoft YaHei UI".to_string(),
+            font_size: 17,
+            opacity: 100,
+            corner_radius: 0,
+            row_height: 34,
+            row_spacing: 4,
+            preedit_font_size: 15,
+            show_preedit: true,
+            preedit_mode: PreeditMode::RawKeys,
+        }
+    }
+}
+
+impl CandidateAppearance {
+    /// 把越界的值夹回合法区间（读配置后、保存前都调用）
+    pub fn clamp(&mut self) {
+        self.page_size = self.page_size.clamp(3, 9);
+        self.font_size = self.font_size.clamp(12, 26);
+        self.opacity = self.opacity.clamp(60, 100);
+        self.corner_radius = self.corner_radius.clamp(0, 20);
+        self.row_height = self.row_height.clamp(26, 52);
+        self.row_spacing = self.row_spacing.clamp(0, 16);
+        self.preedit_font_size = self.preedit_font_size.clamp(10, 22);
+        let family = self.font_family.trim();
+        if family.is_empty() {
+            self.font_family = Self::default().font_family;
+        } else if family != self.font_family {
+            self.font_family = family.to_string();
+        }
+    }
+
+    /// 每条候选占用的纵向高度（行高 + 行距）
+    pub fn row_pitch(&self) -> i32 {
+        self.row_height + self.row_spacing
+    }
+}
+
 /// 输入法全局持久化设置（保存于 `%LOCALAPPDATA%\RustAiPinyinIME\ime_config.json`）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImePersistentConfig {
@@ -27,6 +146,16 @@ pub struct ImePersistentConfig {
     /// 双拼方案。旧配置没有这个字段时按全拼处理（`serde(default)`）
     #[serde(default)]
     pub shuangpin: ShuangpinScheme,
+    /// 候选栏排列样式（默认横排；旧配置文件兼容）
+    #[serde(default)]
+    pub candidate_layout: CandidateLayout,
+    /// 候选栏外观与预编辑显示
+    #[serde(default)]
+    pub candidate_appearance: CandidateAppearance,
+    /// Windows 右下角悬浮状态栏用户拖放后的记忆坐标 `(x, y)`
+    /// （`None` 时用默认初始位置）。平台特有，其它平台不写这个字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_bar_pos: Option<(i32, i32)>,
 }
 
 impl ImePersistentConfig {

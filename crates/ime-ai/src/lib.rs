@@ -25,8 +25,8 @@ pub use inprocess::{
 pub use local_engine::{AiRerankReport, CachedContextState, OnDeviceAiEngine};
 pub use managed_llm::{BuiltinModelTier, ManagedLocalLlm, MANAGED_LLM_BASE_URL, MANAGED_LLM_PORT};
 pub use openai_client::{
-    AiProvider, ChatCompletionRequest, LocalEndpointStatus, OpenAiCompatibleClient,
-    OpenAiCompatibleConfig, ProviderProfile,
+    is_loopback_http_url, parse_loopback_http_url, AiProvider, ChatCompletionRequest,
+    LocalEndpointStatus, OpenAiCompatibleClient, OpenAiCompatibleConfig, ProviderProfile,
 };
 pub use pinyin_mask::{PinyinLogitsMask, VocabTokenEntry};
 

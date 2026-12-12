@@ -2035,6 +2035,16 @@ impl BilingualDecoder {
                 }
             }
             for urec in user_recs.into_iter().take(4).rev() {
+                // 双拼下每个音节固定 2 键，输入能容纳的音节数就是 n/2。
+                // 记忆里的词如果比这还长，说明它是从更长的编码（或错误推导出的简拼）带出来的：
+                // 敲 `fh` 只有 1 个音节却召回「方案」、敲 `uuru` 只有 2 个音节却召回三字的「输入框」，
+                // 用户明明在打单字/两字词，首选却是个更长的词组，看起来就像在用简拼。
+                // 这类词仍留在候选里，只是不顶到首选。
+                if lattice.shuangpin != crate::pinyin::ShuangpinScheme::None
+                    && urec.text.chars().count() > (n / 2).max(1)
+                {
+                    continue;
+                }
                 let is_jp_recall = jianpin_set.contains(&urec.text);
                 if urec.dynamic_score >= 4.5
                     || urec.commit_count >= 2
