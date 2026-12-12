@@ -2166,13 +2166,27 @@ impl BilingualDecoder {
         // 严格候选稳定排到前面；个人记忆候选保持置顶。
         if lattice.shuangpin != crate::pinyin::ShuangpinScheme::None {
             let expected_syls = (n / 2).max(1);
-            candidates.retain(|c| {
-                c.preedit
-                    .split('\'')
-                    .filter(|s| !s.is_empty())
-                    .count()
-                    <= expected_syls
-            });
+            // 奇数键表示末音节只敲了一半（如 `wsm` = 1 整对 + 1 个散键），最多容纳 2 个音节。
+            // 这里用向上取整做过滤上限：按 n/2 向下取整会把字面兜底候选（preedit 是 `w's'm`）
+            // 整条滤掉，候选窗变成空的，用户敲到一半时一个候选都看不到。
+            let max_syls = (n.div_ceil(2)).max(1);
+            // 过滤后如果一条都不剩，说明这串按键在双拼下根本解不出音节（如 `hn`、`oj`），
+            // 剩下的是字面兜底候选 —— 宁可留着字面串，也不能把候选窗清空：
+            // 空候选对用户等于输入法失灵，连自己敲了什么、能不能上屏都看不到。
+            let kept: Vec<Candidate> = candidates
+                .iter()
+                .filter(|c| {
+                    c.preedit
+                        .split('\'')
+                        .filter(|s| !s.is_empty())
+                        .count()
+                        <= max_syls
+                })
+                .cloned()
+                .collect();
+            if !kept.is_empty() {
+                candidates = kept;
+            }
             candidates.sort_by_key(|c| {
                 let syl_cnt = c.preedit.split('\'').filter(|s| !s.is_empty()).count();
                 let strict_full = !c.text.is_ascii()
