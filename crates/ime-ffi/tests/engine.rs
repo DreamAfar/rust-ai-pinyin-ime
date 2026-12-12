@@ -2394,3 +2394,25 @@ fn c_abi_voice_vocabulary_and_correction_smoke() {
         ime_engine_free(engine);
     }
 }
+
+/// 分号键方案（微软 / 搜狗 / 紫光的 `ing`）：`;` 必须能并进拼音串，
+/// 而不是被当成标点直接上屏。
+#[test]
+fn semicolon_scheme_accepts_the_semicolon_key_while_composing() {
+    let engine = engine();
+    engine
+        .configure(r#"{"shuangpin":"mspy"}"#)
+        .expect("configure shuangpin");
+    // 微软双拼：b + ; = bing
+    let last = type_letters(&engine, "b;");
+    assert!(engine.is_composing(), "`;` 应当并进拼音串");
+    let spans = &last["view"]["syllable_spans"];
+    assert_eq!(spans[0]["code_key"], "b;");
+    assert_eq!(spans[0]["pinyin"], "bing");
+
+    // 没进入组合时 `;` 仍然是标点
+    let _ = json(&engine.key(IME_KEY_ESCAPE, 0));
+    assert!(!engine.is_composing());
+    let punct = json(&engine.key(IME_KEY_CHAR, ';' as u32));
+    assert_eq!(punct["action"], "pass", "空闲时的 `;` 应交给宿主：{punct}");
+}

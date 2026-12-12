@@ -415,6 +415,11 @@ impl ImeEngine {
         if ch == '\'' && session.is_composing() {
             return Self::extend_composition(session, ch);
         }
+        // 分号键方案（微软 / 搜狗 / 紫光的 `ing`）把 `;` 当编码字母并进拼音串；
+        // 它只能跟在声母后面，所以未进入组合时仍按标点处理
+        if ch == ';' && session.is_composing() && session.core.shuangpin.uses_semicolon() {
+            return Self::extend_composition(session, ch);
+        }
         // 标点和数字由宿主处理：状态机会把它们并进拼音串
         KeyAction::PassThrough
     }
