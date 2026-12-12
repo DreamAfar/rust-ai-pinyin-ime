@@ -1,0 +1,204 @@
+# 编译与测试 Windows 侧（TSF 输入法 + 全局服务 + 安装器）。
+#
+# 为什么要有这个工作流：在它之前，仓库里只有 iOS 的 ios-ipa.yml，Windows 侧一行 CI 都没有。
+# PC 与 iOS 的引擎就是这么慢慢分叉的 —— 一边改了核心，另一边没人跑测试，等到合并时
+# ime-core 的 decoder 已经有 23 处语义冲突。这个 job 的作用是：任何一侧改核心，
+# 两边都会立刻变红，分叉在当天就被发现，而不是攒三个月再合。
+#
+# 手动触发：Actions → Windows → Run workflow。
+# 打标签 win-v* 会额外跑 package job，把安装包挂到该 tag 的 release 上。
+#
+# 词库不在版本库里（data/compiled/ 被 gitignore），这里和 ios-ipa.yml 用同一份
+# 官方镜像并核对同一个 SHA-256 —— 两端跑在同一份词库上，测试结果才有可比性。
+# 用种子词库顶替会让一批依赖真实词频的用例失败（历史上有 9 个 iOS 用例因此误报）。
+
+name: Windows
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - 'win-v*'
+  pull_request:
+  workflow_dispatch:
+
+# 同一分支重复触发时取消上一次（release 构建带 LTO，很慢，不要堆着跑）
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  LEXICON_VERSION: '2026.12.05'
+  LEXICON_URL: 'https://github.com/hellomyworkid-tech/rust-ai-pinyin-ime/releases/download/lexicon-2026.12.05/merged_lexicon-2026.12.05.bin.xz'
+  # 解压后的 SHA-256，与 platforms/ios/Shared/LexiconCatalog.swift 里的 installedSHA256 一致
+  LEXICON_SHA256: 'b8e2c7d1b90558c501c931c29c0698bb0b53b5cea90d9d25c2d3a9ffa035d52a'
+
+jobs:
+  test:
+    # windows-latest 自带 MSVC 与 Windows SDK；本机开发用的也是 x86_64-pc-windows-msvc
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 打印工具链版本
+        run: |
+          rustc -vV
+          cargo -V
+
+      - name: 缓存 cargo 与编译产物
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: windows-cargo-${{ hashFiles('**/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            windows-cargo-${{ hashFiles('**/Cargo.lock') }}-
+            windows-cargo-
+
+      - name: 缓存词库
+        id: cache-lexicon
+        uses: actions/cache@v4
+        with:
+          path: data/compiled/merged_lexicon.bin
+          key: lexicon-${{ env.LEXICON_VERSION }}
+
+      - name: 下载词库（缓存未命中时）
+        if: steps.cache-lexicon.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p data/compiled
+          curl -fL --retry 3 -o "$RUNNER_TEMP/lexicon.bin.xz" "$LEXICON_URL"
+          # Windows 上没有 xz 命令，用 python 的 lzma（windows-latest 自带 python3）
+          python - "$RUNNER_TEMP/lexicon.bin.xz" data/compiled/merged_lexicon.bin <<'PY'
+          import lzma, shutil, sys
+          with lzma.open(sys.argv[1], 'rb') as src, open(sys.argv[2], 'wb') as dst:
+              shutil.copyfileobj(src, dst, 1 << 20)
+          PY
+          rm -f "$RUNNER_TEMP/lexicon.bin.xz"
+
+      - name: 校验词库
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual="$(sha256sum data/compiled/merged_lexicon.bin | cut -d' ' -f1)"
+          echo "解压后 $actual"
+          if [ "$actual" != "$LEXICON_SHA256" ]; then
+            echo "error: 词库 SHA-256 与 LexiconCatalog.swift 里记录的不一致" >&2
+            exit 1
+          fi
+          du -h data/compiled/merged_lexicon.bin
+
+      # ---- 以下三步是门禁：今天全绿，任何一步红了都说明这次改动破坏了 Windows 侧 ----
+
+      - name: 编译全部目标（含 Windows 宿主与安装器）
+        run: cargo check --workspace --all-targets
+
+      - name: 运行全部测试
+        # ime-core 58 / ime-session 31 / ime-ai 37 / ime-ffi 5 / ime-lexicon 61 / ime-llm 34 / ime-tsf-win 2
+        run: cargo test --workspace
+
+      - name: 打包脚本语法检查
+        # 安装器脚本不进 cargo 的编译图，改坏了只有真打包时才会发现
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $null = [System.Management.Automation.Language.Parser]::ParseFile(
+            "$PWD\scripts\build_installer.ps1", [ref]$null, [ref]$errors)
+          if ($errors) { $errors | ForEach-Object { Write-Error $_ }; exit 1 }
+          Write-Host 'scripts/build_installer.ps1 语法正常'
+
+      # ---- 以下两步只报告不拦：存量告警太多（149 条 clippy、rustfmt 未统一），
+      #      一次性清零不现实，但每次改动新增多少要能看见。清理到 0 之后把 continue-on-error 去掉。
+
+      - name: Clippy（仅报告）
+        continue-on-error: true
+        run: cargo clippy --workspace --all-targets --message-format=short
+
+      - name: 格式检查（仅报告）
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+  package:
+    # 只在打 win-v* 标签或手动触发时打包，PR 上不跑（release 构建带 LTO，很慢）
+    if: startsWith(github.ref, 'refs/tags/win-v') || github.event_name == 'workflow_dispatch'
+    needs: test
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 缓存 cargo 注册表
+        # 注意：打包脚本把产物放在 C:\rust-build\...（纯英文路径，避免 MinGW 编码问题），
+        # 不在 workspace 的 target/ 下，所以这里只缓存注册表，不缓存编译产物
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: windows-release-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            windows-release-registry-
+
+      - name: 缓存词库
+        id: cache-lexicon
+        uses: actions/cache@v4
+        with:
+          path: data/compiled/merged_lexicon.bin
+          key: lexicon-${{ env.LEXICON_VERSION }}
+
+      - name: 下载词库（缓存未命中时）
+        if: steps.cache-lexicon.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p data/compiled
+          curl -fL --retry 3 -o "$RUNNER_TEMP/lexicon.bin.xz" "$LEXICON_URL"
+          python - "$RUNNER_TEMP/lexicon.bin.xz" data/compiled/merged_lexicon.bin <<'PY'
+          import lzma, shutil, sys
+          with lzma.open(sys.argv[1], 'rb') as src, open(sys.argv[2], 'wb') as dst:
+              shutil.copyfileobj(src, dst, 1 << 20)
+          PY
+          rm -f "$RUNNER_TEMP/lexicon.bin.xz"
+
+      - name: 打安装包
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          Write-Host "版本 $version"
+          powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1 -Version $version -SkipLexiconDownload
+          if ($LASTEXITCODE -ne 0) { throw "build_installer.ps1 失败（退出码 $LASTEXITCODE）" }
+
+      - name: 上传安装包
+        uses: actions/upload-artifact@v4
+        with:
+          name: RustAI-Pinyin-IME-windows-x64
+          path: release/RustAI-Pinyin-IME-v*-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: 挂到 tag 的 release 上
+        if: startsWith(github.ref, 'refs/tags/win-v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --generate-notes
+          gh release upload "$TAG" release/RustAI-Pinyin-IME-v*-windows-x64.zip --clobber
