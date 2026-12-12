@@ -21,9 +21,9 @@ use ime_lexicon::CompiledLexicon;
 use ime_tsf_win::{
     activate_tsf_profile_for_current_user, ensure_appcontainer_dir_acl,
     invalidate_tsf_active_cache, is_shell_appcontainer_host, is_tsf_com_registered, send_tsf_ipc,
-    CandidateLayout, CandidateWindowViewModel, ImePersistentConfig, KeyAction, TsfIpcRequest,
-    TsfIpcResponse, TsfKeySession, VirtualKey, TSF_IPC_PORT, WM_APP_TSF_SHIFT_ARMED,
-    WM_APP_TSF_TIP_STATE,
+    CandidateAppearance, CandidateLayout, CandidateWindowViewModel, ImePersistentConfig, KeyAction,
+    PreeditMode, TsfIpcRequest, TsfIpcResponse, TsfKeySession, VirtualKey, TSF_IPC_PORT,
+    WM_APP_TSF_SHIFT_ARMED, WM_APP_TSF_TIP_STATE,
 };
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
@@ -854,6 +854,8 @@ extern "system" {
     fn GetWindowLongW(hwnd: isize, n_index: i32) -> i32;
     fn GetWindowRect(h_wnd: isize, lp_rect: *mut RECT) -> i32;
     fn IsWindowVisible(h_wnd: isize) -> i32;
+    fn IsWindowEnabled(h_wnd: isize) -> i32;
+    fn EnableWindow(h_wnd: isize, enable: i32) -> i32;
     fn SetTimer(h_wnd: isize, id_event: usize, elapse_ms: u32, timer_func: *const u8) -> usize;
     fn ClientToScreen(h_wnd: isize, lp_point: *mut POINT) -> i32;
     fn GetCursorPos(lp_point: *mut POINT) -> i32;
@@ -1130,28 +1132,100 @@ struct UiFonts {
     status_b: isize,
 }
 
-static UI_FONTS: std::sync::OnceLock<UiFonts> = std::sync::OnceLock::new();
+/// 候选栏外观（来自配置文件，绘制与布局都读它）
+static CAND_APP: Mutex<Option<CandidateAppearance>> = Mutex::new(None);
+/// 候选词/拼音字体随外观设置重建；只有字体族或两个字号变了才重建
+static UI_FONTS_DYN: Mutex<Option<(FontKey, UiFonts)>> = Mutex::new(None);
+
+#[derive(Clone, PartialEq, Eq)]
+struct FontKey {
+    family: String,
+    cand: i32,
+    pinyin: i32,
+}
+
+/// 当前生效的候选栏外观（未加载时用默认值）
+fn cand_app() -> CandidateAppearance {
+    CAND_APP
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_default()
+}
+
+/// 换一份外观设置；字体键变了会让字体缓存失效，由 `ui_fonts` 下次重建
+fn set_cand_appearance(app: &CandidateAppearance) {
+    let mut app = app.clone();
+    app.clamp();
+    if let Ok(mut g) = CAND_APP.lock() {
+        *g = Some(app);
+    }
+}
+
+fn font_key(app: &CandidateAppearance) -> FontKey {
+    FontKey {
+        family: app.font_family.clone(),
+        cand: app.font_size,
+        pinyin: app.preedit_font_size,
+    }
+}
 
 fn ui_fonts() -> UiFonts {
-    *UI_FONTS.get_or_init(|| unsafe {
-        let ui = to_wide("Microsoft YaHei UI");
-        let icon = to_wide("Segoe MDL2 Assets");
-        let sym = to_wide("Segoe UI Symbol");
-        let mk = |h: i32, w: i32, face: &Vec<u16>| {
-            CreateFontW(h, 0, 0, 0, w, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr())
-        };
-        UiFonts {
-            pinyin: mk(-15, 400, &ui),
-            small: mk(-12, 400, &ui),
-            small_b: mk(-12, 700, &ui),
-            num: mk(-13, 400, &ui),
-            cand: mk(-17, 400, &ui),
-            icon: mk(-12, 400, &icon),
-            arrow: mk(-10, 400, &sym),
-            status: mk(-14, 400, &ui),
-            status_b: mk(-16, 700, &ui),
+    let app = cand_app();
+    let key = font_key(&app);
+    if let Ok(guard) = UI_FONTS_DYN.lock() {
+        if let Some((cached, fonts)) = guard.as_ref() {
+            if *cached == key {
+                return *fonts;
+            }
         }
-    })
+    }
+    let fonts = unsafe { build_ui_fonts(&app) };
+    if let Ok(mut guard) = UI_FONTS_DYN.lock() {
+        // 旧字体句柄先释放，避免改字号改字体时一直累积 GDI 对象
+        if let Some((_, old)) = guard.take() {
+            unsafe { delete_ui_fonts(&old) };
+        }
+        *guard = Some((key, fonts));
+    }
+    fonts
+}
+
+unsafe fn delete_ui_fonts(f: &UiFonts) {
+    for h in [
+        f.pinyin, f.small, f.small_b, f.num, f.cand, f.icon, f.arrow, f.status, f.status_b,
+    ] {
+        if h != 0 {
+            DeleteObject(h);
+        }
+    }
+}
+
+/// 按外观设置创建一整套字体：候选词用 `font_size`，拼音行用 `preedit_font_size`，
+/// 其余（序号、提示、图标、状态栏）保持固定尺寸，只跟随字体族。
+unsafe fn build_ui_fonts(app: &CandidateAppearance) -> UiFonts {
+    let family = if app.font_family.trim().is_empty() {
+        "Microsoft YaHei UI".to_string()
+    } else {
+        app.font_family.clone()
+    };
+    let ui = to_wide(&family);
+    let icon = to_wide("Segoe MDL2 Assets");
+    let sym = to_wide("Segoe UI Symbol");
+    let mk = |h: i32, w: i32, face: &Vec<u16>| {
+        CreateFontW(h, 0, 0, 0, w, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr())
+    };
+    UiFonts {
+        pinyin: mk(-app.preedit_font_size, 400, &ui),
+        small: mk(-12, 400, &ui),
+        small_b: mk(-12, 700, &ui),
+        num: mk(-13, 400, &ui),
+        cand: mk(-app.font_size, 400, &ui),
+        icon: mk(-12, 400, &icon),
+        arrow: mk(-10, 400, &sym),
+        status: mk(-14, 400, &ui),
+        status_b: mk(-16, 700, &ui),
+    }
 }
 
 /// 用临时内存 DC 测量文本像素宽度（与绘制使用同一字体，保证热区与绘制严格一致）
@@ -1473,13 +1547,58 @@ const ID_CHK_AN_ANG: isize = 1021;
 const ID_CHK_TYPO: isize = 1022;
 const ID_CHK_N_L: isize = 1023;
 const ID_CHK_F_H: isize = 1024;
-/// 输入方案分段按钮：全拼 / 双拼（选双拼后展开下方方案列表）
+/// 输入方案分段按钮：全拼 / 双拼（选双拼后下方方案栏可选）
 const ID_BTN_SCHEME_FULL: isize = 1025;
 const ID_BTN_SCHEME_SP: isize = 1026;
-/// 双拼方案列表项：小鹤双拼（后续新增方案时在列表后追加）
-const ID_BTN_SCHEME_XIAOHE: isize = 1027;
-/// 「候选栏样式」按钮：点击在 横排 / 竖列 之间循环
-const ID_BTN_CAND_LAYOUT: isize = 1028;
+/// 双拼方案列表项起始 ID：第 i 项 = `ID_BTN_SCHEME_BASE + i`，顺序与 `ShuangpinScheme::ALL` 一致
+const ID_BTN_SCHEME_BASE: isize = 1100;
+/// 「候选与界面」页的子页签：排列 / 字体 / 窗口 / 预编辑 / 接入
+const ID_BTN_CANDTAB_BASE: isize = 1120;
+const CAND_TAB_COUNT: usize = 5;
+const CAND_TAB_LAYOUT: usize = 0;
+const CAND_TAB_FONT: usize = 1;
+const CAND_TAB_WINDOW: usize = 2;
+const CAND_TAB_PREEDIT: usize = 3;
+const CAND_TAB_ACCESS: usize = 4;
+const CAND_TAB_NAMES: [&str; CAND_TAB_COUNT] = ["排列方式", "字体与大小", "窗口样式", "预编辑", "接入方式"];
+/// 候选词可选字体（显示名, 字体族名）
+const CAND_FONT_FAMILIES: [(&str, &str); 4] = [
+    ("微软雅黑", "Microsoft YaHei UI"),
+    ("等线", "DengXian"),
+    ("宋体", "SimSun"),
+    ("黑体", "SimHei"),
+];
+/// 候选与界面：排列
+const ID_BTN_LAYOUT_H: isize = 1140;
+const ID_BTN_LAYOUT_V: isize = 1141;
+const ID_BTN_PAGE_SIZE_DEC: isize = 1142;
+const ID_BTN_PAGE_SIZE_INC: isize = 1143;
+const ID_STATIC_PAGE_SIZE: isize = 1144;
+/// 候选与界面：字体
+const ID_BTN_FONT_BASE: isize = 1150;
+const ID_BTN_FONT_SIZE_DEC: isize = 1160;
+const ID_BTN_FONT_SIZE_INC: isize = 1161;
+const ID_STATIC_FONT_SIZE: isize = 1162;
+/// 候选与界面：窗口样式（不透明度 / 圆角 / 行高 / 行距）
+const ID_BTN_OPACITY_DEC: isize = 1170;
+const ID_BTN_OPACITY_INC: isize = 1171;
+const ID_STATIC_OPACITY: isize = 1172;
+const ID_BTN_RADIUS_DEC: isize = 1173;
+const ID_BTN_RADIUS_INC: isize = 1174;
+const ID_STATIC_RADIUS: isize = 1175;
+const ID_BTN_ROW_H_DEC: isize = 1176;
+const ID_BTN_ROW_H_INC: isize = 1177;
+const ID_STATIC_ROW_H: isize = 1178;
+const ID_BTN_ROW_GAP_DEC: isize = 1179;
+const ID_BTN_ROW_GAP_INC: isize = 1180;
+const ID_STATIC_ROW_GAP: isize = 1181;
+/// 候选与界面：预编辑
+const ID_BTN_PREEDIT_SIZE_DEC: isize = 1190;
+const ID_BTN_PREEDIT_SIZE_INC: isize = 1191;
+const ID_STATIC_PREEDIT_SIZE: isize = 1192;
+const ID_CHK_SHOW_PREEDIT: isize = 1193;
+const ID_BTN_PREEDIT_RAW: isize = 1194;
+const ID_BTN_PREEDIT_PINYIN: isize = 1195;
 const ID_LBL_STATUS: isize = 1030;
 const ID_BTN_CLEAR_MEM: isize = 1040;
 const ID_BTN_SAVE: isize = 1041;
@@ -1489,6 +1608,39 @@ const ID_BTN_UNREG_TSF: isize = 1051;
 const ID_BTN_OPEN_LEX_DIR: isize = 1060;
 const ID_BTN_OPEN_DATA_DIR: isize = 1061;
 const ID_BTN_RESET_ALL: isize = 1062;
+
+/// 「候选与界面」页里成组出现的控件句柄（按子页签切换显隐）
+#[derive(Default, Clone, Copy)]
+struct CandCtrls {
+    tabs: [isize; CAND_TAB_COUNT],
+    layout_h: isize,
+    layout_v: isize,
+    page_size_dec: isize,
+    page_size_inc: isize,
+    page_size_val: isize,
+    fonts: [isize; 4],
+    font_size_dec: isize,
+    font_size_inc: isize,
+    font_size_val: isize,
+    opacity_dec: isize,
+    opacity_inc: isize,
+    opacity_val: isize,
+    radius_dec: isize,
+    radius_inc: isize,
+    radius_val: isize,
+    row_h_dec: isize,
+    row_h_inc: isize,
+    row_h_val: isize,
+    row_gap_dec: isize,
+    row_gap_inc: isize,
+    row_gap_val: isize,
+    preedit_size_dec: isize,
+    preedit_size_inc: isize,
+    preedit_size_val: isize,
+    show_preedit: isize,
+    preedit_raw: isize,
+    preedit_pinyin: isize,
+}
 
 #[derive(Default, Clone, Copy)]
 struct SettingsControls {
@@ -1502,8 +1654,9 @@ struct SettingsControls {
     chk_f_h: isize,
     btn_scheme_full: isize,
     btn_scheme_sp: isize,
-    btn_scheme_xiaohe: isize,
-    btn_candidate_layout: isize,
+    /// 7 个双拼方案按钮，顺序同 `ShuangpinScheme::ALL`
+    btn_schemes: [isize; 7],
+    cand: CandCtrls,
     lbl_status: isize,
     btn_reg_tsf: isize,
     btn_unreg_tsf: isize,
@@ -2382,6 +2535,60 @@ const V_CAND_MAX_W: i32 = 420;
 /// 最近一次计算出的候选框热区（由 `sync_ui_windows` 计算，`WM_PAINT` 与鼠标命中测试共用）
 static CAND_LAYOUT: Mutex<Vec<CandHotspot>> = Mutex::new(Vec::new());
 
+/// 候选框各行的纵向位置。行高、行距、是否显示预编辑都会影响它，
+/// 所以不再用一组固定常量，而是每次按当前外观设置算出来。
+#[derive(Clone, Copy)]
+struct CandRows {
+    /// 第 1 行：拼音音节（收起预编辑时为空区间）
+    r1_t: i32,
+    r1_b: i32,
+    /// 第 2 行：整句预览
+    r2_t: i32,
+    r2_b: i32,
+    /// 分隔线
+    div_y: i32,
+    /// 第 3 行（横排候选 / 竖列首条候选）顶部
+    r3_t: i32,
+    /// 单条候选行高
+    row_h: i32,
+    /// 单条候选占用的纵向步进（行高 + 行距）
+    row_pitch: i32,
+    /// 横排时的窗口高度
+    total_h: i32,
+}
+
+fn cand_rows() -> CandRows {
+    let app = cand_app();
+    let row_h = app.row_height;
+    let row_pitch = app.row_pitch();
+    if app.show_preedit {
+        CandRows {
+            r1_t: C_ROW1_T,
+            r1_b: C_ROW1_B,
+            r2_t: C_ROW2_T,
+            r2_b: C_ROW2_B,
+            div_y: C_DIVIDER_Y,
+            r3_t: C_ROW3_T,
+            row_h,
+            row_pitch,
+            total_h: C_ROW3_T + row_h + 8,
+        }
+    } else {
+        // 收起拼音行：整句行顶到最上面
+        CandRows {
+            r1_t: 0,
+            r1_b: 0,
+            r2_t: 6,
+            r2_b: 30,
+            div_y: 33,
+            r3_t: 37,
+            row_h,
+            row_pitch,
+            total_h: 37 + row_h + 8,
+        }
+    }
+}
+
 fn ghost_label(ghost: &str) -> String {
     format!("✨ AI 续写：{}", ghost)
 }
@@ -2394,6 +2601,8 @@ unsafe fn compute_cand_layout(
 ) -> (i32, i32, Vec<CandHotspot>) {
     let f = ui_fonts();
     let m = TextMeasurer::new();
+    let geo = cand_rows();
+    let show_pinyin = cand_app().preedit_mode == PreeditMode::Pinyin;
     let wa = get_work_area();
     let max_w = ((wa.right - wa.left) - 24).clamp(CAND_W, 980);
     let mut spots = Vec::new();
@@ -2420,7 +2629,7 @@ unsafe fn compute_cand_layout(
     let mut syl_rects = Vec::new();
     let mut x = 10;
     for (idx, syl) in vm.syllable_spans.iter().enumerate() {
-        let w = m.width(f.pinyin, &syl.code_key) + 10;
+        let w = m.width(f.pinyin, syl.display_text(show_pinyin)) + 10;
         if x + w > max_w - tools_w - 40 {
             break;
         }
@@ -2466,19 +2675,19 @@ unsafe fn compute_cand_layout(
         let mut pinyin_need = 10 + tools_w + 40;
         let mut acc = 10;
         for syl in &vm.syllable_spans {
-            acc += m.width(f.pinyin, &syl.code_key) + 10;
+            acc += m.width(f.pinyin, syl.display_text(show_pinyin)) + 10;
             pinyin_need = pinyin_need.max(acc + tools_w + 40);
         }
         let v_max = V_CAND_MAX_W.min(max_w);
         let w = cand_need.max(pinyin_need).clamp(V_CAND_MIN_W, v_max);
         let rows = vm.visible_candidates.len().max(1);
-        let h = C_ROW3_T + rows as i32 * V_CAND_ROW_H + V_FOOTER_H + 8;
+        let h = geo.r3_t + rows as i32 * geo.row_pitch + V_FOOTER_H + 8;
 
         // 拼音音节按收窄后的实际宽度重新排布，放不下的音节不绘制（右侧保留工具按钮）
         let mut syl_rects = Vec::new();
         let mut x = 10;
         for (idx, syl) in vm.syllable_spans.iter().enumerate() {
-            let sw = m.width(f.pinyin, &syl.code_key) + 10;
+            let sw = m.width(f.pinyin, syl.display_text(show_pinyin)) + 10;
             if x + sw > w - tools_w - 40 {
                 break;
             }
@@ -2488,12 +2697,12 @@ unsafe fn compute_cand_layout(
         let syl_end = x;
 
         for (idx, l, r) in syl_rects {
-            spots.push(mk(l, C_ROW1_T, r, C_ROW1_B, CandHitZone::PinyinSyllable(idx)));
+            spots.push(mk(l, geo.r1_t, r, geo.r1_b, CandHitZone::PinyinSyllable(idx)));
         }
         let tx0 = w - 8 - 3 * C_TOOL_W;
         let end_r = (syl_end + 40).min(tx0 - 4);
         if end_r > syl_end {
-            spots.push(mk(syl_end, C_ROW1_T, end_r, C_ROW1_B, CandHitZone::PinyinEndZone));
+            spots.push(mk(syl_end, geo.r1_t, end_r, geo.r1_b, CandHitZone::PinyinEndZone));
         }
         for (i, zone) in [
             CandHitZone::PrevSyllableBtn,
@@ -2504,28 +2713,28 @@ unsafe fn compute_cand_layout(
         .enumerate()
         {
             let l = tx0 + i as i32 * C_TOOL_W;
-            spots.push(mk(l, C_ROW1_T + 1, l + C_TOOL_W, C_ROW1_B - 1, zone));
+            spots.push(mk(l, geo.r1_t + 1, l + C_TOOL_W, geo.r1_b - 1, zone));
         }
         if !vm.full_sentence_parts.is_empty() {
             spots.push(mk(
                 8,
-                C_ROW2_T,
+                geo.r2_t,
                 w - 8,
-                C_ROW2_B,
+                geo.r2_b,
                 CandHitZone::CommitFullSentenceBtn,
             ));
         }
         for idx in 0..vm.visible_candidates.len() {
-            let top = C_ROW3_T + idx as i32 * V_CAND_ROW_H;
+            let top = geo.r3_t + idx as i32 * geo.row_pitch;
             spots.push(mk(
                 8,
                 top,
                 w - 8,
-                top + V_CAND_ROW_H - 4,
+                top + geo.row_h - 4,
                 CandHitZone::CandidateRow(idx),
             ));
         }
-        let footer_y = C_ROW3_T + rows as i32 * V_CAND_ROW_H + 2;
+        let footer_y = geo.r3_t + rows as i32 * geo.row_pitch + 2;
         let ax = w - 8 - 2 * C_ARROW_W;
         spots.push(mk(
             ax,
@@ -2572,12 +2781,12 @@ unsafe fn compute_cand_layout(
     let w = row1_need.max(row2_need).max(row3_need).max(CAND_W).min(max_w);
 
     for (idx, l, r) in syl_rects {
-        spots.push(mk(l, C_ROW1_T, r, C_ROW1_B, CandHitZone::PinyinSyllable(idx)));
+        spots.push(mk(l, geo.r1_t, r, geo.r1_b, CandHitZone::PinyinSyllable(idx)));
     }
     let tx0 = w - 8 - 3 * C_TOOL_W;
     let end_r = (syl_end + 40).min(tx0 - 4);
     if end_r > syl_end {
-        spots.push(mk(syl_end, C_ROW1_T, end_r, C_ROW1_B, CandHitZone::PinyinEndZone));
+        spots.push(mk(syl_end, geo.r1_t, end_r, geo.r1_b, CandHitZone::PinyinEndZone));
     }
     for (i, zone) in [
         CandHitZone::PrevSyllableBtn,
@@ -2588,30 +2797,30 @@ unsafe fn compute_cand_layout(
     .enumerate()
     {
         let l = tx0 + i as i32 * C_TOOL_W;
-        spots.push(mk(l, C_ROW1_T + 1, l + C_TOOL_W, C_ROW1_B - 1, zone));
+        spots.push(mk(l, geo.r1_t + 1, l + C_TOOL_W, geo.r1_b - 1, zone));
     }
     if !vm.full_sentence_parts.is_empty() {
         spots.push(mk(
             8,
-            C_ROW2_T,
+            geo.r2_t,
             w - 8,
-            C_ROW2_B,
+            geo.r2_b,
             CandHitZone::CommitFullSentenceBtn,
         ));
     }
     for (idx, l, r) in items {
-        spots.push(mk(l, C_ROW3_T, r, C_ROW3_B, CandHitZone::CandidateRow(idx)));
+        spots.push(mk(l, geo.r3_t, r, geo.r3_t + geo.row_h, CandHitZone::CandidateRow(idx)));
     }
     let ax = w - 8 - 2 * C_ARROW_W;
-    spots.push(mk(ax, C_ROW3_T + 4, ax + C_ARROW_W, C_ROW3_B - 4, CandHitZone::PrevPageBtn));
+    spots.push(mk(ax, geo.r3_t + 4, ax + C_ARROW_W, geo.r3_t + geo.row_h - 4, CandHitZone::PrevPageBtn));
     spots.push(mk(
         ax + C_ARROW_W,
-        C_ROW3_T + 4,
+        geo.r3_t + 4,
         ax + 2 * C_ARROW_W,
-        C_ROW3_B - 4,
+        geo.r3_t + geo.row_h - 4,
         CandHitZone::NextPageBtn,
     ));
-    (w, CAND_H, spots)
+    (w, geo.total_h, spots)
 }
 
 /// 命中测试：落在热区外但仍在窗口内的空白区域均可用于拖动候选框
@@ -2819,11 +3028,50 @@ unsafe fn sync_ui_windows() {
                 cand_size.1,
                 SWP_NOACTIVATE,
             );
+            apply_cand_window_style(hwnd_cand, &cand_app());
             ShowWindow(hwnd_cand, SW_SHOWNOACTIVATE);
             InvalidateRect(hwnd_cand, null(), 0);
         } else if IsWindowVisible(hwnd_cand) != 0 {
             ShowWindow(hwnd_cand, SW_HIDE);
         }
+    }
+}
+
+/// 把候选栏外观套到候选窗上：不透明度用分层窗口，自定义圆角用窗口区域。
+///
+/// 圆角为 0 时沿用 Windows 11 的 DWM 圆角（边缘有抗锯齿），大于 0 时改用
+/// `SetWindowRgn` 的圆角矩形区域（边缘是硬边，但半径可以自己定）。
+unsafe fn apply_cand_window_style(hwnd: isize, app: &CandidateAppearance) {
+    if hwnd == 0 {
+        return;
+    }
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if app.opacity < 100 {
+        let alpha = (app.opacity as u32 * 255 / 100) as u8;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+        SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+    } else if ex & WS_EX_LAYERED != 0 {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !WS_EX_LAYERED);
+    }
+
+    if app.corner_radius <= 0 {
+        // 交回系统圆角
+        let mut r = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        GetWindowRect(hwnd, &mut r);
+        let _ = r;
+        SetWindowRgn(hwnd, 0, 1);
+        return;
+    }
+    let (w, h) = cand_cur_size();
+    let d = app.corner_radius * 2;
+    let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
+    if rgn != 0 {
+        SetWindowRgn(hwnd, rgn, 1);
     }
 }
 
@@ -3637,6 +3885,9 @@ unsafe extern "system" fn wnd_proc_cand(
                     let hover = st.cand_hover;
                     let vm = session.build_view_model();
                     let vertical = st.persistent_cfg.candidate_layout == CandidateLayout::Vertical;
+                    let show_pinyin =
+                        st.persistent_cfg.candidate_appearance.preedit_mode == PreeditMode::Pinyin;
+                    let show_preedit = st.persistent_cfg.candidate_appearance.show_preedit;
                     let ghost = if session.input_buffer.is_empty() {
                         session.pending_ghost_text.as_deref()
                     } else {
@@ -3653,6 +3904,7 @@ unsafe extern "system" fn wnd_proc_cand(
                         }
                     } else if vm.visible {
                         // 第 1 行：拼音音节（焦点音节浅蓝底 + 蓝字，已锁定音节绿色，光标为 2px 蓝色竖线）
+                        // 「显示预编辑区」关掉时整行（含右侧工具按钮）都不画
                         let total_syls = vm.syllable_spans.len();
                         let caret_syl_idx = vm
                             .active_syllable_index
@@ -3672,6 +3924,9 @@ unsafe extern "system" fn wnd_proc_cand(
                                 }
                             });
                         for (idx, syl) in vm.syllable_spans.iter().enumerate() {
+                            if !show_preedit {
+                                break;
+                            }
                             let Some(rc) = find(CandHitZone::PinyinSyllable(idx)) else {
                                 continue;
                             };
@@ -3698,28 +3953,31 @@ unsafe extern "system" fn wnd_proc_cand(
                                 UI_TEXT
                             };
                             let tx = rc.left + 5;
-                            s_text(hdc, f.pinyin, col, tx, rc.top, rc.right + 2, rc.bottom, &syl.code_key, T_LINE);
+                            // 预编辑区可以显示原始按键，也可以显示对应的拼音编码
+                            let syl_text = syl.display_text(show_pinyin);
+                            s_text(hdc, f.pinyin, col, tx, rc.top, rc.right + 2, rc.bottom, syl_text, T_LINE);
                             if has_caret {
                                 SelectObject(hdc, f.pinyin);
                                 let rel = vm
                                     .cursor_byte_pos
                                     .saturating_sub(syl.start)
-                                    .min(syl.code_key.len());
-                                let prefix = if syl.code_key.is_char_boundary(rel) {
-                                    &syl.code_key[..rel]
+                                    .min(syl_text.len());
+                                let prefix = if syl_text.is_char_boundary(rel) {
+                                    &syl_text[..rel]
                                 } else {
-                                    syl.code_key.as_str()
+                                    syl_text
                                 };
                                 let cx = (tx + measure_text_width(hdc, prefix)).min(rc.right - 2);
                                 fill_rect_color(hdc, cx, t + 2, cx + 2, b - 2, UI_ACCENT);
                             }
                         }
+                        // 「显示预编辑区」关掉时，行 1 的三个工具按钮一起隐藏
                         for (zone, glyph) in [
                             (CandHitZone::PrevSyllableBtn, "\u{E76B}"),
                             (CandHitZone::NextSyllableBtn, "\u{E76C}"),
                             (CandHitZone::ClearPinyinBtn, "\u{E711}"),
                         ] {
-                            if let Some(rc) = find(zone) {
+                            if let Some(rc) = find(zone).filter(|_| show_preedit) {
                                 if hover == zone {
                                     s_round(hdc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1, 6, UI_HOVER, UI_HOVER);
                                 }
@@ -3780,7 +4038,8 @@ unsafe extern "system" fn wnd_proc_cand(
                             }
                         }
 
-                        fill_rect_color(hdc, 8, C_DIVIDER_Y, cw - 8, C_DIVIDER_Y + 1, UI_DIVIDER);
+                        let geo = cand_rows();
+                        fill_rect_color(hdc, 8, geo.div_y, cw - 8, geo.div_y + 1, UI_DIVIDER);
 
                         if vertical {
                             // 竖列候选（选中项绿色实底白字，参考主流手机/桌面输入法）
@@ -4391,6 +4650,16 @@ extern "system" {
     fn DrawTextW(hdc: isize, lp_string: *const u16, n_count: i32, lp_rect: *mut RECT, u_format: u32) -> i32;
     fn GetWindowLongPtrW(hwnd: isize, n_index: i32) -> isize;
     fn SetWindowLongPtrW(hwnd: isize, n_index: i32, dw_new_long: isize) -> isize;
+    fn SetLayeredWindowAttributes(hwnd: isize, color_key: u32, alpha: u8, flags: u32) -> i32;
+    fn CreateRoundRectRgn(
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        width: i32,
+        height: i32,
+    ) -> isize;
+    fn SetWindowRgn(hwnd: isize, rgn: isize, redraw: i32) -> i32;
     fn AdjustWindowRectEx(lp_rect: *mut RECT, dw_style: u32, b_menu: i32, dw_ex_style: u32) -> i32;
     fn TrackMouseEvent(lp_event_track: *mut TRACKMOUSEEVENT) -> i32;
     fn ScreenToClient(h_wnd: isize, lp_point: *mut POINT) -> i32;
@@ -4418,6 +4687,9 @@ const EN_KILLFOCUS: usize = 0x0200;
 const BN_CLICKED: usize = 0;
 const BN_DOUBLECLICKED: usize = 5;
 const GWLP_USERDATA: i32 = -21;
+const GWL_EXSTYLE: i32 = -20;
+const WS_EX_LAYERED: isize = 0x0008_0000;
+const LWA_ALPHA: u32 = 0x2;
 const ODS_SELECTED: u32 = 0x0001;
 const TME_LEAVE: u32 = 0x0002;
 const PS_SOLID: i32 = 0;
@@ -4443,6 +4715,10 @@ const C_INPUT_BORDER: u32 = rgb(206, 211, 218);
 const C_TEXT: u32 = rgb(28, 32, 38);
 const C_TEXT2: u32 = rgb(92, 100, 112);
 const C_MUTED: u32 = rgb(138, 145, 156);
+/// 置灰（不可用）状态的前景色
+const C_DISABLED: u32 = rgb(178, 184, 193);
+/// 置灰（不可用）状态的填充色
+const C_DISABLED_BG: u32 = rgb(246, 247, 249);
 const C_ACCENT: u32 = rgb(37, 99, 235);
 const C_ACCENT_DARK: u32 = rgb(29, 78, 216);
 const C_ACCENT_SOFT: u32 = rgb(234, 241, 254);
@@ -4454,9 +4730,9 @@ const C_PRESSED: u32 = rgb(240, 242, 245);
 
 // 布局（客户区坐标）
 const SET_CW: i32 = 800;
-const SET_CH: i32 = 600;
+const SET_CH: i32 = 660;
 const SIDEBAR_W: i32 = 184;
-const FOOTER_Y: i32 = 540;
+const FOOTER_Y: i32 = 600;
 const CARD_L: i32 = 204;
 const CARD_R: i32 = 780;
 const IN_L: i32 = 222;
@@ -4532,13 +4808,22 @@ static SETTINGS_RES: Mutex<SettingsRes> = Mutex::new(SettingsRes {
     br_white: 0,
 });
 static SETTINGS_PAGE: AtomicUsize = AtomicUsize::new(0);
+/// 上次选中的双拼方案在 `ShuangpinScheme::ALL` 里的下标（切到全拼再切回来时恢复）
+static LAST_SHUANGPIN: AtomicUsize = AtomicUsize::new(0);
 static NAV_HOVER: AtomicI32 = AtomicI32::new(-1);
 static FOCUSED_EDIT: AtomicIsize = AtomicIsize::new(0);
 static TSF_REGISTERED: AtomicBool = AtomicBool::new(false);
 static TSF_OP_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static TEST_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static LEXICON_ENTRY_COUNT: AtomicUsize = AtomicUsize::new(0);
-static SETTINGS_PAGE_CTRLS: Mutex<Vec<(isize, u8)>> = Mutex::new(Vec::new());
+/// (控件句柄, 所属页, 所属子页签)。子页签 `TAB_ANY` 表示该控件在本页所有子页签下都显示
+static SETTINGS_PAGE_CTRLS: Mutex<Vec<(isize, u8, u8)>> = Mutex::new(Vec::new());
+/// 子页签通配值
+const TAB_ANY: u8 = 255;
+/// 「候选与界面」当前选中的子页签
+static CAND_TAB: AtomicUsize = AtomicUsize::new(0);
+/// 「候选与界面」页里正在编辑（尚未保存）的外观参数
+static PENDING_APP: Mutex<Option<CandidateAppearance>> = Mutex::new(None);
 static SETTINGS_HAND_CTRLS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 
 // 内置模型卡片状态（0 = 无，1 = 0.5B，2 = 1.5B）。绘制时只读原子量，避免在 WM_DRAWITEM 中争用 GLOBAL_STATE 锁
@@ -5102,91 +5387,169 @@ unsafe fn paint_page_ai(hdc: isize, r: &SettingsRes) {
 }
 
 unsafe fn paint_page_input(hdc: isize, r: &SettingsRes) {
-    // 卡片 1：输入方案（全拼 / 双拼 + 方案列表）
-    s_card(hdc, 78, 190);
+    let sp_on = get_toggle(settings_ctrls_snapshot().btn_scheme_sp);
+
+    // 栏 1：输入方案（全拼 / 双拼）
+    s_card(hdc, 78, 150);
     s_text(hdc, r.f_heading, C_TEXT, IN_L, 88, IN_R, 108, "输入方案", T_LINE);
 
-    // 卡片 2：模糊音（4 个开关）
-    s_card(hdc, 198, 402);
-    s_text(hdc, r.f_heading, C_TEXT, IN_L, 204, IN_R, 224, "模糊音", T_LINE);
-    for i in 1..4 {
-        let y = 228 + i * 42 - 2;
-        fill_rect_color(hdc, IN_L, y, IN_R, y + 1, C_BORDER);
-    }
-
-    // 卡片 3：按键纠错（1 个开关）
-    s_card(hdc, 410, 498);
-    s_text(hdc, r.f_heading, C_TEXT, IN_L, 416, IN_R, 436, "按键纠错", T_LINE);
-}
-
-unsafe fn paint_page_cand(hdc: isize, r: &SettingsRes, reg: bool) {
-    // 卡片 A：候选栏样式
-    s_card(hdc, 78, 186);
-    s_text(hdc, r.f_heading, C_TEXT, IN_L, 88, IN_R, 108, "候选栏", T_LINE);
+    // 栏 2：双拼方案（7 个方案，全拼时整栏置灰）
+    s_card(hdc, 158, 274);
     s_text(
         hdc,
-        r.f_small,
-        C_MUTED,
+        r.f_heading,
+        if sp_on { C_TEXT } else { C_MUTED },
         IN_L,
-        160,
+        168,
         IN_R,
-        180,
-        "竖列时窗口宽度随最长候选自适应（156 – 420 px），超长候选自动省略",
+        190,
+        if sp_on {
+            "双拼方案"
+        } else {
+            "双拼方案 · 当前为全拼，不可选"
+        },
         T_LINE,
     );
 
-    // 卡片 B：全局钩子模式
-    s_card(hdc, 196, 300);
-    s_text(hdc, r.f_heading, C_TEXT, IN_L, 210, IN_L + 110, 232, "全局钩子模式", T_LINE);
-    s_pill(hdc, IN_L + 104, 211, IN_L + 176, 231, "免管理员", C_ACCENT_SOFT, C_ACCENT, false);
-    s_text(
-        hdc,
-        r.f_small,
-        C_TEXT2,
-        IN_L,
-        240,
-        IN_R - 136,
-        292,
-        "启动即可在所有窗口中打字，无需注册或管理员权限。通过低级键盘钩子拦截按键并模拟输入上屏；以管理员身份运行的窗口可能无法输入。",
-        DT_WORDBREAK,
-    );
-    if !reg {
-        s_pill(hdc, IN_R - 112, 235, IN_R, 267, "当前使用", C_GREEN_SOFT, C_GREEN, true);
+    // 栏 3：模糊音（4 个开关）
+    s_card(hdc, 282, 494);
+    s_text(hdc, r.f_heading, C_TEXT, IN_L, 292, IN_R, 312, "模糊音", T_LINE);
+    for i in 1..4 {
+        let y = 318 + i * 42 - 2;
+        fill_rect_color(hdc, IN_L, y, IN_R, y + 1, C_BORDER);
     }
 
-    // 卡片 C：系统 TSF 输入法
-    s_card(hdc, 310, 414);
-    s_text(hdc, r.f_heading, C_TEXT, IN_L, 324, IN_L + 130, 346, "系统 TSF 输入法", T_LINE);
-    s_pill(hdc, IN_L + 124, 325, IN_L + 214, 345, "Win + Space", C_ACCENT_SOFT, C_ACCENT, false);
-    s_text(
-        hdc,
-        r.f_small,
-        C_TEXT2,
-        IN_L,
-        354,
-        IN_R - 136,
-        406,
-        "注册为 Windows 正式输入法，出现在系统语言栏。使用 TSF 原生接口获取光标位置并直接写入文本，兼容性最好。首次注册需要一次管理员授权。",
-        DT_WORDBREAK,
-    );
-    if reg {
-        s_pill(hdc, IN_R - 112, 349, IN_R, 381, "当前使用", C_GREEN_SOFT, C_GREEN, true);
-    }
+    // 栏 4：按键纠错（1 个开关）
+    s_card(hdc, 502, 590);
+    s_text(hdc, r.f_heading, C_TEXT, IN_L, 512, IN_R, 532, "按键纠错", T_LINE);
+}
 
-    // 卡片 D：切换说明
-    s_card(hdc, 424, 528);
-    s_text(hdc, r.f_heading, C_TEXT, IN_L, 438, IN_R, 460, "切换说明", T_LINE);
-    s_text(
-        hdc,
-        r.f_small,
-        C_TEXT2,
-        IN_L,
-        464,
-        IN_R,
-        520,
-        "两种模式共用同一套词库、个人输入记忆与 AI 设置。注册 TSF 后，按 Win + Space 在系统输入法列表中选择「Rust AI 拼音输入法」即可使用；此时全局钩子会自动停用，避免按键被重复处理。",
-        DT_WORDBREAK,
-    );
+unsafe fn paint_page_cand(hdc: isize, r: &SettingsRes, reg: bool) {
+    let tab = CAND_TAB.load(Ordering::Relaxed).min(CAND_TAB_COUNT - 1);
+
+    // 页签条下方的分隔线
+    fill_rect_color(hdc, IN_L, 118, IN_R, 119, C_BORDER);
+
+    match tab {
+        CAND_TAB_LAYOUT => {
+            s_card(hdc, 126, 214);
+            s_text(hdc, r.f_heading, C_TEXT, IN_L, 134, IN_R, 154, "候选词排列方式", T_LINE);
+            s_card(hdc, 224, 330);
+            s_text(
+                hdc,
+                r.f_small,
+                C_MUTED,
+                IN_L,
+                292,
+                IN_R,
+                314,
+                "横向排布时按窗口宽度自动收窄，纵向排布时按此数量分行",
+                T_LINE,
+            );
+        }
+        CAND_TAB_FONT => {
+            s_card(hdc, 126, 214);
+            s_text(hdc, r.f_heading, C_TEXT, IN_L, 134, IN_R, 154, "候选词字体", T_LINE);
+            s_card(hdc, 224, 330);
+            s_text(
+                hdc,
+                r.f_small,
+                C_MUTED,
+                IN_L,
+                292,
+                IN_R,
+                314,
+                "字号同时影响候选窗宽度与高度，可选 12 – 26 px",
+                T_LINE,
+            );
+        }
+        CAND_TAB_WINDOW => {
+            s_card(hdc, 126, 404);
+            s_text(hdc, r.f_heading, C_TEXT, IN_L, 134, IN_R, 154, "窗口样式", T_LINE);
+            for y in [206, 260, 314] {
+                fill_rect_color(hdc, IN_L, y, IN_R, y + 1, C_BORDER);
+            }
+            s_text(
+                hdc,
+                r.f_small,
+                C_MUTED,
+                IN_L,
+                372,
+                IN_R,
+                394,
+                "圆角为 0 时跟随 Windows 11 系统圆角；自定义半径时改用窗口区域裁切。",
+                T_LINE,
+            );
+        }
+        CAND_TAB_PREEDIT => {
+            s_card(hdc, 126, 222);
+            s_card(hdc, 232, 404);
+            s_text(hdc, r.f_heading, C_TEXT, IN_L, 240, IN_R, 262, "预编辑区显示内容", T_LINE);
+            s_text(
+                hdc,
+                r.f_small,
+                C_MUTED,
+                IN_L,
+                372,
+                IN_R,
+                394,
+                "双拼下「原始按键」显示 xn hd，「拼音编码」显示 xian hai；全拼模式下两者相同。",
+                T_LINE,
+            );
+        }
+        _ => {
+            // 接入方式：全局钩子 / 系统 TSF / 切换说明
+            s_card(hdc, 126, 232);
+            s_text(hdc, r.f_heading, C_TEXT, IN_L, 136, IN_L + 100, 158, "全局钩子模式", T_LINE);
+            s_pill(hdc, IN_L + 106, 137, IN_L + 178, 157, "免管理员", C_ACCENT_SOFT, C_ACCENT, false);
+            s_text(
+                hdc,
+                r.f_small,
+                C_TEXT2,
+                IN_L,
+                164,
+                IN_R - 136,
+                224,
+                "启动即可在所有窗口中打字，无需注册或管理员权限。通过低级键盘钩子拦截按键并模拟输入上屏；以管理员身份运行的窗口可能无法输入。",
+                DT_WORDBREAK,
+            );
+            if !reg {
+                s_pill(hdc, IN_R - 112, 152, IN_R, 184, "当前使用", C_GREEN_SOFT, C_GREEN, true);
+            }
+
+            s_card(hdc, 240, 346);
+            s_text(hdc, r.f_heading, C_TEXT, IN_L, 250, IN_L + 120, 272, "系统 TSF 输入法", T_LINE);
+            s_pill(hdc, IN_L + 126, 251, IN_L + 216, 271, "Win + Space", C_ACCENT_SOFT, C_ACCENT, false);
+            s_text(
+                hdc,
+                r.f_small,
+                C_TEXT2,
+                IN_L,
+                278,
+                IN_R - 136,
+                338,
+                "注册为 Windows 正式输入法，出现在系统语言栏。使用 TSF 原生接口获取光标位置并直接写入文本，兼容性最好。首次注册需要一次管理员授权。",
+                DT_WORDBREAK,
+            );
+            if reg {
+                s_pill(hdc, IN_R - 112, 266, IN_R, 298, "当前使用", C_GREEN_SOFT, C_GREEN, true);
+            }
+
+            s_card(hdc, 354, 500);
+            s_text(hdc, r.f_heading, C_TEXT, IN_L, 364, IN_R, 386, "切换说明", T_LINE);
+            s_text(
+                hdc,
+                r.f_small,
+                C_TEXT2,
+                IN_L,
+                392,
+                IN_R,
+                490,
+                "两种模式共用同一套词库、个人输入记忆与 AI 设置。注册 TSF 后，按 Win + Space 在系统输入法列表中选择「Rust AI 拼音输入法」即可使用；此时全局钩子会自动停用，避免按键被重复处理。",
+                DT_WORDBREAK,
+            );
+        }
+    }
 }
 
 unsafe fn paint_page_lib(hdc: isize, r: &SettingsRes) {
@@ -5378,7 +5741,13 @@ unsafe fn paint_page_about(hdc: isize, r: &SettingsRes) {
 fn is_toggle_id(id: isize) -> bool {
     matches!(
         id,
-        ID_CHK_AI_ENABLED | ID_CHK_Z_ZH | ID_CHK_AN_ANG | ID_CHK_TYPO | ID_CHK_N_L | ID_CHK_F_H
+        ID_CHK_AI_ENABLED
+            | ID_CHK_Z_ZH
+            | ID_CHK_AN_ANG
+            | ID_CHK_TYPO
+            | ID_CHK_N_L
+            | ID_CHK_F_H
+            | ID_CHK_SHOW_PREEDIT
     )
 }
 
@@ -5393,50 +5762,45 @@ unsafe fn get_toggle(hwnd_ctrl: isize) -> bool {
     hwnd_ctrl != 0 && GetWindowLongPtrW(hwnd_ctrl, GWLP_USERDATA) != 0
 }
 
-/// 输入方案选中态：全拼 / 双拼 两个分段按钮的 USERDATA 各存布尔值，
-/// 双拼方案列表项（小鹤）同样存布尔值，只在选择双拼时显示。
+/// 输入方案选中态：全拼 / 双拼 两个分段按钮的 USERDATA 各存布尔值；
+/// 7 个双拼方案按钮同样存布尔值，全拼时整栏置灰不可点。
 unsafe fn apply_scheme_ui(ctrls: &SettingsControls, scheme: ShuangpinScheme) {
     let sp_on = scheme != ShuangpinScheme::None;
+    if let Some(idx) = ShuangpinScheme::ALL.iter().position(|s| *s == scheme) {
+        LAST_SHUANGPIN.store(idx, Ordering::Relaxed);
+    }
     set_toggle(ctrls.btn_scheme_full, !sp_on);
     set_toggle(ctrls.btn_scheme_sp, sp_on);
-    set_toggle(ctrls.btn_scheme_xiaohe, scheme == ShuangpinScheme::Xiaohe);
-    sync_scheme_visibility(ctrls);
+    for (i, &hwnd) in ctrls.btn_schemes.iter().enumerate() {
+        set_toggle(hwnd, ShuangpinScheme::ALL.get(i).copied() == Some(scheme));
+    }
+    sync_scheme_enabled(ctrls);
 }
 
-/// 切换页面后重新应用「双拼方案列表」的显隐（全拼时收起）
-unsafe fn sync_scheme_visibility(ctrls: &SettingsControls) {
-    if ctrls.btn_scheme_xiaohe != 0 {
-        let sp_on = get_toggle(ctrls.btn_scheme_sp);
-        ShowWindow(ctrls.btn_scheme_xiaohe, if sp_on { SW_SHOW } else { SW_HIDE });
+/// 全拼时把「双拼方案」整栏置灰：按钮禁用（点不动）+ 重绘成灰色。
+/// 切页后也要重新应用一次，否则新建的按钮会保持默认的可用状态。
+unsafe fn sync_scheme_enabled(ctrls: &SettingsControls) {
+    let sp_on = get_toggle(ctrls.btn_scheme_sp);
+    for &hwnd in ctrls.btn_schemes.iter() {
+        if hwnd != 0 {
+            EnableWindow(hwnd, sp_on as i32);
+            InvalidateRect(hwnd, null(), 0);
+        }
     }
 }
 
 unsafe fn get_scheme_from_ctrls(ctrls: &SettingsControls) -> ShuangpinScheme {
-    if get_toggle(ctrls.btn_scheme_sp) {
-        ShuangpinScheme::Xiaohe
-    } else {
-        ShuangpinScheme::None
+    if !get_toggle(ctrls.btn_scheme_sp) {
+        return ShuangpinScheme::None;
     }
-}
-
-/// 候选栏样式暂存在按钮的 USERDATA 中，点击切换、保存时统一读取
-unsafe fn set_candidate_layout(hwnd_ctrl: isize, layout: CandidateLayout) {
-    if hwnd_ctrl != 0 {
-        SetWindowLongPtrW(
-            hwnd_ctrl,
-            GWLP_USERDATA,
-            (layout == CandidateLayout::Vertical) as isize,
-        );
-        InvalidateRect(hwnd_ctrl, null(), 0);
+    for (i, &hwnd) in ctrls.btn_schemes.iter().enumerate() {
+        if get_toggle(hwnd) {
+            if let Some(scheme) = ShuangpinScheme::ALL.get(i) {
+                return *scheme;
+            }
+        }
     }
-}
-
-unsafe fn get_candidate_layout(hwnd_ctrl: isize) -> CandidateLayout {
-    if hwnd_ctrl != 0 && GetWindowLongPtrW(hwnd_ctrl, GWLP_USERDATA) != 0 {
-        CandidateLayout::Vertical
-    } else {
-        CandidateLayout::Horizontal
-    }
+    ShuangpinScheme::ALL[0]
 }
 
 unsafe fn get_window_text_string(h: isize) -> String {
@@ -5469,12 +5833,68 @@ unsafe fn settings_draw_item(dis: &DRAWITEMSTRUCT) {
 }
 
 /// 真正画一个自绘控件。`rc` 是逻辑坐标（96 DPI 基准）
+/// 统一的「可选卡片」外观：选中时强调色描边 + 浅底 + 强调色文字，右侧一枚圆形对钩。
+///
+/// 分段按钮（全拼/双拼）、双拼方案项、候选排列方式、模型档位都用它，
+/// 保证整个设置界面里「选中」永远是同一个样子。
+unsafe fn s_choice_card(
+    hdc: isize,
+    r: &SettingsRes,
+    rc: &RECT,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+    font: isize,
+    radius: i32,
+) {
+    let (fill, border, fg) = if !enabled {
+        (C_DISABLED_BG, C_BORDER, C_DISABLED)
+    } else if selected {
+        (C_ACCENT_SOFT, C_ACCENT, C_ACCENT)
+    } else {
+        (C_CARD, C_INPUT_BORDER, C_TEXT)
+    };
+    s_round(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, fill, border);
+    if selected && enabled {
+        // 2px 描边：再套一圈 1px 内缩的同色边
+        s_round(
+            hdc,
+            rc.left + 1,
+            rc.top + 1,
+            rc.right - 1,
+            rc.bottom - 1,
+            (radius - 1).max(1),
+            fill,
+            border,
+        );
+    }
+    let badge = if selected && enabled { 26 } else { 0 };
+    s_text(
+        hdc,
+        if selected { r.f_body_bold } else { font },
+        fg,
+        rc.left + 14,
+        rc.top,
+        rc.right - 8 - badge,
+        rc.bottom,
+        label,
+        T_LINE,
+    );
+    if selected && enabled {
+        let cy = (rc.top + rc.bottom) / 2;
+        let cx = rc.right - 18;
+        s_ellipse(hdc, cx - 8, cy - 8, cx + 8, cy + 8, C_ACCENT);
+        s_text(hdc, r.f_small, C_CARD, cx - 8, cy - 8, cx + 8, cy + 8, "✓", T_CENTER);
+    }
+}
+
 unsafe fn settings_draw_item_inner(dis: &DRAWITEMSTRUCT, rc: &RECT) {
     let r = sres();
     let hdc = dis.hdc;
     let rc = *rc;
     let id = dis.ctl_id as isize;
     let pressed = dis.item_state & ODS_SELECTED != 0;
+    let enabled = IsWindowEnabled(dis.hwnd_item) != 0;
     let text = get_window_text_string(dis.hwnd_item);
     let h = rc.bottom - rc.top;
 
@@ -5499,14 +5919,20 @@ unsafe fn settings_draw_item_inner(dis: &DRAWITEMSTRUCT, rc: &RECT) {
         return;
     }
 
+    // 分段按钮（全拼 / 双拼）：与方案项共用同一套选中样式，文字居中
     if matches!(id, ID_BTN_SCHEME_FULL | ID_BTN_SCHEME_SP) {
         let on = get_toggle(dis.hwnd_item);
-        let (fill, border, fg) = if on {
+        let (fill, border, fg) = if !enabled {
+            (C_DISABLED_BG, C_BORDER, C_DISABLED)
+        } else if on {
             (C_ACCENT_SOFT, C_ACCENT, C_ACCENT)
         } else {
             (C_CARD, C_INPUT_BORDER, C_TEXT)
         };
         s_round(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, fill, border);
+        if on && enabled {
+            s_round(hdc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1, 7, fill, border);
+        }
         s_text(
             hdc,
             if on { r.f_body_bold } else { r.f_body },
@@ -5521,59 +5947,103 @@ unsafe fn settings_draw_item_inner(dis: &DRAWITEMSTRUCT, rc: &RECT) {
         return;
     }
 
-    if id == ID_BTN_SCHEME_XIAOHE {
+    // 双拼方案项：统一的「可选卡片」
+    if (ID_BTN_SCHEME_BASE..ID_BTN_SCHEME_BASE + 7).contains(&id) {
         let on = get_toggle(dis.hwnd_item);
-        let (fill, border) = if on {
-            (C_ACCENT_SOFT, C_ACCENT)
-        } else {
-            (C_CARD, C_INPUT_BORDER)
-        };
-        s_round(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, fill, border);
+        s_choice_card(hdc, &r, &rc, &text, on, enabled, r.f_body, 8);
+        return;
+    }
+
+    // 候选与界面：子页签（选中项加粗 + 底部强调色下划线）
+    if (ID_BTN_CANDTAB_BASE..ID_BTN_CANDTAB_BASE + CAND_TAB_COUNT as isize).contains(&id) {
+        let on = get_toggle(dis.hwnd_item);
+        if on {
+            s_round(hdc, rc.left + 6, rc.top + 2, rc.right - 6, rc.bottom - 2, 8, C_ACCENT_SOFT, C_ACCENT_SOFT);
+            fill_rect_color(hdc, rc.left + 12, rc.bottom - 4, rc.right - 12, rc.bottom - 1, C_ACCENT);
+        } else if pressed {
+            s_round(hdc, rc.left + 6, rc.top + 2, rc.right - 6, rc.bottom - 2, 8, C_PRESSED, C_PRESSED);
+        }
         s_text(
             hdc,
-            r.f_body,
-            if on { C_ACCENT } else { C_TEXT },
-            rc.left + 14,
+            if on { r.f_body_bold } else { r.f_body },
+            if on { C_ACCENT } else { C_TEXT2 },
+            rc.left,
             rc.top,
-            rc.right - 44,
+            rc.right,
             rc.bottom,
             &text,
-            T_LINE,
+            T_CENTER,
         );
+        return;
+    }
+
+    // 候选与界面：横排/纵向、字体、预编辑显示方式（统一的可选卡片，支持两行说明）
+    if matches!(id, ID_BTN_LAYOUT_H | ID_BTN_LAYOUT_V | ID_BTN_PREEDIT_RAW | ID_BTN_PREEDIT_PINYIN)
+        || (ID_BTN_FONT_BASE..ID_BTN_FONT_BASE + 4).contains(&id)
+    {
+        let on = get_toggle(dis.hwnd_item);
+        let (fill, border, fg) = if on {
+            (C_ACCENT_SOFT, C_ACCENT, C_ACCENT)
+        } else {
+            (C_CARD, C_INPUT_BORDER, C_TEXT)
+        };
+        s_round(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, fill, border);
         if on {
-            let cy = (rc.top + rc.bottom) / 2;
-            let cx = rc.right - 22;
+            s_round(hdc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1, 7, fill, border);
+        }
+        let (title, desc) = text.split_once('\n').unwrap_or((text.as_str(), ""));
+        // 选中时右侧要留出对钩徽标的位置，避免文字被徽标压住
+        let text_r = if on { rc.right - 30 } else { rc.right - 4 };
+        if desc.is_empty() {
+            s_text(
+                hdc,
+                if on { r.f_body_bold } else { r.f_body },
+                fg,
+                rc.left + 4,
+                rc.top,
+                text_r,
+                rc.bottom,
+                title,
+                T_CENTER,
+            );
+        } else {
+            s_text(hdc, r.f_body, fg, rc.left + 12, rc.top + 3, text_r, rc.top + 23, title, T_LINE);
+            s_text(hdc, r.f_small, C_MUTED, rc.left + 12, rc.top + 21, text_r, rc.bottom - 2, desc, T_LINE);
+        }
+        if on {
+            let cy = rc.top + 16;
+            let cx = rc.right - 16;
             s_ellipse(hdc, cx - 8, cy - 8, cx + 8, cy + 8, C_ACCENT);
             s_text(hdc, r.f_small, C_CARD, cx - 8, cy - 8, cx + 8, cy + 8, "✓", T_CENTER);
         }
         return;
     }
 
-    if id == ID_BTN_CAND_LAYOUT {
-        let layout = get_candidate_layout(dis.hwnd_item);
-        s_round(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, C_CARD, C_INPUT_BORDER);
-        s_text(
-            hdc,
-            r.f_body,
-            C_TEXT,
-            rc.left + 14,
-            rc.top + 4,
-            rc.right - 14,
-            rc.top + 24,
-            &format!("候选栏：{}", layout.label()),
-            T_LINE,
-        );
-        s_text(
-            hdc,
-            r.f_small,
-            C_MUTED,
-            rc.left + 14,
-            rc.top + 24,
-            rc.right - 14,
-            rc.bottom - 4,
-            "点击切换：横排 / 竖列 · 保存后立即生效",
-            T_LINE,
-        );
+    // 步进器的「−」「+」小方块
+    if matches!(
+        id,
+        ID_BTN_PAGE_SIZE_DEC
+            | ID_BTN_PAGE_SIZE_INC
+            | ID_BTN_FONT_SIZE_DEC
+            | ID_BTN_FONT_SIZE_INC
+            | ID_BTN_OPACITY_DEC
+            | ID_BTN_OPACITY_INC
+            | ID_BTN_RADIUS_DEC
+            | ID_BTN_RADIUS_INC
+            | ID_BTN_ROW_H_DEC
+            | ID_BTN_ROW_H_INC
+            | ID_BTN_ROW_GAP_DEC
+            | ID_BTN_ROW_GAP_INC
+            | ID_BTN_PREEDIT_SIZE_DEC
+            | ID_BTN_PREEDIT_SIZE_INC
+    ) {
+        let (fill, border) = if pressed {
+            (C_PRESSED, C_INPUT_BORDER)
+        } else {
+            (C_CARD, C_INPUT_BORDER)
+        };
+        s_round(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, fill, border);
+        s_text(hdc, r.f_body_bold, C_TEXT, rc.left, rc.top, rc.right, rc.bottom, &text, T_CENTER);
         return;
     }
 
@@ -5666,7 +6136,22 @@ unsafe fn populate_settings_controls(ctrls: &SettingsControls, cfg: &ImePersiste
     set_toggle(ctrls.chk_n_l, f.n_l);
     set_toggle(ctrls.chk_f_h, f.f_h);
     apply_scheme_ui(ctrls, cfg.shuangpin);
-    set_candidate_layout(ctrls.btn_candidate_layout, cfg.candidate_layout);
+    // 候选与界面：外观暂存 + 控件回填
+    let app = cfg.candidate_appearance.clone();
+    store_pending_app(&app);
+    sync_cand_controls(&ctrls.cand, &app);
+    set_toggle(
+        ctrls.cand.layout_h,
+        cfg.candidate_layout == CandidateLayout::Horizontal,
+    );
+    set_toggle(
+        ctrls.cand.layout_v,
+        cfg.candidate_layout == CandidateLayout::Vertical,
+    );
+    let tab = CAND_TAB.load(Ordering::Relaxed).min(CAND_TAB_COUNT - 1);
+    for (i, &h) in ctrls.cand.tabs.iter().enumerate() {
+        set_toggle(h, i == tab);
+    }
 }
 
 unsafe fn read_settings_controls_into_cfg(ctrls: &SettingsControls, cfg: &mut ImePersistentConfig) {
@@ -5687,7 +6172,74 @@ unsafe fn read_settings_controls_into_cfg(ctrls: &SettingsControls, cfg: &mut Im
     cfg.fuzzy_config.n_l = get_toggle(ctrls.chk_n_l);
     cfg.fuzzy_config.f_h = get_toggle(ctrls.chk_f_h);
     cfg.shuangpin = get_scheme_from_ctrls(ctrls);
-    cfg.candidate_layout = get_candidate_layout(ctrls.btn_candidate_layout);
+    cfg.candidate_layout = if get_toggle(ctrls.cand.layout_v) {
+        CandidateLayout::Vertical
+    } else {
+        CandidateLayout::Horizontal
+    };
+
+    // 候选外观：数值在步进器里直接改 `PENDING_APP`，这里只补上「按钮式」的开关项
+    let mut app = pending_app();
+    app.show_preedit = get_toggle(ctrls.cand.show_preedit);
+    app.preedit_mode = if get_toggle(ctrls.cand.preedit_pinyin) {
+        PreeditMode::Pinyin
+    } else {
+        PreeditMode::RawKeys
+    };
+    app.clamp();
+    cfg.candidate_appearance = app;
+}
+
+// ---------------------------------------------------------------------------
+// 候选与界面：暂存值 ↔ 控件 的双向同步
+// ---------------------------------------------------------------------------
+
+/// 用户在这一页改了但还没保存的候选外观（步进器直接改这里，保存时读走）
+fn pending_app() -> CandidateAppearance {
+    PENDING_APP
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(cand_app)
+}
+
+fn store_pending_app(app: &CandidateAppearance) {
+    if let Ok(mut g) = PENDING_APP.lock() {
+        *g = Some(app.clone());
+    }
+}
+
+/// 把一份 `CandidateAppearance` 灌进控件：选中态（USERDATA）+ 各数值文本
+unsafe fn sync_cand_controls(ctrls: &CandCtrls, app: &CandidateAppearance) {
+    for (i, &h) in ctrls.fonts.iter().enumerate() {
+        let fam = CAND_FONT_FAMILIES.get(i).map(|(_, f)| *f).unwrap_or("");
+        set_toggle(h, app.font_family.eq_ignore_ascii_case(fam));
+    }
+    set_toggle(ctrls.show_preedit, app.show_preedit);
+    set_toggle(ctrls.preedit_pinyin, app.preedit_mode == PreeditMode::Pinyin);
+    set_toggle(ctrls.preedit_raw, app.preedit_mode == PreeditMode::RawKeys);
+
+    set_ctrl_text(ctrls.page_size_val, &format!("{} 个", app.page_size));
+    set_ctrl_text(ctrls.font_size_val, &format!("{} px", app.font_size));
+    set_ctrl_text(ctrls.opacity_val, &format!("{}%", app.opacity));
+    let radius_text = if app.corner_radius == 0 {
+        "跟随系统".to_string()
+    } else {
+        format!("{} px", app.corner_radius)
+    };
+    set_ctrl_text(ctrls.radius_val, &radius_text);
+    set_ctrl_text(ctrls.row_h_val, &format!("{} px", app.row_height));
+    set_ctrl_text(ctrls.row_gap_val, &format!("{} px", app.row_spacing));
+    set_ctrl_text(ctrls.preedit_size_val, &format!("{} px", app.preedit_font_size));
+}
+
+/// 改一项暂存值后立即回写控件，供步进器的「−」「+」使用
+unsafe fn bump_pending_app(ctrls: &CandCtrls, f: impl FnOnce(&mut CandidateAppearance)) {
+    let mut app = pending_app();
+    f(&mut app);
+    app.clamp();
+    store_pending_app(&app);
+    sync_cand_controls(ctrls, &app);
 }
 
 /// 使用 GDI 渲染带圆角蓝底与白色「拼」字的 32 位 BGRA 图标像素（Top-Down）
@@ -5987,18 +6539,19 @@ fn open_folder(path: &std::path::Path) {
     let _ = std::process::Command::new("explorer").arg(path).spawn();
 }
 
-/// 切换设置页：只显示属于当前页的子控件，并按 TSF 注册状态显示对应的模式按钮
+/// 切换设置页：只显示属于当前页（以及当前子页签）的子控件，并按 TSF 注册状态显示对应的模式按钮
 unsafe fn set_settings_page(hwnd: isize, page: usize) {
     let page = page.min(NAV_ITEMS.len() - 1);
     SETTINGS_PAGE.store(page, Ordering::Relaxed);
     let reg = TSF_REGISTERED.load(Ordering::Relaxed);
     let ctrls = settings_ctrls_snapshot();
+    let tab = CAND_TAB.load(Ordering::Relaxed);
     let list = SETTINGS_PAGE_CTRLS
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
-    for (h, p) in list {
-        let mut visible = p == PAGE_ALWAYS || p as usize == page;
+    for (h, p, t) in list {
+        let mut visible = p == PAGE_ALWAYS || (p as usize == page && (t == TAB_ANY || t as usize == tab));
         if h == ctrls.btn_reg_tsf {
             visible &= !reg;
         }
@@ -6007,9 +6560,9 @@ unsafe fn set_settings_page(hwnd: isize, page: usize) {
         }
         ShowWindow(h, if visible { SW_SHOW } else { SW_HIDE });
     }
-    // 输入与纠错页：双拼方案列表只在「双拼」选中时展开
+    // 输入与纠错页：全拼时「双拼方案」整栏置灰
     if page == PAGE_INPUT as usize {
-        sync_scheme_visibility(&ctrls);
+        sync_scheme_enabled(&ctrls);
     }
     InvalidateRect(hwnd, null(), 0);
 }
@@ -6135,7 +6688,7 @@ unsafe extern "system" fn wnd_proc_settings(
                 let hc = CreateWindowExW(0, c_w.as_ptr(), t_w.as_ptr(), WS_CHILD | style, sc_settings(x), sc_settings(y), sc_settings(w), sc_settings(h), hwnd, id, h_inst, null());
                 SendMessageW(hc, WM_SETFONT, font as usize, 0);
                 if let Ok(mut g) = SETTINGS_PAGE_CTRLS.lock() {
-                    g.push((hc, page));
+                    g.push((hc, page, TAB_ANY));
                 }
                 if cls == "BUTTON" {
                     if let Ok(mut g) = SETTINGS_HAND_CTRLS.lock() {
@@ -6152,17 +6705,48 @@ unsafe extern "system" fn wnd_proc_settings(
             };
 
             // ---- 第 1 页：输入与纠错 ----
-            // 输入方案：全拼 / 双拼 分段选择；选双拼后展开下方方案列表
-            let btn_scheme_full = btn("全拼", IN_L, 112, 120, 38, ID_BTN_SCHEME_FULL, PAGE_INPUT);
-            let btn_scheme_sp = btn("双拼", IN_L + 128, 112, 120, 38, ID_BTN_SCHEME_SP, PAGE_INPUT);
-            let btn_scheme_xiaohe = btn("小鹤双拼", IN_L, 154, 248, 28, ID_BTN_SCHEME_XIAOHE, PAGE_INPUT);
+            // 栏 1「输入方案」：全拼 / 双拼 分段选择
+            let seg_w = (IN_R - IN_L - 8) / 2;
+            let btn_scheme_full = btn("全拼", IN_L, 112, seg_w, 32, ID_BTN_SCHEME_FULL, PAGE_INPUT);
+            let btn_scheme_sp = btn(
+                "双拼",
+                IN_L + seg_w + 8,
+                112,
+                seg_w,
+                32,
+                ID_BTN_SCHEME_SP,
+                PAGE_INPUT,
+            );
+
+            // 栏 2「双拼方案」：7 个方案，4 列 2 行；全拼时整栏置灰
+            let mut btn_schemes = [0isize; 7];
+            {
+                let cols = 4i32;
+                let gap = 8i32;
+                let cell_w = (IN_R - IN_L - gap * (cols - 1)) / cols;
+                for (i, scheme) in ShuangpinScheme::ALL.iter().enumerate() {
+                    let col = i as i32 % cols;
+                    let row = i as i32 / cols;
+                    let x = IN_L + col * (cell_w + gap);
+                    let y = 196 + row * 38;
+                    btn_schemes[i] = btn(
+                        scheme.label(),
+                        x,
+                        y,
+                        cell_w,
+                        32,
+                        ID_BTN_SCHEME_BASE + i as isize,
+                        PAGE_INPUT,
+                    );
+                }
+            }
 
             // 模糊音：4 个开关
             let fuzzy_rows: [(&str, isize, i32); 4] = [
-                ("平翘舌模糊（z / c / s 与 zh / ch / sh）\n例：zidao → 知道，sihou → 时候", ID_CHK_Z_ZH, 228),
-                ("前后鼻音模糊（an / en / in 与 ang / eng / ing）\n例：zengde → 真的，cenxu → 程序", ID_CHK_AN_ANG, 270),
-                ("鼻边音模糊（n 与 l）\n方言区可选；默认关闭，避免输入 ni 时混入「李」", ID_CHK_N_L, 312),
-                ("唇齿音 / 舌根音模糊（f 与 h）\n方言区可选；默认关闭", ID_CHK_F_H, 354),
+                ("平翘舌模糊（z / c / s 与 zh / ch / sh）\n例：zidao → 知道，sihou → 时候", ID_CHK_Z_ZH, 318),
+                ("前后鼻音模糊（an / en / in 与 ang / eng / ing）\n例：zengde → 真的，cenxu → 程序", ID_CHK_AN_ANG, 360),
+                ("鼻边音模糊（n 与 l）\n方言区可选；默认关闭，避免输入 ni 时混入「李」", ID_CHK_N_L, 402),
+                ("唇齿音 / 舌根音模糊（f 与 h）\n方言区可选；默认关闭", ID_CHK_F_H, 444),
             ];
             let mut fuzzy_hwnds = [0isize; 4];
             for (i, (text, id, y)) in fuzzy_rows.iter().enumerate() {
@@ -6172,25 +6756,226 @@ unsafe extern "system" fn wnd_proc_settings(
             let chk_typo = btn(
                 "常见按键手误纠正\n自动纠正 ign → ing、agn → ang、uei → ui 等，例：beijign → 北京",
                 IN_L,
-                448,
+                538,
                 IN_R - IN_L,
                 44,
                 ID_CHK_TYPO,
                 PAGE_INPUT,
             );
 
-            // ---- 第 2 页：候选与界面（候选栏样式 + 输入法接入方式） ----
-            let btn_candidate_layout = btn(
-                "候选栏：横排\n点击切换：横排 / 竖列 · 保存后立即生效",
-                IN_L,
-                112,
-                IN_R - IN_L,
-                44,
-                ID_BTN_CAND_LAYOUT,
+            // ---- 第 2 页：候选与界面（5 个子页签） ----
+            // 子页签条：控件本身永远显示，组内控件按当前页签显隐
+            let mut cand = CandCtrls::default();
+            {
+                let gap = 6;
+                let tab_w = (IN_R - IN_L - gap * (CAND_TAB_COUNT as i32 - 1)) / CAND_TAB_COUNT as i32;
+                for i in 0..CAND_TAB_COUNT {
+                    cand.tabs[i] = btn(
+                        CAND_TAB_NAMES[i],
+                        IN_L + i as i32 * (tab_w + gap),
+                        80,
+                        tab_w,
+                        30,
+                        ID_BTN_CANDTAB_BASE + i as isize,
+                        PAGE_CAND,
+                    );
+                }
+            }
+            // 行内「标签 + − 数值 +」的通用构造
+            let tag_tab = |h: isize, tab: u8| {
+                if let Ok(mut g) = SETTINGS_PAGE_CTRLS.lock() {
+                    if let Some(last) = g.last_mut() {
+                        if last.0 == h {
+                            last.2 = tab;
+                        }
+                    }
+                }
+                h
+            };
+            let stepper = |label: &str,
+                           y: i32,
+                           tab: u8,
+                           as_title: bool,
+                           dec_id: isize,
+                           inc_id: isize,
+                           val_id: isize,
+                           out: &mut (isize, isize, isize)| {
+                let l = mk(
+                    "STATIC",
+                    label,
+                    SS_NOPREFIX,
+                    IN_L,
+                    y + if as_title { 5 } else { 6 },
+                    IN_R - 172 - IN_L,
+                    if as_title { 24 } else { 22 },
+                    0,
+                    PAGE_CAND,
+                    if as_title { r.f_heading } else { r.f_body },
+                );
+                tag_tab(l, tab);
+                let d = btn("−", IN_R - 164, y, 30, 32, dec_id, PAGE_CAND);
+                tag_tab(d, tab);
+                let v = mk(
+                    "STATIC",
+                    "",
+                    SS_NOPREFIX | 0x0000_0001 /* SS_CENTER */,
+                    IN_R - 130,
+                    y + 6,
+                    90,
+                    22,
+                    0,
+                    PAGE_CAND,
+                    r.f_body,
+                );
+                tag_tab(v, tab);
+                let i = btn("+", IN_R - 36, y, 30, 32, inc_id, PAGE_CAND);
+                tag_tab(i, tab);
+                *out = (d, i, v);
+                let _ = val_id;
+            };
+
+            // 页签 0：排列方式
+            let mut layout_h = btn("横向", IN_L, 162, (IN_R - IN_L - 8) / 2, 36, ID_BTN_LAYOUT_H, PAGE_CAND);
+            tag_tab(layout_h, CAND_TAB_LAYOUT as u8);
+            let mut layout_v = btn(
+                "纵向",
+                IN_L + (IN_R - IN_L - 8) / 2 + 8,
+                162,
+                (IN_R - IN_L - 8) / 2,
+                36,
+                ID_BTN_LAYOUT_V,
                 PAGE_CAND,
             );
-            let btn_unreg_tsf = btn("切换到此模式", IN_R - 112, 235, 112, 32, ID_BTN_UNREG_TSF, PAGE_CAND);
-            let btn_reg_tsf = btn("注册并启用", IN_R - 112, 349, 112, 32, ID_BTN_REG_TSF, PAGE_CAND);
+            tag_tab(layout_v, CAND_TAB_LAYOUT as u8);
+            let mut ps = (0isize, 0isize, 0isize);
+            stepper(
+                "每页候选词数量",
+                240,
+                CAND_TAB_LAYOUT as u8,
+                true,
+                ID_BTN_PAGE_SIZE_DEC,
+                ID_BTN_PAGE_SIZE_INC,
+                ID_STATIC_PAGE_SIZE,
+                &mut ps,
+            );
+
+            // 页签 1：字体与大小
+            let mut fonts = [0isize; 4];
+            {
+                let gap = 8;
+                let fw = (IN_R - IN_L - gap * 3) / 4;
+                for (i, (label, _)) in CAND_FONT_FAMILIES.iter().enumerate() {
+                    let h = btn(
+                        label,
+                        IN_L + i as i32 * (fw + gap),
+                        162,
+                        fw,
+                        36,
+                        ID_BTN_FONT_BASE + i as isize,
+                        PAGE_CAND,
+                    );
+                    fonts[i] = tag_tab(h, CAND_TAB_FONT as u8);
+                }
+            }
+            let mut fs = (0isize, 0isize, 0isize);
+            stepper(
+                "候选词字号",
+                240,
+                CAND_TAB_FONT as u8,
+                true,
+                ID_BTN_FONT_SIZE_DEC,
+                ID_BTN_FONT_SIZE_INC,
+                ID_STATIC_FONT_SIZE,
+                &mut fs,
+            );
+
+            // 页签 2：窗口样式
+            let mut op = (0isize, 0isize, 0isize);
+            stepper("窗口不透明度", 168, CAND_TAB_WINDOW as u8, false, ID_BTN_OPACITY_DEC, ID_BTN_OPACITY_INC, ID_STATIC_OPACITY, &mut op);
+            let mut rd = (0isize, 0isize, 0isize);
+            stepper("圆角半径", 222, CAND_TAB_WINDOW as u8, false, ID_BTN_RADIUS_DEC, ID_BTN_RADIUS_INC, ID_STATIC_RADIUS, &mut rd);
+            let mut rh = (0isize, 0isize, 0isize);
+            stepper("候选行高", 276, CAND_TAB_WINDOW as u8, false, ID_BTN_ROW_H_DEC, ID_BTN_ROW_H_INC, ID_STATIC_ROW_H, &mut rh);
+            let mut rg = (0isize, 0isize, 0isize);
+            stepper("候选行距", 330, CAND_TAB_WINDOW as u8, false, ID_BTN_ROW_GAP_DEC, ID_BTN_ROW_GAP_INC, ID_STATIC_ROW_GAP, &mut rg);
+
+            // 页签 3：预编辑
+            let mut pz = (0isize, 0isize, 0isize);
+            stepper(
+                "预编辑区字号",
+                160,
+                CAND_TAB_PREEDIT as u8,
+                true,
+                ID_BTN_PREEDIT_SIZE_DEC,
+                ID_BTN_PREEDIT_SIZE_INC,
+                ID_STATIC_PREEDIT_SIZE,
+                &mut pz,
+            );
+            let mut chk_show_preedit = btn(
+                "显示预编辑区\n关闭后只显示候选词，窗口更紧凑",
+                IN_L,
+                268,
+                IN_R - IN_L,
+                44,
+                ID_CHK_SHOW_PREEDIT,
+                PAGE_CAND,
+            );
+            tag_tab(chk_show_preedit, CAND_TAB_PREEDIT as u8);
+            let mut preedit_raw = btn(
+                "原始按键\n双拼下显示 xn hd",
+                IN_L,
+                320,
+                (IN_R - IN_L - 8) / 2,
+                44,
+                ID_BTN_PREEDIT_RAW,
+                PAGE_CAND,
+            );
+            tag_tab(preedit_raw, CAND_TAB_PREEDIT as u8);
+            let mut preedit_pinyin = btn(
+                "拼音编码\n双拼下显示 xian hai",
+                IN_L + (IN_R - IN_L - 8) / 2 + 8,
+                320,
+                (IN_R - IN_L - 8) / 2,
+                44,
+                ID_BTN_PREEDIT_PINYIN,
+                PAGE_CAND,
+            );
+            tag_tab(preedit_pinyin, CAND_TAB_PREEDIT as u8);
+
+            // 页签 4：接入方式
+            let mut btn_unreg_tsf = btn("切换到此模式", IN_R - 112, 150, 112, 32, ID_BTN_UNREG_TSF, PAGE_CAND);
+            tag_tab(btn_unreg_tsf, CAND_TAB_ACCESS as u8);
+            let mut btn_reg_tsf = btn("注册并启用", IN_R - 112, 268, 112, 32, ID_BTN_REG_TSF, PAGE_CAND);
+            tag_tab(btn_reg_tsf, CAND_TAB_ACCESS as u8);
+
+            cand.layout_h = layout_h;
+            cand.layout_v = layout_v;
+            cand.page_size_dec = ps.0;
+            cand.page_size_inc = ps.1;
+            cand.page_size_val = ps.2;
+            cand.fonts = fonts;
+            cand.font_size_dec = fs.0;
+            cand.font_size_inc = fs.1;
+            cand.font_size_val = fs.2;
+            cand.opacity_dec = op.0;
+            cand.opacity_inc = op.1;
+            cand.opacity_val = op.2;
+            cand.radius_dec = rd.0;
+            cand.radius_inc = rd.1;
+            cand.radius_val = rd.2;
+            cand.row_h_dec = rh.0;
+            cand.row_h_inc = rh.1;
+            cand.row_h_val = rh.2;
+            cand.row_gap_dec = rg.0;
+            cand.row_gap_inc = rg.1;
+            cand.row_gap_val = rg.2;
+            cand.preedit_size_dec = pz.0;
+            cand.preedit_size_inc = pz.1;
+            cand.preedit_size_val = pz.2;
+            cand.show_preedit = chk_show_preedit;
+            cand.preedit_raw = preedit_raw;
+            cand.preedit_pinyin = preedit_pinyin;
+            let _ = (&mut layout_h, &mut layout_v, &mut chk_show_preedit, &mut preedit_raw, &mut preedit_pinyin, &mut btn_unreg_tsf, &mut btn_reg_tsf);
 
             // ---- 第 3 页：词库 ----
             let _btn_clear_mem = btn("清空记忆", IN_R - 112, 300, 112, 32, ID_BTN_CLEAR_MEM, PAGE_LIB);
@@ -6223,7 +7008,8 @@ unsafe extern "system" fn wnd_proc_settings(
             let lbl_status = mk(
                 "STATIC",
                 "修改设置后，点击「保存设置」立即生效。",
-                SS_NOPREFIX | 0x2000 /* SS_EDITCONTROL */ | 0x4000 /* SS_ENDELLIPSIS */,
+                // 双拼方案说明较长，允许折成两行显示，不再用省略号截断
+                SS_NOPREFIX | 0x2000 /* SS_EDITCONTROL */,
                 CARD_L,
                 FOOTER_Y + 11,
                 CARD_R - 200 - CARD_L - 14,
@@ -6246,8 +7032,8 @@ unsafe extern "system" fn wnd_proc_settings(
                 chk_typo,
                 btn_scheme_full,
                 btn_scheme_sp,
-                btn_scheme_xiaohe,
-                btn_candidate_layout,
+                btn_schemes,
+                cand,
                 lbl_status,
                 btn_reg_tsf,
                 btn_unreg_tsf,
@@ -6377,6 +7163,16 @@ unsafe extern "system" fn wnd_proc_settings(
                 if notify_code == BN_CLICKED || notify_code == BN_DOUBLECLICKED {
                     let h = l_param;
                     set_toggle(h, !get_toggle(h));
+                    if id == ID_CHK_SHOW_PREEDIT {
+                        set_ctrl_text(
+                            ctrls.lbl_status,
+                            if get_toggle(h) {
+                                "预编辑区已开启，点击「保存设置」后生效。"
+                            } else {
+                                "预编辑区已关闭，候选窗只显示候选词，点击「保存设置」后生效。"
+                            },
+                        );
+                    }
                 }
                 return 0;
             }
@@ -6386,26 +7182,147 @@ unsafe extern "system" fn wnd_proc_settings(
             }
 
             match id {
-                ID_BTN_SCHEME_FULL | ID_BTN_SCHEME_SP | ID_BTN_SCHEME_XIAOHE => {
-                    let next = if id == ID_BTN_SCHEME_FULL {
-                        ShuangpinScheme::None
-                    } else {
-                        ShuangpinScheme::Xiaohe
-                    };
+                ID_BTN_SCHEME_FULL => {
+                    apply_scheme_ui(&ctrls, ShuangpinScheme::None);
+                    set_ctrl_text(
+                        ctrls.lbl_status,
+                        "输入方案已切换为全拼，点击「保存设置」后生效。",
+                    );
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                ID_BTN_SCHEME_SP => {
+                    // 切回双拼时沿用上次选的方案（`ALL` 里的下标），没选过就用第一个
+                    let idx = LAST_SHUANGPIN.load(Ordering::Relaxed);
+                    let next = ShuangpinScheme::ALL
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(ShuangpinScheme::ALL[0]);
                     apply_scheme_ui(&ctrls, next);
                     set_ctrl_text(
                         ctrls.lbl_status,
                         &format!("输入方案已选择{}，点击「保存设置」后生效。", next.label()),
                     );
+                    InvalidateRect(hwnd, null(), 0);
                 }
-                ID_BTN_CAND_LAYOUT => {
-                    let next = get_candidate_layout(l_param).next();
-                    set_candidate_layout(l_param, next);
+                id if (ID_BTN_SCHEME_BASE..ID_BTN_SCHEME_BASE + 7).contains(&id) => {
+                    let idx = (id - ID_BTN_SCHEME_BASE) as usize;
+                    let Some(next) = ShuangpinScheme::ALL.get(idx).copied() else {
+                        return 0;
+                    };
+                    LAST_SHUANGPIN.store(idx, Ordering::Relaxed);
+                    apply_scheme_ui(&ctrls, next);
                     set_ctrl_text(
                         ctrls.lbl_status,
-                        &format!("候选栏已选择{}，点击「保存设置」后生效。", next.label()),
+                        &format!("{} · {}，点击「保存设置」后生效。", next.label(), next.note()),
+                    );
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                // ---- 候选与界面：子页签切换 ----
+                id if (ID_BTN_CANDTAB_BASE..ID_BTN_CANDTAB_BASE + CAND_TAB_COUNT as isize)
+                    .contains(&id) =>
+                {
+                    let idx = (id - ID_BTN_CANDTAB_BASE) as usize;
+                    CAND_TAB.store(idx, Ordering::Relaxed);
+                    for (i, &h) in ctrls.cand.tabs.iter().enumerate() {
+                        set_toggle(h, i == idx);
+                    }
+                    set_settings_page(hwnd, PAGE_CAND as usize);
+                }
+                // ---- 候选与界面：排列方式 ----
+                ID_BTN_LAYOUT_H | ID_BTN_LAYOUT_V => {
+                    let horizontal = id == ID_BTN_LAYOUT_H;
+                    set_toggle(ctrls.cand.layout_h, horizontal);
+                    set_toggle(ctrls.cand.layout_v, !horizontal);
+                    InvalidateRect(ctrls.cand.layout_h, null(), 0);
+                    InvalidateRect(ctrls.cand.layout_v, null(), 0);
+                    set_ctrl_text(
+                        ctrls.lbl_status,
+                        &format!(
+                            "候选词排列方式已改为{}，点击「保存设置」后生效。",
+                            if horizontal { "横向" } else { "纵向" }
+                        ),
                     );
                 }
+                // ---- 候选与界面：字体 ----
+                id if (ID_BTN_FONT_BASE..ID_BTN_FONT_BASE + CAND_FONT_FAMILIES.len() as isize)
+                    .contains(&id) =>
+                {
+                    let idx = (id - ID_BTN_FONT_BASE) as usize;
+                    let Some((label, family)) = CAND_FONT_FAMILIES.get(idx).copied() else {
+                        return 0;
+                    };
+                    let mut app = pending_app();
+                    app.font_family = family.to_string();
+                    app.clamp();
+                    store_pending_app(&app);
+                    sync_cand_controls(&ctrls.cand, &app);
+                    set_ctrl_text(
+                        ctrls.lbl_status,
+                        &format!("候选词字体已选择「{label}」，点击「保存设置」后生效。"),
+                    );
+                }
+                // ---- 候选与界面：预编辑显示内容 ----
+                ID_BTN_PREEDIT_RAW | ID_BTN_PREEDIT_PINYIN => {
+                    let raw = id == ID_BTN_PREEDIT_RAW;
+                    let mut app = pending_app();
+                    app.preedit_mode = if raw {
+                        PreeditMode::RawKeys
+                    } else {
+                        PreeditMode::Pinyin
+                    };
+                    store_pending_app(&app);
+                    sync_cand_controls(&ctrls.cand, &app);
+                    set_ctrl_text(
+                        ctrls.lbl_status,
+                        &format!(
+                            "预编辑区将显示{}，点击「保存设置」后生效。",
+                            if raw { "原始输入按键" } else { "候选词的拼音编码" }
+                        ),
+                    );
+                }
+                // ---- 候选与界面：各步进器 ----
+                ID_BTN_PAGE_SIZE_DEC => bump_pending_app(&ctrls.cand, |a| {
+                    a.page_size = a.page_size.saturating_sub(1).max(1)
+                }),
+                ID_BTN_PAGE_SIZE_INC => {
+                    bump_pending_app(&ctrls.cand, |a| a.page_size = a.page_size.saturating_add(1))
+                }
+                ID_BTN_FONT_SIZE_DEC => {
+                    bump_pending_app(&ctrls.cand, |a| a.font_size = a.font_size.saturating_sub(1))
+                }
+                ID_BTN_FONT_SIZE_INC => {
+                    bump_pending_app(&ctrls.cand, |a| a.font_size = a.font_size.saturating_add(1))
+                }
+                ID_BTN_OPACITY_DEC => {
+                    bump_pending_app(&ctrls.cand, |a| a.opacity = a.opacity.saturating_sub(5))
+                }
+                ID_BTN_OPACITY_INC => {
+                    bump_pending_app(&ctrls.cand, |a| a.opacity = a.opacity.saturating_add(5))
+                }
+                ID_BTN_RADIUS_DEC => {
+                    bump_pending_app(&ctrls.cand, |a| a.corner_radius = a.corner_radius.saturating_sub(2))
+                }
+                ID_BTN_RADIUS_INC => {
+                    bump_pending_app(&ctrls.cand, |a| a.corner_radius = a.corner_radius.saturating_add(2))
+                }
+                ID_BTN_ROW_H_DEC => {
+                    bump_pending_app(&ctrls.cand, |a| a.row_height = a.row_height.saturating_sub(2))
+                }
+                ID_BTN_ROW_H_INC => {
+                    bump_pending_app(&ctrls.cand, |a| a.row_height = a.row_height.saturating_add(2))
+                }
+                ID_BTN_ROW_GAP_DEC => {
+                    bump_pending_app(&ctrls.cand, |a| a.row_spacing = a.row_spacing.saturating_sub(2))
+                }
+                ID_BTN_ROW_GAP_INC => {
+                    bump_pending_app(&ctrls.cand, |a| a.row_spacing = a.row_spacing.saturating_add(2))
+                }
+                ID_BTN_PREEDIT_SIZE_DEC => bump_pending_app(&ctrls.cand, |a| {
+                    a.preedit_font_size = a.preedit_font_size.saturating_sub(1)
+                }),
+                ID_BTN_PREEDIT_SIZE_INC => bump_pending_app(&ctrls.cand, |a| {
+                    a.preedit_font_size = a.preedit_font_size.saturating_add(1)
+                }),
                 ID_BTN_PRESET_QWEN15B | ID_BTN_PRESET_QWEN05B => {
                     let tier = if id == ID_BTN_PRESET_QWEN15B {
                         BuiltinModelTier::Qwen15B
@@ -6596,6 +7513,8 @@ unsafe extern "system" fn wnd_proc_settings(
                         if let Some(st) = guard.as_mut() {
                             st.persistent_cfg = updated_cfg;
                             st.session.apply_persistent_config(&st.persistent_cfg);
+                            set_cand_appearance(&st.persistent_cfg.candidate_appearance);
+                            apply_cand_window_style(st.hwnd_cand, &st.persistent_cfg.candidate_appearance);
                             refresh_builtin_tier_state(&st.persistent_cfg);
                             let ok = st.persistent_cfg.save().is_ok();
                             saved_msg = Some(if ok {
@@ -6716,6 +7635,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let entry_count = lexicon.entry_count();
     LEXICON_ENTRY_COUNT.store(entry_count, Ordering::Relaxed);
     let persistent_cfg = ImePersistentConfig::load_or_default();
+    // 候选栏外观（字体、行高、不透明度、预编辑显示）在绘制前就要就位
+    set_cand_appearance(&persistent_cfg.candidate_appearance);
     let mut core = ImeCoreEngine::new(lexicon);
     core.fuzzy_config = persistent_cfg.fuzzy_config.clone();
     core.set_shuangpin(persistent_cfg.shuangpin);
