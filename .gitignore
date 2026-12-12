@@ -27,6 +27,9 @@ user_dict*.json
 ime_config*.json
 *.log
 
+# 本地 AI 协作工具的工作目录（项目记忆、会话日志），不进版本库
+.workbuddy-ai/
+
 # 编辑器 / 系统文件
 .vscode/
 .idea/

@@ -13,6 +13,26 @@ struct IMESettings: Codable, Equatable {
         case local
     }
 
+    /// 双拼方案。`none` 是全拼；`xiaohe` 是小鹤双拼（zh=v、ch=i、sh=u）
+    enum ShuangpinScheme: String, Codable, CaseIterable {
+        case none
+        case xiaohe
+
+        var title: String {
+            switch self {
+            case .none: return "全拼"
+            case .xiaohe: return "小鹤双拼"
+            }
+        }
+
+        var detail: String? {
+            switch self {
+            case .none: return nil
+            case .xiaohe: return "zh=v、ch=i、sh=u；每个音节固定两个键，如 hd 打 hai、yz 打 you"
+            }
+        }
+    }
+
     /// 模糊音开关，字段和默认值都与 Rust 侧 FuzzyPinyinConfig 一一对应
     /// （平翘舌、前后鼻音默认开，n/l、f/h 默认关——和 Windows 版一致，词库回归也是在这组默认值下做的）
     struct Fuzzy: Codable, Equatable {
@@ -48,6 +68,8 @@ struct IMESettings: Codable, Equatable {
     /// 选用的本地模型（ModelCatalog 里的 id）；nil 表示还没选
     var localModelID: String?
     var fuzzy = Fuzzy()
+    /// 输入方案：全拼或双拼
+    var shuangpin: ShuangpinScheme = .none
     var keyClickSound = true
     /// 触感反馈需要「允许完全访问」，未开启时自动失效
     var haptics = true
@@ -70,6 +92,7 @@ struct IMESettings: Codable, Equatable {
         aiMode = c.value(.aiMode) ?? d.aiMode
         localModelID = c.value(.localModelID)
         fuzzy = c.value(.fuzzy) ?? d.fuzzy
+        shuangpin = c.value(.shuangpin) ?? d.shuangpin
         keyClickSound = c.value(.keyClickSound) ?? d.keyClickSound
         haptics = c.value(.haptics) ?? d.haptics
         emojiCandidates = c.value(.emojiCandidates) ?? d.emojiCandidates

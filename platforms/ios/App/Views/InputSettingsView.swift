@@ -54,6 +54,26 @@ struct InputSettingsView: View {
             }
 
             Section {
+                Picker("输入方案", selection: settings.binding(\.shuangpin)) {
+                    ForEach(IMESettings.ShuangpinScheme.allCases, id: \.self) { scheme in
+                        Text(scheme.title).tag(scheme)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("picker-shuangpin")
+
+                if let detail = settings.shuangpin.detail {
+                    Text(detail)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("输入方案")
+            } footer: {
+                Text("双拼每个音节固定两个键，打同样多的字按键更少。选小鹤双拼后，键盘按小鹤键位解释输入的字母；候选、个人词库与 AI 选词照常工作。")
+            }
+
+            Section {
                 fuzzyToggle("z / zh", example: "打 zi 也能出「知」（zhi）", \.fuzzy.zZh)
                 fuzzyToggle("c / ch", example: "打 ci 也能出「吃」（chi）", \.fuzzy.cCh)
                 fuzzyToggle("s / sh", example: "打 si 也能出「是」（shi）", \.fuzzy.sSh)
