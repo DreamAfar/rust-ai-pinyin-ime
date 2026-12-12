@@ -452,7 +452,9 @@ pub fn update_overlay(overlay: TsfCandidateOverlay, anchor: (i32, i32), owner_hi
     } else {
         unsafe { GetForegroundWindow() }
     };
-    if !overlay.visible || overlay.candidates.is_empty() {
+    // 拼写中但候选尚未算出时也要显示窗口（至少能看到拼音），
+    // 否则用户会经历一段「按了键什么都没有」的空窗期。
+    if !overlay.visible {
         hide();
         return;
     }
