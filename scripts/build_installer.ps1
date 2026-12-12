@@ -1,0 +1,165 @@
+﻿# build_installer.ps1
+# 一键编译 Windows 安装包：准备词库 -> Release 编译 -> 组装目录 -> 生成 zip。
+#
+# 用法（任意目录）：
+#   powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1
+#   powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1 -Version 0.2.1 -SkipLexiconDownload
+#
+# 参数：
+#   -Version              安装包版本号（默认 0.2.0）
+#   -TargetDir            cargo 构建目录（默认 C:\rust-build\rust-ai-pinyin-ime-dist，纯英文路径避免 MinGW 编码问题）
+#   -SkipLexiconDownload  跳过联网下载，仅用 data/seed 内置种子词库（离线可用）
+#   -RebuildLexicon       强制重新编译二进制词库
+#   -InstallX86Toolchain  缺失时自动安装 32 位 i686 工具链（生成 32 位 TSF DLL）
+#   -NoZip                只组装目录，不打 zip
+
+param(
+    [string]$Version = "0.2.0",
+    [string]$TargetDir = "C:\rust-build\rust-ai-pinyin-ime-dist",
+    [switch]$SkipLexiconDownload,
+    [switch]$RebuildLexicon,
+    [switch]$InstallX86Toolchain,
+    [switch]$NoZip
+)
+
+$ErrorActionPreference = "Stop"
+# 让 native 命令（cargo / lexicon-builder）的中文输出正确显示
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+$RootDir = Split-Path -Parent $PSScriptRoot
+$Lexicon = Join-Path $RootDir "data\compiled\merged_lexicon.bin"
+$Bin = Join-Path $TargetDir "release"
+$Stage = Join-Path $RootDir "release\RustAI-Pinyin-IME-v$Version-windows-x64"
+$Zip = "$Stage.zip"
+
+function Write-Step([string]$msg) {
+    Write-Host "`n===== $msg =====" -ForegroundColor Cyan
+}
+
+function Invoke-Cargo([string[]]$cargoArguments) {
+    # cargo 会把 warning 写到 stderr，PowerShell 在 Stop 模式下会误判为终止错误；
+    # 这里临时放行，最终成败只以退出码为准。
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & cargo @cargoArguments
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    if ($LASTEXITCODE -ne 0) { throw "cargo 失败（退出码 $LASTEXITCODE）：cargo $($cargoArguments -join ' ')" }
+}
+
+Write-Step "环境检查"
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { throw "未找到 cargo，请先安装 Rust stable。" }
+rustc --version
+Push-Location $RootDir
+try {
+    # ---------- 1. 词库 ----------
+    Write-Step "准备词库"
+    if (-not (Test-Path $Lexicon) -or $RebuildLexicon) {
+        if (-not $SkipLexiconDownload) {
+            try {
+                & (Join-Path $PSScriptRoot "sync_open_lexicons.ps1")
+            } catch {
+                Write-Warning "联网同步词库失败，改用内置种子词库：$_"
+            }
+        }
+        if (-not (Test-Path $Lexicon)) {
+            Write-Host "使用 data/seed 内置种子词库编译 ..." -ForegroundColor Yellow
+            Invoke-Cargo @("run", "--release", "-p", "ime-lexicon", "--bin", "lexicon-builder")
+        }
+    } else {
+        Write-Host "已存在编译词库：$Lexicon（加 -RebuildLexicon 可强制重建）"
+    }
+    if (-not (Test-Path $Lexicon)) { throw "词库不可用：$Lexicon" }
+    Invoke-Cargo @("run", "--release", "-p", "ime-lexicon", "--bin", "lexicon-builder", "--", "--verify", $Lexicon)
+
+    # ---------- 2. 编译 ----------
+    Write-Step "编译 Release 版（x64）"
+    # 去除二进制中嵌入的本机绝对路径，避免泄露个人信息
+    $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=C:\build --remap-path-prefix=$RootDir=C:\src"
+    Invoke-Cargo @("build", "--release", "-p", "ime-tsf-win", "--target-dir", $TargetDir)
+
+    $x86Dll = Join-Path $TargetDir "i686-pc-windows-gnu\release\ime_tsf_win.dll"
+    $x86Ok = Test-Path $x86Dll
+    if ($x86Ok) {
+        Write-Host "已找到 32 位 TSF DLL：$x86Dll"
+    } else {
+        Write-Step "编译 Release 版（x86 TSF 组件）"
+        $toolchains = (& rustup toolchain list 2>$null) -join "`n"
+        if ($toolchains -notmatch "i686-pc-windows-gnu") {
+            if ($InstallX86Toolchain) {
+                Write-Host "安装 i686-pc-windows-gnu 工具链 ..." -ForegroundColor Yellow
+                & rustup toolchain install stable-i686-pc-windows-gnu --profile minimal --force-non-host
+                if ($LASTEXITCODE -ne 0) { Write-Warning "32 位工具链安装失败，跳过 x86 DLL。" }
+                else { $toolchains = (& rustup toolchain list 2>$null) -join "`n" }
+            } else {
+                Write-Warning "未安装 i686 工具链，跳过 32 位 DLL（x64 本地测试不受影响）。"
+                Write-Host "如需支持 WPS 等 32 位程序，安装后重跑并加 -InstallX86Toolchain："
+                Write-Host "  rustup toolchain install stable-i686-pc-windows-gnu --profile minimal --force-non-host"
+            }
+        }
+        if ($toolchains -match "i686-pc-windows-gnu") {
+            try {
+                Invoke-Cargo @("+stable-i686-pc-windows-gnu", "build", "--release", "-p", "ime-tsf-win", "--lib", "--target", "i686-pc-windows-gnu", "--target-dir", $TargetDir)
+                $x86Ok = Test-Path $x86Dll
+            } catch {
+                Write-Warning "32 位 DLL 编译失败，安装包将不含 x86 组件：$_"
+            }
+        }
+    }
+
+    # ---------- 3. 组装 ----------
+    Write-Step "组装安装包目录"
+    Remove-Item $Stage -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force -Path (Join-Path $Stage "data\compiled") | Out-Null
+
+    $required = @(
+        @{ Src = "ime-global-service.exe"; Dst = "RustAI拼音输入法_全局版.exe" },
+        @{ Src = "ime-installer.exe";      Dst = "RustAI拼音输入法_安装程序.exe" },
+        @{ Src = "ime-desktop-ui.exe";     Dst = "AI拼音输入法桌面体验台.exe" },
+        @{ Src = "ime_tsf_win.dll";        Dst = "ime_tsf_win.dll" }
+    )
+    foreach ($item in $required) {
+        $src = Join-Path $Bin $item.Src
+        if (-not (Test-Path $src)) { throw "缺少编译产物：$src" }
+        Copy-Item $src (Join-Path $Stage $item.Dst)
+    }
+    if ($x86Ok) {
+        Copy-Item $x86Dll (Join-Path $Stage "ime_tsf_win_x86.dll")
+    }
+    Copy-Item $Lexicon (Join-Path $Stage "data\compiled\merged_lexicon.bin")
+    Copy-Item (Join-Path $RootDir "LICENSE") $Stage
+    Copy-Item (Join-Path $RootDir "README.md") $Stage
+
+    # 本机路径残留检查（只查完整路径，避免短用户名 "ABC" 在二进制里偶然命中造成误报）
+    $markers = @($env:USERPROFILE, $RootDir) | Where-Object { $_ } | Select-Object -Unique
+    foreach ($f in Get-ChildItem $Stage -File -Include *.exe, *.dll -Recurse) {
+        $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($f.FullName))
+        foreach ($marker in $markers) {
+            if ($text.IndexOf($marker, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                throw "产物 $($f.Name) 中仍包含本机路径 $marker，已中止打包。"
+            }
+        }
+    }
+
+    # ---------- 4. 压缩 ----------
+    if (-not $NoZip) {
+        Write-Step "生成 zip 安装包"
+        Remove-Item $Zip -Force -ErrorAction SilentlyContinue
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $Stage, $Zip, [System.IO.Compression.CompressionLevel]::Optimal, $true, [System.Text.Encoding]::UTF8)
+        Write-Host "`n安装包已生成：$Zip" -ForegroundColor Green
+    }
+
+    Write-Host "`n目录内容：" -ForegroundColor Green
+    Get-ChildItem $Stage | Select-Object Name, Length | Format-Table -AutoSize | Out-Host
+    Write-Host "双拼使用：状态栏 设置 -> 输入与纠错 -> 输入方案 -> 双拼 -> 小鹤双拼，保存后生效。"
+    if (-not $x86Ok) { Write-Warning "本次未包含 32 位 TSF DLL；如需 WPS 等 32 位程序支持，请安装 i686 工具链后重跑。" }
+} finally {
+    Pop-Location
+    if ([System.Environment]::GetEnvironmentVariable("RUSTFLAGS", "Process")) {
+        $env:RUSTFLAGS = $null
+    }
+}

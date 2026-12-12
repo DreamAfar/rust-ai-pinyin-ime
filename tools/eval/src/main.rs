@@ -251,13 +251,13 @@ fn main() {
     );
 
     // 规则重排：大模型关闭的调度器（与 Windows 默认配置相同）
-    let mut rules = DualModeAiOrchestrator::new(OpenAiCompatibleConfig::default());
-    assert!(!rules.cloud_client.config.enabled);
+    let mut rules = DualModeAiOrchestrator::new(OpenAiCompatibleConfig::default(), ime_ai::AiPolicy::desktop());
+    assert!(!rules.llm_client.config.enabled);
 
     // 规则 + 大模型：开启大模型重排并安装进程内打分器
     let mut config = OpenAiCompatibleConfig::default();
     config.enabled = true;
-    let mut ai = DualModeAiOrchestrator::new(config);
+    let mut ai = DualModeAiOrchestrator::new(config, ime_ai::AiPolicy::desktop());
     ai.set_candidate_scorer(Some(Arc::clone(&scorer) as Arc<dyn CandidateScorer>));
     let (notify_tx, notify_rx) = mpsc::channel::<Instant>();
     let notify_tx = std::sync::Mutex::new(notify_tx);
@@ -428,7 +428,7 @@ fn main() {
 /// 每个用例打印规则重排后覆盖整段输入的前 16 个候选：`文本<编码>标签/段数/代价差`，进了候选池的前面带 `+`，
 /// 目标前面带 `*`。最后汇总规则首选的正确数、调度器会不会为它请求大模型。
 fn dump_pools(engine: &ImeCoreEngine, cases: &[Case]) {
-    let mut rules = DualModeAiOrchestrator::new(OpenAiCompatibleConfig::default());
+    let mut rules = DualModeAiOrchestrator::new(OpenAiCompatibleConfig::default(), ime_ai::AiPolicy::desktop());
     let (mut rule_ok, mut asked) = (0usize, 0usize);
     for (id, case) in cases.iter().enumerate() {
         let decoded = engine.decode(&case.pinyin, AppScene::General, &case.context);
@@ -532,7 +532,7 @@ fn typing(engine: &ImeCoreEngine, scorer: &Arc<LlmScorer>, cases: &[Case], expec
     });
     let mut config = OpenAiCompatibleConfig::default();
     config.enabled = true;
-    let mut ai = DualModeAiOrchestrator::new(config);
+    let mut ai = DualModeAiOrchestrator::new(config, ime_ai::AiPolicy::desktop());
     ai.set_candidate_scorer(Some(Arc::clone(&counting) as Arc<dyn CandidateScorer>));
     let (notify_tx, notify_rx) = mpsc::channel::<Instant>();
     let notify_tx = std::sync::Mutex::new(notify_tx);
@@ -687,7 +687,7 @@ fn score_pool(scorer: &LlmScorer, context: &str, pool: &[Candidate]) -> Vec<f64>
 fn explore(engine: &ImeCoreEngine, scorer: &LlmScorer, cases: &[Case]) {
     println!();
     println!("==== 探索：候选池策略 × 替换首选所需的似然优势（直接调用打分器，索引 0 = 规则重排首选）====");
-    let mut rules = DualModeAiOrchestrator::new(OpenAiCompatibleConfig::default());
+    let mut rules = DualModeAiOrchestrator::new(OpenAiCompatibleConfig::default(), ime_ai::AiPolicy::desktop());
     let margins = [0.0, 0.5, 1.0, 1.2, 2.0, 2.3, 3.0];
     type PoolFn = Box<dyn Fn(&[Candidate]) -> Vec<Candidate>>;
     let policies: Vec<(&str, PoolFn)> = vec![
@@ -793,7 +793,7 @@ fn audit(engine: &ImeCoreEngine, scorer: &LlmScorer, path: &Path, limit: usize) 
         eprintln!("读取 {} 失败: {e}", path.display());
         std::process::exit(1);
     });
-    let mut rules = DualModeAiOrchestrator::new(OpenAiCompatibleConfig::default());
+    let mut rules = DualModeAiOrchestrator::new(OpenAiCompatibleConfig::default(), ime_ai::AiPolicy::desktop());
     let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
     // 均匀抽样，避免只看到文件开头的某一类输入
     let eligible: Vec<(&str, &str)> = lines
@@ -864,7 +864,7 @@ fn run_batch(engine: &ImeCoreEngine, input_path: &Path, dump_path: Option<&Path>
         eprintln!("读取 {} 失败: {e}", input_path.display());
         std::process::exit(1);
     });
-    let mut rules = DualModeAiOrchestrator::new(OpenAiCompatibleConfig::default());
+    let mut rules = DualModeAiOrchestrator::new(OpenAiCompatibleConfig::default(), ime_ai::AiPolicy::desktop());
     let mut dump_file = dump_path.map(|p| {
         std::fs::File::create(p).unwrap_or_else(|e| {
             eprintln!("创建 {} 失败: {e}", p.display());

@@ -1,17 +1,19 @@
-//! `ime-ai`: 双模「AI 理解选词」与异步无阻塞并发调度引擎
+//! `ime-ai`: 纯本地双模「AI 理解选词」与异步无阻塞并发调度引擎
 //!
-//! 同时支持：
+//! 全部能力均在本地离线运行，绝不联网上传击键或上下文，支持：
 //! 1. **端侧极速模式（默认，`<0.15ms`）**：基于 KV-Cache 上下文状态预热 + 单次前向 N-Best 重打分 + 句内同音搭配矩阵 + 拼音 Trie 掩码约束 (`PinyinLogitsMask`)
-//! 2. **本地/云端大模型模式（可选，后台异步无阻塞）**：
-//!    - 本地最优解：`Qwen2.5-1.5B-Instruct` / `Qwen2.5-0.5B-Instruct`（Ollama / llama.cpp）
-//!    - 主流云端大模型：**OpenAI (ChatGPT)**、**Anthropic (Claude)**、**Google (Gemini)**
-//!    - **自定义云端 (Custom Cloud)**：DeepSeek、硅基流动、阿里云百炼、OpenRouter 等
-//! 3. **进程内打分器 / 宿主选词器（可选，见 [`inprocess`]）**：不经过 HTTP 的大模型选词后端，
+//! 2. **本机本地大模型模式（可选，后台异步无阻塞）**：
+//!    - 内置一键托管：`Qwen2.5-1.5B-Instruct` / `Qwen2.5-0.5B-Instruct`（Vulkan GPU 加速，仅监听 `127.0.0.1:18434`）
+//!    - 本机回环服务：自动探测并接入本机 Ollama (`11434`)、llama.cpp Server (`8080`)、LM Studio (`1234`)
+//! 3. **进程内打分器 / 宿主选词器（可选，见 [`inprocess`]）**：不经过 HTTP 的本地大模型选词后端，
 //!    供不能创建子进程的平台（iOS 键盘扩展）使用；未安装时行为与上面两种模式完全相同
 
 pub mod inprocess;
 pub mod lm_text;
 pub mod local_engine;
+/// 内置 GGUF 下载 + `llama-server` 托管。只有桌面端能起子进程、放得下几百 MB 权重，
+/// 所以整模块由 `managed-llm` feature 控制；iOS 上它不参与编译，二进制里连符号都不存在。
+#[cfg(feature = "managed-llm")]
 pub mod managed_llm;
 pub mod openai_client;
 pub mod pinyin_mask;
@@ -23,6 +25,7 @@ pub use inprocess::{
     scores_are_usable,
 };
 pub use local_engine::{AiRerankReport, CachedContextState, OnDeviceAiEngine};
+#[cfg(feature = "managed-llm")]
 pub use managed_llm::{BuiltinModelTier, ManagedLocalLlm, MANAGED_LLM_BASE_URL, MANAGED_LLM_PORT};
 pub use openai_client::{
     is_loopback_http_url, parse_loopback_http_url, AiProvider, ChatCompletionRequest,
@@ -48,7 +51,7 @@ struct AsyncRerankJob {
 
 /// 投递给后台线程的任务
 enum AsyncJob {
-    /// HTTP 路径（本机 llama-server / 云端接口）
+    /// 本机回环 HTTP 路径（内置 llama-server / Ollama / LM Studio）
     Http(AsyncRerankJob),
     /// 进程内打分器
     Score(InProcessJob),
@@ -56,15 +59,72 @@ enum AsyncJob {
     Choose(Option<InProcessJob>),
 }
 
-/// 带版本号防抖、后台异步推理与结果缓存的双模 AI 选词调度器
+/// 平台能力与约束声明：AI 层唯一应该分叉的地方。
+///
+/// 两端共用一个编排器，但能做什么不同：
+///
+/// - **Windows 桌面**：可以下载 GGUF 并托管 `llama-server`（`ManagedLocalLlm`），
+///   但产品上只允许连本机回环地址 —— 用户的击键上文不能悄悄发到云端。
+/// - **iOS 键盘扩展**：受系统严格内存上限约束，进程内不可能加载任何模型权重。
+///   端侧能力只能通过宿主选词器（[`HostChooser`]，Swift 侧调用 Apple Foundation Models）参与，
+///   因此它允许云端 API，但绝不允许托管本地大模型。
+///
+/// 这些差异以前散在两处：`managed_llm` 里的 `cfg(target_os = "windows")`，以及
+/// 「Windows 的 5 个入口都调了 `sanitize_local_only`、iOS 一个都没调」。后者让
+/// `sanitize_local_only` 在 iOS 上成了死代码，注释里「这是产品约束的执行点」也不再成立。
+/// 现在收敛成两个布尔量，由宿主在构造编排器时显式声明。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AiPolicy {
+    /// 是否允许 `api_base` 指向非回环地址（云端 API）。
+    /// 为假时配置会被 [`OpenAiCompatibleConfig::sanitize_local_only`] 拦回本机。
+    pub allow_remote: bool,
+    /// 是否允许由本进程下载并托管 `llama-server`（`ManagedLocalLlm`）。
+    /// 为假时该能力整体不可用 —— 在 iOS 上 `managed_llm` 模块根本不参与编译（见 `managed-llm` feature）。
+    pub allow_managed_local: bool,
+}
+
+impl AiPolicy {
+    /// Windows 桌面：只走本机，但可以托管 `llama-server`。
+    pub const fn desktop() -> Self {
+        Self { allow_remote: false, allow_managed_local: true }
+    }
+
+    /// iOS 键盘扩展：允许云端 API，绝不托管本地大模型（系统内存上限）。
+    pub const fn mobile() -> Self {
+        Self { allow_remote: true, allow_managed_local: false }
+    }
+
+    /// 按策略裁剪一份配置。不允许远程时等同于 [`OpenAiCompatibleConfig::sanitize_local_only`]；
+    /// 允许远程时只做与平台无关的下限修正（超时、空模型名），不碰用户的地址与 Key。
+    pub fn sanitize(&self, cfg: &mut OpenAiCompatibleConfig) {
+        if !self.allow_remote {
+            cfg.sanitize_local_only();
+            return;
+        }
+        if cfg.model.trim().is_empty() {
+            cfg.model = cfg.provider.default_model().to_string();
+        }
+        cfg.timeout_ms = cfg.timeout_ms.clamp(200, 5000);
+    }
+}
+
+impl Default for AiPolicy {
+    fn default() -> Self {
+        Self::desktop()
+    }
+}
+
+/// 带版本号防抖、后台异步推理与结果缓存的纯本地双模 AI 选词调度器
 ///
 /// 关键设计：
-/// Windows `WH_KEYBOARD_LL` 低级键盘钩子严禁在回调线程执行耗时网络 I/O。
-/// 因此当开启本地 Ollama 或云端 ChatGPT/Claude/Gemini 时，击键线程仅做 `<0.15ms` 的端侧重排与缓存查表；
-/// 未命中的大模型请求通过 `mpsc` 投递给后台常驻线程，推理完成后写入 `llm_cache` 并触发 UI 刷新回调。
+/// Windows `WH_KEYBOARD_LL` 低级键盘钩子严禁在回调线程执行耗时 I/O。
+/// 因此当开启本地 Qwen / Ollama / llama.cpp 时，击键线程仅做 `<0.15ms` 的端侧重排与缓存查表；
+/// 未命中的本地大模型请求通过 `mpsc` 投递给后台常驻线程，推理完成后写入 `llm_cache` 并触发 UI 刷新回调。
 pub struct DualModeAiOrchestrator {
     pub local_engine: OnDeviceAiEngine,
-    pub cloud_client: OpenAiCompatibleClient,
+    pub llm_client: OpenAiCompatibleClient,
+    /// 本实例的平台策略（构造时声明，之后只读）。见 [`AiPolicy`]
+    pub policy: AiPolicy,
     generation_counter: Arc<AtomicU64>,
     /// 缓存键 → (被选中的候选文本, 来源简称)
     llm_cache: Arc<Mutex<HashMap<String, (String, String)>>>,
@@ -167,12 +227,15 @@ pub const CONTESTED_MEMORY_MIN: f32 = 1.0;
 
 impl Default for DualModeAiOrchestrator {
     fn default() -> Self {
-        Self::new(OpenAiCompatibleConfig::default())
+        Self::new(OpenAiCompatibleConfig::default(), AiPolicy::desktop())
     }
 }
 
 impl DualModeAiOrchestrator {
-    pub fn new(cloud_config: OpenAiCompatibleConfig) -> Self {
+    /// 按平台策略构造。`policy` 只影响「能不能连云端」与「能不能托管本地大模型」，
+    /// 不参与任何评分/调度逻辑 —— 见 [`AiPolicy`]。
+    pub fn new(mut llm_config: OpenAiCompatibleConfig, policy: AiPolicy) -> Self {
+        policy.sanitize(&mut llm_config);
         let generation_counter = Arc::new(AtomicU64::new(0));
         let llm_cache: Arc<Mutex<HashMap<String, (String, String)>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -249,7 +312,8 @@ impl DualModeAiOrchestrator {
 
         Self {
             local_engine: OnDeviceAiEngine::new(),
-            cloud_client: OpenAiCompatibleClient::new(cloud_config),
+            llm_client: OpenAiCompatibleClient::new(llm_config),
+            policy,
             generation_counter,
             llm_cache,
             async_tx,
@@ -262,15 +326,15 @@ impl DualModeAiOrchestrator {
 
     /// 安装（`Some`）或卸载（`None`）进程内打分器。
     ///
-    /// 安装后，只要大模型重排处于开启状态（`cloud_client.config.enabled`），后台任务就改用打分器而不再发起
-    /// HTTP 请求：候选池为 [`select_scoring_pool`]（至多 8 个覆盖整段输入的候选），按 [`choose_by_exact_scores`]
+    /// 安装后，只要大模型重排处于开启状态（`llm_client.config.enabled`），后台任务就改用打分器而不再发起
+    /// 本机 HTTP 请求：候选池为 [`select_scoring_pool`]（至多 8 个覆盖整段输入的候选），按 [`choose_by_exact_scores`]
     /// 决定首选，结果同样写入缓存并触发刷新回调。更新的击键会调用 [`CandidateScorer::cancel`] 让在途的打分中途退出，
     /// 同一时刻至多有一个打分任务在执行、一个在排队。
     pub fn set_candidate_scorer(&self, scorer: Option<Arc<dyn CandidateScorer>>) {
         self.inprocess.set_scorer(scorer);
     }
 
-    /// 安装（`Some`）或卸载（`None`）宿主选词器（Swift 一侧的系统模型或云端调用）。
+    /// 安装（`Some`）或卸载（`None`）宿主选词器（如 Swift 一侧的 Apple 端侧系统模型）。
     ///
     /// 只有在没有安装打分器时才会使用：调度器在后台线程上通过 [`HostChooser::callback`] 发出
     /// [`ChooserEvent::Request`]，宿主算完后调用 [`ChooserHandle::deliver`]（或
@@ -372,7 +436,7 @@ impl DualModeAiOrchestrator {
 
     /// 执行上下文感知选词重排：
     /// 1. 立即执行端侧微模型毫秒级重排（`<0.15ms`）
-    /// 2. 若开启了本地 Qwen / 云端大模型，先查 `llm_cache` 是否已有该上下文+拼音的仲裁结果；
+    /// 2. 若开启了本机本地大模型，先查 `llm_cache` 是否已有该上下文+拼音的仲裁结果；
     ///    若未命中，则异步投递给后台推理线程，绝不阻塞当前击键！
     ///
     /// 不提供个人记忆：首选是个人记忆词（`[记忆·N次]`）时照旧不请求大模型，见 [`Self::rerank_with_user_priors`]
@@ -490,7 +554,7 @@ impl DualModeAiOrchestrator {
         } else {
             true
         };
-        let llm_wanted = self.cloud_client.config.enabled
+        let llm_wanted = self.llm_client.config.enabled
             && !memory_blocks_llm
             && !is_single_char_lookup
             && has_context_or_clause
@@ -548,8 +612,8 @@ impl DualModeAiOrchestrator {
             if plausible.len() >= 2 {
                 let cache_key = format!(
                     "{}:{}:{}\t{}",
-                    self.cloud_client.config.provider.key_id(),
-                    self.cloud_client.config.model,
+                    self.llm_client.config.provider.key_id(),
+                    self.llm_client.config.model,
                     surrounding_context,
                     pinyin_input
                 );
@@ -575,7 +639,7 @@ impl DualModeAiOrchestrator {
                         surrounding_context: surrounding_context.to_string(),
                         scene,
                         candidates: plausible,
-                        config: self.cloud_client.config.clone(),
+                        config: self.llm_client.config.clone(),
                     }));
                 }
             }
@@ -1045,6 +1109,106 @@ mod tests {
     }
 
     #[test]
+    fn test_local_only_loopback_guard_and_legacy_config_migration() {
+        let cfg = OpenAiCompatibleConfig::default();
+        assert_eq!(cfg.provider, AiProvider::LocalQwen);
+        assert!(is_loopback_http_url(&cfg.api_base));
+
+        // 合法的本机回环 HTTP 地址
+        assert!(is_loopback_http_url("http://127.0.0.1:18434/v1"));
+        assert!(is_loopback_http_url("http://127.0.0.1:11434/v1"));
+        assert!(is_loopback_http_url("http://localhost:8080/v1"));
+        assert!(is_loopback_http_url("http://localhost/v1"));
+        assert!(is_loopback_http_url("http://[::1]:1234/v1"));
+
+        // 任何远程云端、HTTPS、局域网 IP、非法端口、控制字符或 `@` 伪装地址必须全部拦截
+        for forbidden in [
+            "https://api.openai.com/v1",
+            "https://api.deepseek.com/v1",
+            "https://api.anthropic.com/v1",
+            "https://generativelanguage.googleapis.com/v1beta",
+            "https://127.0.0.1:18434/v1",
+            "http://api.openai.com/v1",
+            "http://192.168.1.10:11434/v1",
+            "http://127.0.0.1@evil.com/v1",
+            "http://127.0.0.1.evil.com/v1",
+            "http://localhost.evil.com:11434/v1",
+            "http://127.0.0.1:0/v1",
+            "http://127.0.0.1:99999/v1",
+            "http://127.0.0.1:abc/v1",
+            "http://127.0.0.1:18434/v1\r\nHost: evil.com",
+        ] {
+            assert!(!is_loopback_http_url(forbidden), "should reject {forbidden}");
+        }
+
+        // 历史旧版云端配置 JSON 必须能无损反序列化并安全清洗回本地默认配置
+        let legacy_json = r#"{
+            "provider": "OpenAiChatGpt",
+            "api_base": "https://api.openai.com/v1",
+            "api_key": "sk-legacy-key",
+            "model": "gpt-4o-mini",
+            "timeout_ms": 2500,
+            "enabled": true,
+            "saved_profiles": {
+                "openai_chatgpt": {
+                    "api_base": "https://api.openai.com/v1",
+                    "api_key": "sk-legacy-key",
+                    "model": "gpt-4o-mini"
+                }
+            }
+        }"#;
+        let mut migrated: OpenAiCompatibleConfig = serde_json::from_str(legacy_json).unwrap();
+        // 反序列化只忠实还原文件内容，不再像早先那样把云端枚举值吞成 `LocalQwen`：
+        // 那时候「迁移」被塞进了 `Deserialize`，iOS 与 Windows 各写一份，语义就对不上了。
+        // 现在约束只在 `AiPolicy` 里执行 —— 见下面两步。
+        assert_eq!(migrated.provider, AiProvider::OpenAiChatGpt);
+
+        // 桌面策略（只走本机）必须把这条历史云端配置拦回本地默认值
+        AiPolicy::desktop().sanitize(&mut migrated);
+        assert_eq!(migrated.provider, AiProvider::LocalQwen);
+        assert_eq!(migrated.api_base, "http://127.0.0.1:11434/v1");
+        assert_eq!(migrated.model, "qwen2.5:1.5b");
+        assert!(!migrated.enabled);
+
+        // 移动策略（允许云端）保留用户选的 provider 与地址，只做与平台无关的下限修正
+        let mut mobile_cfg: OpenAiCompatibleConfig = serde_json::from_str(legacy_json).unwrap();
+        AiPolicy::mobile().sanitize(&mut mobile_cfg);
+        assert_eq!(mobile_cfg.provider, AiProvider::OpenAiChatGpt);
+        assert_eq!(mobile_cfg.api_base, "https://api.openai.com/v1");
+        assert_eq!(mobile_cfg.model, "gpt-4o-mini");
+        assert!(mobile_cfg.enabled);
+
+        // 移动策略不允许托管本地大模型，但允许云端
+        assert!(!AiPolicy::mobile().allow_managed_local);
+        assert!(AiPolicy::mobile().allow_remote);
+        assert!(AiPolicy::desktop().allow_managed_local);
+        assert!(!AiPolicy::desktop().allow_remote);
+
+        // 即使强行构造远程 URL，客户端调用层也必须直接拒绝
+        let remote_client = OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
+            provider: AiProvider::LocalQwen,
+            api_base: "https://api.openai.com/v1".to_string(),
+            api_key: String::new(),
+            model: "gpt-4o-mini".to_string(),
+            timeout_ms: 900,
+            enabled: true,
+            saved_profiles: Default::default(),
+        });
+        let err = remote_client
+            .query_best_candidate_http(
+                "jishu",
+                "微积分",
+                AppScene::Academic,
+                &[
+                    synthetic_cand("技术", 99.0, &["技术"]),
+                    synthetic_cand("级数", 98.0, &["级数"]),
+                ],
+            )
+            .unwrap_err();
+        assert!(err.contains("本机回环"), "unexpected err: {err}");
+    }
+
+    #[test]
     fn test_short_phrase_plausibility_and_user_memory_priority() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -1352,7 +1516,7 @@ mod tests {
         let lexicon = CompiledLexicon::load_or_build_default(root).unwrap();
         let core = ImeCoreEngine::new(lexicon);
         let mut ai = DualModeAiOrchestrator::default();
-        ai.cloud_client.config.enabled = true;
+        ai.llm_client.config.enabled = true;
 
         let seen: Arc<Mutex<Vec<ChooserRequest>>> = Arc::default();
         let seen_clone = Arc::clone(&seen);

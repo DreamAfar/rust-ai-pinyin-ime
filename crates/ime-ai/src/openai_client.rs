@@ -510,6 +510,13 @@ impl OpenAiCompatibleClient {
         if api_base.is_empty() {
             return Err("API Base URL 不能为空".to_string());
         }
+        // 「本地模型」这个 provider 的语义就是本机回环：地址指向远程时直接拒绝。
+        // 配置在入口处已被 `AiPolicy::desktop().sanitize` 拦回本机，这里是第二道闸 ——
+        // 即使有人绕过配置层手工构造一个远程地址，也不会把用户的上文发出去。
+        // 云端 provider（OpenAI / Claude / Gemini / 自定义）不走这条判断，它们的地址本来就是 https。
+        if self.config.provider == AiProvider::LocalQwen {
+            let _ = parse_loopback_http_url(api_base)?;
+        }
         let model = self.config.model.trim();
         if model.is_empty() {
             return Err("模型名称 (Model) 不能为空".to_string());

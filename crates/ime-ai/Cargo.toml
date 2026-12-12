@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# 内置 GGUF 模型下载与 `llama-server` 进程托管（`managed_llm` 模块）。
+# 只有桌面端能起子进程、放得下几百 MB 权重，Windows 宿主开启；iOS 不开启，
+# 该模块不参与编译 —— 这是「iOS 受系统内存限制跑不了大模型」在构建期的表达。
+managed-llm = []
+
 [dependencies]
 ime-lexicon = { path = "../ime-lexicon" }
 ime-core = { path = "../ime-core" }

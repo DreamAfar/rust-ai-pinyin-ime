@@ -6,11 +6,11 @@
 //! - `extern "C"` 函数只是对它的薄封装，另外负责指针检查和拦截 panic（panic 不能越过 FFI 边界）。
 //!   唯一的例外是 `ime_engine_free`：它销毁引擎，不能与同一引擎上的任何其他调用并发。
 //!
-//! 经由本封装使用时引擎不发起网络请求。调度器里 Windows 版用的 HTTP 路径只在「大模型重排」开关
-//! （`cloud_client.config.enabled`）打开且没有进程内后端时才走；本封装只在装有本地模型或宿主选词器时
+//! 经由本封装使用时引擎不发起网络请求。调度器里 Windows 版用的本机回环 HTTP 路径只在「大模型重排」开关
+//! （`llm_client.config.enabled`）打开且没有进程内后端时才走；本封装只在装有本地模型或宿主选词器时
 //! 才打开这个开关（见 `sync_llm_switch`），而装有它们时调度器不走 HTTP。
-//! 环境变量：创建引擎时 `OpenAiCompatibleConfig::default()` 会读 `IME_OPENAI_API_BASE`、
-//! `IME_OPENAI_API_KEY`、`IME_OPENAI_MODEL` 作为 HTTP 路径的默认配置，按上面所说这里用不到它们。
+//! 环境变量：创建引擎时 `OpenAiCompatibleConfig::default()` 会读 `IME_OPENAI_API_BASE`（仅限本机回环地址）、
+//! `IME_OPENAI_MODEL` 作为本机 HTTP 路径的默认配置，按上面所说这里用不到它们。
 //! 文件只有三处：只读 mmap 的词库、（可选的）个人词库 JSON（后台线程读写，见 `ime_core`），
 //! 以及（可选的）只读 mmap 的本地模型。
 //!
@@ -34,8 +34,8 @@
 mod view;
 
 use ime_ai::{
-    ChooserDelivery, ChooserEvent, ChooserHandle, ChooserMemoryPolicy, DualModeAiOrchestrator,
-    HostChooser, OpenAiCompatibleConfig,
+    AiPolicy, ChooserDelivery, ChooserEvent, ChooserHandle, ChooserMemoryPolicy,
+    DualModeAiOrchestrator, HostChooser, OpenAiCompatibleConfig,
 };
 use ime_core::{AppScene, ImeCoreEngine, ShuangpinScheme};
 use ime_lexicon::CompiledLexicon;
@@ -279,7 +279,10 @@ impl ImeEngine {
             core.enable_persistence(path.to_path_buf());
         }
 
-        let ai = DualModeAiOrchestrator::new(OpenAiCompatibleConfig::default());
+        // iOS 键盘扩展：允许云端 API（端侧模型由 Swift 侧经 HostChooser 注入），
+        // 但绝不托管本地大模型 —— 系统内存上限，进程内加载不了任何权重。
+        let ai =
+            DualModeAiOrchestrator::new(OpenAiCompatibleConfig::default(), AiPolicy::mobile());
         let callbacks = Arc::new(Callbacks::default());
         let for_ai = Arc::clone(&callbacks);
         ai.set_async_notify_callback(Arc::new(move || for_ai.fire_notify()));
@@ -663,9 +666,9 @@ impl ImeEngine {
     }
 
     /// 调度器只在「大模型重排」开关打开时才用打分器 / 选词器；两者都没装时必须关掉，
-    /// 否则它会退回 Windows 版的 HTTP 路径（去连本机的 llama-server）
+    /// 否则它会退回 Windows 版的本机 HTTP 路径（去连本机的 llama-server）
     fn sync_llm_switch(&self, session: &mut KeySession) {
-        session.ai.cloud_client.config.enabled = self.llm_backend_active();
+        session.ai.llm_client.config.enabled = self.llm_backend_active();
     }
 
     /// 这个构建是否包含进程内本地模型支持（`llama` 特性）
@@ -1619,9 +1622,9 @@ mod tests {
         }
     }
 
-    /// 「大模型重排」开关：开着却没有进程内后端时，调度器会走 Windows 版的 HTTP 路径
+    /// 「大模型重排」开关：开着却没有进程内后端时，调度器会走 Windows 版的本机 HTTP 路径
     fn llm_switch(engine: &ImeEngine) -> bool {
-        engine.session().ai.cloud_client.config.enabled
+        engine.session().ai.llm_client.config.enabled
     }
 
     #[test]
@@ -1705,7 +1708,7 @@ mod tests {
         // 模拟「持锁期间 panic，留下不一致的状态」：开关被打开而没有后端
         let poisoned = catch_unwind(AssertUnwindSafe(|| {
             let mut session = engine.session();
-            session.ai.cloud_client.config.enabled = true;
+            session.ai.llm_client.config.enabled = true;
             session.english_passthrough_mode = true;
             panic!("panic while holding the session lock");
         }));

@@ -26,7 +26,7 @@ fn main() {
     let lexicon = CompiledLexicon::load_mmap(&bin).expect("load lexicon");
     let load = t.elapsed();
     let engine = ImeCoreEngine::new(lexicon);
-    let mut ai = DualModeAiOrchestrator::new(OpenAiCompatibleConfig::default());
+    let mut ai = DualModeAiOrchestrator::new(OpenAiCompatibleConfig::default(), ime_ai::AiPolicy::desktop());
     let input = std::io::BufReader::new(std::fs::File::open(&args[3]).expect("inputs"));
     let mut out = BufWriter::new(std::fs::File::create(&args[4]).expect("out"));
     let mut n = 0usize;

@@ -52,7 +52,7 @@ fn enabled_orchestrator() -> (DualModeAiOrchestrator, Receiver<()>) {
     config.enabled = true;
     // 指向一个不可能连通的地址：这些测试里任何 HTTP 请求都不应该发出
     config.api_base = "http://127.0.0.1:9/v1".to_string();
-    let ai = DualModeAiOrchestrator::new(config);
+    let ai = DualModeAiOrchestrator::new(config, ime_ai::AiPolicy::desktop());
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
     ai.set_async_notify_callback(Arc::new(move || {
@@ -272,7 +272,7 @@ fn guards_keep_the_scorer_out() {
     assert!(!ai.inprocess_result_pending());
 
     // 大模型重排关闭
-    ai.cloud_client.config.enabled = false;
+    ai.llm_client.config.enabled = false;
     rerank(&mut ai, "shiyan", CONTEXT);
     assert!(!ai.inprocess_result_pending());
 
@@ -629,7 +629,7 @@ fn http_path_is_used_only_when_nothing_is_installed() {
     let mut config = OpenAiCompatibleConfig::default();
     config.enabled = true;
     config.api_base = format!("http://127.0.0.1:{port}/v1");
-    let mut ai = DualModeAiOrchestrator::new(config);
+    let mut ai = DualModeAiOrchestrator::new(config, ime_ai::AiPolicy::desktop());
 
     assert_eq!(rerank(&mut ai, "shiyan", "上文甲")[0].text, "实验");
     let request = seen_rx.recv_timeout(WAIT).expect("未安装打分器时应发起 HTTP 请求");
