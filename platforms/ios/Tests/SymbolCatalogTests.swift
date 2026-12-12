@@ -2,8 +2,13 @@ import CoreGraphics
 import CoreText
 import Foundation
 import XCTest
-@testable import AIPinyin
+import XCTest
 
+// 不 import 宿主模块：`Keyboard/Logic` 整个目录本来就是 AIPinyinTests 的编译源
+// （见 project.yml 的 AIPinyinTests.sources），`SymbolCatalog.swift` 直接在测试 target 里编译。
+// 写 `@testable import AIPinyin` 反而要求测试 bundle 依赖宿主 App 的 .swiftmodule，
+// 而 AIPinyinTests 的 dependencies 里并没有 AIPinyin target，
+// `xcodebuild build-for-testing` 会报 `unable to resolve module dependency: 'AIPinyin'`。
 final class SymbolCatalogTests: XCTestCase {
     func testAllCategoriesArePopulatedAndDeduplicated() {
         XCTAssertEqual(SymbolCategory.allCases.count, 12)
