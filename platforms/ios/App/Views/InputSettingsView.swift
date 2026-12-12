@@ -62,7 +62,7 @@ struct InputSettingsView: View {
                 .pickerStyle(.segmented)
                 .accessibilityIdentifier("picker-shuangpin")
 
-                if let detail = settings.shuangpin.detail {
+                if let detail = settings.settings.shuangpin.detail {
                     Text(detail)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
