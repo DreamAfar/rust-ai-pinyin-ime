@@ -274,6 +274,11 @@ impl ImeCoreEngine {
     }
 
     /// 执行 L1 毫秒级中英混合解码
+    /// 切换拼音/双拼方案。晶格缓存指纹包含该配置，切换后无需手工清缓存。
+    pub fn set_shuangpin(&mut self, scheme: ShuangpinScheme) {
+        self.shuangpin = scheme;
+    }
+
     pub fn decode(
         &self,
         input: &str,
@@ -1834,6 +1839,127 @@ mod tests {
                 .map(|s| s.code_key.as_str())
                 .collect();
             assert_eq!(zs_syls, vec!["zheng", "shi"]);
+        }
+    }
+
+    /// 双拼开启后，字码映射与词库必须能出对应汉字，不能散成英文原样字母。
+    /// 回归场景来自用户实测：`woaa` -> 我啊、`ulpbuipw` -> 双拼适配（是/适同音）。
+    #[test]
+    fn test_shuangpin_decodes_zero_initial_and_multi_syllable_words() {
+        let mut engine = build_test_engine();
+        engine.set_shuangpin(ShuangpinScheme::Xiaohe);
+        for (input, expected) in [("woaa", "啊"), ("ulpbuipw", "配")] {
+            let out = engine.decode(input, AppScene::General, "");
+            let texts: Vec<&str> = out.candidates.iter().take(8).map(|c| c.text.as_str()).collect();
+            assert!(
+                texts.iter().any(|t| t.contains(expected)),
+                "双拼 {input} 的候选中应包含「{expected}」，实际: {texts:?}"
+            );
+        }
+    }
+
+    /// 双拼预编辑串必须按 2 键一组显示：用户实测 `hdyz` 被错误显示成 `h dyz`，
+    /// 正确应为 `hd'yz`；`yzwfti` 应为 `yz'wf'ti`。
+    #[test]
+    fn test_shuangpin_preedit_uses_pairwise_codes() {
+        let mut engine = build_test_engine();
+        engine.set_shuangpin(ShuangpinScheme::Xiaohe);
+        for (input, expected) in [
+            ("hdyz", vec!["hd", "yz"]),
+            ("yzwfti", vec!["yz", "wf", "ti"]),
+        ] {
+            let out = engine.decode(input, AppScene::General, "");
+            let cand = out
+                .candidates
+                .iter()
+                .find(|c| c.syllable_spans.len() == expected.len())
+                .unwrap_or_else(|| {
+                    panic!("双拼 {input} 未找到 {expected:?} 切分的候选: {:?}", out.candidates)
+                });
+            let codes: Vec<&str> = cand
+                .syllable_spans
+                .iter()
+                .map(|s| s.code_key.as_str())
+                .collect();
+            assert_eq!(codes, expected, "双拼 {input} 的预编辑切分错误");
+        }
+    }
+
+    /// 双拼候选必须严格匹配当前编码：`hdyz` 只能是 `hai'you` 这类 2 音节候选，
+    /// 不得混入 `hai'you'zhe`（还有着）、`hai'yao'zuo`（还要做）等超出输入键数的候选，
+    /// 也不得把第二组 `yz` 退化成 `y` + `z` 两个半音节。
+    /// 回归场景来自用户实测：候选栏只有首选按编码显示，其余都不匹配。
+    #[test]
+    fn test_shuangpin_candidates_match_exact_code() {
+        let mut engine = build_test_engine();
+        engine.set_shuangpin(ShuangpinScheme::Xiaohe);
+        for (input, expected_syls, min_full) in [("hdyz", 2usize, 2usize), ("yzwfti", 3, 1)] {
+            let out = engine.decode(input, AppScene::General, "");
+            assert!(!out.candidates.is_empty(), "双拼 {input} 候选不应为空");
+
+            for c in &out.candidates {
+                let syl_cnt = c.preedit.split('\'').filter(|s| !s.is_empty()).count();
+                assert!(
+                    syl_cnt <= expected_syls,
+                    "双拼 {input} 候选「{}」的 preedit `{}` 有 {syl_cnt} 个音节，超过输入的 {expected_syls} 组键",
+                    c.text,
+                    c.preedit
+                );
+                if c.text.is_ascii() {
+                    continue;
+                }
+                for sp in &c.syllable_spans {
+                    let keys = sp
+                        .code_key
+                        .bytes()
+                        .filter(|b| b.is_ascii_alphabetic())
+                        .count();
+                    assert_eq!(
+                        keys, 2,
+                        "双拼 {input} 候选「{}」的音节码 `{}` 不是 2 键（出现半音节切分）",
+                        c.text, sp.code_key
+                    );
+                }
+            }
+
+            let full: Vec<&str> = out
+                .candidates
+                .iter()
+                .filter(|c| c.consumed_len == input.len() && !c.text.is_ascii())
+                .map(|c| c.text.as_str())
+                .collect();
+            assert!(
+                full.len() >= min_full,
+                "双拼 {input} 覆盖整串编码的候选应至少 {min_full} 个，实际: {full:?}"
+            );
+            let top = &out.candidates[0];
+            assert_eq!(
+                top.preedit.split('\'').filter(|s| !s.is_empty()).count(),
+                expected_syls,
+                "双拼 {input} 首选「{}」应为严格匹配候选，实际 preedit `{}`",
+                top.text,
+                top.preedit
+            );
+        }
+    }
+
+    /// 临时诊断：打印双拼候选的详细来源（排查非严格匹配候选）
+    #[test]
+    #[ignore]
+    fn dump_shuangpin_candidates() {
+        let mut engine = build_test_engine();
+        engine.set_shuangpin(ShuangpinScheme::Xiaohe);
+        for input in ["hdyz", "yzwfti"] {
+            let out = engine.decode(input, AppScene::General, "");
+            println!("=== {input} ===");
+            for (i, c) in out.candidates.iter().take(12).enumerate() {
+                let syl: Vec<&str> = c.syllable_spans.iter().map(|s| s.code_key.as_str()).collect();
+                let segs: Vec<&str> = c.segment_spans.iter().map(|s| s.code_key.as_str()).collect();
+                println!(
+                    "{:>2}. {:<10} preedit={:<16} consumed={} syls={:?} segs={:?} tag={} score={:.2}",
+                    i + 1, c.text, c.preedit, c.consumed_len, syl, segs, c.tag, c.final_score
+                );
+            }
         }
     }
 

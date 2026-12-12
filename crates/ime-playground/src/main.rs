@@ -5,7 +5,7 @@
 //! - 进入交互式 REPL 打字测试台：`cargo run -p ime-playground -- --interactive`
 
 use ime_ai::{DualModeAiOrchestrator, PinyinLogitsMask};
-use ime_core::{AppScene, BilingualLattice, ImeCoreEngine};
+use ime_core::{AppScene, BilingualLattice, ImeCoreEngine, ShuangpinScheme};
 use ime_lexicon::CompiledLexicon;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -337,13 +337,15 @@ fn run_interactive_repl(
     println!("  /scene <code|chat|math|doc|general>  切换模拟焦点应用场景");
     println!("  /ctx <上文内容>                      设置光标前上文 (Surrounding Text)");
     println!("  /dag <拼音或混输串>                  打印中英统一晶格图 (DAG) 所有切分边");
+    println!("  /sp <none|xiaohe>                    切换全拼 / 小鹤双拼（仅本次调试生效）");
     println!("  /quit                                退出");
     println!("直接输入任意拼音或中英混输串（如 `wozaiyongrustxieapi` 或 `jishu`）即可查看实时候选！\n");
 
     let stdin = io::stdin();
     loop {
         print!(
-            "[场景:{} | 上文:\"{}\"] > ",
+            "[{} | 场景:{} | 上文:\"{}\"] > ",
+            core.shuangpin.label(),
             current_scene.label(),
             current_context
         );
@@ -359,6 +361,15 @@ fn run_interactive_repl(
         }
         if input == "/quit" || input == "/exit" {
             break;
+        }
+        if let Some(scheme) = input.strip_prefix("/sp ") {
+            let next = match scheme.trim() {
+                "xiaohe" | "小鹤" | "xh" => ShuangpinScheme::Xiaohe,
+                _ => ShuangpinScheme::None,
+            };
+            core.set_shuangpin(next);
+            println!("  -> 已切换为 {}", next.label());
+            continue;
         }
         if let Some(sc) = input.strip_prefix("/scene ") {
             current_scene = match sc.trim() {

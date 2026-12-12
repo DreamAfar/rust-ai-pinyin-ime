@@ -12,10 +12,34 @@ use ime_ai::{DualModeAiOrchestrator, OpenAiCompatibleConfig, UserMemory};
 
 pub mod emoji;
 use ime_core::user_dict::UserWordRecord;
-use ime_core::{AppScene, Candidate, FuzzyPinyinConfig, ImeCoreEngine, SegmentSpan};
+use ime_core::{AppScene, Candidate, FuzzyPinyinConfig, ImeCoreEngine, SegmentSpan, ShuangpinScheme};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+
+/// 候选栏排列样式（默认横排；旧配置文件缺少该字段时自动按横排处理）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CandidateLayout {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+impl CandidateLayout {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Horizontal => "横排",
+            Self::Vertical => "竖列",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Horizontal => Self::Vertical,
+            Self::Vertical => Self::Horizontal,
+        }
+    }
+}
 
 /// 输入法全局持久化设置（保存于 `%LOCALAPPDATA%\RustAiPinyinIME\ime_config.json`）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -24,6 +48,12 @@ pub struct ImePersistentConfig {
     pub ai_config: OpenAiCompatibleConfig,
     #[serde(default)]
     pub fuzzy_config: FuzzyPinyinConfig,
+    /// 双拼方案（默认全拼；旧配置文件缺少该字段时自动按全拼处理）
+    #[serde(default)]
+    pub shuangpin: ShuangpinScheme,
+    /// 候选栏排列样式（默认横排；旧配置文件兼容）
+    #[serde(default)]
+    pub candidate_layout: CandidateLayout,
     /// Windows 右下角悬浮状态栏用户拖放后的记忆坐标 `(x, y)`（`None` 时使用桌面右下角默认初始位置）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_bar_pos: Option<(i32, i32)>,
@@ -1593,6 +1623,7 @@ impl KeySession {
     /// 动态应用并保存 AI 模型与模糊音配置
     pub fn apply_persistent_config(&mut self, cfg: &ImePersistentConfig) {
         self.core.fuzzy_config = cfg.fuzzy_config.clone();
+        self.core.set_shuangpin(cfg.shuangpin);
         let mut local_ai = cfg.ai_config.clone();
         local_ai.sanitize_local_only();
         self.ai.local_llm_client.config = local_ai;
@@ -3554,9 +3585,17 @@ mod tests {
         let path = dir.join("nested").join("ime_config.json");
         let mut cfg = ImePersistentConfig::default();
         cfg.ai_config.enabled = !cfg.ai_config.enabled;
+        cfg.shuangpin = ShuangpinScheme::Xiaohe;
+        cfg.candidate_layout = CandidateLayout::Vertical;
         cfg.save_to(&path).unwrap();
         let loaded = ImePersistentConfig::load_from(&path);
         assert_eq!(loaded.ai_config.enabled, cfg.ai_config.enabled);
+        assert_eq!(loaded.shuangpin, ShuangpinScheme::Xiaohe);
+        assert_eq!(loaded.candidate_layout, CandidateLayout::Vertical);
+        // 旧配置（无 shuangpin / candidate_layout 字段）应回退到全拼 + 横排
+        let legacy: ImePersistentConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.shuangpin, ShuangpinScheme::None);
+        assert_eq!(legacy.candidate_layout, CandidateLayout::Horizontal);
         // 文件缺失或损坏时退回默认值
         assert_eq!(
             ImePersistentConfig::load_from(&dir.join("missing.json")).ai_config.enabled,

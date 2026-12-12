@@ -8,7 +8,8 @@
 //! 5. 黄金第二候选位（Guaranteed 2nd Slot）解决中英重叠短词冲突
 //! 6. 智能盘古之白（Auto-Spacing）中英文边界自动空格格式化
 
-use crate::lattice::{BilingualLattice, EdgeKind, LatticeEdge};
+use crate::lattice::{is_strict_shuangpin_chinese_edge, BilingualLattice, EdgeKind, LatticeEdge};
+use crate::pinyin::ShuangpinScheme;
 use crate::user_dict::UserDict;
 use ime_lexicon::{CompiledLexicon, DomainTag};
 use serde::{Deserialize, Serialize};
@@ -362,6 +363,12 @@ impl BilingualDecoder {
                 }
             }
 
+            // 双拼下每个音节固定 2 键；个人记忆注入的边也要遵守同一严格匹配约束，
+            // 否则会重新带回调不出的长码词（如 `hdyz` 记忆里误存过「还有着」）。
+            if lattice.shuangpin != ShuangpinScheme::None {
+                edges_at_i.retain(|e| is_strict_shuangpin_chinese_edge(&lattice.input, e));
+            }
+
             for edge in &edges_at_i {
                 // 禁止任何未锁定边跨越或侵入已锁定的区间 [p_start, p_end)
                 let overlaps_pin = pinned_segments
@@ -593,7 +600,7 @@ impl BilingualDecoder {
             let syllable_spans = effective_edges
                 .iter()
                 .filter(|e| !e.text.is_empty())
-                .flat_map(|e| split_edge_into_syllables(&lattice.input, e))
+                .flat_map(|e| split_edge_into_syllables(&lattice.input, e, lattice.shuangpin))
                 .collect();
 
             candidates.push(Candidate {
@@ -1224,7 +1231,8 @@ impl BilingualDecoder {
                 return false;
             }
             let is_full_input = edge.start == 0 && edge.end == n;
-            let syl_spans = split_edge_into_syllables(&lattice.input, edge);
+            let syl_spans =
+                split_edge_into_syllables(&lattice.input, edge, lattice.shuangpin);
             let tag = if edge.is_fuzzy {
                 format!("[纠错 {}]", edge.code_key)
             } else if is_full_input && edge.pronunciation_hint.is_some() {
@@ -1608,6 +1616,32 @@ impl BilingualDecoder {
                     }
                 }
             }
+        }
+
+        // 双拼最终防线：任何候选的 preedit 音节数都不能超过输入能容纳的双拼键组数。
+        // 严格匹配当前双拼编码的词组排在前缀单字之前；个人记忆候选保持置顶。
+        if lattice.shuangpin != ShuangpinScheme::None {
+            let max_syls = (n / 2).max(1);
+            candidates.retain(|c| {
+                c.preedit
+                    .split('\'')
+                    .filter(|s| !s.is_empty())
+                    .count()
+                    <= max_syls
+            });
+            let expected_syls = n / 2;
+            candidates.sort_by_key(|c| {
+                let syl_cnt = c
+                    .preedit
+                    .split('\'')
+                    .filter(|s| !s.is_empty())
+                    .count();
+                let strict_full = !c.text.is_ascii()
+                    && syl_cnt == expected_syls
+                    && c.consumed_len == expected_syls * 2;
+                let memory = c.tag.starts_with("[记忆");
+                if strict_full || memory { 0u8 } else { 1u8 }
+            });
         }
 
         candidates
@@ -2547,9 +2581,79 @@ fn align_syllables_global(
     best_path
 }
 
+/// 双拼专用：词库 `code_key` 是全拼音节，原始输入每 2 键一个音节。
+/// 按原始键位切分，保证预编辑栏显示 `hd'yz` 而不是 `h dyz`。
+fn split_shuangpin_edge(input: &str, edge: &LatticeEdge) -> Option<Vec<SegmentSpan>> {
+    let syls: Vec<&str> = edge
+        .code_key
+        .split('\'')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if syls.is_empty() || syls.len() > 6 {
+        return None;
+    }
+    let chars: Vec<char> = edge.text.chars().collect();
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(syls.len());
+    let mut cur = edge.start;
+
+    for (idx, _) in syls.iter().enumerate() {
+        let mut s = cur;
+        let mut picked = 0;
+        while s < edge.end && picked < 2 {
+            let b = bytes[s];
+            if b == b'\'' {
+                s += 1;
+                continue;
+            }
+            if !b.is_ascii_lowercase() {
+                return None;
+            }
+            picked += 1;
+            s += 1;
+        }
+        if picked != 2 {
+            return None;
+        }
+        out.push(SegmentSpan {
+            start: cur,
+            end: s,
+            text: chars
+                .get(idx)
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| edge.text.clone()),
+            code_key: input.get(cur..s)?.to_string(),
+        });
+        cur = s;
+    }
+
+    // 允许末尾显式分隔符，但不能有未被任何音节消费的字母
+    while cur < edge.end && bytes[cur] == b'\'' {
+        cur += 1;
+    }
+    if cur != edge.end {
+        return None;
+    }
+    Some(out)
+}
+
 /// 将单条晶格图边（如多字中文词 `0..9 "wo'shi'yong" -> "我使用"`）拆解为逐个独立音节区间
 /// 这样预编辑音节栏中的每一个拼音音节都有精确对应的 `[start..end]` 字节范围与单字
-fn split_edge_into_syllables(input: &str, edge: &LatticeEdge) -> Vec<SegmentSpan> {
+fn split_edge_into_syllables(
+    input: &str,
+    edge: &LatticeEdge,
+    shuangpin: ShuangpinScheme,
+) -> Vec<SegmentSpan> {
+    // 双拼下 `code_key` 是词库里的全拼（如 `hai'you`），而原始输入是每音节 2 键（如 `hdyz`）。
+    // 必须先按 2 键一组切原始输入，并把 code_key 改写回 `hd'yz`，否则预编辑栏会错误显示 `h dyz`。
+    if shuangpin != ShuangpinScheme::None
+        && matches!(edge.kind, EdgeKind::ChineseWord | EdgeKind::ChineseChar)
+    {
+        if let Some(spans) = split_shuangpin_edge(input, edge) {
+            return spans;
+        }
+    }
+
     if !edge.code_key.contains('\'') {
         if let Some(spans) =
             split_raw_pinyin_to_char_spans(input, edge.start, edge.end, &edge.text)

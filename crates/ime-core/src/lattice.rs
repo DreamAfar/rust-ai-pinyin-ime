@@ -55,6 +55,8 @@ pub struct BilingualLattice {
     pub input: String,
     /// `edges_from[i]` 存储所有从字符下标 `i` 出发的候选边
     pub edges_from: Vec<Vec<LatticeEdge>>,
+    /// 构建本图时使用的拼音方案；解码阶段据此按原始双拼键位切分预编辑串
+    pub shuangpin: ShuangpinScheme,
 }
 
 impl BilingualLattice {
@@ -71,8 +73,12 @@ impl BilingualLattice {
             return Self {
                 input: String::new(),
                 edges_from,
+                shuangpin,
             };
         }
+
+        // 双拼开启时禁用全拼专属的简拼/前缀补全逻辑，否则双拼键码会被当成全拼缩写或残缺音节
+        let shuangpin_on = shuangpin != ShuangpinScheme::None;
 
         // 1. 提取所有合法的全拼/模糊音/双拼/单字母简拼音节步
         let spans = extract_syllable_spans(input, fuzzy, shuangpin);
@@ -109,7 +115,7 @@ impl BilingualLattice {
                     &spans_at,
                     &mut edges_from[start_pos],
                 );
-            } else if start_pos == 0 && (2..=6).contains(&n) && !spans_at[1].is_empty() {
+            } else if !shuangpin_on && start_pos == 0 && (2..=6).contains(&n) && !spans_at[1].is_empty() {
                 // 2.1 首音节声母简拼 + 后继全拼音节（混拼，如 `zme` -> 怎么、`sme` -> 什么、`wmen` -> 我们、`dfang` -> 地方）
                 let first_c = &input[0..1];
                 if first_c.as_bytes()[0].is_ascii_lowercase() {
@@ -134,6 +140,10 @@ impl BilingualLattice {
         // 3. 扫描首字母简拼前缀树 (`abbrev_trie`)，支持如 `jsj` -> `计算机`, `wzj` -> `为自己 / 我在... / 我...`
         let lower_input = input.to_ascii_lowercase();
         for start_pos in 0..n {
+            // 简拼、残缺音节补全都是全拼概念；双拼下两个字母就是一个完整音节，必须跳过
+            if shuangpin_on {
+                continue;
+            }
             let suffix = &input[start_pos..];
             if !suffix.as_bytes()[0].is_ascii_lowercase() {
                 continue;
@@ -446,11 +456,42 @@ impl BilingualLattice {
             }
         }
 
+        // 双拼严格匹配：每个音节固定占 2 个原始输入键。全拼专属的「半音节补全」
+        // 路径（把第二组 `yz` 当成 `y` + `z` 去补出 `hai'you'zhe`、`hai'yao'zuo`）
+        // 在这里被统一剔除，否则候选中会混入根本不匹配当前双拼编码的多字词。
+        if shuangpin_on {
+            for edges in &mut edges_from {
+                edges.retain(|e| is_strict_shuangpin_chinese_edge(input, e));
+            }
+        }
+
         Self {
             input: input.to_string(),
             edges_from,
+            shuangpin,
         }
     }
+}
+
+/// 双拼模式下中文边是否严格匹配原始输入：覆盖的字母键数必须恰好等于
+/// `code_key` 音节数 × 2。英文边、分隔符边与非中文边不受此约束。
+pub(crate) fn is_strict_shuangpin_chinese_edge(input: &str, edge: &LatticeEdge) -> bool {
+    if !matches!(edge.kind, EdgeKind::ChineseWord | EdgeKind::ChineseChar) {
+        return true;
+    }
+    let Some(slice) = input.get(edge.start..edge.end) else {
+        return false;
+    };
+    let key_len = slice.bytes().filter(|b| b.is_ascii_alphabetic()).count();
+    let syl_cnt = edge
+        .code_key
+        .split('\'')
+        .filter(|s| !s.is_empty())
+        .count();
+    if key_len == 0 || syl_cnt == 0 {
+        return true;
+    }
+    key_len == syl_cnt * 2
 }
 
 #[allow(clippy::too_many_arguments)]
