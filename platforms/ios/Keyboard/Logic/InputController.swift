@@ -49,6 +49,14 @@ final class InputController {
     private var aiRequestedAt: TimeInterval?
     /// 删除撤销日志：删除键右滑逐步还原、下滑整批撤销都靠它
     private var journal = DeletionJournal()
+    /// 本批删除是否已经跟宿主对过一次账。
+    ///
+    /// 每批删除开头读一次代理把上文对齐，之后整批都信本地副本 —— 一批删除里只有键盘自己在改文字，
+    /// 副本靠 `didDeleteBackward` 就能跟上，不必逐字读代理（那是跨进程调用，连删几十个字会明显卡）。
+    /// 每批开头必须对一次，是因为宿主那边可能刚动过文字或光标（点别处定位、自动更正、自动填充，
+    /// 还有些 App 压根不发 `textDidChange`），副本一旦跟不上，记进撤销日志的就是别的字，
+    /// 右滑时会把更早以前删掉的内容插回来。
+    private var deleteSessionSynced = false
     /// 删除键上滑清空时最多删这么多字：代理只给光标前两三百字，再多多半是宿主异常，别把主线程拖死
     private static let clearLimit = 200
     /// 一次手势要连删多个字：中间过程不必每删一个字都重画界面，攒到结束再画一次
@@ -162,6 +170,7 @@ final class InputController {
         resetComposition()
         journal.removeAll()
         context.invalidate()
+        deleteSessionSynced = false
         pendingRetroactiveDot = false
         forcedEnglish = traits.startsInEnglish
         if let snapshot, !snapshot.isEmpty, !forcedEnglish {
@@ -190,6 +199,8 @@ final class InputController {
     func hostTextDidChange() {
         context.invalidate()
         pendingRetroactiveDot = false
+        // 宿主刚动过文字：下一批删除开头必须重新对账，否则会拿旧副本记撤销日志
+        deleteSessionSynced = false
     }
 
     /// 放弃当前输入（键盘收起、换输入框）
@@ -342,15 +353,15 @@ final class InputController {
             setView(engine.currentView())
             changed = true
         }
-        // 代理只能从光标处往前删，没有「全选删除」：逐字删到没有为止
-        var guardCount = 0
-        while guardCount < Self.clearLimit,
-              let text = output?.documentContextBeforeInput,
-              let last = text.last {
-            journal.record(.text(last))
+        // 代理只能从光标处往前删，没有「全选删除」：逐字删到没有为止。
+        //
+        // 上文只读**一次**：每删一个字都去问代理是跨进程调用，长文本下 200 次能把主线程拖住，
+        // 用户看到的就是「上滑清空卡一下」。读到的这一窗（≤ clearLimit）正好就是要删的量。
+        let before = output?.documentContextBeforeInput ?? ""
+        for ch in before.suffix(Self.clearLimit).reversed() {
+            journal.record(.text(ch))
             deleteBackward()
             changed = true
-            guardCount += 1
         }
         pendingRetroactiveDot = false
         return changed
@@ -365,6 +376,8 @@ final class InputController {
     /// 删除手势结束（抬手）：之后的下滑只撤销新手势里删掉的东西
     func sealDeleteBurst() {
         journal.sealBurst()
+        // 下一批删除开头重新跟宿主对账
+        deleteSessionSynced = false
     }
 
     /// 退格一次，返回是否真的删掉了什么
@@ -380,9 +393,15 @@ final class InputController {
     }
 
     /// 退格一次，并把删掉的字符记进撤销日志。
-    /// 优先用本地上文：`ContextTracker` 只在一段输入开始时读一次代理，逐键读代理太贵；
-    /// 本地副本不可信（宿主那边动过文字）时才去问宿主。
+    ///
+    /// 每批删除的第一个字以宿主为准（读一次代理），之后整批信本地副本：一批删除里只有键盘自己在改
+    /// 文字，副本一定跟得上；而逐字读代理是跨进程调用，连删几十个字会明显卡。
     private func deleteBackwardRecording() {
+        if !deleteSessionSynced {
+            // 和宿主对账：宿主给的可能是空串（真没东西可删），也可能是刚被自动更正改过的文字
+            context.refresh(from: output?.documentContextBeforeInput)
+            deleteSessionSynced = true
+        }
         let cached = context.isFresh ? context.text?.last : nil
         if let deleted = cached ?? output?.documentContextBeforeInput?.last {
             journal.record(.text(deleted))

@@ -82,15 +82,37 @@ final class CandidateCell: UIControl {
     }
 
     func configure(_ candidate: IMECandidate, index: Int, isFirst: Bool, landscape: Bool) {
+        // 已经是这个候选了就别再配一遍：拼富文本、设 label、设无障碍属性都是主线程上的实打实开销，
+        // 键盘每次刷新、每次布局都会走到这里，重复配置纯属白烧
+        let boosted = Self.isAIBoosted(candidate)
+        let key = ConfigureKey(text: candidate.text,
+                               hint: candidate.pronunciationHint ?? "",
+                               isFirst: isFirst,
+                               landscape: landscape,
+                               boosted: boosted)
+        guard key != configuredKey else {
+            self.index = index
+            return
+        }
+        configuredKey = key
         self.index = index
         label.attributedText = Self.attributedTitle(for: candidate, isFirst: isFirst, landscape: landscape)
-        let boosted = Self.isAIBoosted(candidate)
         marker.isHidden = !boosted
         backdrop.backgroundColor = isFirst ? KeyboardTheme.firstCandidateBackground : .clear
         accessibilityIdentifier = candidate.text
         accessibilityLabel = Self.accessibilityDescription(for: candidate, boosted: boosted)
         setNeedsLayout()
     }
+
+    private struct ConfigureKey: Equatable {
+        let text: String
+        let hint: String
+        let isFirst: Bool
+        let landscape: Bool
+        let boosted: Bool
+    }
+
+    private var configuredKey: ConfigureKey?
 
     static func accessibilityDescription(for candidate: IMECandidate, boosted: Bool) -> String {
         var parts = [candidate.text]

@@ -130,8 +130,14 @@ final class KeyView: UIView {
     }
 
     func configure(_ newFace: Face, accessibilityLabel: String, accessibilityHint: String? = nil) {
-        self.accessibilityLabel = accessibilityLabel
-        self.accessibilityHint = accessibilityHint
+        // 无障碍属性只在真的变了才写：每写一次 UIKit 都要作废并重建这个键的无障碍缓存，
+        // 而 `KeyboardView.apply` 一次要过四十几个键 —— 键盘每次刷新都白烧一遍，是打字卡顿的一部分
+        if self.accessibilityLabel != accessibilityLabel {
+            self.accessibilityLabel = accessibilityLabel
+        }
+        if self.accessibilityHint != accessibilityHint {
+            self.accessibilityHint = accessibilityHint
+        }
         guard newFace != face else { return }
         let layoutChanged = (newFace.subTitle != nil) != (face?.subTitle != nil)
             || newFace.fontSize != face?.fontSize

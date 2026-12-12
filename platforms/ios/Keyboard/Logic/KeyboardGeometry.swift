@@ -237,6 +237,8 @@ struct KeyboardTouchTracker {
     /// 低于这个速度（pt/s）不加速，到这个速度吃满放大倍数
     static let deleteSlideBoostStartSpeed: CGFloat = 500
     static let deleteSlideBoostFullSpeed: CGFloat = 2200
+    /// 一次触摸事件里最多还原几个字。还原不加速，再加这道上限，避免手指一抖吐出好几个字
+    static let deleteSlideMaxRestorePerEvent = 2
 
     struct Preview: Equatable {
         let keyIndex: Int
@@ -584,9 +586,13 @@ struct KeyboardTouchTracker {
         state.deleteLastX = point.x
         state.deleteLastTime = time
 
-        // 速度放大：同一段位移，划得越快删得越多（慢滑 1 倍，快滑最多 2.5 倍）
+        // 速度放大：同一段位移，划得越快删得越多（慢滑 1 倍，快滑最多 2.5 倍）。
+        //
+        // **只放大「删」，不放大「还原」**：右滑还原是精确对位的操作，用户划一下就想回一个字。
+        // 以前这里两个方向都乘 boost，快速右滑一下会连还 2~3 个字，把更早以前删掉的内容也一起
+        // 捞回来 —— 用户看到的就是「有时会恢复成之前删除的文字」，而且快慢不同结果还不一样。
         var boost: CGFloat = 1
-        if seconds > 0 {
+        if segment < 0, seconds > 0 {
             let speed = abs(segment) / seconds
             let span = Self.deleteSlideBoostFullSpeed - Self.deleteSlideBoostStartSpeed
             let ratio = min(max((speed - Self.deleteSlideBoostStartSpeed) / span, 0), 1)
@@ -596,7 +602,8 @@ struct KeyboardTouchTracker {
         let steps = Int((state.deleteRemainder / Self.deleteSlideStepWidth).rounded(.towardZero))
         if steps != 0 {
             state.deleteRemainder -= CGFloat(steps) * Self.deleteSlideStepWidth
-            out.deleteSteps = steps
+            // 一次事件里累计的还原量再兜一道：手指抖动 / 帧率抖动下也别一口气吐好几个字
+            out.deleteSteps = steps > 0 ? min(steps, Self.deleteSlideMaxRestorePerEvent) : steps
         }
         tracked[id] = state
         return out

@@ -20,6 +20,9 @@ final class CandidateGridView: UIView, UICollectionViewDataSource, UICollectionV
     /// 每个候选的宽度，按 GridPacking 排好，每行正好排满
     private var cellWidths: [CGFloat] = []
     private var packedWidth: CGFloat = 0
+    /// 上一次量出来的候选固有宽度（与可用宽度无关），以及量它们时的候选指纹
+    private var neededWidths: [CGFloat] = []
+    private var measuredFingerprint: Int?
 
     /// 默认列数；展开内屏等宽幅画面（≥600pt）自动扩至 8 列
     static let columns: CGFloat = 6
@@ -84,10 +87,26 @@ final class CandidateGridView: UIView, UICollectionViewDataSource, UICollectionV
         }
         let cols = columnCount
         let unit = available / cols
-        let needed = candidates.map { CandidateCell.width(for: $0, isFirst: true, landscape: landscape) }
-        let spans = GridPacking.spans(neededWidths: needed, unit: unit, columns: Int(cols))
+        // 候选没变就别重新排版量宽度：`pack()` 会在 `show()` 和 `layoutSubviews` 里反复走到，
+        // 展开网格后又可能攒到上百个候选，每次全量 `size(withAttributes:)` 一遍会明显卡一下
+        let fingerprint = candidateFingerprint()
+        if fingerprint != measuredFingerprint || neededWidths.count != candidates.count {
+            neededWidths = candidates.map { CandidateCell.width(for: $0, isFirst: true, landscape: landscape) }
+            measuredFingerprint = fingerprint
+        }
+        let spans = GridPacking.spans(neededWidths: neededWidths, unit: unit, columns: Int(cols))
         // 向下取整，免得一行的总宽因为小数超出而折行
         cellWidths = spans.map { floor(CGFloat($0) * unit) }
+    }
+
+    private func candidateFingerprint() -> Int {
+        var hasher = Hasher()
+        hasher.combine(landscape)
+        for candidate in candidates {
+            hasher.combine(candidate.text)
+            hasher.combine(candidate.pronunciationHint)
+        }
+        return hasher.finalize()
     }
 
     private var rowHeight: CGFloat { landscape ? 40 : 48 }

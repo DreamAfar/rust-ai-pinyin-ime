@@ -563,6 +563,29 @@ final class InputControllerTests: XCTestCase {
         XCTAssertEqual(output.hostText, "你好世")
     }
 
+    /// 宿主背着键盘改过文字（自动更正、自动填充、点别处定位光标，以及压根不发 `textDidChange` 的 App）时，
+    /// 撤销日志必须记**宿主里真正被删掉的那个字**。
+    ///
+    /// 回归守护：以前直接用本地缓存里最后一个字，缓存一旦跟不上，右滑还原插回来的就是更早以前的字
+    /// —— 用户看到的就是「有时会恢复成之前删除的文字」。
+    func testDeleteRecordsHostTruthWhenLocalContextIsStale() {
+        output.hostText = "今天天气不错"
+        controller.hostTextDidChange()
+        // 敲一个字让本地上下文对齐到「今天天气不错」（此时 isFresh = true）
+        type("n")
+        XCTAssertEqual(controller.view.preeditText, "n")
+        // 放弃这次组合，但不碰上下文
+        controller.resetComposition()
+        // 宿主把文字整个换掉，却没有通知键盘：本地缓存还停在「今天天气不错」
+        output.hostText = "你好"
+
+        XCTAssertTrue(controller.slideDelete(-1))
+        XCTAssertEqual(output.hostText, "你")
+
+        XCTAssertTrue(controller.slideDelete(1), "右滑还回来的是宿主里真正被删掉的那个字")
+        XCTAssertEqual(output.hostText, "你好", "不能把缓存里更早以前的「错」插回来")
+    }
+
     func testSlideDeleteInsideCompositionRestoresTheTypedKeys() {
         type("ni")
         XCTAssertEqual(controller.view.preeditText, "ni")

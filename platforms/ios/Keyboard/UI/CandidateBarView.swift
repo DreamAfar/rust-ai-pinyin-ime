@@ -117,11 +117,34 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
             let isFirst = i == 0
             let width = CandidateCell.width(for: candidates[i], isFirst: isFirst, landscape: landscape)
             cell.isHidden = false
-            cell.configure(candidates[i], index: i, isFirst: isFirst, landscape: landscape)
             cell.frame = CGRect(x: x, y: 0, width: width, height: height)
             x += width
         }
         scrollView.contentSize = CGSize(width: x + 4, height: height)
+        updateVisibleCells()
+    }
+
+    /// 只给真正会出现在屏幕上的候选配文字。
+    ///
+    /// 一次组合可能有二十几个候选，一屏只看得见五六个。每个 `configure` 都要拼一份富文本、
+    /// 写一次 label、再写两次无障碍属性 —— 二十几个全配一遍是打字卡顿的主要来源。
+    /// 这里按可见范围（左右各多留一屏，滑动时不会露白）挑着配，滚动时补上。
+    private func updateVisibleCells() {
+        guard !cells.isEmpty else { return }
+        let width = scrollView.bounds.width
+        guard width > 0 else {
+            // 还没走完首次布局（bounds 是 0）：先按条数配几个，等 layoutSubviews 再补全
+            for (i, cell) in cells.prefix(8).enumerated() where i < candidates.count {
+                cell.configure(candidates[i], index: i, isFirst: i == 0, landscape: landscape)
+            }
+            return
+        }
+        // 左右各多配一屏：滚动时不会出现"滚进来还是空白"的一瞬间
+        let visible = scrollView.bounds.insetBy(dx: -max(width, 120), dy: 0)
+        for (i, cell) in cells.enumerated() where i < candidates.count {
+            guard !cell.isHidden, cell.frame.intersects(visible) else { continue }
+            cell.configure(candidates[i], index: i, isFirst: i == 0, landscape: landscape)
+        }
     }
 
     @objc private func cellTouchDown(_ cell: CandidateCell) {
@@ -139,6 +162,8 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        // 滚进来的候选这时候才配文字（`layoutCells` 只配了首屏附近的）
+        updateVisibleCells()
         guard hasMore, !requestedMore else { return }
         let remaining = scrollView.contentSize.width - scrollView.contentOffset.x - scrollView.bounds.width
         if remaining < scrollView.bounds.width / 2 {
