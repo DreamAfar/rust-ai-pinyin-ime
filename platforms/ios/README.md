@@ -160,7 +160,7 @@ scripts/build-rust.sh            # 或 scripts/build-rust.sh --no-llama：不含
 
 ### 词库：随包内置，可下载更新
 
-完整词库（`merged_lexicon.bin`，编译后约 55 MB）由雾凇拼音全量词表（`8105 + base + ext + tencent + others`，其中无注音的 `tencent` 经 `tools/lexicon/rime_encode.py` 按 Rime ScriptEncoder 兼容规则自动注音并结合 ARPA 1-gram 校准权重，以 `SUPPLEMENT_SOURCE_SCALE=0.5` 冻结基线归一化后融合，共约 188 万中文词条 + 2.1 万英文词条）与 Fcitx5 `libime` 100 万统计二元语法（`LGPL-2.1+`）编译而来。
+完整词库（`merged_lexicon.bin`，编译后约 232 MB）由雾凇拼音全量词表（`8105 + base + ext + tencent + others`，其中无注音的 `tencent` 经 `tools/lexicon/rime_encode.py` 按 Rime ScriptEncoder 兼容规则自动注音并结合 ARPA 1-gram 校准权重，以 `SUPPLEMENT_SOURCE_SCALE=0.5` 冻结基线归一化后融合，共约 188 万中文词条 + 2.1 万英文词条）与 Fcitx5 `libime` 100 万统计二元语法（`LGPL-2.1+`）编译而来。内置之后未签名 ipa 从约 7 MB 涨到约 70 MB（词库本身压缩率高），装到设备上占 232 MB。
 
 **为什么内置**：键盘扩展在未开启「允许完全访问」时读不到 App Group，也就没法从 App 里拿到下载好的词库，只能退回 6.5 万词的基础词库。侧载安装的用户多数不会去开完全访问，所以完整词库直接打进键盘包。
 
