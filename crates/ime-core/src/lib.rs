@@ -866,6 +866,25 @@ mod tests {
         ImeCoreEngine::new(lexicon)
     }
 
+    /// 诊断用：打印双拼输入的真实候选，人工核对严格匹配。
+    /// `cargo test -p ime-core dump_shuangpin -- --ignored --nocapture`
+    #[test]
+    #[ignore = "诊断用：需要本地词库"]
+    fn dump_shuangpin_candidates() {
+        let mut core = build_test_engine();
+        core.shuangpin = ShuangpinScheme::Xiaohe;
+        for input in ["hdyz", "woaa", "ulpbuipw", "nihk"] {
+            let out = core.decode(input, AppScene::Chat, "");
+            println!("输入 {input} → {} 个候选", out.candidates.len());
+            for (i, c) in out.candidates.iter().take(8).enumerate() {
+                println!(
+                    "  {i}. {} [{}] preedit={} consumed={}",
+                    c.text, c.tag, c.preedit, c.consumed_len
+                );
+            }
+        }
+    }
+
     /// 个人词库持久化测试用的临时目录，结束时删掉
     struct TempDir(PathBuf);
 

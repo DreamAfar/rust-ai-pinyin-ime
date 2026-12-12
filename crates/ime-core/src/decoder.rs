@@ -2098,6 +2098,32 @@ impl BilingualDecoder {
             }
         }
 
+        // 双拼兜底：半音节补全、简拼残留仍可能混进多音节伪候选（输入 `hdyz` 只够两个音节，
+        // 却出现 `hai'you'zhe`）。这里按「每音节 2 键」再过滤一次，并把覆盖整串编码的
+        // 严格候选稳定排到前面；个人记忆候选保持置顶。
+        if lattice.shuangpin != crate::pinyin::ShuangpinScheme::None {
+            let expected_syls = (n / 2).max(1);
+            candidates.retain(|c| {
+                c.preedit
+                    .split('\'')
+                    .filter(|s| !s.is_empty())
+                    .count()
+                    <= expected_syls
+            });
+            candidates.sort_by_key(|c| {
+                let syl_cnt = c.preedit.split('\'').filter(|s| !s.is_empty()).count();
+                let strict_full = !c.text.is_ascii()
+                    && syl_cnt == expected_syls
+                    && c.consumed_len == expected_syls * 2;
+                let memory = c.tag.starts_with("[记忆");
+                if strict_full || memory {
+                    0u8
+                } else {
+                    1u8
+                }
+            });
+        }
+
         candidates
     }
 }

@@ -58,6 +58,8 @@ pub struct BilingualLattice {
     pub input: String,
     /// `edges_from[i]` 存储所有从字符下标 `i` 出发的候选边
     pub edges_from: Vec<Vec<LatticeEdge>>,
+    /// 构建时使用的双拼方案。解码阶段据此再做一次严格匹配过滤（个人记忆边合并之后）
+    pub shuangpin: ShuangpinScheme,
 }
 
 impl BilingualLattice {
@@ -74,6 +76,7 @@ impl BilingualLattice {
             return Self {
                 input: String::new(),
                 edges_from,
+                shuangpin,
             };
         }
 
@@ -776,11 +779,37 @@ impl BilingualLattice {
             }
         }
 
+        // 双拼严格匹配：每个音节固定占 2 个原始输入键。半音节补全、简拼等分支会补出
+        // `hai'you'zhe` 这类多音节伪候选（输入只有 `hdyz`），在这里统一剔除。
+        if shuangpin != ShuangpinScheme::None {
+            for edges in &mut edges_from {
+                edges.retain(|e| is_strict_shuangpin_chinese_edge(input, e));
+            }
+        }
+
         Self {
             input: input.to_string(),
             edges_from,
+            shuangpin,
         }
     }
+}
+
+/// 双拼下判断一条中文边是否严格匹配输入键数：每个音节固定 2 键。
+/// 英文边、以及 code_key 无法解析的边一律放行。
+pub(crate) fn is_strict_shuangpin_chinese_edge(input: &str, edge: &LatticeEdge) -> bool {
+    if !matches!(edge.kind, EdgeKind::ChineseWord | EdgeKind::ChineseChar) {
+        return true;
+    }
+    let Some(slice) = input.get(edge.start..edge.end) else {
+        return false;
+    };
+    let key_len = slice.bytes().filter(u8::is_ascii_alphabetic).count();
+    let syl_cnt = edge.code_key.split('\'').filter(|s| !s.is_empty()).count();
+    if key_len == 0 || syl_cnt == 0 {
+        return true;
+    }
+    key_len == syl_cnt * 2
 }
 
 #[allow(clippy::too_many_arguments)]
