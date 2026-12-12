@@ -12,6 +12,10 @@
 #   -RebuildLexicon       强制重新编译二进制词库
 #   -InstallX86Toolchain  缺失时自动安装 32 位 i686 工具链（生成 32 位 TSF DLL）
 #   -NoZip                只组装目录，不打 zip
+#   -NoSetup              不打 setup.exe（默认检测到 Inno Setup 就打）
+#
+# setup.exe 需要 Inno Setup 6：winget install JRSoftware.InnoSetup
+# 没有装时会跳过并提示，zip 照常生成。
 
 param(
     [string]$Version = "0.2.0",
@@ -19,7 +23,8 @@ param(
     [switch]$SkipLexiconDownload,
     [switch]$RebuildLexicon,
     [switch]$InstallX86Toolchain,
-    [switch]$NoZip
+    [switch]$NoZip,
+    [switch]$NoSetup
 )
 
 $ErrorActionPreference = "Stop"
@@ -150,7 +155,45 @@ try {
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         [System.IO.Compression.ZipFile]::CreateFromDirectory(
             $Stage, $Zip, [System.IO.Compression.CompressionLevel]::Optimal, $true, [System.Text.Encoding]::UTF8)
-        Write-Host "`n安装包已生成：$Zip" -ForegroundColor Green
+        Write-Host "`nzip 已生成：$Zip" -ForegroundColor Green
+    }
+
+    # ---------- 5. 打 setup.exe（Inno Setup） ----------
+    # zip 是便携包：解压即用，但「设置 → 应用」里看不到、也没有卸载程序。
+    # setup.exe 才是正常输入法的安装方式：装到 Program Files、TSF 组件进 System32\IME、
+    # 由 Inno 写 Uninstall 键，于是能出现在程序和功能里、能正常卸载。
+    if (-not $NoSetup) {
+        Write-Step "生成 setup.exe 安装包（Inno Setup）"
+        $iscc = $null
+        foreach ($candidate in @(
+            (Join-Path $env:ProgramFiles "Inno Setup 6\ISCC.exe"),
+            (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"),
+            (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe")
+        )) {
+            if ($candidate -and (Test-Path $candidate)) { $iscc = $candidate; break }
+        }
+        if (-not $iscc) {
+            $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+        }
+        if (-not $iscc) {
+            Write-Warning "未找到 Inno Setup 6 的 ISCC.exe，跳过 setup.exe。"
+            Write-Host "  安装后重跑即可：winget install JRSoftware.InnoSetup" -ForegroundColor Yellow
+        } else {
+            $iss = Join-Path $PSScriptRoot "installer.iss"
+            $setup = Join-Path $RootDir "release\RustAI-Pinyin-IME-v$Version-setup.exe"
+            Remove-Item $setup -Force -ErrorAction SilentlyContinue
+            & $iscc "/Qp" "/DMyAppVersion=$Version" "/DMySourceDir=$Stage" $iss
+            if ($LASTEXITCODE -ne 0) {
+                throw "Inno Setup 编译失败（ISCC 退出码 $LASTEXITCODE），见上方输出。"
+            }
+            if (Test-Path $setup) {
+                $mb = [math]::Round((Get-Item $setup).Length / 1MB, 1)
+                Write-Host "`nsetup.exe 已生成：$setup（$mb MB）" -ForegroundColor Green
+            } else {
+                Write-Warning "ISCC 报告成功但没找到 $setup，请检查 installer.iss 的 OutputDir。"
+            }
+        }
     }
 
     Write-Host "`n目录内容：" -ForegroundColor Green
