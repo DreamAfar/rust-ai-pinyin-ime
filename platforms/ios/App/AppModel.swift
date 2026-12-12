@@ -122,7 +122,8 @@ final class AppModel: ObservableObject {
         return model
     }
 
-    /// 调试构建的键盘包里有完整词库（scripts/build-rust.sh 拷进去的；Release 构建不打）
+    /// 键盘包里是否自带完整词库（scripts/build-rust.sh 拷进去的，各配置都内置）。
+    /// 带的话就不必自动下载：未开「允许完全访问」时键盘本来也读不到 App Group，包里这份才是它在用的
     static var keyboardBundlesFullLexicon: Bool {
         guard let plugins = Bundle.main.builtInPlugInsURL else { return false }
         let url = plugins.appendingPathComponent("AIPinyinKeyboard.appex/merged_lexicon.bin")

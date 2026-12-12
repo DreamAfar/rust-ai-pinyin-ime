@@ -117,9 +117,10 @@ targets:
       - Keyboard
       - Shared
       # 完整词库由 scripts/build-rust.sh 拷到这里（不进版本库）；键盘用只读 mmap 打开它。
-      # 只打进调试构建：词库来自雾凇拼音（GPL-3.0-only），Release 构建不打（见下面 configs 里的
-      # EXCLUDED_SOURCE_FILE_NAMES），由 App 第一次打开时下载（Shared/LexiconCatalog.swift）。
-      # optional 只是让 xcodegen generate 在词库还没生成时也能出工程；调试构建没有它会失败（见下面的检查）
+      # 词库来自雾凇拼音（GPL-3.0-only），本工程整体也是 GPL-3.0-or-later，二者兼容，可以直接内置。
+      # 内置一份的意义：未开启「允许完全访问」时键盘读不到 App Group，也就没法从 App 里下词库，
+      # 只能打基础词库那 6.5 万个词。内置之后开箱即用，App 里下载的更新版本仍然优先（见 EngineFactory）。
+      # optional 只是让 xcodegen generate 在词库还没生成时也能出工程；构建时缺了会被 preBuildScript 拦下
       - path: Resources/merged_lexicon.bin
         optional: true
         buildPhase: resources
@@ -135,32 +136,29 @@ targets:
           missing=""
           [ -f "$SRCROOT/Frameworks/ImeFFI.xcframework/Info.plist" ] || missing="$missing Frameworks/ImeFFI.xcframework"
           [ -f "$SRCROOT/../../third_party/llama/ImeLlama.xcframework/Info.plist" ] || missing="$missing ../../third_party/llama/ImeLlama.xcframework"
-          # Release 不打完整词库（App 下载），只有调试构建要它；基础词库都要
-          if [ "$CONFIGURATION" != "Release" ]; then
-            [ -s "$SRCROOT/Resources/merged_lexicon.bin" ] || missing="$missing Resources/merged_lexicon.bin"
-          fi
+          # 完整词库现在所有配置都要内置（未开完全访问时键盘读不到 App Group，只能靠包里这份）
+          [ -s "$SRCROOT/Resources/merged_lexicon.bin" ] || missing="$missing Resources/merged_lexicon.bin"
           [ -s "$SRCROOT/Resources/fallback_lexicon.bin" ] || missing="$missing Resources/fallback_lexicon.bin"
           if [ -n "$missing" ]; then
             echo "error: 缺少$missing。先在 platforms/ios 下运行 scripts/build-rust.sh，再 xcodegen generate"
             exit 1
           fi
     postBuildScripts:
-      # Release 构建再查一次产物：雾凇拼音的完整词库（GPL-3.0-only）不能进安装包；
-      # 基础词库必须在（不然完整词库下完之前键盘只能打英文）
+      # 查产物：完整词库与基础词库都必须真的打进了键盘扩展
+      # （未开完全访问时读不到 App Group，包里没有词库就只能打英文）
       - name: 检查词库打包
         basedOnDependencyAnalysis: false
         script: |
-          if [ "$CONFIGURATION" = "Release" ]; then
-            resources="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
-            if [ -e "$resources/merged_lexicon.bin" ]; then
-              echo "error: Release 的键盘扩展里打进了完整词库 merged_lexicon.bin（应由 App 下载）"
-              exit 1
-            fi
-            if [ ! -s "$resources/fallback_lexicon.bin" ]; then
-              echo "error: 键盘扩展里没有基础词库 fallback_lexicon.bin：完整词库下完之前只能打英文"
-              exit 1
-            fi
+          resources="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
+          if [ ! -s "$resources/merged_lexicon.bin" ]; then
+            echo "error: 键盘扩展里没有完整词库 merged_lexicon.bin（未开完全访问时键盘只能打英文）"
+            exit 1
           fi
+          if [ ! -s "$resources/fallback_lexicon.bin" ]; then
+            echo "error: 键盘扩展里没有基础词库 fallback_lexicon.bin"
+            exit 1
+          fi
+          du -h "$resources/merged_lexicon.bin" "$resources/fallback_lexicon.bin"
     dependencies:
       # Rust 引擎的静态库和 C 头文件（纯 Rust，本地模型由 AIPinyinAux.framework 按需 dlopen）
       - framework: Frameworks/ImeFFI.xcframework
@@ -192,9 +190,8 @@ targets:
         # Rust 标准库需要 libiconv；C++ 与 Accelerate 已随 llama.cpp 拆进按需加载的 AIPinyinAux.framework
         OTHER_LDFLAGS: ["-liconv"]
       configs:
-        # 完整词库只打进调试构建（见上面 sources 的说明）
+        # 完整词库各配置都内置（见上面 sources 的说明）
         Release:
-          EXCLUDED_SOURCE_FILE_NAMES: merged_lexicon.bin
           DEPLOYMENT_POSTPROCESSING: YES
           STRIP_INSTALLED_PRODUCT: YES
           STRIP_STYLE: non-global

@@ -980,6 +980,27 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
         render()
     }
 
+    /// 快捷面板里直接切换输入方案。没有 App Group 写权限时（未开启完全访问）也能生效：
+    /// `saveFromKeyboard` 会退回写键盘自己的容器，键盘下次出现时按修改时间取较新的那份。
+    func quickSettingsPanelDidTapScheme(_ panel: QuickSettingsPanelView) {
+        guard panelAcceptsTouches else { return }
+        feedback.keyDown()
+        panelNotice = nil
+        // 先读最新设置再改这一项，别用键盘手里的旧副本盖掉 App 端改过的其它设置
+        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        let all = IMESettings.ShuangpinScheme.allCases
+        let idx = all.firstIndex(of: settings.shuangpin) ?? 0
+        let scheme = all[(idx + 1) % all.count]
+        settings.shuangpin = scheme
+        settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        // 方案换了，拼音串的切分规则跟着变；还没上屏的输入按旧规则解析会错位，直接放弃
+        input.resetComposition()
+        input.apply(settings)
+        input.ensureEngine()
+        panelNotice = "输入方案：\(scheme.title)"
+        render()
+    }
+
     func quickSettingsPanelDidTapOpenApp(_ panel: QuickSettingsPanelView) {
         guard panelAcceptsTouches else { return }
         feedback.keyDown()

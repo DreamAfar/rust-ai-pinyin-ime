@@ -27,10 +27,10 @@ enum EngineFactory {
     private static let log = Logger(subsystem: "com.zengji.aipinyin.keyboard", category: "engine")
 
     /// 键盘用哪份词库，按顺序：
-    /// 1. App 下载、解压好的完整词库（见 LexiconCatalog）；
-    /// 2. 调试构建打在键盘包里的完整词库 merged_lexicon.bin（scripts/build-rust.sh 生成）。
-    ///    Release 构建不打它：词库来自雾凇拼音，GPL-3.0-only，不放进 App Store 的安装包；
-    /// 3. 包里的基础词库 fallback_lexicon.bin（宽松协议的小词库）。
+    /// 1. App 下载、解压好的完整词库（见 LexiconCatalog）——更新版本优先；
+    /// 2. 打进键盘包里的完整词库 merged_lexicon.bin（scripts/build-rust.sh 生成，各配置都内置）。
+    ///    未开启「允许完全访问」时键盘读不到 App Group，包里这份是唯一能用的完整词库；
+    /// 3. 包里的基础词库 fallback_lexicon.bin（AOSP 词库，Apache-2.0，6.5 万词）。
     /// 都没有时返回 nil，键盘只能打英文。键盘每次出现时都会再问一次：App 刚下完完整词库，就换新引擎
     static func lexiconSource(lexiconDirectory: URL? = AppGroup.lexiconDirectory,
                               bundle: Bundle = .main) -> LexiconSource? {

@@ -5,7 +5,7 @@ iOS 版由四个 target 组成（`project.yml`，XcodeGen 生成工程）：
 | target | 内容 |
 | --- | --- |
 | `AIPinyin` | 宿主 App（SwiftUI，`App/`）：首页、AI 选词（下载本地模型）、输入设置、关于 |
-| `AIPinyinKeyboard` | 键盘扩展（`Keyboard/` + `Shared/`），链接 Rust 引擎 `Frameworks/ImeFFI.xcframework`；完整词库只打进调试构建（见下文「词库」） |
+| `AIPinyinKeyboard` | 键盘扩展（`Keyboard/` + `Shared/`），链接 Rust 引擎 `Frameworks/ImeFFI.xcframework`；完整词库随包内置（见下文「词库」） |
 | `AIPinyinTests` | 单元测试，不挂宿主；键盘的纯逻辑和真引擎（Rust）直接编进测试包 |
 | `AIPinyinUITests` | 冒烟测试：在宿主 App 里用 AI 拼音键盘打字并截图，逐屏走一遍宿主 App |
 
@@ -25,7 +25,7 @@ Keyboard/
     IMEEngine.swift              界面与引擎之间唯一的边界（协议）
     RustEngine.swift             真引擎：C 接口 + JSON；回调一律转回主线程
     IMEEngineJSON.swift          引擎 JSON 的解码（以 Tests/Fixtures 为准）
-    EngineFactory.swift          唯一创建引擎的地方：按「App 下载的完整词库 → 调试构建自带的完整词库 →
+    EngineFactory.swift          唯一创建引擎的地方：按「App 下载的完整词库 → 包内自带的完整词库 →
                                  包里的基础词库」找词库，建 RustEngine；都没有或建不起来时 Release 用
                                  PassthroughEngine（只能打英文，不显示假候选），调试构建用 MockEngine
     MockEngine.swift / MockLexicon.swift / MockSegmenter.swift   假引擎，只给测试和没有词库时的界面调试用
@@ -60,8 +60,11 @@ Keyboard/
   后台写回。键盘每次出现时调用 `reloadUserDictionaryIfChanged()`：别的宿主里的键盘进程写过就重新读入，
   免得这里下次写盘把那边学到的词盖掉。
 - **设置与快捷面板**：App 写 App Group 里的 `settings.json`；键盘空闲工具栏左上角提供两级防误触快捷设置入口（展开键盘内
-  `QuickSettingsPanelView`，可直接切换 AI 选词模式、候选表情、拼写纠错、按键音与触感反馈，也可点击「打开 AI 拼音」经
-  `aipinyin://` URL scheme 跳转到主应用对应页面）。开启「允许完全访问」时键盘直接写回 `settings.json`，主应用回到前台自动刷新；
+  `QuickSettingsPanelView`，可直接切换输入方案（全拼 / 小鹤双拼）、AI 选词模式、候选表情、拼写纠错、按键音与触感反馈，
+  也可点击「打开 AI 拼音」经
+  `aipinyin://` URL scheme 跳转到主应用对应页面）。输入方案必须能在这里改：未开启「允许完全访问」时键盘读不到 App Group，
+  进不了 App 的设置页。切换方案会放弃当前未上屏的输入（拼音串的切分规则变了，按旧规则解析会错位）。
+  开启「允许完全访问」时键盘直接写回 `settings.json`，主应用回到前台自动刷新；
   未开启完全访问时退回写入键盘容器内的 `settings_override.json`，读取时按修改时间与 `settings.json` 取较新的一份。逐个字段解码：
   缺字段、读不懂的值只让那一个字段回到默认值（加字段的新版本照样读得懂旧文件）。
 
@@ -152,12 +155,18 @@ scripts/build-rust.sh            # 或 scripts/build-rust.sh --no-llama：不含
 头文件变了之后，Xcode 有时报 `ime_ffi.h has been modified since the module file … was built`：
 删掉 `build/DerivedData/Build/Intermediates.noindex/SwiftExplicitPrecompiledModules`（和 `build/DerivedData/ModuleCache.noindex`）再构建。
 `RustEngine` 创建时核对 `ime_ffi_abi_version()` 与头文件里的 `IME_FFI_ABI_VERSION`。
-键盘 target 有一个构建前检查：缺 xcframework（调试构建还有词库）时构建直接失败并说明原因；Release 构建结束前
-查一次产物：打进了完整词库就报错，没有基础词库就警告。
+键盘 target 有一个构建前检查：缺 xcframework 或任一词库时构建直接失败并说明原因；构建结束前
+再查一次产物：完整词库与基础词库都必须真的在 `AIPinyinKeyboard.appex` 里。
 
-### 词库：首次启动时下载
+### 词库：随包内置，可下载更新
 
-完整词库（`merged_lexicon.bin`，约 232 MB）由雾凇拼音全量词表（`8105 + base + ext + tencent + others`，其中无注音的 `tencent` 经 `tools/lexicon/rime_encode.py` 按 Rime ScriptEncoder 兼容规则自动注音并结合 ARPA 1-gram 校准权重，以 `SUPPLEMENT_SOURCE_SCALE=0.5` 冻结基线归一化后融合，共约 188 万中文词条 + 2.1 万英文词条）与 Fcitx5 `libime` 100 万统计二元语法（`LGPL-2.1+`）编译而来。雾凇拼音是 GPL-3.0-only，所以 Release 构建不把它打进安装包（`project.yml` 里键盘 target 的 `EXCLUDED_SOURCE_FILE_NAMES`），由 App 在 Wi‑Fi 下自动下载（蜂窝网络或个人热点下先询问，背景见 `ime-ios-research/词库协议调研.md`）：
+完整词库（`merged_lexicon.bin`，编译后约 55 MB）由雾凇拼音全量词表（`8105 + base + ext + tencent + others`，其中无注音的 `tencent` 经 `tools/lexicon/rime_encode.py` 按 Rime ScriptEncoder 兼容规则自动注音并结合 ARPA 1-gram 校准权重，以 `SUPPLEMENT_SOURCE_SCALE=0.5` 冻结基线归一化后融合，共约 188 万中文词条 + 2.1 万英文词条）与 Fcitx5 `libime` 100 万统计二元语法（`LGPL-2.1+`）编译而来。
+
+**为什么内置**：键盘扩展在未开启「允许完全访问」时读不到 App Group，也就没法从 App 里拿到下载好的词库，只能退回 6.5 万词的基础词库。侧载安装的用户多数不会去开完全访问，所以完整词库直接打进键盘包。
+
+**协议**：雾凇拼音是 GPL-3.0-only，本工程整体是 GPL-3.0-or-later，二者兼容，可以一起分发；打包进去之后整个二进制的许可按 GPL-3.0 履行（源码公开、协议全文见 `App/Licenses/`）。基础词库来自 AOSP（Apache-2.0），也没有问题。
+
+**更新**：内置的那份不会自己变新。App 在 Wi‑Fi 下仍可下载更新版本（蜂窝网络或个人热点下先询问，背景见 `ime-ios-research/词库协议调研.md`），下好后优先于内置的那份：
 
 - **发布包**：`scripts/package-lexicon.sh <版本>` 先校验词库，再用系统的 `compression_tool` 压成 xz（约 45 MB），
   解压回来逐字节比对，写出 `build/lexicon-release/<版本>/manifest.json`，并打印要抄进
@@ -165,19 +174,19 @@ scripts/build-rust.sh            # 或 scripts/build-rust.sh --no-llama：不含
   两个文件上传到 GitHub Release（标签 `lexicon-<版本>`，不要设成 Latest，免得盖掉 Windows 版的发布）。
   版本号形如 `2026.11.29`，同一天第二版写 `2026.11.29.2`。当前是 `lexicon-2026.11.29.2`（1.0.2 使用）；之前的 `lexicon-2026.11.29`、`lexicon-2026.11.27`（1.0.1）和 `lexicon-2026.11.12.2`（1.0.0）保留供老版本用户下载，不要删除。
   注意：发布之前访问过的下载地址，GitHub 会把 404 缓存约一分钟，所以先发布、再装要下载它的构建。
-- **App**：`AppModel.ensureLexicon()` 在 App 打开、回到前台及从蜂窝网络切回 Wi‑Fi 时检查：若为非按流量计费网络（Wi‑Fi）且未装好就自动下载（另一条后台 URLSession，`BackgroundDownloadTransport.lexicon`）；若当前为蜂窝网络或个人热点，则不自动下载，在首页「词库」一栏提示用户并允许点击按钮用流量手动下载。下载管理器和本地模型共用（`DownloadManager`）：核对压缩包的大小和 SHA-256，
+- **App**：`AppModel.ensureLexicon()` 在 App 打开、回到前台及从蜂窝网络切回 Wi‑Fi 时检查：键盘包里已内置完整词库，因此**不自动下载**；用户想更新时在首页「词库」一栏手动点下载（另一条后台 URLSession，`BackgroundDownloadTransport.lexicon`）。下载管理器和本地模型共用（`DownloadManager`）：核对压缩包的大小和 SHA-256，
   后台解压，再核对解压后的大小和 SHA-256，改名成 `App Group/…/Lexicon/merged_lexicon-<版本>.bin`。
   首页的「词库」一栏显示进度、失败原因和重试。新版本装好后删掉旧版本。
-- **键盘**：`EngineFactory.lexiconSource()` 按「下载的完整词库 → 调试构建自带的完整词库 → 基础词库」找。
-  键盘每次出现时再找一次，词库变了（比如刚下完）就丢掉旧引擎、按新词库重建（`InputController.keyboardWillAppear`），
-  本地模型跟着重新加载。没有完整词库时，空闲时的状态栏提示去 App 里下载。
+- **键盘**：`EngineFactory.lexiconSource()` 按「下载的完整词库 → 包内自带的完整词库 → 基础词库」找。
+  键盘每次出现时再找一次，词库变了（比如刚下完更新版本）就丢掉旧引擎、按新词库重建（`InputController.keyboardWillAppear`），
+  本地模型跟着重新加载。
 - **基础词库**：AOSP 拼音输入法的词库（Apache-2.0，6.5 万词，2009 年的数据，新词较少）由
   `tools/lexicon/aosp_to_rime.py` 转成 `data/fallback/aosp_pinyin.dict.yaml`（来源和校验值见 `data/fallback/README.md`），
   `scripts/build-fallback-lexicon.sh`（`build-rust.sh` 也会调用）编译成 `Resources/fallback_lexicon.bin`（4.4 MB），
-  打进所有构建。完整词库下完之前键盘用它，状态栏提示去 App 里下载完整词库。
+  打进所有构建。只在包内完整词库损坏或缺失时兜底。
 - **协议全文**：打进安装包的第三方内容（AOSP 词库、Unicode CLDR、llama.cpp）的协议文本在 `App/Licenses/`，
   「关于」页的「协议全文」里能看。
-- **调试**：调试构建的键盘自带完整词库，App 不自动下载；但以前下载过（App Group 里有任何版本）就照样自动更新到
+- **调试**：调试构建与发布构建一样自带完整词库，App 不自动下载；以前下载过（App Group 里有任何版本）就照样自动更新到
   当前版本。启动参数 `-forceLexiconDownload` 强制下载，`-lexiconURL <地址>` 换下载地址（比如本机
   `python3 -m http.server` 起的服务）。跑 UI 测试前清掉模拟器 App Group 里的 Lexicon 目录，免得测试中途联网下载。
 - **换词库**：`data/compiled/merged_lexicon.bin` 换了之后，要重新生成 golden 基线（`verify-all.sh` 里的 golden 一步），

@@ -11,6 +11,7 @@ enum QuickSettingsToggle: CaseIterable {
 protocol QuickSettingsPanelDelegate: AnyObject {
     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didSelectAIMode mode: IMESettings.AIMode)
     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didToggle item: QuickSettingsToggle)
+    func quickSettingsPanelDidTapScheme(_ panel: QuickSettingsPanelView)
     func quickSettingsPanelDidTapOpenApp(_ panel: QuickSettingsPanelView)
     func quickSettingsPanelDidTouchDownLink(_ panel: QuickSettingsPanelView)
 }
@@ -38,6 +39,7 @@ final class QuickSettingsPanelView: UIView {
     private let offCard = ModeCardButton()
 
     private let splitTile = ToggleTileButton()
+    private let schemeTile = ToggleTileButton()
     private let emojiTile = ToggleTileButton()
     private let typoTile = ToggleTileButton()
     private let soundTile = ToggleTileButton()
@@ -85,6 +87,14 @@ final class QuickSettingsPanelView: UIView {
             }, for: .touchUpInside)
             addSubview(tile)
         }
+
+        // 输入方案不是开关而是多选一（全拼 / 小鹤双拼），点一下切到下一个方案。
+        // 具体切到哪个由控制器按「刚从磁盘读到的最新设置」决定，面板手里这份可能已经旧了
+        schemeTile.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.delegate?.quickSettingsPanelDidTapScheme(self)
+        }, for: .touchUpInside)
+        addSubview(schemeTile)
 
         openAppButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
@@ -197,6 +207,15 @@ final class QuickSettingsPanelView: UIView {
             )
         }
 
+        // 方案切换排在最前面：没有 App Group 权限时这是键盘内唯一能改输入方案的地方
+        schemeTile.configure(
+            icon: "keyboard",
+            title: "输入方案",
+            subtitle: s.shuangpin.title,
+            isOn: s.shuangpin != .none,
+            dimmed: false,
+            compact: compact
+        )
         emojiTile.configure(
             icon: "face.smiling",
             title: "候选表情",
@@ -350,8 +369,8 @@ final class QuickSettingsPanelView: UIView {
 
         // 第二行：常用开关磁贴（展开内屏时额外展示「分离键盘」）
         let tiles = state.isUnfolded
-            ? [splitTile, emojiTile, typoTile, soundTile, hapticsTile]
-            : [emojiTile, typoTile, soundTile, hapticsTile]
+            ? [splitTile, schemeTile, emojiTile, typoTile, soundTile, hapticsTile]
+            : [schemeTile, emojiTile, typoTile, soundTile, hapticsTile]
         let tileY = topPad + aiHeight + rowGap
         let tileCount = CGFloat(tiles.count)
         let tileWidth = max(0, floor((contentWidth - (tileCount - 1) * colGap) / tileCount))
