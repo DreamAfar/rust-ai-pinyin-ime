@@ -45,6 +45,20 @@ pub struct TsfIpcRequest {
     pub pid: u32,
 }
 
+/// 供宿主进程内 TSF 候选窗绘制的轻量候选数据。
+///
+/// 星语（Weasel/Nova）在 Immersive 宿主里用 in-process 面板解决 Z 序问题；
+/// 本仓库照抄这条路线，服务把「正在拼写 + 候选列表」随响应回传给 DLL，
+/// 由 DLL 在自己的进程里画候选窗，而不是让跨进程的 topmost 浮窗去压 Immersive 层。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TsfCandidateOverlay {
+    pub visible: bool,
+    pub preedit: String,
+    pub candidates: Vec<String>,
+    pub selected: usize,
+    pub sentence: String,
+}
+
 /// TSF 中央守护服务返回的响应包
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TsfIpcResponse {
@@ -54,6 +68,9 @@ pub struct TsfIpcResponse {
     /// （全屏 / 无边框游戏场景下走原生 CUAS `WM_IME_COMPOSITION`，绕开部分游戏对 `SendInput` 的拦截）
     #[serde(default)]
     pub use_tsf_commit: bool,
+    /// 进程内候选窗数据。老版本 DLL 没有这个字段，serde default 保持向后兼容。
+    #[serde(default)]
+    pub overlay: Option<TsfCandidateOverlay>,
 }
 
 #[repr(C)]
@@ -689,8 +706,11 @@ const TF_ES_READ: u32 = 0x2;
 const TF_ES_READWRITE: u32 = 0x6;
 const TF_IAS_QUERYONLY: u32 = 0x2;
 const TF_DEFAULT_SELECTION: u32 = 0xFFFF_FFFF;
+const TF_ANCHOR_START: u32 = 0;
 const TF_ANCHOR_END: u32 = 1;
 const TF_AE_NONE: u32 = 0;
+/// TS_E_NOLAYOUT：宿主把文本排版延迟到 edit session 结束后，需要异步重试一次。
+const TS_E_NOLAYOUT: i32 = 0x8004_0218u32 as i32;
 
 static DLL_REF_COUNT: AtomicI32 = AtomicI32::new(0);
 /// 当前宿主进程内本输入法 TSF TIP 是否处于激活态（`> 0` 激活，`0` 停用）。
@@ -699,6 +719,8 @@ static DLL_REF_COUNT: AtomicI32 = AtomicI32::new(0);
 #[export_name = "RUST_AI_IME_ACTIVE_TIP_COUNT"]
 pub static ACTIVE_TIP_COUNT: AtomicI32 = AtomicI32::new(0);
 static LAST_CARET_RECT: Mutex<(i32, i32)> = Mutex::new((0, 0));
+/// 上次同步查询遇到 TS_E_NOLAYOUT：编辑会话退出后补一次异步查询，立即纠正锚点。
+static TSF_CARET_RETRY: AtomicBool = AtomicBool::new(false);
 static LOCAL_SHIFT_TAP_ARMED: AtomicBool = AtomicBool::new(false);
 static COMMIT_POLLER_STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -1014,6 +1036,161 @@ unsafe fn system_caret_screen_point() -> Option<(i32, i32)> {
     Some((pts[0], pts[3]))
 }
 
+/// 星语式多级光标锚点查询（在宿主 GUI 线程的 edit session 内执行）。
+///
+/// 1. `ITfContextView::GetTextExt` 查折叠到起点的选区；
+/// 2. 失败 / 零高度时用未折叠的完整选区再查一次（很多宿主只给整段排版）；
+/// 3. 回退 Win32 caret（`GUITHREADINFO`）、`GetFocus+GetCaretPos`、零高度 TSF 坐标；
+/// 4. `TS_E_NOLAYOUT` 标记调用方补一次异步 edit session。
+unsafe fn query_caret_multilevel(ctx: *mut ITfContext, ec: u32) -> (Option<(i32, i32)>, bool) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> isize;
+        fn GetWindowRect(h_wnd: isize, lp_rect: *mut i32) -> i32;
+        fn GetAncestor(h_wnd: isize, ga_flags: u32) -> isize;
+        fn GetFocus() -> isize;
+        fn GetCaretPos(lp_point: *mut i32) -> i32;
+        fn ClientToScreen(h_wnd: isize, lp_point: *mut i32) -> i32;
+    }
+
+    // 宿主窗口范围（用于剔除「窗口外/角点」这类假坐标）
+    let mut view: *mut ITfContextView = null_mut();
+    let mut view_wnd = 0isize;
+    if ((*(*ctx).lp_vtbl).get_active_view)(ctx, &mut view) == S_OK && !view.is_null() {
+        ((*(*view).lp_vtbl).get_wnd)(view, &mut view_wnd);
+    }
+    let ref_wnd = if view_wnd != 0 {
+        let root = GetAncestor(view_wnd, 2 /* GA_ROOT */);
+        if root != 0 { root } else { view_wnd }
+    } else {
+        GetForegroundWindow()
+    };
+    let mut wr = [0i32; 4];
+    let has_wr = ref_wnd != 0
+        && GetWindowRect(ref_wnd, wr.as_mut_ptr()) != 0
+        && wr[2] > wr[0]
+        && wr[3] > wr[1];
+
+    let in_window = |rc: &[i32; 4]| -> bool {
+        if rc == &[0, 0, 0, 0] {
+            return false;
+        }
+        if rc[0] <= -10000 || rc[1] <= -10000 || rc[0] >= 30000 || rc[1] >= 30000 {
+            return false;
+        }
+        if !has_wr {
+            return true;
+        }
+        const MARGIN: i32 = 64;
+        rc[0] >= wr[0] - MARGIN
+            && rc[0] <= wr[2] + MARGIN
+            && rc[1] >= wr[1] - MARGIN
+            && rc[1] <= wr[3] + MARGIN
+    };
+
+    let mut sel = TF_SELECTION {
+        range: null_mut(),
+        style_ase: 0,
+        style_interim_char: 0,
+    };
+    let mut fetched = 0u32;
+    let mut hr = E_FAIL;
+    let mut rc = [0i32; 4];
+    let mut zero_height_tsf: Option<[i32; 4]> = None;
+
+    if !view.is_null()
+        && ((*(*ctx).lp_vtbl).get_selection)(ctx, ec, TF_DEFAULT_SELECTION, 1, &mut sel, &mut fetched)
+            == S_OK
+        && !sel.range.is_null()
+    {
+        // 折叠到起点：绝大多数宿主能给出真正的插入符位置
+        ((*(*sel.range).lp_vtbl).collapse)(sel.range, ec, TF_ANCHOR_START);
+        let mut clipped = 0i32;
+        hr = ((*(*view).lp_vtbl).get_text_ext)(
+            view,
+            ec,
+            sel.range,
+            rc.as_mut_ptr() as *mut RECT,
+            &mut clipped,
+        );
+        if hr == S_OK && in_window(&rc) {
+            if rc[3] > rc[1] {
+                let p = (rc[0], rc[3]);
+                ((*(*sel.range).lp_vtbl).base.release)(sel.range as *mut c_void);
+                ((*(*view).lp_vtbl).base.release)(view as *mut c_void);
+                return (Some(p), false);
+            }
+            zero_height_tsf = Some(rc);
+        }
+        // 折叠区间失败时，星语会再查一次未折叠的选区拿到行首坐标
+        if hr != S_OK || zero_height_tsf.is_some() {
+            let mut sel2 = TF_SELECTION {
+                range: null_mut(),
+                style_ase: 0,
+                style_interim_char: 0,
+            };
+            let mut fetched2 = 0u32;
+            if ((*(*ctx).lp_vtbl).get_selection)(
+                ctx,
+                ec,
+                TF_DEFAULT_SELECTION,
+                1,
+                &mut sel2,
+                &mut fetched2,
+            ) == S_OK && !sel2.range.is_null()
+            {
+                let mut rc2 = [0i32; 4];
+                let mut clipped2 = 0i32;
+                let hr2 = ((*(*view).lp_vtbl).get_text_ext)(
+                    view,
+                    ec,
+                    sel2.range,
+                    rc2.as_mut_ptr() as *mut RECT,
+                    &mut clipped2,
+                );
+                if hr2 == S_OK && in_window(&rc2) && rc2[3] > rc2[1] {
+                    rc = rc2;
+                    let p = (rc[0], rc[3]);
+                    ((*(*sel2.range).lp_vtbl).base.release)(sel2.range as *mut c_void);
+                    ((*(*sel.range).lp_vtbl).base.release)(sel.range as *mut c_void);
+                    ((*(*view).lp_vtbl).base.release)(view as *mut c_void);
+                    return (Some(p), false);
+                }
+                if hr2 == TS_E_NOLAYOUT {
+                    hr = hr2;
+                }
+                ((*(*sel2.range).lp_vtbl).base.release)(sel2.range as *mut c_void);
+            }
+        }
+        ((*(*sel.range).lp_vtbl).base.release)(sel.range as *mut c_void);
+    }
+    ((*(*view).lp_vtbl).base.release)(view as *mut c_void);
+
+    let need_retry = hr == TS_E_NOLAYOUT;
+    // 回退 1：宿主自绘的 Win32 插入符（GetGUIThreadInfo）
+    if let Some(p) = system_caret_screen_point() {
+        return (Some(p), need_retry);
+    }
+    // 回退 2：GetFocus + GetCaretPos
+    let focus = GetFocus();
+    if focus != 0 {
+        let mut pt = [0i32; 2];
+        if GetCaretPos(pt.as_mut_ptr()) != 0 {
+            ClientToScreen(focus, pt.as_mut_ptr());
+            if pt[0] > 0 && pt[1] > 0 {
+                return (Some((pt[0], pt[1] + 20)), need_retry);
+            }
+        }
+    }
+    // 回退 3：零高度的 TSF 矩形（至少能给水平位置）
+    if let Some(zr) = zero_height_tsf {
+        if zr[0] > 0 && zr[1] > 0 {
+            return (Some((zr[0], zr[1] + 20)), need_retry);
+        }
+    }
+    (None, need_retry)
+}
+
 unsafe extern "system" fn edit_session_do(this: *mut TsfEditSessionCom, ec: u32) -> HRESULT {
     let obj = &*this;
     let ctx = obj.context;
@@ -1021,39 +1198,13 @@ unsafe extern "system" fn edit_session_do(this: *mut TsfEditSessionCom, ec: u32)
         return E_FAIL;
     }
 
-    // 1. 查询当前选区/光标的精确屏幕坐标 (`ITfContextView::GetTextExt`)；
-    //    量不到时再按「宿主自己画的插入符」退一层。
-    //
-    //    只留 `GetTextExt` 一条路是不够的：自绘输入框（WPS、Qt、RichEdit、部分 Electron）
-    //    对折叠成 0 宽的选区会返回失败或 0 高度矩形，这条路就什么都拿不到，
-    //    服务端只能靠猜（鼠标位置 / 屏幕角落），用户看到的就是「候选窗不跟光标走」。
-    //    星语（Weasel 系）在这里的退路是 `GetGUIThreadInfo` 的 `hwndCaret`，这里照做。
-    let mut caret_point: Option<(i32, i32)> = None;
-    let mut sel = TF_SELECTION {
-        range: null_mut(),
-        style_ase: 0,
-        style_interim_char: 0,
-    };
-    let mut fetched = 0u32;
-    if ((*(*ctx).lp_vtbl).get_selection)(ctx, ec, TF_DEFAULT_SELECTION, 1, &mut sel, &mut fetched) == S_OK
-        && !sel.range.is_null()
-    {
-        let mut view: *mut ITfContextView = null_mut();
-        if ((*(*ctx).lp_vtbl).get_active_view)(ctx, &mut view) == S_OK && !view.is_null() {
-            let mut rc = RECT::default();
-            let mut clipped = 0i32;
-            // 高度为 0 说明宿主没给这段排版，不能当作有效光标
-            if ((*(*view).lp_vtbl).get_text_ext)(view, ec, sel.range, &mut rc, &mut clipped) == S_OK
-                && rc.bottom > rc.top
-            {
-                caret_point = Some((rc.left, rc.bottom));
-            }
-            ((*(*view).lp_vtbl).base.release)(view as *mut c_void);
-        }
-        ((*(*sel.range).lp_vtbl).base.release)(sel.range as *mut c_void);
-    }
-    if caret_point.is_none() {
-        caret_point = system_caret_screen_point();
+    // 1. 查询当前选区/光标的精确屏幕坐标，照抄星语的多级锚点策略：
+    //    折叠区间 GetTextExt -> 完整选区 GetTextExt -> Win32 插入符 ->
+    //    GetFocus+GetCaretPos -> 零高度 TSF 坐标。
+    //    TS_E_NOLAYOUT 时通知调用方挂一次异步只读 session，避免锚点等下一次按键才纠正。
+    let (caret_point, need_async_retry) = query_caret_multilevel(ctx, ec);
+    if need_async_retry {
+        TSF_CARET_RETRY.store(true, Ordering::SeqCst);
     }
     if let Some((x, y)) = caret_point {
         if let Ok(mut guard) = LAST_CARET_RECT.lock() {
@@ -1604,9 +1755,13 @@ unsafe extern "system" fn tip_activate_ex(
     notify_server_tip_state_winmsg(true);
 
     // 在受限 AppContainer 壳层组件（SearchHost.exe / StartMenuExperienceHost.exe）中，
-    // 保持本 TSF TIP 激活以阻止系统切回微软拼音，同时跳过环回 TCP 通信交由中央守护服务直接拦截按键
+    // 保持本 TSF TIP 激活以阻止系统切回微软拼音，同时跳过环回 TCP 通信交由中央守护服务直接拦截按键。
+    // 但与星语一致：候选窗仍在宿主进程内创建，由服务通过 WM_COPYDATA 推送候选数据，
+    // 这样候选窗处于 Immersive 同一个 Z 序带，不会被开始菜单/搜索面板盖住。
     let exe_name = current_exe_basename();
     if is_shell_appcontainer_host(&exe_name) {
+        #[cfg(target_os = "windows")]
+        crate::inproc_ui::ensure_registered();
         return S_OK;
     }
 
@@ -1707,6 +1862,8 @@ unsafe extern "system" fn tip_deactivate(this: *mut c_void) -> HRESULT {
     if !obj.activated.swap(false, Ordering::SeqCst) {
         return S_OK;
     }
+    #[cfg(target_os = "windows")]
+    crate::inproc_ui::hide();
     let tid = obj.client_id.swap(0, Ordering::SeqCst);
     let focus_cookie = obj.focus_cookie.swap(u32::MAX, Ordering::SeqCst);
     let ptim = if let Ok(mut guard) = obj.thread_mgr.lock() {
@@ -1900,9 +2057,9 @@ unsafe fn update_caret_from_context(obj: &TsfTextServiceCom, pic: *mut ITfContex
     if pic.is_null() {
         return;
     }
-    if let Ok(mut guard) = LAST_CARET_RECT.lock() {
-        *guard = (0, 0);
-    }
+    // 清零交给「确实取到新坐标」时覆盖：宿主尚未排版时保留上一次锚点，
+    // 避免候选窗闪回屏幕角落（星语同样不轻易丢弃已锁定的输入位置）。
+    TSF_CARET_RETRY.store(false, Ordering::SeqCst);
     let tid = obj.client_id.load(Ordering::SeqCst);
     let es = TsfEditSessionCom::new_boxed(pic, String::new(), true);
     let mut hr_session: HRESULT = S_OK;
@@ -1914,6 +2071,20 @@ unsafe fn update_caret_from_context(obj: &TsfTextServiceCom, pic: *mut ITfContex
         &mut hr_session,
     );
     edit_session_release(es as *mut c_void);
+
+    // 宿主把排版推迟到 edit session 退出后：立刻补一次异步查询纠正锚点。
+    if TSF_CARET_RETRY.swap(false, Ordering::SeqCst) {
+        let es2 = TsfEditSessionCom::new_boxed(pic, String::new(), true);
+        let mut hr2: HRESULT = S_OK;
+        let _ = ((*(*pic).lp_vtbl).request_edit_session)(
+            pic,
+            tid,
+            es2 as *mut c_void,
+            TF_ES_READ, // 不带 TF_ES_SYNC = 异步
+            &mut hr2,
+        );
+        edit_session_release(es2 as *mut c_void);
+    }
 }
 
 unsafe fn commit_text_to_context(
@@ -2106,10 +2277,21 @@ unsafe extern "system" fn sink_on_key_down(
         alt,
         caret_x,
         caret_y,
-        exe_name,
+        exe_name: exe_name.clone(),
         pid: std::process::id(),
     }) {
         *pf_eaten = if resp.eaten { 1 } else { 0 };
+        // 照抄星语 in-process UI：候选窗在宿主进程内创建，owner 为当前 active view，
+        // 这样 Immersive/AppContainer 宿主（开始菜单、搜索框）不会被跨进程 topmost 浮窗遮挡。
+        #[cfg(target_os = "windows")]
+        {
+            let owner = context_view_hwnd(pic);
+            if let Some(overlay) = resp.overlay.clone() {
+                crate::inproc_ui::update_from_ipc(overlay, (caret_x, caret_y), owner);
+            } else if !resp.commit_text.is_empty() {
+                crate::inproc_ui::hide();
+            }
+        }
         if !resp.commit_text.is_empty() {
             commit_text_to_context(obj, pic, resp.commit_text, resp.use_tsf_commit);
         }
@@ -2117,6 +2299,41 @@ unsafe extern "system" fn sink_on_key_down(
         *pf_eaten = 0;
     }
     S_OK
+}
+
+/// 取当前文本上下文对应的窗口句柄，用作进程内候选窗的 owner。
+/// 星语 `CCandidateList::_MakeUIWindow` 用 `_GetActiveWnd()` 做同样的事。
+#[cfg(target_os = "windows")]
+unsafe fn context_view_hwnd(pic: *mut ITfContext) -> isize {
+    if pic.is_null() {
+        return 0;
+    }
+    let mut view: *mut ITfContextView = null_mut();
+    let mut hwnd = 0isize;
+    if ((*(*pic).lp_vtbl).get_active_view)(pic, &mut view) == S_OK && !view.is_null() {
+        ((*(*view).lp_vtbl).get_wnd)(view, &mut hwnd);
+        ((*(*view).lp_vtbl).base.release)(view as *mut c_void);
+    }
+    if hwnd != 0 {
+        // GetWnd 返回的是 view 窗口，owner 用顶层窗口更贴近星语的 GA_ROOT 处理
+        // （GA_ROOT = 2）
+        let root = get_ancestor(hwnd, 2);
+        if root != 0 {
+            root
+        } else {
+            hwnd
+        }
+    } else {
+        0
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn get_ancestor(hwnd: isize, flags: u32) -> isize {
+    extern "system" {
+        fn GetAncestor(hwnd: isize, ga_flags: u32) -> isize;
+    }
+    GetAncestor(hwnd, flags)
 }
 
 unsafe extern "system" fn sink_on_key_up(

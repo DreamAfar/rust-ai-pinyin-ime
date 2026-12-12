@@ -23,8 +23,9 @@ use ime_tsf_win::{
     invalidate_tsf_active_cache, is_shell_appcontainer_host, is_tsf_com_registered,
     registered_tip_dll_path, registered_tip_dll_path_x86, send_tsf_ipc,
     CandidateAppearance, CandidateLayout, CandidateWindowViewModel, ImePersistentConfig, KeyAction,
-    PreeditMode, TsfIpcRequest, TsfIpcResponse, TsfKeySession, VirtualKey, TSF_IPC_PORT,
-    WM_APP_TSF_SHIFT_ARMED, WM_APP_TSF_TIP_STATE,
+    PreeditMode, TsfCandidateOverlay, TsfIpcRequest, TsfIpcResponse, TsfKeySession, VirtualKey,
+    TSF_IPC_PORT, OverlayPush, WM_APP_TSF_OVERLAY_REGISTER, WM_APP_TSF_SHIFT_ARMED,
+    WM_APP_TSF_TIP_STATE,
 };
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
@@ -38,6 +39,10 @@ use std::time::Duration;
 
 static DOWNLOAD_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static TSF_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// 宿主进程内 TSF 候选窗注册信息（照抄星语 in-process UI 路线）。
+/// 老版本 DLL 不会注册，服务继续画跨进程 topmost 浮窗，保持向后兼容。
+static INPROC_CAND_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static INPROC_CAND_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 // ---------------------------------------------------------------------------
 // 「单击 Shift 切换中英文」判定（由全局低级键盘/鼠标钩子统一裁决）
@@ -654,6 +659,14 @@ struct RECT {
     bottom: i32,
 }
 
+/// WM_COPYDATA 负载头，用于把候选数据从桌面服务推给宿主进程内 TSF DLL。
+#[repr(C)]
+struct COPYDATASTRUCT {
+    dw_data: usize,
+    cb_data: u32,
+    lp_data: *mut std::ffi::c_void,
+}
+
 impl RECT {
     #[inline]
     fn contains(&self, x: i32, y: i32) -> bool {
@@ -893,6 +906,7 @@ extern "system" {
     fn SetThreadDesktop(h_desktop: isize) -> i32;
     fn PostMessageW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> i32;
     fn SendMessageW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
+    fn IsWindow(h_wnd: isize) -> i32;
     fn SetWindowTextW(h_wnd: isize, lp_string: *const u16) -> i32;
     fn GetWindowTextW(h_wnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
     fn GetWindowTextLengthW(h_wnd: isize) -> i32;
@@ -1043,6 +1057,7 @@ const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONDOWN: u32 = 0x0204;
 const WM_APP_AI_READY: u32 = 0x8000 + 42;
 const WM_APP_TSF_SYNC: u32 = 0x8000 + 43;
+const WM_COPYDATA: u32 = 0x004A;
 const WM_APP_OPEN_SETTINGS: u32 = 0x8000 + 45;
 
 const WS_POPUP: u32 = 0x80000000;
@@ -3016,8 +3031,9 @@ unsafe fn sync_ui_windows() {
             ShowWindow(hwnd_status, SW_HIDE);
         }
     }
+    let inproc_ui_active = INPROC_CAND_HWND.load(Ordering::Relaxed) != 0;
     if hwnd_cand != 0 {
-        if show_cand {
+        if show_cand && !inproc_ui_active {
             SetWindowPos(
                 hwnd_cand,
                 HWND_TOPMOST,
@@ -3031,8 +3047,13 @@ unsafe fn sync_ui_windows() {
             ShowWindow(hwnd_cand, SW_SHOWNOACTIVATE);
             InvalidateRect(hwnd_cand, null(), 0);
         } else if IsWindowVisible(hwnd_cand) != 0 {
+            // 宿主进程内已有 TSF 候选窗：本进程的 topmost 浮窗必须隐藏，避免双显，
+            // 也避免在 Immersive 宿主里被面板挡住半个窗口。
             ShowWindow(hwnd_cand, SW_HIDE);
         }
+    }
+    if inproc_ui_active {
+        push_overlay_to_inproc_ui();
     }
 }
 
@@ -3303,6 +3324,24 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
             //    原生上屏（CUAS 转译为 WM_IME_COMPOSITION，不受反作弊屏蔽 SendInput 影响，失败时自动进程内回退）；
             // 2. 管理员高权限窗口（如 Taskmgr.exe）：保留 resp.commit_text 交由高权限进程内 DLL 上屏以绕过 UIPI；
             // 3. 常规桌面窗口：排入主线程队列，通过 SendInput(KEYEVENTF_UNICODE) 注入目标窗口。
+            // 照抄星语：把当前候选随响应回传给宿主进程内的 TSF DLL，让它自己画候选窗。
+            // 跨进程 topmost 浮窗在 Win11 Immersive 层（开始菜单/搜索）永远压不过宿主面板。
+            if resp.commit_text.is_empty() && st.session.is_composing() {
+                let vm = st.session.build_view_model();
+                resp.overlay = Some(TsfCandidateOverlay {
+                    visible: true,
+                    preedit: vm.preedit_text,
+                    candidates: vm
+                        .visible_candidates
+                        .iter()
+                        .map(|c| c.text.clone())
+                        .collect(),
+                    selected: vm.selected_candidate_index,
+                    sentence: vm.composed_full_sentence,
+                });
+                need_ui_sync = true;
+            }
+
             if !resp.commit_text.is_empty() {
                 if caller_fullscreen {
                     resp.use_tsf_commit = true;
@@ -3673,6 +3712,58 @@ unsafe extern "system" fn low_level_keyboard_proc(
     CallNextHookEx(0, n_code, w_param, l_param)
 }
 
+/// 把当前候选 + 锚点推给宿主进程内 TSF 候选窗。
+///
+/// 普通桌面宿主走 IPC 响应就能拿到候选；Immersive/AppContainer 宿主（开始菜单、搜索）
+/// 无法连 127.0.0.1 回环，只能由桌面服务通过 WM_COPYDATA 反向推送。
+unsafe fn push_overlay_to_inproc_ui() {
+    let hwnd = INPROC_CAND_HWND.load(Ordering::Relaxed);
+    if hwnd == 0 || IsWindow(hwnd) == 0 {
+        return;
+    }
+    let pid = INPROC_CAND_PID.load(Ordering::Relaxed);
+    let push = {
+        let Ok(guard) = GLOBAL_STATE.lock() else {
+            return;
+        };
+        let Some(st) = guard.as_ref() else {
+            return;
+        };
+        let overlay = if st.session.is_composing() {
+            let vm = st.session.build_view_model();
+            Some(TsfCandidateOverlay {
+                visible: true,
+                preedit: vm.preedit_text,
+                candidates: vm.visible_candidates.iter().map(|c| c.text.clone()).collect(),
+                selected: vm.selected_candidate_index,
+                sentence: vm.composed_full_sentence,
+            })
+        } else {
+            None
+        };
+        OverlayPush {
+            overlay,
+            anchor_x: st.cand_pos.0,
+            anchor_y: st.cand_pos.1,
+            owner_hint: 0,
+        }
+    };
+    let Ok(json) = serde_json::to_string(&push) else {
+        return;
+    };
+    let mut cd = COPYDATASTRUCT {
+        dw_data: pid as usize,
+        cb_data: json.len() as u32,
+        lp_data: json.as_ptr() as *mut std::ffi::c_void,
+    };
+    SendMessageW(
+        hwnd,
+        WM_COPYDATA,
+        std::process::id() as usize,
+        &mut cd as *mut COPYDATASTRUCT as isize,
+    );
+}
+
 /// 悬浮候选框窗口过程（`WS_EX_NOACTIVATE` 无焦点点击）
 unsafe extern "system" fn wnd_proc_cand(
     hwnd: isize,
@@ -3705,6 +3796,15 @@ unsafe extern "system" fn wnd_proc_cand(
                 send_unicode_text(&txt);
             }
             sync_ui_windows();
+            0
+        }
+        WM_APP_TSF_OVERLAY_REGISTER => {
+            // 宿主进程内的 TSF DLL 注册自己的候选窗 HWND；
+            // 之后本服务不再画跨进程浮窗，改为 WM_COPYDATA 推送候选数据。
+            INPROC_CAND_PID.store(w_param as u32, Ordering::Relaxed);
+            INPROC_CAND_HWND.store(l_param as isize, Ordering::Relaxed);
+            sync_ui_windows();
+            push_overlay_to_inproc_ui();
             0
         }
         WM_MOUSEMOVE => {
@@ -7851,6 +7951,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = ChangeWindowMessageFilterEx(
             hwnd_status,
             WM_APP_TSF_SHIFT_ARMED,
+            1, /* MSGFLT_ALLOW */
+            std::ptr::null_mut(),
+        );
+        // AppContainer 宿主（SearchHost/StartMenuExperienceHost）内的 TSF DLL
+        // 是低完整性级别，注册进程内候选窗的窗口消息必须显式放行，否则被 UIPI 丢弃。
+        let _ = ChangeWindowMessageFilterEx(
+            hwnd_cand,
+            WM_APP_TSF_OVERLAY_REGISTER,
             1, /* MSGFLT_ALLOW */
             std::ptr::null_mut(),
         );

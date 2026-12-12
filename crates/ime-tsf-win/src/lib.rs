@@ -9,13 +9,17 @@
 //!    提供 `DllGetClassObject`, `DllCanUnloadNow`, `DllRegisterServer`, `DllUnregisterServer` 导出入口。
 
 pub mod tsf_com;
+#[cfg(target_os = "windows")]
+pub mod inproc_ui;
 pub use tsf_com::{
     activate_tsf_profile_for_current_user, ensure_appcontainer_dir_acl,
     invalidate_tsf_active_cache, is_our_tip_active_in_tsf, is_shell_appcontainer_host,
     is_tsf_com_registered, registered_tip_dll_path, registered_tip_dll_path_x86, send_tsf_ipc,
-    TsfIpcRequest, TsfIpcResponse, TSF_IPC_PORT,
+    TsfCandidateOverlay, TsfIpcRequest, TsfIpcResponse, TSF_IPC_PORT,
     WM_APP_TSF_SHIFT_ARMED, WM_APP_TSF_TIP_STATE,
 };
+#[cfg(target_os = "windows")]
+pub use inproc_ui::{OverlayPush, WM_APP_TSF_OVERLAY_PUSH, WM_APP_TSF_OVERLAY_REGISTER};
 
 pub use ime_session::{
     detect_scene_from_process, CandidateAppearance, CandidateLayout, CandidateWindowViewModel,
