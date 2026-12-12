@@ -783,7 +783,7 @@ impl BilingualLattice {
         // `hai'you'zhe` 这类多音节伪候选（输入只有 `hdyz`），在这里统一剔除。
         if shuangpin != ShuangpinScheme::None {
             for edges in &mut edges_from {
-                edges.retain(|e| is_strict_shuangpin_chinese_edge(input, e));
+                edges.retain(|e| is_strict_shuangpin_chinese_edge(input, e, shuangpin));
             }
         }
 
@@ -795,21 +795,45 @@ impl BilingualLattice {
     }
 }
 
-/// 双拼下判断一条中文边是否严格匹配输入键数：每个音节固定 2 键。
+/// 双拼下判断一条中文边是否严格匹配输入键数：每个音节固定 2 键，
+/// 并且每一组 2 键都必须能解出对应的那个音节。
+///
+/// 只数键数不够：`go` 在双拼里解不出 `gong`，但「末尾半音节补全」会把它当成
+/// `gong` 的前缀，从而造出 `vsgo -> 中共` 这种拼不回去的候选。
 /// 英文边、以及 code_key 无法解析的边一律放行。
-pub(crate) fn is_strict_shuangpin_chinese_edge(input: &str, edge: &LatticeEdge) -> bool {
+pub(crate) fn is_strict_shuangpin_chinese_edge(
+    input: &str,
+    edge: &LatticeEdge,
+    shuangpin: ShuangpinScheme,
+) -> bool {
     if !matches!(edge.kind, EdgeKind::ChineseWord | EdgeKind::ChineseChar) {
         return true;
     }
     let Some(slice) = input.get(edge.start..edge.end) else {
         return false;
     };
-    let key_len = slice.bytes().filter(u8::is_ascii_alphabetic).count();
-    let syl_cnt = edge.code_key.split('\'').filter(|s| !s.is_empty()).count();
-    if key_len == 0 || syl_cnt == 0 {
+    // 分号键（微软 / 搜狗 / 紫光的 `ing`）也算一个编码键
+    let keys: Vec<u8> = slice
+        .bytes()
+        .filter(|b| b.is_ascii_alphabetic() || *b == b';')
+        .collect();
+    let syls: Vec<&str> = edge
+        .code_key
+        .split('\'')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if keys.is_empty() || syls.is_empty() {
         return true;
     }
-    key_len == syl_cnt * 2
+    if keys.len() != syls.len() * 2 {
+        return false;
+    }
+    keys.chunks(2).zip(syls.iter()).all(|(pair, syl)| {
+        shuangpin
+            .decode_all(&String::from_utf8_lossy(pair))
+            .iter()
+            .any(|decoded| *decoded == *syl)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

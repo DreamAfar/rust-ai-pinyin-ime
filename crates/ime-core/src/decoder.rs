@@ -9,6 +9,7 @@
 //! 6. 智能盘古之白（Auto-Spacing）中英文边界自动空格格式化
 
 use crate::lattice::{BilingualLattice, EdgeKind, LatticeEdge};
+use crate::pinyin::ShuangpinScheme;
 use crate::user_dict::UserDict;
 use ime_lexicon::{CompiledLexicon, DomainTag};
 use serde::{Deserialize, Serialize};
@@ -64,7 +65,52 @@ pub struct SegmentSpan {
     pub start: usize,
     pub end: usize,
     pub text: String,
+    /// 该片段在原始输入串里占用的按键（双拼下是 2 个键，如 `hd`）
     pub code_key: String,
+    /// 该片段对应的全拼（双拼下 `code_key` 是 `hd`，这里是 `hai`；全拼模式下两者相同）。
+    /// 预编辑区切换「显示原始按键 / 显示拼音」时用它。
+    #[serde(default)]
+    pub pinyin: String,
+}
+
+impl SegmentSpan {
+    /// 只有按键、没有全拼信息（全拼模式下 `code_key` 本身就是拼音）
+    pub fn plain(start: usize, end: usize, text: impl Into<String>, code_key: impl Into<String>) -> Self {
+        let code_key = code_key.into();
+        Self {
+            start,
+            end,
+            text: text.into(),
+            pinyin: code_key.clone(),
+            code_key,
+        }
+    }
+
+    /// 双拼下按键与全拼不同的情况
+    pub fn with_pinyin(
+        start: usize,
+        end: usize,
+        text: impl Into<String>,
+        code_key: impl Into<String>,
+        pinyin: impl Into<String>,
+    ) -> Self {
+        Self {
+            start,
+            end,
+            text: text.into(),
+            code_key: code_key.into(),
+            pinyin: pinyin.into(),
+        }
+    }
+
+    /// 预编辑栏该显示哪种串：`show_pinyin` 为真时显示全拼，否则显示原始按键。
+    pub fn display_text(&self, show_pinyin: bool) -> &str {
+        if show_pinyin && !self.pinyin.is_empty() {
+            &self.pinyin
+        } else {
+            &self.code_key
+        }
+    }
 }
 
 /// 解码输出的单个候选项
@@ -717,18 +763,13 @@ impl BilingualDecoder {
             let segment_spans = effective_edges
                 .iter()
                 .filter(|e| !e.text.is_empty())
-                .map(|e| SegmentSpan {
-                    start: e.start,
-                    end: e.end,
-                    text: e.text.clone(),
-                    code_key: e.code_key.clone(),
-                })
+                .map(|e| SegmentSpan::plain(e.start, e.end, e.text.clone(), e.code_key.clone()))
                 .collect();
 
             let syllable_spans = effective_edges
                 .iter()
                 .filter(|e| !e.text.is_empty())
-                .flat_map(|e| split_edge_into_syllables(&lattice.input, e))
+                .flat_map(|e| split_edge_into_syllables(&lattice.input, e, lattice.shuangpin))
                 .collect();
 
             candidates.push(Candidate {
@@ -1129,7 +1170,13 @@ impl BilingualDecoder {
         let mut extra_char_edges: Vec<LatticeEdge> = Vec::new();
         let mut split_char_edges: Vec<LatticeEdge> = Vec::new();
         if let Some(syl_end) = first_syl_end {
-            if syl_end > unpinned_start && syl_end <= n {
+            // 这一段把「原始输入的前 N 个字母」当成全拼音节去词库里找同音单字。
+            // 双拼下原始输入是按键而不是拼音（紫光里 `ai` 是「安」的键、`爱` 的键是 `op`），
+            // 按全拼去查会查出读不对的字，所以双拼模式下整段跳过。
+            if syl_end > unpinned_start
+                && syl_end <= n
+                && lattice.shuangpin == ShuangpinScheme::None
+            {
                 let lower_syl = lattice.input[unpinned_start..syl_end].to_ascii_lowercase();
                 let canon_syl = crate::pinyin::canonical_syllable(&lower_syl);
                 let exact = lexicon.syllable_trie().exact_lookup(canon_syl);
@@ -1496,22 +1543,28 @@ impl BilingualDecoder {
                                         .map(|s| s.end)
                                         .unwrap_or(prog_start);
                                     let stem_segs = vec![
-                                        SegmentSpan {
-                                            start: prog_start,
-                                            end: first_two_end,
-                                            text: first_two_chars,
-                                            code_key: stem_syls[..2.min(stem_syls.len())]
+                                        SegmentSpan::with_pinyin(
+                                            prog_start,
+                                            first_two_end,
+                                            first_two_chars,
+                                            stem_syls[..2.min(stem_syls.len())]
                                                 .iter()
                                                 .map(|s| s.code_key.as_str())
                                                 .collect::<Vec<_>>()
                                                 .join("'"),
-                                        },
-                                        SegmentSpan {
-                                            start: first_two_end,
-                                            end: stem_end,
-                                            text: alt_particle.to_string(),
-                                            code_key: stem_syls.last().unwrap().code_key.clone(),
-                                        },
+                                            stem_syls[..2.min(stem_syls.len())]
+                                                .iter()
+                                                .map(|s| s.pinyin.as_str())
+                                                .collect::<Vec<_>>()
+                                                .join("'"),
+                                        ),
+                                        SegmentSpan::with_pinyin(
+                                            first_two_end,
+                                            stem_end,
+                                            alt_particle.to_string(),
+                                            stem_syls.last().unwrap().code_key.clone(),
+                                            stem_syls.last().unwrap().pinyin.clone(),
+                                        ),
                                     ];
                                     if !stem_text.is_empty()
                                         && stem_end > prog_start
@@ -1551,7 +1604,7 @@ impl BilingualDecoder {
                 return false;
             }
             let is_full_input = edge.start == 0 && edge.end == n;
-            let syl_spans = split_edge_into_syllables(&lattice.input, edge);
+            let syl_spans = split_edge_into_syllables(&lattice.input, edge, lattice.shuangpin);
             let tag = if edge.is_fuzzy {
                 format!("[纠错 {}]", edge.code_key)
             } else if is_full_input && edge.pronunciation_hint.is_some() {
@@ -1580,12 +1633,12 @@ impl BilingualDecoder {
                 tag,
                 pronunciation_hint: edge.pronunciation_hint.map(str::to_string),
                 segments: vec![edge.text.clone()],
-                segment_spans: vec![SegmentSpan {
-                    start: edge.start,
-                    end: edge.end,
-                    text: edge.text.clone(),
-                    code_key: edge.code_key.clone(),
-                }],
+                segment_spans: vec![SegmentSpan::plain(
+                    edge.start,
+                    edge.end,
+                    edge.text.clone(),
+                    edge.code_key.clone(),
+                )],
                 syllable_spans: syl_spans,
             });
             true
@@ -1899,10 +1952,20 @@ impl BilingualDecoder {
         // 1) 当首选是规范大小写英文专名（如 `iPhone`、`GitHub`、`ChatGPT`、`CPU`）而输入是小写 `iphone` 时，
         //    在全长候选之后附带原样 `iphone` 备选（对齐主流输入法 `1. iPhone  2. iphone` 体验，且 `final_score < 89.5` 不干扰大模型池）；
         // 2) 当整串输入具备显著非拼音英文特征（以 `i/u/v` 开头或含强英文辅音簇）且列表中尚无原样英文串时，确保提供原样英文候选兜底。
+        //
+        // 双拼例外：双拼的原始按键串是「每音节 2 键」，天生不是合法全拼，
+        // `can_segment_as_clean_full_syllables` 必然为假，于是任何带辅音簇的输入
+        // （如小鹤 `xmzduiveyhde` = 现在是这样的）都会把用户敲的按键串当成英文塞进第 2 候选位。
+        // 整串已经解出中文时不再提供这个兜底；真打不出中文（没有整串中文候选）时仍然保留，英文照样能打。
+        let shuangpin_already_decoded = lattice.shuangpin != ShuangpinScheme::None
+            && candidates
+                .iter()
+                .any(|c| c.consumed_len == n && !c.text.is_ascii());
         if pinned_segments.is_empty()
             && (2..=28).contains(&n)
             && lattice.input.bytes().all(|b| b.is_ascii_alphanumeric())
             && lattice.input.bytes().any(|b| b.is_ascii_alphabetic())
+            && !shuangpin_already_decoded
             && !candidates.iter().any(|c| c.text == lattice.input)
         {
             let lower_key = lattice.input.to_ascii_lowercase();
@@ -1939,18 +2002,18 @@ impl BilingualDecoder {
                         tag: "[英文]".to_string(),
                         pronunciation_hint: None,
                         segments: vec![raw_text.clone()],
-                        segment_spans: vec![SegmentSpan {
-                            start: 0,
-                            end: n,
-                            text: raw_text,
-                            code_key: lower_key.clone(),
-                        }],
-                        syllable_spans: vec![SegmentSpan {
-                            start: 0,
-                            end: n,
-                            text: lattice.input.clone(),
-                            code_key: lower_key,
-                        }],
+                        segment_spans: vec![SegmentSpan::plain(
+                            0,
+                            n,
+                            raw_text,
+                            lower_key.clone(),
+                        )],
+                        syllable_spans: vec![SegmentSpan::plain(
+                            0,
+                            n,
+                            lattice.input.clone(),
+                            lower_key,
+                        )],
                     },
                 );
             }
@@ -1992,12 +2055,12 @@ impl BilingualDecoder {
                                 .first()
                                 .map(|c| c.syllable_spans.clone())
                                 .unwrap_or_else(|| {
-                                    vec![SegmentSpan {
-                                        start: 0,
-                                        end: n,
-                                        text: urec.text.clone(),
-                                        code_key: lattice.input.clone(),
-                                    }]
+                                    vec![SegmentSpan::plain(
+                                        0,
+                                        n,
+                                        urec.text.clone(),
+                                        lattice.input.clone(),
+                                    )]
                                 })
                         });
                         let mem_hint = crate::corrector::lookup_hint_flat(&lattice.input, &urec.text)
@@ -2014,12 +2077,12 @@ impl BilingualDecoder {
                                 tag: mem_tag,
                                 pronunciation_hint: mem_hint,
                                 segments: vec![urec.text.clone()],
-                                segment_spans: vec![SegmentSpan {
-                                    start: 0,
-                                    end: n,
-                                    text: urec.text,
-                                    code_key: lattice.input.clone(),
-                                }],
+                                segment_spans: vec![SegmentSpan::plain(
+                                    0,
+                                    n,
+                                    urec.text,
+                                    lattice.input.clone(),
+                                )],
                                 syllable_spans: fallback_syls,
                             },
                         );
@@ -2085,12 +2148,12 @@ impl BilingualDecoder {
                             tag: "[联想补全]".to_string(),
                             pronunciation_hint: None,
                             segments: vec![colloc_text.clone()],
-                            segment_spans: vec![SegmentSpan {
-                                start: 0,
-                                end: n,
-                                text: colloc_text,
-                                code_key: colloc_preedit,
-                            }],
+                            segment_spans: vec![SegmentSpan::plain(
+                                0,
+                                n,
+                                colloc_text,
+                                colloc_preedit,
+                            )],
                             syllable_spans: base_syls,
                         },
                     );
@@ -4036,16 +4099,16 @@ pub(crate) fn split_raw_pinyin_to_char_spans(
         let next_end = (cur + step).min(end);
         if next_end > cur {
             let code_piece = input[cur..next_end].trim_matches('\'').to_string();
-            out.push(SegmentSpan {
-                start: cur,
-                end: next_end,
-                text: chars[idx].to_string(),
-                code_key: if code_piece.is_empty() {
+            out.push(SegmentSpan::plain(
+                cur,
+                next_end,
+                chars[idx].to_string(),
+                if code_piece.is_empty() {
                     input[cur..next_end].to_string()
                 } else {
                     code_piece
                 },
-            });
+            ));
             cur = next_end;
         }
     }
@@ -4126,9 +4189,81 @@ fn find_k_syllable_cuts(
     false
 }
 
+/// 双拼专用：词库 `code_key` 是全拼音节，原始输入每 2 键一个音节。
+/// 按原始键位切分，保证预编辑栏显示 `hd'yz` 而不是 `h dyz`。
+fn split_shuangpin_edge(input: &str, edge: &LatticeEdge) -> Option<Vec<SegmentSpan>> {
+    let syls: Vec<&str> = edge
+        .code_key
+        .split('\'')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if syls.is_empty() || syls.len() > 6 {
+        return None;
+    }
+    let chars: Vec<char> = edge.text.chars().collect();
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(syls.len());
+    let mut cur = edge.start;
+
+    for (idx, syl) in syls.iter().enumerate() {
+        let mut s = cur;
+        let mut picked = 0;
+        while s < edge.end && picked < 2 {
+            let b = bytes[s];
+            if b == b'\'' {
+                s += 1;
+                continue;
+            }
+            // 分号键（微软 / 搜狗 / 紫光的 `ing`）是合法的编码字母
+            if !b.is_ascii_lowercase() && b != b';' {
+                return None;
+            }
+            picked += 1;
+            s += 1;
+        }
+        if picked != 2 {
+            return None;
+        }
+        out.push(SegmentSpan::with_pinyin(
+            cur,
+            s,
+            chars
+                .get(idx)
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| edge.text.clone()),
+            input.get(cur..s)?.to_string(),
+            (*syl).to_string(),
+        ));
+        cur = s;
+    }
+
+    // 允许末尾显式分隔符，但不能有未被任何音节消费的字母
+    while cur < edge.end && bytes[cur] == b'\'' {
+        cur += 1;
+    }
+    if cur != edge.end {
+        return None;
+    }
+    Some(out)
+}
+
 /// 将单条晶格图边（如多字中文词 `0..9 "wo'shi'yong" -> "我使用"`）拆解为逐个独立音节区间
 /// 这样预编辑音节栏中的每一个拼音音节都有精确对应的 `[start..end]` 字节范围与单字
-fn split_edge_into_syllables(input: &str, edge: &LatticeEdge) -> Vec<SegmentSpan> {
+fn split_edge_into_syllables(
+    input: &str,
+    edge: &LatticeEdge,
+    shuangpin: ShuangpinScheme,
+) -> Vec<SegmentSpan> {
+    // 双拼下 `code_key` 是词库里的全拼（如 `hai'you`），而原始输入是每音节 2 键（如 `hdyz`）。
+    // 必须先按 2 键一组切原始输入，并把 code_key 改写回 `hd'yz`，否则预编辑栏会错误显示 `h dyz`。
+    if shuangpin != ShuangpinScheme::None
+        && matches!(edge.kind, EdgeKind::ChineseWord | EdgeKind::ChineseChar)
+    {
+        if let Some(spans) = split_shuangpin_edge(input, edge) {
+            return spans;
+        }
+    }
+
     if !edge.code_key.contains('\'') {
         if let Some(spans) =
             split_raw_pinyin_to_char_spans(input, edge.start, edge.end, &edge.text)
@@ -4139,16 +4274,16 @@ fn split_edge_into_syllables(input: &str, edge: &LatticeEdge) -> Vec<SegmentSpan
             .get(edge.start..edge.end)
             .unwrap_or(edge.code_key.as_str())
             .trim_matches('\'');
-        return vec![SegmentSpan {
-            start: edge.start,
-            end: edge.end,
-            text: edge.text.clone(),
-            code_key: if raw_code.is_empty() {
+        return vec![SegmentSpan::plain(
+            edge.start,
+            edge.end,
+            edge.text.clone(),
+            if raw_code.is_empty() {
                 edge.code_key.clone()
             } else {
                 raw_code.to_string()
             },
-        }];
+        )];
     }
 
     let syls: Vec<&str> = edge
@@ -4185,16 +4320,17 @@ fn split_edge_into_syllables(input: &str, edge: &LatticeEdge) -> Vec<SegmentSpan
                     .get(idx)
                     .map(|c| c.to_string())
                     .unwrap_or_else(|| edge.text.clone());
-                aligned_out.push(SegmentSpan {
-                    start: s,
-                    end: e,
-                    text: ch_text,
-                    code_key: if actual_code.is_empty() {
+                aligned_out.push(SegmentSpan::with_pinyin(
+                    s,
+                    e,
+                    ch_text,
+                    if actual_code.is_empty() {
                         syls[idx].to_string()
                     } else {
                         actual_code
                     },
-                });
+                    syls[idx].to_string(),
+                ));
             }
             if !aligned_out.is_empty() {
                 return aligned_out;
@@ -4270,27 +4406,28 @@ fn split_edge_into_syllables(input: &str, edge: &LatticeEdge) -> Vec<SegmentSpan
                 .get(idx)
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| edge.text.clone());
-            out.push(SegmentSpan {
-                start: cur,
-                end: next_end,
-                text: ch_text,
-                code_key: if actual_code.is_empty() {
+            out.push(SegmentSpan::with_pinyin(
+                cur,
+                next_end,
+                ch_text,
+                if actual_code.is_empty() {
                     syl.to_string()
                 } else {
                     actual_code
                 },
-            });
+                syl.to_string(),
+            ));
             cur = next_end;
         }
     }
 
     if out.is_empty() {
-        out.push(SegmentSpan {
-            start: edge.start,
-            end: edge.end,
-            text: edge.text.clone(),
-            code_key: edge.code_key.clone(),
-        });
+        out.push(SegmentSpan::plain(
+            edge.start,
+            edge.end,
+            edge.text.clone(),
+            edge.code_key.clone(),
+        ));
     }
     out
 }
