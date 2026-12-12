@@ -866,6 +866,32 @@ extension KeyboardViewController: KeyboardViewDelegate {
             feedback.trackpadStep()
         }
     }
+
+    // MARK: - 删除键滑动
+
+    func keyboardView(_ keyboardView: KeyboardView, didSlideDelete steps: Int) {
+        ensureSettingsLoaded()
+        if input.slideDelete(steps) { feedback.deleteStep() }
+    }
+
+    func keyboardViewDidBeginDeleteSlide(_ keyboardView: KeyboardView) {
+        ensureSettingsLoaded()
+        feedback.deleteSlideBegan()
+    }
+
+    func keyboardViewDidRequestClearAll(_ keyboardView: KeyboardView) {
+        ensureSettingsLoaded()
+        if input.clearAll() { feedback.deleteBurst() }
+    }
+
+    func keyboardViewDidRequestUndoAll(_ keyboardView: KeyboardView) {
+        ensureSettingsLoaded()
+        if input.undoLastDeletion() { feedback.deleteBurst() }
+    }
+
+    func keyboardViewDidEndDeleteSession(_ keyboardView: KeyboardView) {
+        input.sealDeleteBurst()
+    }
 }
 
 // MARK: - 候选与音节
@@ -988,7 +1014,8 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
         panelNotice = nil
         // 先读最新设置再改这一项，别用键盘手里的旧副本盖掉 App 端改过的其它设置
         settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
-        let all = IMESettings.ShuangpinScheme.allCases
+        // 顺序：全拼 -> 小鹤 -> 自然码 -> 微软 -> 搜狗 -> 紫光 -> 智能ABC -> 拼音加加 -> 全拼
+        let all = IMESettings.ShuangpinScheme.pickerOrder
         let idx = all.firstIndex(of: settings.shuangpin) ?? 0
         let scheme = all[(idx + 1) % all.count]
         settings.shuangpin = scheme

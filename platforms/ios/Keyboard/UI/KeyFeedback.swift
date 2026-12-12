@@ -10,6 +10,8 @@ final class KeyFeedback {
     private var generator: UIImpactFeedbackGenerator?
     private var trackpadActivateGenerator: UIImpactFeedbackGenerator?
     private var trackpadStepGenerator: UISelectionFeedbackGenerator?
+    private var deleteStepGenerator: UISelectionFeedbackGenerator?
+    private var deleteBurstGenerator: UIImpactFeedbackGenerator?
     private weak var view: UIView?
 
     init(view: UIView) {
@@ -23,6 +25,8 @@ final class KeyFeedback {
             generator = nil
             trackpadActivateGenerator = nil
             trackpadStepGenerator = nil
+            deleteStepGenerator = nil
+            deleteBurstGenerator = nil
         }
     }
 
@@ -53,5 +57,38 @@ final class KeyFeedback {
             trackpadStepGenerator = UISelectionFeedbackGenerator(view: view)
         }
         trackpadStepGenerator?.selectionChanged()
+    }
+
+    // MARK: - 删除键滑动
+
+    /// 刚进入滑动删除：轻敲一下，告诉用户「现在滑的是删除量」
+    func deleteSlideBegan() {
+        guard hapticsEnabled, let view else { return }
+        if deleteBurstGenerator == nil {
+            deleteBurstGenerator = UIImpactFeedbackGenerator(style: .light, view: view)
+        }
+        deleteBurstGenerator?.impactOccurred()
+        if deleteStepGenerator == nil {
+            deleteStepGenerator = UISelectionFeedbackGenerator(view: view)
+        }
+        deleteStepGenerator?.prepare()
+    }
+
+    /// 滑动删除每删 / 还原一个字符的步进触感
+    func deleteStep() {
+        guard hapticsEnabled, let view else { return }
+        if deleteStepGenerator == nil {
+            deleteStepGenerator = UISelectionFeedbackGenerator(view: view)
+        }
+        deleteStepGenerator?.selectionChanged()
+    }
+
+    /// 上滑清空 / 下滑撤销这类整批动作的确认触感
+    func deleteBurst() {
+        guard hapticsEnabled, let view else { return }
+        if deleteBurstGenerator == nil {
+            deleteBurstGenerator = UIImpactFeedbackGenerator(style: .medium, view: view)
+        }
+        deleteBurstGenerator?.impactOccurred()
     }
 }

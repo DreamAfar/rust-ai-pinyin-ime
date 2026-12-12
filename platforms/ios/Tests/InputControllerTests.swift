@@ -545,4 +545,74 @@ final class InputControllerTests: XCTestCase {
         XCTAssertNil(reader.take(for: a, contextBefore: "上文甲"), "A 已经取走的记录不能被 B 写回")
         XCTAssertNil(reader.take(for: b, contextBefore: "上文乙"))
     }
+
+    // MARK: - 删除键滑动（左滑删、右滑还原、上滑清空、下滑撤销）
+
+    func testSlideDeleteRemovesTextAndRightSlideRestoresIt() {
+        output.hostText = "你好世界"
+        controller.hostTextDidChange()
+
+        XCTAssertTrue(controller.slideDelete(-2))
+        XCTAssertEqual(output.hostText, "你好")
+
+        // 右滑还回来的是「最后删掉的那个」，也就是「世」
+        XCTAssertTrue(controller.slideDelete(1), "右滑把刚删掉的字还回来")
+        XCTAssertEqual(output.hostText, "你好世")
+
+        XCTAssertFalse(controller.slideDelete(5), "没有可还原的内容时不做任何事")
+        XCTAssertEqual(output.hostText, "你好世")
+    }
+
+    func testSlideDeleteInsideCompositionRestoresTheTypedKeys() {
+        type("ni")
+        XCTAssertEqual(controller.view.preeditText, "ni")
+
+        XCTAssertTrue(controller.slideDelete(-1))
+        XCTAssertEqual(controller.view.preeditText, "n")
+
+        XCTAssertTrue(controller.slideDelete(1))
+        XCTAssertEqual(controller.view.preeditText, "ni", "还原的是按键，不是宿主里的文字")
+        XCTAssertTrue(output.operations.isEmpty)
+    }
+
+    func testSwipeUpClearsCompositionAndDocumentThenSwipeDownRestoresBoth() {
+        output.hostText = "前文"
+        controller.hostTextDidChange()
+        type("ni")
+
+        XCTAssertTrue(controller.clearAll())
+        XCTAssertFalse(controller.isComposing, "上滑清空要取消正在输入的组合")
+        XCTAssertEqual(output.hostText, "", "输入框里的内容也要一并清空")
+
+        XCTAssertTrue(controller.undoLastDeletion(), "下滑撤销整批清空")
+        XCTAssertEqual(output.hostText, "前文")
+        XCTAssertEqual(controller.view.preeditText, "ni", "拼音组合也一起恢复")
+    }
+
+    func testUndoOnlyCoversTheLastDeleteGesture() {
+        output.hostText = "甲乙丙"
+        controller.hostTextDidChange()
+
+        // 第一次手势：删两个字，抬手
+        controller.slideDelete(-2)
+        XCTAssertEqual(output.hostText, "甲")
+        controller.sealDeleteBurst()
+
+        // 第二次手势：删一个字，抬手
+        controller.slideDelete(-1)
+        XCTAssertEqual(output.hostText, "")
+
+        // 下滑只撤销第二次手势里的那一个字
+        XCTAssertTrue(controller.undoLastDeletion())
+        XCTAssertEqual(output.hostText, "甲")
+        // 再下滑一次撤销第一次手势（两个字一起回来）
+        XCTAssertTrue(controller.undoLastDeletion())
+        XCTAssertEqual(output.hostText, "甲乙丙")
+        XCTAssertFalse(controller.undoLastDeletion())
+    }
+
+    func testClearAllWithNothingToClearReportsNoChange() {
+        XCTAssertFalse(controller.clearAll(), "空输入框 + 无组合时不该触发触感")
+        XCTAssertFalse(controller.undoLastDeletion())
+    }
 }

@@ -194,6 +194,90 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertEqual(tracker.end(id: 10).triggered, [.letter("w")])
     }
 
+    /// 删除键按住滑动：左滑按位移删（快滑删得更多）、右滑还原、上滑清空、下滑撤销
+    func testBackspaceHoldSlideDeletesRestoresClearsAndUndoes() {
+        let bounds = CGRect(x: 0, y: 0, width: 402, height: 216)
+        let rows = KeyboardLayout.rows(for: .letters, chineseMode: true, showsGlobe: false)
+        var metrics = KeyboardGeometry.Metrics.portrait
+        metrics.rowGap = max(4, (bounds.height / CGFloat(rows.count) * 0.2).rounded())
+        let frames = KeyboardGeometry.layout(rows: rows, in: bounds, metrics: metrics)
+        let specs = rows.flatMap { $0 }
+        var tracker = KeyboardTouchTracker(specs: specs, frames: frames)
+        let index = specs.firstIndex { $0.action == .backspace }!
+        let start = CGPoint(x: frames[index].frame.midX, y: frames[index].frame.midY)
+
+        /// 从水平偏移 `from` 滑到 `dx`，按 `sample` 一段一段采样；返回累计的删除量（正数=删掉的字数）
+        var clock: TimeInterval = 0
+        func horizontalSlide(id: AnyHashable, from: CGFloat, to dx: CGFloat,
+                             sample: CGFloat, interval: TimeInterval) -> Int {
+            var deleted = 0
+            var moved = from
+            while abs(dx - moved) > 0.01 {
+                let step = min(sample, abs(dx - moved)) * (dx < moved ? -1 : 1)
+                moved += step
+                clock += interval
+                let out = tracker.move(id: id,
+                                       to: CGPoint(x: start.x + moved, y: start.y),
+                                       at: clock)
+                deleted -= out.deleteSteps
+            }
+            return deleted
+        }
+
+        // 1. 按住删除：先立刻删一个（与原来的点按一致），并启动长按连删
+        let down = tracker.begin(id: 1, at: start)
+        XCTAssertEqual(down.triggered, [.backspace])
+        XCTAssertTrue(down.startBackspaceRepeat)
+
+        // 2. 慢慢左滑 120pt（每 5pt / 50ms = 100pt/s，不加速）→ 大致按 10pt 一个字折算
+        let slow = horizontalSlide(id: 1, from: 0, to: -120, sample: 5, interval: 0.05)
+        XCTAssertTrue((10...12).contains(slow), "慢滑按位移折算，120pt / 10pt 应删十个上下，实际 \(slow)")
+
+        // 3. 再右滑 30pt → 反向撤销（deleteSteps 为正，累计删除量为负）
+        let restored = horizontalSlide(id: 1, from: -120, to: -90, sample: 5, interval: 0.05)
+        XCTAssertLessThan(restored, 0, "右滑是反向撤销，实际还原 \(restored) 个")
+        XCTAssertGreaterThanOrEqual(restored, -4)
+
+        // 4. 同样 120pt 但划得快（每 12pt / 8ms = 1500pt/s）→ 加速后删得更多
+        _ = tracker.begin(id: 2, at: start)
+        let fast = horizontalSlide(id: 2, from: 0, to: -120, sample: 12, interval: 0.008)
+        XCTAssertGreaterThan(fast, slow, "滑得越快删得越多")
+        XCTAssertTrue(tracker.end(id: 2).triggered.isEmpty, "滑动删除抬手不再补一次退格")
+
+        // 5. 上滑清空：只触发一次，且要停掉长按连删；抬手不再补退格
+        let upDown = tracker.begin(id: 3, at: start)
+        XCTAssertTrue(upDown.startBackspaceRepeat)
+        clock += 0.1
+        let up = tracker.move(id: 3, to: CGPoint(x: start.x, y: start.y - 60), at: clock)
+        XCTAssertTrue(up.clearAll)
+        XCTAssertTrue(up.stopBackspaceRepeat, "上滑清空后要停掉长按连删，否则会一边清空一边删")
+        clock += 0.1
+        XCTAssertFalse(tracker.move(id: 3, to: CGPoint(x: start.x, y: start.y - 80), at: clock).clearAll,
+                       "同一次按压只清空一次")
+        clock += 0.1
+        XCTAssertEqual(tracker.move(id: 3, to: CGPoint(x: start.x - 80, y: start.y - 80), at: clock).deleteSteps, 0,
+                       "已经触发清空，继续横滑不再删除")
+        let upEnd = tracker.end(id: 3)
+        XCTAssertTrue(upEnd.deleteSessionEnded)
+        XCTAssertTrue(upEnd.triggered.isEmpty)
+
+        // 6. 下滑撤销：同样只触发一次
+        _ = tracker.begin(id: 4, at: start)
+        clock += 0.1
+        XCTAssertTrue(tracker.move(id: 4, to: CGPoint(x: start.x, y: start.y + 60), at: clock).undoAll)
+        clock += 0.1
+        XCTAssertFalse(tracker.move(id: 4, to: CGPoint(x: start.x, y: start.y + 80), at: clock).undoAll)
+        XCTAssertTrue(tracker.end(id: 4).triggered.isEmpty)
+
+        // 7. 只是点按（不动）：仍然是普通退格，不触发清空 / 撤销 / 滑动删除
+        _ = tracker.begin(id: 5, at: start)
+        let still = tracker.end(id: 5)
+        XCTAssertFalse(still.clearAll)
+        XCTAssertFalse(still.undoAll)
+        XCTAssertEqual(still.deleteSteps, 0)
+        XCTAssertTrue(still.deleteSessionEnded)
+    }
+
     func testPostureDetectsIPhoneDuoFoldedVsUnfolded() {
         // 直板机竖屏（iPhone 18 Pro 402pt / Pro Max 440pt）
         XCTAssertFalse(KeyboardPosture.isUnfolded(horizontalIsRegular: false, verticalIsCompact: false, width: 402))

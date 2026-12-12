@@ -47,6 +47,18 @@ final class InputController {
     private var latencyStats = KeyboardTrace.KeystrokeLatencyStats()
     /// 最近一次触发异步 AI 重排的按键完成时刻；AI 结果返回或输入结束时清空
     private var aiRequestedAt: TimeInterval?
+    /// 删除撤销日志：删除键右滑逐步还原、下滑整批撤销都靠它
+    private var journal = DeletionJournal()
+    /// 删除键上滑清空时最多删这么多字：代理只给光标前两三百字，再多多半是宿主异常，别把主线程拖死
+    private static let clearLimit = 200
+    /// 一次手势要连删多个字：中间过程不必每删一个字都重画界面，攒到结束再画一次
+    private var isBatchingChanges = false
+
+    /// 状态变了，通知界面重画；批量删除期间先压着
+    private func notifyChange() {
+        guard !isBatchingChanges else { return }
+        onChange?()
+    }
 
     /// 手指正按在某个候选上。这时到达的 AI 结果先压着，松手后再刷新，免得候选在手指下面换掉
     var isTouchingCandidate = false {
@@ -148,6 +160,7 @@ final class InputController {
     /// 若同一输入框有暂存的未完成组合快照且不强制英文，则恢复该组合继续选字
     func beginField(_ traits: FieldTraits, restoring snapshot: String? = nil) {
         resetComposition()
+        journal.removeAll()
         context.invalidate()
         pendingRetroactiveDot = false
         forcedEnglish = traits.startsInEnglish
@@ -163,13 +176,13 @@ final class InputController {
             }
         }
         guard let engine else {
-            onChange?()
+            notifyChange()
             return
         }
         if engine.isEnglishMode == wantsChinese {
             apply(engine.handle(.toggleChineseEnglish))
         } else {
-            onChange?()
+            notifyChange()
         }
     }
 
@@ -219,6 +232,13 @@ final class InputController {
 
     /// 数字或标点（ASCII）。中文模式按光标前上文智能判定全/半角标点
     func typeSymbol(_ ascii: String) {
+        // 分号键方案（微软 / 搜狗 / 紫光）把 `;` 当编码字母：正在组合时并进拼音串，
+        // 未组合时仍按标点走（`;` 只能跟在声母后面，不会作为音节首键）
+        if ascii == ";", isChineseMode, settings.shuangpin.usesSemicolon,
+           let engine, engine.isComposing {
+            typeLetter(";")
+            return
+        }
         let chinese = isChineseMode
         if chinese, PunctuationMap.usesContext(for: ascii), !context.isFresh {
             // 在提交当前组合前先同步宿主上文，避免 insertText 后同帧读 documentContextBeforeInput 出现宿主延迟
@@ -263,7 +283,130 @@ final class InputController {
     }
 
     func backspace() {
-        send(.backspace) { deleteBackward() }
+        let before = view.preeditText
+        let wasComposing = engine?.isComposing == true
+        send(.backspace) { deleteBackwardRecording() }
+        if wasComposing {
+            recordRemovedKeys(from: before, to: view.preeditText)
+        }
+    }
+
+    // MARK: - 删除键滑动（按住不放左右滑 / 上滑 / 下滑）
+
+    /// 删除键按住横向滑动：`steps` 为负是继续删（左滑），为正是还原（右滑）。
+    /// 返回是否真的产生了变化（触感只在有变化时给）
+    @discardableResult
+    func slideDelete(_ steps: Int) -> Bool {
+        guard steps != 0 else { return false }
+        // 一次滑动可能删好几个字：逐字重画界面会明显卡顿，攒到最后统一画一次
+        isBatchingChanges = true
+        defer {
+            isBatchingChanges = false
+            onChange?()
+        }
+        if steps < 0 {
+            var changed = false
+            for _ in 0..<(-steps) {
+                if !backspaceOneStep() { break }
+                changed = true
+            }
+            return changed
+        }
+        return restore(journal.undoCharacters(steps))
+    }
+
+    /// 删除键上滑：清空正在输入的拼音组合；输入框里还有内容时从光标处往前一并清空
+    @discardableResult
+    func clearAll() -> Bool {
+        isBatchingChanges = true
+        var changed = false
+        defer {
+            isBatchingChanges = false
+            if changed { onChange?() }
+        }
+        if let engine, engine.isComposing {
+            if let snapshot = engine.compositionSnapshot() {
+                journal.record(.composition(snapshot))
+            }
+            engine.reset()
+            setView(engine.currentView())
+            changed = true
+        }
+        // 代理只能从光标处往前删，没有「全选删除」：逐字删到没有为止
+        var guardCount = 0
+        while guardCount < Self.clearLimit,
+              let text = output?.documentContextBeforeInput,
+              let last = text.last {
+            journal.record(.text(last))
+            deleteBackward()
+            changed = true
+            guardCount += 1
+        }
+        pendingRetroactiveDot = false
+        return changed
+    }
+
+    /// 删除键下滑：撤销上一个删除批次（一整段滑动删除，或一次上滑清空）
+    @discardableResult
+    func undoLastDeletion() -> Bool {
+        restore(journal.undoLastBurst())
+    }
+
+    /// 删除手势结束（抬手）：之后的下滑只撤销新手势里删掉的东西
+    func sealDeleteBurst() {
+        journal.sealBurst()
+    }
+
+    /// 退格一次，返回是否真的删掉了什么
+    private func backspaceOneStep() -> Bool {
+        if engine?.isComposing != true {
+            let available = context.isFresh
+                ? (context.text ?? "")
+                : (output?.documentContextBeforeInput ?? "")
+            guard !available.isEmpty else { return false }
+        }
+        backspace()
+        return true
+    }
+
+    /// 退格一次，并把删掉的字符记进撤销日志。
+    /// 优先用本地上文：`ContextTracker` 只在一段输入开始时读一次代理，逐键读代理太贵；
+    /// 本地副本不可信（宿主那边动过文字）时才去问宿主。
+    private func deleteBackwardRecording() {
+        let cached = context.isFresh ? context.text?.last : nil
+        if let deleted = cached ?? output?.documentContextBeforeInput?.last {
+            journal.record(.text(deleted))
+        }
+        deleteBackward()
+    }
+
+    /// 引擎吃掉了一次退格：拼音串少了几个按键，逐个记下来供还原。
+    /// `preeditText` 就是按键串（双拼下两键一个音节，分隔符 `'` 不是按键，要滤掉）
+    private func recordRemovedKeys(from before: String, to after: String) {
+        guard before != after, before.hasPrefix(after) else { return }
+        for ch in before.dropFirst(after.count) where ch != "'" {
+            journal.record(.key(ch))
+        }
+    }
+
+    /// 执行一次还原：写回文字 → 重新键入按键 → 恢复拼音组合，顺序与删除时相反
+    private func restore(_ plan: DeletionJournal.Restore) -> Bool {
+        guard !plan.isEmpty else { return false }
+        if !plan.text.isEmpty {
+            insert(plan.text)
+        }
+        if !plan.keys.isEmpty, let engine {
+            var result = IMEResult.update(view)
+            for ch in plan.keys {
+                result = engine.handle(.character(ch))
+            }
+            apply(result)
+        }
+        if let snapshot = plan.composition, let engine {
+            apply(engine.restoreComposition(snapshot))
+        }
+        notifyChange()
+        return true
     }
 
     /// 空格触控板左右移动光标：
@@ -344,7 +487,7 @@ final class InputController {
             guard pager.fetchedCount > offset else { break }
         }
         guard pager.candidates.count > shownBefore else { return false }
-        onChange?()
+        notifyChange()
         return true
     }
 
@@ -397,7 +540,7 @@ final class InputController {
     private func send(_ key: IMEKey, passThrough: () -> Void) {
         guard let engine, isChineseMode || engine.isComposing else {
             passThrough()
-            onChange?()
+            notifyChange()
             return
         }
         let measureDecode = (key == .backspace && engine.isComposing)
@@ -434,7 +577,7 @@ final class InputController {
             setView(newView)
         case .passThrough:
             passThrough()
-            onChange?()
+            notifyChange()
         }
     }
 
@@ -456,7 +599,7 @@ final class InputController {
                 pager.apply(refreshed)
             }
         }
-        onChange?()
+        notifyChange()
     }
 
     private func insert(_ text: String) {
