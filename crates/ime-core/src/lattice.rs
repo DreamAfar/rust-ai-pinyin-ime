@@ -825,15 +825,46 @@ pub(crate) fn is_strict_shuangpin_chinese_edge(
     if keys.is_empty() || syls.is_empty() {
         return true;
     }
-    if keys.len() != syls.len() * 2 {
-        return false;
+    let keys_len = keys.len();
+    let syls_len = syls.len();
+    if keys_len == syls_len * 2 {
+        return keys.chunks(2).zip(syls.iter()).all(|(pair, syl)| {
+            shuangpin
+                .decode_all(&String::from_utf8_lossy(pair))
+                .iter()
+                .any(|decoded| *decoded == *syl)
+        });
     }
-    keys.chunks(2).zip(syls.iter()).all(|(pair, syl)| {
-        shuangpin
-            .decode_all(&String::from_utf8_lossy(pair))
-            .iter()
-            .any(|decoded| *decoded == *syl)
-    })
+    // 末尾半音节：敲完 n 个完整音节后，下一个音节只敲了第一个键（声母）。
+    // 双拼每个音节固定 2 键，所以这时 keys 比 syls * 2 少 1。
+    //
+    // 这条分支是必需的：`w` 这种只有 1 键的输入在双拼里凑不出任何完整音节，
+    // 简拼路径虽然给出了「按声母匹配单字」的边，但全被这里按「键数不对」剔掉了，
+    // 候选栏于是空的 —— 用户连自己敲了什么都看不到。只敲一个键就空候选，
+    // 等于输入法看起来失灵了。
+    //
+    // 只放宽末尾这一个位置：整条边必须正好结束在输入末尾，且中间的音节仍按 2 键严格匹配，
+    // 最后一个音节只校验首字母等于剩下那 1 个键。中间位置的孤立单键仍是非法编码
+    // （`hdyz` 那种「半音节补全」造出来的 `hai'you'zhe` 依旧被拒：4 键对 3 个音节，差 2 不是差 1）。
+    if keys_len + 1 == syls_len * 2 && edge.end == input.len() {
+        let full = syls_len - 1;
+        let head_ok = keys[..full * 2]
+            .chunks(2)
+            .zip(syls[..full].iter())
+            .all(|(pair, syl)| {
+                shuangpin
+                    .decode_all(&String::from_utf8_lossy(pair))
+                    .iter()
+                    .any(|decoded| *decoded == *syl)
+            });
+        if !head_ok {
+            return false;
+        }
+        let last_key = keys[keys_len - 1];
+        let last_syl = syls[syls_len - 1];
+        return last_syl.as_bytes().first() == Some(&last_key);
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]

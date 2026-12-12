@@ -2850,11 +2850,46 @@ mod tests {
     fn shuangpin_partial_keys_never_yield_empty_candidates() {
         let mut engine = build_test_engine();
         engine.set_shuangpin(ShuangpinScheme::Xiaohe);
-        for input in ["wsm", "hn", "oj", "xmz"] {
+        // 含单键：双拼每个音节固定 2 键，敲第一个键时还凑不出完整音节，
+        // 但候选栏必须按声母给出候选 —— 只敲一个键就空候选，用户会以为输入法失灵了。
+        for input in ["w", "h", "n", "a", "wsm", "hn", "oj", "xmz"] {
             let out = engine.decode(input, AppScene::General, "");
             assert!(
                 !out.candidates.is_empty(),
                 "双拼输入 {input:?} 不该返回空候选"
+            );
+        }
+    }
+
+    /// 双拼单键（只敲了下一个音节的声母）必须按声母给出候选，且与全拼的声母结果同源。
+    ///
+    /// 回归守护：`is_strict_shuangpin_chinese_edge` 曾要求「键数 == 音节数 * 2」，
+    /// 把末尾半音节整条剔掉 —— 简拼路径明明已经产出了按声母匹配的边，
+    /// 结果 `w` 的候选栏是空的。
+    #[test]
+    fn shuangpin_single_initial_matches_quanpin_initial() {
+        let mut sp = build_test_engine();
+        sp.set_shuangpin(ShuangpinScheme::Xiaohe);
+        let mut qp = build_test_engine();
+
+        for (key, expected_top) in [("w", "我"), ("h", "或"), ("n", "你")] {
+            let sp_out = sp.decode(key, AppScene::General, "");
+            let qp_out = qp.decode(key, AppScene::General, "");
+            assert_eq!(
+                sp_out.candidates.first().map(|c| c.text.as_str()),
+                Some(expected_top),
+                "双拼 {key:?} 的首选应是 {expected_top}"
+            );
+            assert_eq!(
+                sp_out.candidates.first().map(|c| c.text.as_str()),
+                qp_out.candidates.first().map(|c| c.text.as_str()),
+                "双拼 {key:?} 的首选应与全拼一致"
+            );
+            // 双拼的键数减半，候选数量级可以不同，但不应退化成个位数
+            assert!(
+                sp_out.candidates.len() >= 10,
+                "双拼 {key:?} 只给了 {} 个候选",
+                sp_out.candidates.len()
             );
         }
     }
