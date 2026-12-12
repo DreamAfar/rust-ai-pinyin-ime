@@ -27,6 +27,8 @@ pub const WM_APP_TSF_TIP_STATE: u32 = 0x8000 + 0x7B;
 /// 进程间窗口消息：当宿主进程内处于**可用文本输入上下文**（如游戏内已打开聊天框、未设置 `KEYBOARD_DISABLED`）
 /// 且收到 `Shift` 按下时投递给中央服务，用于区分「全屏游戏内正常操作按 Shift」与「聊天输入框内单击 Shift 切换中英」
 pub const WM_APP_TSF_SHIFT_ARMED: u32 = 0x8000 + 0x7C;
+/// AppContainer 宿主内的 TSF DLL 把进程内量到的光标锚点报给桌面服务。
+pub const WM_APP_TSF_OVERLAY_ANCHOR: u32 = 0x8000 + 0x80;
 
 /// TSF 客户端与中央守护服务之间的 IPC 请求包
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2254,6 +2256,25 @@ unsafe extern "system" fn sink_on_key_down(
     }
     let exe_name = current_exe_basename();
     if is_shell_appcontainer_host(&exe_name) {
+        #[cfg(target_os = "windows")]
+        {
+            // 按键仍由桌面服务钩子接管，但锚点必须在宿主进程内量：
+            // 跨进程 GetGUIThreadInfo 拿不到 Immersive 输入框的插入符。
+            let obj = &*from_sink_ptr(this);
+            update_caret_from_context(obj, pic);
+            let (x, y) = LAST_CARET_RECT.lock().map(|g| *g).unwrap_or((0, 0));
+            if x > 0 && y > 0 {
+                let cls: Vec<u16> = "RustAiGlobalImeCandOverlayV1"
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let service = FindWindowW(cls.as_ptr(), null());
+                if service != 0 {
+                    PostMessageW(service, WM_APP_TSF_OVERLAY_ANCHOR, x as usize, y as isize);
+                }
+            }
+            crate::inproc_ui::ensure_registered();
+        }
         *pf_eaten = 0;
         return S_OK;
     }

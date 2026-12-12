@@ -24,8 +24,8 @@ use ime_tsf_win::{
     registered_tip_dll_path, registered_tip_dll_path_x86, send_tsf_ipc,
     CandidateAppearance, CandidateLayout, CandidateWindowViewModel, ImePersistentConfig, KeyAction,
     PreeditMode, TsfCandidateOverlay, TsfIpcRequest, TsfIpcResponse, TsfKeySession, VirtualKey,
-    TSF_IPC_PORT, OverlayPush, WM_APP_TSF_OVERLAY_REGISTER, WM_APP_TSF_SHIFT_ARMED,
-    WM_APP_TSF_TIP_STATE,
+    TSF_IPC_PORT, OverlayPush, WM_APP_TSF_OVERLAY_ANCHOR, WM_APP_TSF_OVERLAY_REGISTER,
+    WM_APP_TSF_SHIFT_ARMED, WM_APP_TSF_TIP_STATE,
 };
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
@@ -43,6 +43,8 @@ static TSF_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// 老版本 DLL 不会注册，服务继续画跨进程 topmost 浮窗，保持向后兼容。
 static INPROC_CAND_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static INPROC_CAND_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// 宿主进程内 DLL 已上报过本次组合的真实锚点；钩子路径不得再用顶部居中覆盖它。
+static INPROC_ANCHOR_VALID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // ---------------------------------------------------------------------------
 // 「单击 Shift 切换中英文」判定（由全局低级键盘/鼠标钩子统一裁决）
@@ -3598,6 +3600,8 @@ unsafe extern "system" fn low_level_keyboard_proc(
             if !fg_exe.is_empty() && fg_exe != st.last_fg_exe {
                 st.last_fg_exe = fg_exe.clone();
                 st.session.on_foreground_process_changed(&fg_exe);
+                // 换宿主后旧锚点失效，下次按键重新定位
+                INPROC_ANCHOR_VALID.store(false, Ordering::Relaxed);
             }
 
             // Ctrl + Space 切换中/英模式
@@ -3623,9 +3627,11 @@ unsafe extern "system" fn low_level_keyboard_proc(
                         if fg_exe.eq_ignore_ascii_case("startmenuexperiencehost.exe") {
                             need_activate_win_search = true;
                         }
-                        st.cand_pos = resolve_caret_screen_pos(st.cand_pos);
+                        if !INPROC_ANCHOR_VALID.load(Ordering::Relaxed) {
+                            st.cand_pos = resolve_caret_screen_pos(st.cand_pos);
+                        }
                         // 开始菜单 / 搜索走的是钩子路径（TIP 对 shell 宿主放行），
-                        // 这条路上没有任何 TSF 光标可用，日志里要能单独看到
+                        // 锚点由宿主进程内的 TSF DLL 上报；只有拿不到时才退回探测/顶部居中。
                         debug_log_caret(&format!(
                             "hook key exe={} -> cand_pos=({},{})",
                             fg_exe, st.cand_pos.0, st.cand_pos.1
@@ -3805,6 +3811,22 @@ unsafe extern "system" fn wnd_proc_cand(
             INPROC_CAND_HWND.store(l_param as isize, Ordering::Relaxed);
             sync_ui_windows();
             push_overlay_to_inproc_ui();
+            0
+        }
+        WM_APP_TSF_OVERLAY_ANCHOR => {
+            // Immersive 宿主内的 TSF DLL 在宿主进程内量到的真实光标位置。
+            // 服务自己的跨进程探测拿不到这个坐标，必须信任 DLL 的上报。
+            let x = w_param as i32;
+            let y = l_param as i32;
+            if let Ok(mut guard) = GLOBAL_STATE.lock() {
+                if let Some(st) = guard.as_mut() {
+                    st.cand_pos = (x, y);
+                }
+            }
+            INPROC_ANCHOR_VALID.store(true, Ordering::Relaxed);
+            if INPROC_CAND_HWND.load(Ordering::Relaxed) != 0 {
+                push_overlay_to_inproc_ui();
+            }
             0
         }
         WM_MOUSEMOVE => {
@@ -7959,6 +7981,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = ChangeWindowMessageFilterEx(
             hwnd_cand,
             WM_APP_TSF_OVERLAY_REGISTER,
+            1, /* MSGFLT_ALLOW */
+            std::ptr::null_mut(),
+        );
+        let _ = ChangeWindowMessageFilterEx(
+            hwnd_cand,
+            WM_APP_TSF_OVERLAY_ANCHOR,
             1, /* MSGFLT_ALLOW */
             std::ptr::null_mut(),
         );
