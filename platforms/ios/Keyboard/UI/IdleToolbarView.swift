@@ -327,7 +327,10 @@ final class IdleToolbarView: UIView {
     ///
     /// 返回箭头在最左、关闭键在最右，中间这一大片原本是死的：用户点上去毫无反应，
     /// 就会以为「面板卡住了、关不掉」。落在按钮上的触摸由按钮自己消化，不会走到这里。
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+    ///
+    /// 签名必须和 `UIResponder` 一致：`event` 是 `UIEvent?`（系统有时不传事件对象），
+    /// 写成非可选会报 "cannot override instance method parameter of type 'UIEvent?'"。
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesEnded(touches, with: event)
         guard isPanelOpen, let touch = touches.first else { return }
         // 再判一次：万一某颗按钮没接住自己的触摸，冒泡上来也不该被当成「点空白」
