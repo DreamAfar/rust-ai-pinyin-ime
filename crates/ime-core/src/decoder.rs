@@ -329,12 +329,16 @@ impl BilingualDecoder {
                         continue;
                     }
                     let mut user_recs = user_dict.top_user_records(raw_slice);
+                    // 前缀补全 / 简拼召回：这些记录的编码**比本次输入更长**，是「敲了半个词就把整个词
+                    // 捞出来」的那条路。双拼下要单独把关（见下面 char_cnt 的守卫），所以记下它们的身份
+                    let mut recalled_texts = HashSet::new();
                     if is_whole_input {
                         for jrec in user_dict
                             .top_jianpin_records(raw_slice)
                             .into_iter()
                             .chain(user_dict.top_prefix_records(raw_slice))
                         {
+                            recalled_texts.insert(jrec.text.clone());
                             if !user_recs.iter().any(|r| r.text == jrec.text) {
                                 user_recs.push(jrec);
                             }
@@ -345,6 +349,19 @@ impl BilingualDecoder {
                     }
                     for urec in user_recs.into_iter().take(4) {
                         let char_cnt = urec.text.chars().count();
+                        // 双拼下每个音节固定 2 键，`ceil(n/2)` 就是这次敲到的音节数上限。
+                        // 前缀补全召回的词如果比这还长，说明它后半截的按键压根没敲过：
+                        // 敲 `hzxr`（hou'xuan，2 音节）却把三字的「候选词」（hzxrci）顶到首位，
+                        // 用户的感受就是「第三个字的声母都没打，它怎么就出来了」。
+                        // 这类词不进候选（双拼没有简拼，它本来就推不出来），
+                        // 与末尾 User Memory Top Promotion 里同一条守卫保持一致。
+                        if lattice.shuangpin != crate::pinyin::ShuangpinScheme::None
+                            && recalled_texts.contains(&urec.text)
+                            && !urec.text.is_ascii()
+                            && char_cnt > n.div_ceil(2).max(1)
+                        {
+                            continue;
+                        }
                         let matched_code_key = (!urec.text.is_ascii() && char_cnt >= 2)
                             .then(|| {
                                 edges_at_i

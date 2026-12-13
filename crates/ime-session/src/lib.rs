@@ -1804,10 +1804,59 @@ impl KeySession {
 
         self.current_candidates = l2.candidates;
         self.last_ai_hint = l2.active_semantic_hint;
+        // 单字块整理：必须在 AI 重排之后做，重排会按 final_score 重排整张表
+        self.regroup_partial_single_chars();
         // 表情放在 AI 重排之后：不进打分池；句中逐段选词（有固定的词块）时不插
         if self.emoji_candidates_enabled && self.pinned_segments.is_empty() {
             emoji::insert_emoji_candidates(&mut self.current_candidates, self.input_buffer.len());
         }
+    }
+
+    /// 把「只覆盖了前几个音节的单字」收成连续的一块，多出来的挪到候选表末尾。
+    ///
+    /// 这类单字是分步组词的入口（打 `lishaxinqu` 想自己拼「立沙新区」，就得能选到「立」），
+    /// 所以不能一路压到表尾 —— 但也不能按分数和词组混着排：`xmui`（xian'shi）里
+    /// 「先/现」的分数和「县市」「现时」咬得很紧，排出来就是
+    /// 「显示 现实 现时 **先 现** 先是」，单字把词组切成两截。
+    ///
+    /// 折中办法：单字保持原来的分数顺序，但**收成一块**放在第一个单字本来该出现的位置，
+    /// 块内最多 `page_size`（上限 6）个 —— 第一页始终能选到组词要用的单字，剩下的排到表尾，
+    /// 词组不再被零散单字隔开。
+    ///
+    /// 只收**没有覆盖整串编码**的单字（`consumed_len < n`）：敲 `xian` 时的「先」覆盖了全部
+    /// 按键，它就该按分数待在最前面。个人记忆项不动 —— 用户自己选过的字，位置由记忆决定。
+    fn regroup_partial_single_chars(&mut self) {
+        let n = self.input_buffer.len();
+        if n == 0 {
+            return;
+        }
+        let cap = self.page_size.min(6);
+        let all = std::mem::take(&mut self.current_candidates);
+        let mut head: Vec<Candidate> = Vec::with_capacity(all.len());
+        let mut block: Vec<Candidate> = Vec::new();
+        let mut tail: Vec<Candidate> = Vec::new();
+        let mut block_pos: Option<usize> = None;
+        for c in all {
+            let partial_single = c.consumed_len < n
+                && !c.text.is_ascii()
+                && c.text.chars().count() == 1
+                && !c.tag.starts_with("[记忆");
+            if !partial_single {
+                head.push(c);
+                continue;
+            }
+            if block.len() < cap {
+                block_pos.get_or_insert(head.len());
+                block.push(c);
+            } else {
+                tail.push(c);
+            }
+        }
+        if let Some(pos) = block_pos {
+            head.splice(pos..pos, block);
+        }
+        head.extend(tail);
+        self.current_candidates = head;
     }
 
     /// 当前首选整句在拼音 `[start, end)` 上是否正好由几个完整的词块组成，拼起来（忽略显示用空格）就是 `text`。
@@ -2922,6 +2971,111 @@ mod tests {
         for ch in s.chars() {
             session.process_key(VirtualKey::Char(ch));
         }
+    }
+
+    /// 双拼下「敲了半个词就把整个词顶上来」的回归：`hzxr`（hou'xuan，2 音节）不能召回
+    /// 三字的「候选词」（hzxrci）—— 它第三个字的按键压根没敲过。
+    #[test]
+    fn test_shuangpin_prefix_recall_does_not_exceed_typed_syllables() {
+        let mut session = new_test_session();
+        session.set_shuangpin(ime_core::ShuangpinScheme::Xiaohe);
+        // 先打完整编码选一次，让「候选词」进个人词库（前缀补全就是靠它召回的）
+        type_str(&mut session, "hzxrci");
+        let idx = session
+            .current_candidates
+            .iter()
+            .position(|c| c.text == "候选词")
+            .expect("词库里应有「候选词」");
+        session.select_candidate(idx);
+        session.cancel_composition();
+
+        type_str(&mut session, "hzxr");
+        let texts: Vec<&str> = session
+            .current_candidates
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect();
+        assert!(
+            !texts.contains(&"候选词"),
+            "敲 hzxr 只到 hou'xuan 两个音节，不该召回三字的「候选词」: {texts:?}"
+        );
+        assert_eq!(session.current_candidates[0].text, "候选");
+    }
+
+    /// 只覆盖前几个音节的单字：必须收成连续的一块（不夹在词组中间），且第一页能选到组词入口
+    #[test]
+    fn test_partial_single_chars_form_one_block() {
+        let mut session = new_test_session();
+        session.set_shuangpin(ime_core::ShuangpinScheme::Xiaohe);
+        type_str(&mut session, "xmui"); // xian'shi
+        let n = session.input_buffer.len();
+        assert_eq!(n, 4);
+        let partial = |c: &Candidate| {
+            c.consumed_len < n && !c.text.is_ascii() && c.text.chars().count() == 1
+        };
+        let flags: Vec<bool> = session
+            .current_candidates
+            .iter()
+            .map(|c| partial(c))
+            .collect();
+        let mut runs = 0usize;
+        let mut prev = false;
+        for &flag in &flags {
+            if flag && !prev {
+                runs += 1;
+            }
+            prev = flag;
+        }
+        let texts: Vec<&str> = session
+            .current_candidates
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect();
+        // 前端一块（第一页能用）+ 表尾一块（多出来的单字），中间不能再有零散单字
+        assert_eq!(runs, 2, "单字被拆成 {runs} 段，候选表: {texts:?}");
+        assert!(
+            flags.last() == Some(&true),
+            "多出来的单字应排在表尾: {texts:?}"
+        );
+        // 词组排在单字块之前
+        assert_eq!(texts[0], "显示");
+        assert_eq!(texts[1], "现实");
+        // 组词入口（先 / 现）必须在第一页
+        assert!(
+            texts[..8].contains(&"先") && texts[..8].contains(&"现"),
+            "第一页应有「先」「现」: {texts:?}"
+        );
+    }
+
+    /// `lishaxinqu` 没有现成词组时，仍要能用第一个音节的单字手动组词（用户报过「缺少立字」）
+    #[test]
+    fn test_first_syllable_chars_available_for_manual_composition() {
+        let mut session = new_test_session();
+        type_str(&mut session, "lishaxinqu");
+        let texts: Vec<&str> = session
+            .current_candidates
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect();
+        let pos = texts.iter().position(|t| *t == "立").unwrap_or_else(|| {
+            panic!("「li」的单字候选里应有「立」，实际: {texts:?}");
+        });
+        assert!(
+            pos < 12,
+            "「立」在第 {pos} 位，太靠后选不到，实际: {texts:?}"
+        );
+        // 选中「立」只是把它钉住（拼音串原样保留），候选随即切到下一个音节
+        session.select_candidate(pos);
+        assert_eq!(session.input_buffer, "lishaxinqu");
+        let next: Vec<&str> = session
+            .current_candidates
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect();
+        assert!(
+            next.contains(&"沙"),
+            "选完「立」应能接着选「沙」，实际: {next:?}"
+        );
     }
 
     /// 在点的音节上选第一个叫 `text` 的候选
