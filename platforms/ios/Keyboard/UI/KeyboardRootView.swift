@@ -188,6 +188,9 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         stripTouchCounter.onTouchDown = { [weak self] point, touchTime in
             self?.noteStripTouch(at: point, touchTime: touchTime)
         }
+        stripTouchCounter.onTouchCancel = {
+            KeyboardTapDiagnostics.shared.noteCancel()
+        }
         addGestureRecognizer(stripTouchCounter)
         updateVisibility()
     }
@@ -372,6 +375,9 @@ final class KeyboardTapDiagnostics {
     /// 单独计数而不是并进 `touchCount`：只记命中的话，「点了 6 下只显示 2 次」分不清是
     /// 手指点偏了（用户操作）还是触摸被吞了（真要修的问题）。有「空N」就能一眼区分。
     private(set) var blankTouchCount = 0
+    /// 触摸被系统取消的次数（`touchesCancelled`）。`touchDown` 回调里同步重排视图，
+    /// UIKit 会把这根手指的触摸判成无效 —— 这是「点了没反应」最直接的现场证据。
+    private(set) var cancelCount = 0
     private(set) var maxLatencyMs: Double = 0
     private(set) var maxBlockMs: Double = 0
 
@@ -392,9 +398,16 @@ final class KeyboardTapDiagnostics {
         touchCount = 0
         actionCount = 0
         blankTouchCount = 0
+        cancelCount = 0
         maxLatencyMs = 0
         maxBlockMs = 0
         touchBeganAt.removeAll()
+        onChange?()
+    }
+
+    func noteCancel() {
+        guard isEnabled else { return }
+        cancelCount += 1
         onChange?()
     }
 
@@ -430,17 +443,21 @@ final class KeyboardTapDiagnostics {
         onChange?()
     }
 
-    /// 状态行里的那一段：`点12/12·漏1·空2·延3ms·卡3ms`
+    /// 状态行里的那一段：`点12/12·漏1·空2·取消3·延3ms·卡3ms`
     ///
     /// - 点 a/b：命中按钮的触摸数 / 真正执行了动作的次数
     /// - 漏：到了按钮上却没执行（`a - b`）
     /// - 空：落在顶部条上但没命中任何按钮 —— 手指点偏，不是按钮的锅
+    /// - 取消：触摸被系统取消（`touchesCancelled`）—— 视图在触摸序列中途重排的典型症状
     var summary: String {
-        guard touchCount > 0 || actionCount > 0 || blankTouchCount > 0 else { return "" }
+        guard touchCount > 0 || actionCount > 0 || blankTouchCount > 0 || cancelCount > 0 else {
+            return ""
+        }
         var text = "点\(touchCount)/\(actionCount)"
         let missed = touchCount - actionCount
         if missed > 0 { text += "·漏\(missed)" }
         if blankTouchCount > 0 { text += "·空\(blankTouchCount)" }
+        if cancelCount > 0 { text += "·取消\(cancelCount)" }
         if maxLatencyMs >= 1 { text += "·延\(Int(maxLatencyMs.rounded()))ms" }
         if maxBlockMs >= 1 { text += "·卡\(Int(maxBlockMs.rounded()))ms" }
         return text
@@ -457,11 +474,18 @@ final class KeyboardTapDiagnostics {
 final class KeyboardStripTouchCounter: UIGestureRecognizer {
     /// 落指位置（手势 view 坐标系）+ 硬件落指时刻（`UITouch.timestamp`）
     var onTouchDown: ((CGPoint, CFTimeInterval) -> Void)?
+    /// 触摸被系统取消（没走到 `touchesEnded`）。`touchDown` 回调里同步重排视图会让 UIKit
+    /// 判定这根手指的触摸失效 —— 记下来才能区分「点了没反应」是被取消还是压根没派发。
+    var onTouchCancel: (() -> Void)?
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         guard let view else { return }
         for touch in touches {
             onTouchDown?(touch.location(in: view), touch.timestamp)
         }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        for _ in touches { onTouchCancel?() }
     }
 }

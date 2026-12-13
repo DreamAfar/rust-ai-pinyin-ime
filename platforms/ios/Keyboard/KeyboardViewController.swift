@@ -226,13 +226,24 @@ final class KeyboardViewController: UIInputViewController {
                 self.voiceStorage?.cancel()
             }
         }
+        // 下面这几个工具栏回调都挂在按钮的 `.touchDown` 上（按下即响应，不等抬手）。
+        //
+        // **必须用 `scheduleRender()` 而不是 `render()`**：`.touchDown` 触发时这根手指的
+        // 触摸序列还没走完（up 还没到），同步 `render()` 里的 `setNeedsLayout` 会立刻重排
+        // 工具栏按钮的 frame —— UIKit 一旦发现触摸所在的视图几何变了，就把这次触摸判成无效，
+        // 后续 touch 全丢。表现就是「点齿轮没反应」，而且读数是「点了 6 下只记到 2 次、空 0」：
+        // 空 0 说明触摸压根没到根视图手势，不是点偏。
+        //
+        // 反过来，点工具栏空白走的是 `touchesEnded`（序列末尾），所以那一侧 3/3 都记到了 ——
+        // 这个对比就是定位到这里的依据。异步到下一个 runloop，触摸序列先正常结束，
+        // 视觉上仍是「按下即变」（一帧，人眼看不出来）。
         rootView.toolbar.onToggleSettings = { [weak self] in
             guard let self else { return }
             self.ensureSettingsLoaded()
             self.feedback.keyDown()
             self.voiceStorage?.cancel()
             self.setSettingsExpanded(!self.rootView.isSettingsExpanded)
-            self.render()
+            self.scheduleRender()
         }
         rootView.toolbar.onToggleVoice = { [weak self] in
             guard let self else { return }
@@ -244,7 +255,7 @@ final class KeyboardViewController: UIInputViewController {
                 self.setSettingsExpanded(false)
                 self.voice.begin(hasFullAccess: self.effectiveHasFullAccess)
             }
-            self.render()
+            self.scheduleRender()
         }
         rootView.toolbar.onToggleSplit = { [weak self] in
             guard let self else { return }
@@ -253,7 +264,7 @@ final class KeyboardViewController: UIInputViewController {
             self.settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
             self.settings.splitUnfoldedKeyboard.toggle()
             self.settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
-            self.render()
+            self.scheduleRender()
         }
         rootView.toolbar.onDismiss = { [weak self] in self?.dismissKeyboard() }
         rootView.toolbar.onToggleMemory = { [weak self] in
@@ -262,7 +273,7 @@ final class KeyboardViewController: UIInputViewController {
             self.showsMemoryUsage.toggle()
             UserDefaults.standard.set(self.showsMemoryUsage, forKey: Self.showsMemoryUsageKey)
             self.syncMemoryTicker()
-            self.render()
+            self.scheduleRender()
         }
 
         registerForTraitChanges([UITraitHorizontalSizeClass.self, UITraitVerticalSizeClass.self]) { (self: Self, _) in
