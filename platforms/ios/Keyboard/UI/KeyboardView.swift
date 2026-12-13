@@ -51,6 +51,8 @@ final class KeyboardView: UIView {
         /// 空格键右下角角标：键盘内存占用（如「34/77MB」），仅调试开关打开时非 nil。
         /// 以前这个读数挂在工具栏状态行上，打字时候选栏一出现就被盖住了，而空格键始终可见
         var memoryBadge: String? = nil
+        /// 字母键上划 / 下划绑哪套动作（设置里的「按键与手势」）
+        var swipes = KeyboardLayout.Swipes()
     }
 
     weak var delegate: KeyboardViewDelegate?
@@ -142,6 +144,7 @@ final class KeyboardView: UIView {
             || newConfig.page != config.page
             || newConfig.showsGlobe != config.showsGlobe
             || newConfig.split != config.split
+            || newConfig.swipes != config.swipes
             || (newConfig.page != .letters && newConfig.chineseMode != config.chineseMode)
         isConfigured = true
         config = newConfig
@@ -153,12 +156,14 @@ final class KeyboardView: UIView {
             if newConfig.split {
                 rows = []
                 splitRows = KeyboardLayout.splitRows(for: newConfig.page, chineseMode: newConfig.chineseMode,
-                                                     showsGlobe: newConfig.showsGlobe)
+                                                     showsGlobe: newConfig.showsGlobe,
+                                                     swipes: newConfig.swipes)
                 specs = splitRows.flatMap { $0.left + $0.right }
             } else {
                 splitRows = []
                 rows = KeyboardLayout.rows(for: newConfig.page, chineseMode: newConfig.chineseMode,
-                                           showsGlobe: newConfig.showsGlobe)
+                                           showsGlobe: newConfig.showsGlobe,
+                                           swipes: newConfig.swipes)
                 specs = rows.flatMap { $0 }
             }
             while keyViews.count < specs.count {
@@ -278,21 +283,27 @@ final class KeyboardView: UIView {
         let large: CGFloat = config.landscape ? 18 : 23
         let sub: CGFloat = config.landscape ? 9 : 10.5
         let icon: CGFloat = config.landscape ? 15 : 18
-        let subTitle = spec.swipeUpAction.flatMap { subLabelTitle(for: $0) }
-        var face = KeyView.Face(title: nil, subTitle: subTitle, symbolName: nil,
+        let upTitle = spec.swipeUpAction.flatMap { subLabelTitle(for: $0) }
+        // 两个方向绑的是同一套动作时只在上边标一次：同一个符号上下各标一遍只会更乱
+        let downTitle: String? = spec.swipeDownAction == spec.swipeUpAction
+            ? nil
+            : spec.swipeDownAction.flatMap { subLabelTitle(for: $0) }
+        var face = KeyView.Face(title: nil, subTitle: upTitle, bottomSubTitle: downTitle,
+                                symbolName: nil,
                                 fontSize: small, subFontSize: sub, isFunction: spec.isFunctionKey)
         face.cornerBadgeFontSize = config.landscape ? 8.5 : 9.5
+        let hasSwipeHint = spec.hasSwipeAction
         switch spec.action {
         case .letter(let c):
             face.title = config.shift == .off ? String(c) : c.uppercased()
-            face.fontSize = subTitle != nil ? (config.landscape ? 16 : 22) : large
+            face.fontSize = hasSwipeHint ? (config.landscape ? 16 : 22) : large
         case .symbol(let s):
             let text = PunctuationMap.label(for: s, chineseMode: config.chineseMode)
             face.title = text
             if text.count > 1 {
                 face.fontSize = small + 2
             } else {
-                face.fontSize = subTitle != nil ? (config.landscape ? 16 : 20) : large - 1
+                face.fontSize = hasSwipeHint ? (config.landscape ? 16 : 20) : large - 1
             }
         case .literal(let s):
             face.title = s
@@ -360,8 +371,14 @@ final class KeyboardView: UIView {
         if spec.action == .backspace {
             return "按住左右滑动连续删除，右滑恢复，上滑清空，下滑撤销"
         }
-        guard let swipeUp = spec.swipeUpAction, let text = actionTitle(for: swipeUp) else { return nil }
-        return "上划输入 \(text)"
+        var hints: [String] = []
+        if let up = spec.swipeUpAction, let text = actionTitle(for: up) {
+            hints.append("上划输入 \(text)")
+        }
+        if let down = spec.swipeDownAction, let text = actionTitle(for: down) {
+            hints.append("下划输入 \(text)")
+        }
+        return hints.isEmpty ? nil : hints.joined(separator: "，")
     }
 
     /// 键面上或上划对应的显示文字（给放大气泡用）

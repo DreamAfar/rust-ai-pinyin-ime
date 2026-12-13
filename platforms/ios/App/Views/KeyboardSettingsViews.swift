@@ -1,8 +1,6 @@
 import SwiftUI
 
-/// 按键与手势：按下去有什么反馈，以及大屏上的键盘形态。
-///
-/// 上滑 / 下滑动作以后也挂在这一页（现在还是写死在键盘里的，见 KeyboardLayout）。
+/// 按键与手势：按下去有什么反馈，划出去做什么，以及大屏上的键盘形态。
 struct KeyAndGestureSettingsView: View {
     @EnvironmentObject private var settings: SettingsStore
 
@@ -17,6 +15,25 @@ struct KeyAndGestureSettingsView: View {
                 Text("按键反馈")
             } footer: {
                 Text("第三方键盘的按键音和触感反馈都需要打开「允许完全访问」才生效（设置 › 通用 › 键盘 › 键盘 › AI 拼音）。按键音还要看手机静音开关与系统「声音与触感」设置。改动立即保存，键盘下次出现时生效。")
+            }
+
+            Section {
+                Picker("上划", selection: settings.binding(\.swipeUpAction)) {
+                    ForEach(IMESettings.SwipeAction.pickerOrder, id: \.self) { action in
+                        Text(action.title).tag(action)
+                    }
+                }
+                .accessibilityIdentifier("picker-swipeUpAction")
+                Picker("下划", selection: settings.binding(\.swipeDownAction)) {
+                    ForEach(IMESettings.SwipeAction.pickerOrder, id: \.self) { action in
+                        Text(action.title).tag(action)
+                    }
+                }
+                .accessibilityIdentifier("picker-swipeDownAction")
+            } header: {
+                Text("字母键划动")
+            } footer: {
+                Text("「数字与符号」就是字母键上那套固定的符号映射：q 划出 1、a 划出 `、z 划出 @，一行一行对应下去（逗号划出句号、x 划出 . 也在这套里）。只有这一套，换个方向只是把它挪到上划或下划；两个方向都选「无」就整个关掉。\n\n下划默认「无」：向下划本来是「滑到下一行继续选键」，一旦绑了动作就换不了键了。上下都绑同一套也可以，只是键帽上只标一次。\n\n删除键的划动手势（左右连续删除、上滑清空、下滑撤销）不受这里影响。改完下次弹出键盘生效。")
             }
 
             Section {

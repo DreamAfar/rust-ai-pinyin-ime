@@ -61,6 +61,16 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertLessThan(scales[1].multiplier, scales[2].multiplier)
     }
 
+    /// 划动默认：上划「数字与符号」（沿用老键盘的固定映射）、下划「无」（向下滑是换到下一行的键）
+    func testSwipeActionsDefaultToUpSymbolsAndDownNone() throws {
+        let decoded = try JSONDecoder().decode(IMESettings.self, from: Data("{}".utf8))
+        XCTAssertEqual(decoded.swipeUpAction, .numbersAndSymbols)
+        XCTAssertEqual(decoded.swipeDownAction, .none)
+
+        let actions = IMESettings.SwipeAction.pickerOrder
+        XCTAssertEqual(actions, [.numbersAndSymbols, .none], "设置页按这个顺序排")
+    }
+
     func testMissingOrBrokenFileGivesDefaults() throws {
         XCTAssertEqual(IMESettings.load(from: fileURL), IMESettings())
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)

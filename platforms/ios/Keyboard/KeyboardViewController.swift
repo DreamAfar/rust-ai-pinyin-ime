@@ -765,6 +765,10 @@ final class KeyboardViewController: UIInputViewController {
         config.landscape = landscape
         config.split = split
         config.isComposing = composing
+        // 字母键上划 / 下划绑哪套动作（设置 › 按键与手势）。表里只留一套「数字与符号」映射，
+        // 这里决定它落到哪个方向、还是两个方向都不绑
+        config.swipes = KeyboardLayout.Swipes(
+            up: settings.swipeUpAction, down: settings.swipeDownAction)
         // 空格键右上角角标：中文下报当前拼音方案（全拼 / 小鹤…），英文下报「英文」。
         // 设置还没从磁盘读回来时先留空，免得把默认的全拼名闪一下再改
         config.schemeBadge = chinese ? (hasLoadedSettings ? settings.shuangpin.badgeTitle : nil) : "英文"

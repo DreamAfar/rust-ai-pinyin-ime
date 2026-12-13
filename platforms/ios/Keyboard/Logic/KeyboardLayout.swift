@@ -34,13 +34,23 @@ enum KeyWidth: Equatable {
 struct KeySpec: Equatable {
     let action: KeyAction
     let swipeUpAction: KeyAction?
+    let swipeDownAction: KeyAction?
     let width: KeyWidth
 
-    init(_ action: KeyAction, swipeUp: KeyAction? = nil, _ width: KeyWidth = .unit(1)) {
+    init(
+        _ action: KeyAction,
+        swipeUp: KeyAction? = nil,
+        swipeDown: KeyAction? = nil,
+        _ width: KeyWidth = .unit(1)
+    ) {
         self.action = action
         self.swipeUpAction = swipeUp
+        self.swipeDownAction = swipeDown
         self.width = width
     }
+
+    /// 有没有划动手势（上划或下划）。有的话键帽上会显示小字提示
+    var hasSwipeAction: Bool { swipeUpAction != nil || swipeDownAction != nil }
 
     /// 字母键和字符键按下时显示放大气泡
     var showsPreview: Bool {
@@ -67,20 +77,61 @@ struct SplitRowSpec: Equatable {
 
 /// 各页面的键位。只有数据，没有界面，方便测试
 enum KeyboardLayout {
-    static func rows(for page: KeyboardPage, chineseMode: Bool, showsGlobe: Bool) -> [[KeySpec]] {
+    /// 上划 / 下划分别绑哪套动作。默认值和 `IMESettings` 一致：上划「数字与符号」、下划「无」。
+    ///
+    /// 下面各页的键位表里只写**一套**映射（`swipeUp:` 那些字面量就是「数字与符号」的定义），
+    /// 由 `applying(_:to:)` 按这里的配置决定把它绑到上划、下划、还是两边都不绑。
+    /// 这样「换方向」不会变成第二套需要用户去记的映射。
+    struct Swipes: Equatable {
+        var up: IMESettings.SwipeAction = .numbersAndSymbols
+        var down: IMESettings.SwipeAction = .none
+
+        static let `default` = Swipes()
+    }
+
+    static func rows(
+        for page: KeyboardPage,
+        chineseMode: Bool,
+        showsGlobe: Bool,
+        swipes: Swipes = .default
+    ) -> [[KeySpec]] {
+        let built: [[KeySpec]]
         switch page {
-        case .letters: return letterRows(showsGlobe: showsGlobe)
-        case .numbers: return numberRows(chineseMode: chineseMode, showsGlobe: showsGlobe)
-        case .symbols: return symbolRows(chineseMode: chineseMode, showsGlobe: showsGlobe)
+        case .letters: built = letterRows(showsGlobe: showsGlobe)
+        case .numbers: built = numberRows(chineseMode: chineseMode, showsGlobe: showsGlobe)
+        case .symbols: built = symbolRows(chineseMode: chineseMode, showsGlobe: showsGlobe)
         }
+        return built.map { applying(swipes, to: $0) }
     }
 
     /// 折叠屏展开态（如 iPhone Duo）的两侧分离式键位：按 T|Y、G|H、V|B 拆开，底排左右各配一个空格键
-    static func splitRows(for page: KeyboardPage, chineseMode: Bool, showsGlobe: Bool) -> [SplitRowSpec] {
+    static func splitRows(
+        for page: KeyboardPage,
+        chineseMode: Bool,
+        showsGlobe: Bool,
+        swipes: Swipes = .default
+    ) -> [SplitRowSpec] {
+        let built: [SplitRowSpec]
         switch page {
-        case .letters: return splitLetterRows(showsGlobe: showsGlobe)
-        case .numbers: return splitNumberRows(chineseMode: chineseMode, showsGlobe: showsGlobe)
-        case .symbols: return splitSymbolRows(chineseMode: chineseMode, showsGlobe: showsGlobe)
+        case .letters: built = splitLetterRows(showsGlobe: showsGlobe)
+        case .numbers: built = splitNumberRows(chineseMode: chineseMode, showsGlobe: showsGlobe)
+        case .symbols: built = splitSymbolRows(chineseMode: chineseMode, showsGlobe: showsGlobe)
+        }
+        return built.map {
+            SplitRowSpec(left: applying(swipes, to: $0.left), right: applying(swipes, to: $0.right))
+        }
+    }
+
+    /// 把表里写死的「数字与符号」映射按配置绑到上划 / 下划。
+    ///
+    /// 表里没有写映射的键（空格、回车、地球……）本来就没有划动动作，这里也不会凭空给它们加。
+    static func applying(_ swipes: Swipes, to row: [KeySpec]) -> [KeySpec] {
+        row.map { spec in
+            // 表里那一份字面量就是「数字与符号」的定义，只有它有映射
+            guard let mapping = spec.swipeUpAction else { return spec }
+            let up: KeyAction? = swipes.up == .numbersAndSymbols ? mapping : nil
+            let down: KeyAction? = swipes.down == .numbersAndSymbols ? mapping : nil
+            return KeySpec(spec.action, swipeUp: up, swipeDown: down, spec.width)
         }
     }
 

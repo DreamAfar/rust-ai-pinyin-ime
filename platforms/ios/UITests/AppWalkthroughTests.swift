@@ -123,6 +123,10 @@ final class AppWalkthroughTests: XCTestCase {
         let haptics = app.switches["toggle-haptics"].firstMatch
         XCTAssertTrue(haptics.waitForExistence(timeout: 5))
         flip(haptics)
+        // 划动：上划默认「数字与符号」、下划默认「无」
+        let swipeDown = element("picker-swipeDownAction")
+        scrollTo(swipeDown)
+        XCTAssertTrue(swipeDown.exists, "按键与手势页应有下划动作设置")
         shot("06-key-gesture")
         app.navigationBars.buttons.firstMatch.tap()
 

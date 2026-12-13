@@ -65,6 +65,8 @@ final class KeyView: UIView {
         var badgeSuffix: String? = nil
         /// 键帽顶部的上划副符号提示
         var subTitle: String? = nil
+        /// 键帽底部的下划副符号提示。和上划提示同字时上层不会给（同一个符号标两遍只会更乱）
+        var bottomSubTitle: String? = nil
         var symbolName: String?
         var fontSize: CGFloat
         var subFontSize: CGFloat = 10.5
@@ -85,6 +87,7 @@ final class KeyView: UIView {
     }
 
     private let subLabel = UILabel()
+    private let bottomSubLabel = UILabel()
     private let label = UILabel()
     private let icon = UIImageView()
     private let cornerLabel = UILabel()
@@ -102,6 +105,7 @@ final class KeyView: UIView {
             guard isTrackpadDimmed != oldValue else { return }
             let alpha: CGFloat = isTrackpadDimmed ? 0 : 1
             subLabel.alpha = alpha
+            bottomSubLabel.alpha = alpha
             label.alpha = alpha
             icon.alpha = alpha
             cornerLabel.alpha = alpha
@@ -125,6 +129,11 @@ final class KeyView: UIView {
         subLabel.adjustsFontSizeToFitWidth = true
         subLabel.minimumScaleFactor = 0.65
         subLabel.baselineAdjustment = .alignCenters
+
+        bottomSubLabel.textAlignment = .center
+        bottomSubLabel.adjustsFontSizeToFitWidth = true
+        bottomSubLabel.minimumScaleFactor = 0.65
+        bottomSubLabel.baselineAdjustment = .alignCenters
 
         label.textAlignment = .center
         label.adjustsFontSizeToFitWidth = true
@@ -151,6 +160,7 @@ final class KeyView: UIView {
         trailingBottomLabel.isHidden = true
 
         addSubview(subLabel)
+        addSubview(bottomSubLabel)
         addSubview(label)
         addSubview(icon)
         addSubview(cornerLabel)
@@ -190,6 +200,7 @@ final class KeyView: UIView {
         }
         guard newFace != face else { return }
         let layoutChanged = (newFace.subTitle != nil) != (face?.subTitle != nil)
+            || (newFace.bottomSubTitle != nil) != (face?.bottomSubTitle != nil)
             || newFace.fontSize != face?.fontSize
             || newFace.subFontSize != face?.subFontSize
             || newFace.symbolName != face?.symbolName
@@ -205,6 +216,13 @@ final class KeyView: UIView {
         subLabel.isHidden = newFace.subTitle == nil
         if newFace.subTitle != nil {
             subLabel.font = KeyTypography.font(ofSize: newFace.subFontSize, weight: .regular, for: newFace.subTitle)
+        }
+
+        bottomSubLabel.text = newFace.bottomSubTitle
+        bottomSubLabel.isHidden = newFace.bottomSubTitle == nil
+        if newFace.bottomSubTitle != nil {
+            bottomSubLabel.font = KeyTypography.font(
+                ofSize: newFace.subFontSize, weight: .regular, for: newFace.bottomSubTitle)
         }
 
         cornerLabel.text = newFace.cornerBadge
@@ -241,16 +259,34 @@ final class KeyView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        if face?.subTitle != nil {
-            let compact = bounds.height < 36
-            let subTop: CGFloat = compact ? 1.5 : 2.5
-            let subHeight: CGFloat = compact ? 10 : 13
+        let compact = bounds.height < 36
+        let subTop: CGFloat = compact ? 1.5 : 2.5
+        let subHeight: CGFloat = compact ? 10 : 13
+        let hasTop = face?.subTitle != nil
+        let hasBottom = face?.bottomSubTitle != nil
+
+        if hasTop {
             subLabel.frame = CGRect(x: 2, y: subTop, width: max(0, bounds.width - 4), height: subHeight)
-            let mainTop = round(bounds.height * (compact ? 0.26 : 0.22))
-            label.frame = CGRect(x: 2, y: mainTop, width: max(0, bounds.width - 4),
-                                 height: max(0, bounds.height - mainTop - 1))
         } else {
             subLabel.frame = .zero
+        }
+        if hasBottom {
+            bottomSubLabel.frame = CGRect(
+                x: 2, y: bounds.height - subHeight - subTop,
+                width: max(0, bounds.width - 4), height: subHeight)
+        } else {
+            bottomSubLabel.frame = .zero
+        }
+
+        if hasTop || hasBottom {
+            // 有提示的那一侧让出一条给小字，没有提示的那一侧保留和平时一样的留白。
+            // 上下两条小字的字号一样，所以两侧让出的高度也取同一个值，主字始终居中
+            let inset = round(bounds.height * (compact ? 0.26 : 0.22))
+            let mainTop = hasTop ? inset : subTop
+            let mainBottom = hasBottom ? bounds.height - inset : bounds.height - 1
+            label.frame = CGRect(x: 2, y: mainTop, width: max(0, bounds.width - 4),
+                                 height: max(0, mainBottom - mainTop))
+        } else {
             label.frame = bounds.insetBy(dx: 2, dy: 0)
         }
         icon.frame = bounds

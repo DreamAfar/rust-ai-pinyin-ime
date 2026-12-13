@@ -194,6 +194,85 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertEqual(tracker.end(id: 10).triggered, [.letter("w")])
     }
 
+    /// 上划 / 下划可配：表里只有一套「数字与符号」映射，按设置绑到上划、下划，或两个都不绑
+    func testSwipeBindingFollowsSettings() {
+        let byDefault = KeyboardLayout.rows(for: .letters, chineseMode: true, showsGlobe: false)
+        XCTAssertEqual(byDefault[0].map(\.swipeUpAction), "1234567890".map { .symbol(String($0)) })
+        XCTAssertTrue(byDefault.flatMap { $0 }.allSatisfy { $0.swipeDownAction == nil })
+
+        // 挪到下划：同一套映射，上划空出来
+        let downOnly = KeyboardLayout.rows(
+            for: .letters, chineseMode: true, showsGlobe: false,
+            swipes: KeyboardLayout.Swipes(up: .none, down: .numbersAndSymbols))
+        XCTAssertEqual(downOnly[0].map(\.swipeDownAction), "1234567890".map { .symbol(String($0)) })
+        XCTAssertTrue(downOnly.flatMap { $0 }.allSatisfy { $0.swipeUpAction == nil })
+        // 主键本身不受影响
+        XCTAssertEqual(downOnly.map { $0.map(\.action) }, byDefault.map { $0.map(\.action) })
+
+        // 上下都绑：两份一样的映射
+        let both = KeyboardLayout.rows(
+            for: .letters, chineseMode: true, showsGlobe: false,
+            swipes: KeyboardLayout.Swipes(up: .numbersAndSymbols, down: .numbersAndSymbols))
+        XCTAssertEqual(both[1].map(\.swipeUpAction), both[1].map(\.swipeDownAction))
+
+        // 都不绑：字母键一个划动动作都没有
+        let neither = KeyboardLayout.rows(
+            for: .letters, chineseMode: true, showsGlobe: false,
+            swipes: KeyboardLayout.Swipes(up: .none, down: .none))
+        XCTAssertTrue(neither.flatMap { $0 }.allSatisfy { !$0.hasSwipeAction })
+
+        // 拆分键盘走同一套绑定
+        let split = KeyboardLayout.splitRows(
+            for: .letters, chineseMode: true, showsGlobe: false,
+            swipes: KeyboardLayout.Swipes(up: .none, down: .numbersAndSymbols))
+        let splitKeys = split.flatMap { $0.left + $0.right }
+        XCTAssertTrue(splitKeys.allSatisfy { $0.swipeUpAction == nil })
+        XCTAssertTrue(splitKeys.contains { $0.swipeDownAction == .symbol("1") })
+    }
+
+    /// 下划绑上「数字与符号」后，下划 q 出 1；没绑的方向照旧「滑到别的键就换键」
+    func testSwipeDownGestureAndRowSwitchFallback() {
+        let bounds = CGRect(x: 0, y: 0, width: 402, height: 216)
+        let rows = KeyboardLayout.rows(
+            for: .letters, chineseMode: true, showsGlobe: false,
+            swipes: KeyboardLayout.Swipes(up: .none, down: .numbersAndSymbols))
+        var metrics = KeyboardGeometry.Metrics.portrait
+        metrics.rowGap = max(4, (bounds.height / CGFloat(rows.count) * 0.2).rounded())
+        let frames = KeyboardGeometry.layout(rows: rows, in: bounds, metrics: metrics)
+        let specs = rows.flatMap { $0 }
+        var tracker = KeyboardTouchTracker(specs: specs, frames: frames)
+
+        let qIndex = specs.firstIndex { $0.action == .letter("q") }!
+        let q = CGPoint(x: frames[qIndex].frame.midX, y: frames[qIndex].frame.midY)
+
+        // 1. 下划 q → 气泡先切到 "1"，松手提交 "1"；即使滑进下一行也不换键
+        _ = tracker.begin(id: 1, at: q)
+        XCTAssertEqual(tracker.move(id: 1, to: CGPoint(x: q.x, y: q.y + 24)).preview?.action, .symbol("1"))
+        // 锁定之后继续往下滑（已经滑进第二行）不再换键，气泡保持 "1"
+        XCTAssertNil(tracker.move(id: 1, to: CGPoint(x: q.x, y: q.y + 60)).preview)
+        XCTAssertEqual(tracker.end(id: 1).triggered, [.symbol("1")])
+
+        // 2. 上划空着：朝上直滑只换键，q 上面没有行，所以还是 q
+        _ = tracker.begin(id: 2, at: q)
+        _ = tracker.move(id: 2, to: CGPoint(x: q.x, y: q.y - 24))
+        XCTAssertEqual(tracker.end(id: 2).triggered, [.letter("q")])
+
+        // 3. 两个方向都不绑时，向下直滑照旧换到下一行的键
+        let plainRows = KeyboardLayout.rows(
+            for: .letters, chineseMode: true, showsGlobe: false,
+            swipes: KeyboardLayout.Swipes(up: .none, down: .none))
+        let plainFrames = KeyboardGeometry.layout(rows: plainRows, in: bounds, metrics: metrics)
+        let plainSpecs = plainRows.flatMap { $0 }
+        var plainTracker = KeyboardTouchTracker(specs: plainSpecs, frames: plainFrames)
+        let plainW = plainSpecs.firstIndex { $0.action == .letter("w") }!
+        let plainS = plainSpecs.firstIndex { $0.action == .letter("s") }!
+        let w = CGPoint(x: plainFrames[plainW].frame.midX, y: plainFrames[plainW].frame.midY)
+        let s = CGPoint(x: plainFrames[plainS].frame.midX, y: plainFrames[plainS].frame.midY)
+        _ = plainTracker.begin(id: 1, at: w)
+        XCTAssertEqual(plainTracker.move(id: 1, to: s).preview?.action, .letter("s"))
+        XCTAssertEqual(plainTracker.end(id: 1).triggered, [.letter("s")])
+    }
+
     /// 删除键按住滑动：左滑按位移删（快滑删得更多）、右滑还原、上滑清空、下滑撤销
     func testBackspaceHoldSlideDeletesRestoresClearsAndUndoes() {
         let bounds = CGRect(x: 0, y: 0, width: 402, height: 216)

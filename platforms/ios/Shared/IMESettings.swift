@@ -88,6 +88,25 @@ struct IMESettings: Codable, Equatable {
         }
     }
 
+    /// 字母键上划 / 下划做什么。
+    ///
+    /// 只有两个选项是有意的：「数字与符号」就是那套已经用了很久的固定映射
+    /// （q→1 … p→0、a→` …、z→@ …，见 `KeyboardLayout`），
+    /// 换个方向只是把它绑到上划还是下划，不另造一套需要用户去记的映射。
+    enum SwipeAction: String, Codable, CaseIterable {
+        case none
+        case numbersAndSymbols
+
+        static var pickerOrder: [Self] { [.numbersAndSymbols, .none] }
+
+        var title: String {
+            switch self {
+            case .none: return "无"
+            case .numbersAndSymbols: return "数字与符号"
+            }
+        }
+    }
+
     /// 候选词字号。基准是「标准」（竖屏 20pt、横屏 17pt），其余按倍率缩放。
     /// 上限只到 1.15：候选行高是固定的（竖屏 44pt 上下），再大就要把拼音行挤掉。
     enum CandidateFontScale: String, Codable, CaseIterable {
@@ -169,6 +188,10 @@ struct IMESettings: Codable, Equatable {
     var toolbarPhrase = true
     /// 候选词字号（小 / 标准 / 大）
     var candidateFontScale: CandidateFontScale = .medium
+    /// 字母键上划动作。默认「数字与符号」—— 这是键盘一直以来的行为，别改默认值
+    var swipeUpAction: SwipeAction = .numbersAndSymbols
+    /// 字母键下划动作。默认无：向下划本来是用来「滑到下一行换键」的，绑了动作就换不了键
+    var swipeDownAction: SwipeAction = .none
 
     init() {}
 
@@ -190,6 +213,8 @@ struct IMESettings: Codable, Equatable {
         toolbarClipboard = c.value(.toolbarClipboard) ?? d.toolbarClipboard
         toolbarPhrase = c.value(.toolbarPhrase) ?? d.toolbarPhrase
         candidateFontScale = c.value(.candidateFontScale) ?? d.candidateFontScale
+        swipeUpAction = c.value(.swipeUpAction) ?? d.swipeUpAction
+        swipeDownAction = c.value(.swipeDownAction) ?? d.swipeDownAction
     }
 
     static func load() -> IMESettings {

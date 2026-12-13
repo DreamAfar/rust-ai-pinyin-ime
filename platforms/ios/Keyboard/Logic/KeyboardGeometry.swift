@@ -277,11 +277,19 @@ struct KeyboardTouchTracker {
         case down
     }
 
+    /// 字符键的划动方向。上划和下划共用一个槽：同一根手指不可能同时往两边划，
+    /// 用两个布尔量迟早会出现「既上划又下划」的非法状态
+    private enum SwipeDirection: Equatable {
+        case none
+        case up
+        case down
+    }
+
     private struct TrackedTouch {
         var keyIndex: Int
         var anchorPoint: CGPoint
         var lastPoint: CGPoint
-        var isSwipedUp: Bool
+        var swipe: SwipeDirection = .none
         var consumed: Bool
         /// 删除键专用：是否已进入横向滑动删除
         var deleteSliding = false
@@ -337,6 +345,10 @@ struct KeyboardTouchTracker {
         max(8, (swipeUpActivateDistance * 0.55).rounded())
     }
 
+    /// 下划的阈值与上划一致：同一个手势的两个方向，手感必须对称
+    var swipeDownActivateDistance: CGFloat { swipeUpActivateDistance }
+    var swipeDownCancelDistance: CGFloat { swipeUpCancelDistance }
+
     /// 删除键上滑清空 / 下滑撤销的纵向阈值
     var deleteVerticalActivateDistance: CGFloat {
         let keyHeight = frames.first?.frame.height ?? 42
@@ -360,16 +372,22 @@ struct KeyboardTouchTracker {
 
     private func effectiveAction(for state: TrackedTouch) -> KeyAction {
         let spec = specs[state.keyIndex]
-        if state.isSwipedUp, let swipeUp = spec.swipeUpAction {
-            return swipeUp
+        switch state.swipe {
+        case .up: return spec.swipeUpAction ?? spec.action
+        case .down: return spec.swipeDownAction ?? spec.action
+        case .none: return spec.action
         }
-        return spec.action
     }
 
-    private func preview(for index: Int, swipedUp: Bool) -> Preview? {
+    private func preview(for index: Int, direction: SwipeDirection = .none) -> Preview? {
         guard index < specs.count, specs[index].showsPreview else { return nil }
         let spec = specs[index]
-        let action = (swipedUp ? spec.swipeUpAction : nil) ?? spec.action
+        let action: KeyAction
+        switch direction {
+        case .up: action = spec.swipeUpAction ?? spec.action
+        case .down: action = spec.swipeDownAction ?? spec.action
+        case .none: action = spec.action
+        }
         return Preview(keyIndex: index, action: action)
     }
 
@@ -392,7 +410,7 @@ struct KeyboardTouchTracker {
             out.triggered.append(effectiveAction(for: state))
         }
 
-        tracked[id] = TrackedTouch(keyIndex: index, anchorPoint: point, lastPoint: point, isSwipedUp: false, consumed: false)
+        tracked[id] = TrackedTouch(keyIndex: index, anchorPoint: point, lastPoint: point, consumed: false)
         out.didTouchDown = true
         switch spec.action {
         case .globe:
@@ -412,7 +430,7 @@ struct KeyboardTouchTracker {
             out.startSpaceTrackpad = true
             out.hidePreview = true
         default:
-            if let p = preview(for: index, swipedUp: false) {
+            if let p = preview(for: index) {
                 out.preview = p
             } else {
                 out.hidePreview = true
@@ -489,28 +507,42 @@ struct KeyboardTouchTracker {
         let dx = point.x - state.anchorPoint.x
         let dy = point.y - state.anchorPoint.y
 
-        if spec.swipeUpAction != nil {
-            if state.isSwipedUp {
-                // 已处于上划状态：除非重新滑回键帽，否则锁定当前键的上划符号（即使滑入上一行或候选栏也不换键）
-                if -dy < swipeUpCancelDistance {
-                    state.isSwipedUp = false
-                    tracked[id] = state
-                    out.preview = preview(for: state.keyIndex, swipedUp: false)
-                } else {
-                    return out
-                }
+        switch state.swipe {
+        case .up:
+            // 已处于上划状态：除非重新滑回键帽，否则锁定当前键的上划符号（即使滑入上一行或候选栏也不换键）
+            if -dy < swipeUpCancelDistance {
+                state.swipe = .none
+                tracked[id] = state
+                out.preview = preview(for: state.keyIndex)
             } else {
-                if -dy >= swipeUpActivateDistance && -dy >= abs(dx) {
-                    state.isSwipedUp = true
-                    tracked[id] = state
-                    out.preview = preview(for: state.keyIndex, swipedUp: true)
-                    return out
-                }
-                // 朝上方直滑途中，不切到上一行的键
-                if dy < -4 && -dy >= abs(dx) {
-                    return out
-                }
+                return out
             }
+        case .down:
+            // 下划同理：锁定之后往下滑也不换到下一行的键，滑回键帽才取消
+            if dy < swipeDownCancelDistance {
+                state.swipe = .none
+                tracked[id] = state
+                out.preview = preview(for: state.keyIndex)
+            } else {
+                return out
+            }
+        case .none:
+            if spec.swipeUpAction != nil, -dy >= swipeUpActivateDistance, -dy >= abs(dx) {
+                state.swipe = .up
+                tracked[id] = state
+                out.preview = preview(for: state.keyIndex, direction: .up)
+                return out
+            }
+            if spec.swipeDownAction != nil, dy >= swipeDownActivateDistance, dy >= abs(dx) {
+                state.swipe = .down
+                tracked[id] = state
+                out.preview = preview(for: state.keyIndex, direction: .down)
+                return out
+            }
+            // 朝上方 / 下方直滑途中，不切到相邻行的键。只在那个方向真的绑了动作时才拦 ——
+            // 方向空着的时候，向下滑换到下一行键仍然照旧可用
+            if spec.swipeUpAction != nil, dy < -4, -dy >= abs(dx) { return out }
+            if spec.swipeDownAction != nil, dy > 4, dy >= abs(dx) { return out }
         }
 
         // 横向或向下滑到别的字符键时换键（带 3pt 边界防抖，避免按在键缝附近轻微晃动时误跳邻键）
@@ -520,9 +552,9 @@ struct KeyboardTouchTracker {
               specs[index].showsPreview else { return out }
         state.keyIndex = index
         state.anchorPoint = point
-        state.isSwipedUp = false
+        state.swipe = .none
         tracked[id] = state
-        out.preview = preview(for: index, swipedUp: false)
+        out.preview = preview(for: index)
         return out
     }
 
