@@ -1628,17 +1628,17 @@ fn rescue_pruned_edges_with_bigrams(
                             if crate::decoder::is_vo_intervening_mod(prev) && has_vo_verb_at(*mod_start, &tmp) {
                                 return true;
                             }
-                            // 支持 2 段时量补语打捞：`V(了) + [数词/半] + [时量单位] + O`（如 `游了+半+小时+泳`、`睡了+两+小时+觉`）
-                            if crate::decoder::is_vo_duration_unit(prev) {
+                            // 支持 2 段时量补语打捞：`V(了) + [数词/半(+个)] + [时量单位] + O`（如 `游了+半+小时+泳`、`请了+一个+月+假`）
+                            if crate::decoder::is_vo_duration_unit_candidate(prev) {
                                 let by_char_quant = incoming_chars[*mod_start].iter().any(|(_, q_start, q_txt, _)| {
-                                    crate::decoder::is_vo_duration_quantifier(q_txt)
+                                    crate::decoder::is_vo_duration_pair(q_txt, prev)
                                         && has_vo_verb_at(*q_start, &tmp)
                                 });
                                 if by_char_quant {
                                     return true;
                                 }
                                 if incoming_words[*mod_start].iter().any(|(_, q_start, q_txt, _)| {
-                                    crate::decoder::is_vo_duration_quantifier(q_txt)
+                                    crate::decoder::is_vo_duration_pair(q_txt, prev)
                                         && has_vo_verb_at(*q_start, &tmp)
                                 }) {
                                     return true;
@@ -1646,12 +1646,12 @@ fn rescue_pruned_edges_with_bigrams(
                             }
                             false
                         }) || incoming_chars[start_pos].iter().any(|(_, mod_start, prev, _)| {
-                            crate::decoder::is_vo_duration_unit(prev)
+                            crate::decoder::is_vo_duration_unit_candidate(prev)
                                 && (incoming_chars[*mod_start].iter().any(|(_, q_start, q_txt, _)| {
-                                    crate::decoder::is_vo_duration_quantifier(q_txt)
+                                    crate::decoder::is_vo_duration_pair(q_txt, prev)
                                         && has_vo_verb_at(*q_start, &tmp)
                                 }) || incoming_words[*mod_start].iter().any(|(_, q_start, q_txt, _)| {
-                                    crate::decoder::is_vo_duration_quantifier(q_txt)
+                                    crate::decoder::is_vo_duration_pair(q_txt, prev)
                                         && has_vo_verb_at(*q_start, &tmp)
                                 }))
                         });

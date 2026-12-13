@@ -2527,20 +2527,20 @@ pub(crate) fn word_pair_collocation_bonus(prev_word: &str, edge: &LatticeEdge) -
     //     消除单字后缀因未预组进词库而相对高频同音字或双字动词额外承受的步长与字频差；
     //     同时严格排除程度/频率副词、代词、连词、助动词与否定短语宿主（防止 `非常懒`/`特别烂`/`我们蓝` 误成名词后缀）。
     //     例外：「卡」兼属名词类后缀（银行卡/同步卡）与口语状态谓词（特别卡/非常卡/有点卡/一直卡/超级卡），
-    //     且同音字中无竞争形容词，程度/频率副词修饰时与名词宿主保持对称标尺。
+    //     仅对精确封闭类谓前程度/频率/否定副词（不使用 `starts_with` 通配，防止误中 `很多/超过/挺好的/太好了/略有`）保持对称标尺。
     if !edge.is_fuzzy && edge.syllable_count == 1 && prev_word.chars().count() >= 2 && !prev_word.is_ascii() {
-        let is_predicate_degree_mod =
-            prev_word.starts_with(['很', '太', '更', '最', '挺', '蛮', '超', '真'])
-                || is_prepredicate_modifier_adverb(prev_word)
-                || matches!(
-                    prev_word,
-                    "变得" | "越来越" | "实在" | "过于" | "比较" | "这么" | "那么" | "简直"
-                        | "居然" | "竟然" | "确实" | "超级" | "有点儿" | "不太" | "很不" | "真不"
-                        | "并不" | "绝不" | "从不" | "一点不" | "根本不" | "完全不"
-                );
+        let is_ka_stative_modifier = (is_prepredicate_modifier_adverb(prev_word)
+            && !matches!(prev_word, "略有" | "稍有" | "偶有" | "常有"))
+            || matches!(
+                prev_word,
+                "变得" | "越来越" | "实在" | "过于" | "比较" | "这么" | "那么" | "简直"
+                    | "居然" | "竟然" | "确实" | "超级" | "有点儿" | "真的" | "不太"
+                    | "很不" | "真不" | "并不" | "绝不" | "从不" | "一点不" | "根本不"
+                    | "完全不"
+            );
         let non_nominal_host = prev_word.ends_with(['的', '得', '地', '了', '着', '过', '吗', '呢', '吧', '啊', '呀'])
-            || prev_word.starts_with(['不', '没', '别', '莫', '勿'])
-            || is_predicate_degree_mod
+            || prev_word.starts_with(['不', '没', '别', '莫', '勿', '很', '太', '更', '最', '挺', '蛮', '超', '真'])
+            || is_prepredicate_modifier_adverb(prev_word)
             || is_chinese_numeral_word(prev_word)
             || is_classifier_phrase(prev_word)
             || matches!(
@@ -2549,13 +2549,14 @@ pub(crate) fn word_pair_collocation_bonus(prev_word: &str, edge: &LatticeEdge) -
                     | "别人" | "有人" | "没人" | "如果" | "因为" | "所以" | "但是" | "虽然"
                     | "而且" | "或者" | "还是" | "可以" | "能够" | "应该" | "应当" | "需要"
                     | "必须" | "可能" | "愿意" | "希望" | "觉得" | "感觉" | "认为" | "以为"
-                    | "怎么" | "什么" | "为何" | "为什么"
+                    | "变得" | "越来越" | "实在" | "过于" | "比较" | "这么" | "那么" | "怎么"
+                    | "什么" | "为何" | "为什么" | "简直" | "居然" | "竟然" | "确实"
                     | "很多" | "好多" | "不少" | "多少" | "几百" | "几千" | "几万" | "各种"
                     | "各类" | "所有" | "全部"
             );
         if w == "区" && !matches!(prev_word, "夫人" | "妇人" | "本人" | "别人" | "有人" | "没人" | "个人") {
             bonus += if prev_word.ends_with('人') { 3.65 } else { 2.35 };
-        } else if w == "卡" && (!non_nominal_host || is_predicate_degree_mod) {
+        } else if w == "卡" && (!non_nominal_host || is_ka_stative_modifier) {
             bonus += 2.35;
         } else if !non_nominal_host {
             if matches!(
@@ -2981,21 +2982,30 @@ pub(crate) fn is_vo_intervening_mod(s: &str) -> bool {
         || is_classifier_phrase(s)
 }
 
-/// 可接在数词/「半」之后的时量单位词，与前导数词共同构成离合动宾中间的 2 段时量补语
-/// （如 `游了 + 半 + 小时 + 泳`、`睡了 + 两 + 小时 + 觉`、`聊了 + 十 + 分钟 + 天`）。
-pub(crate) fn is_vo_duration_unit(s: &str) -> bool {
+/// 判断 `quant + unit` 是否构成语法合法的 2 段汉语时量补语
+/// （如 `半+小时`、`两+小时`、`十+分钟`、`一+个月`、`一个+月`、`半个+小时`；排除 `*一个+个月`、`*半个+天`、`*一个+分钟`）。
+pub(crate) fn is_vo_duration_unit_candidate(unit: &str) -> bool {
     matches!(
-        s,
-        "小时" | "分钟" | "钟头" | "星期" | "礼拜" | "个月" | "天" | "年" | "周" | "秒"
+        unit,
+        "小时" | "分钟" | "钟头" | "星期" | "礼拜" | "个月" | "月" | "天" | "年" | "周" | "秒"
     )
 }
 
-/// 时量单位词前的数词/数量限定词（如「半/一/两/三/十/几/好几/半个/一个/两个/几个」）。
-pub(crate) fn is_vo_duration_quantifier(s: &str) -> bool {
-    matches!(
-        s,
-        "半" | "半个" | "一个" | "两个" | "几个" | "好几" | "好几个" | "几" | "整整" | "大半"
-    ) || is_chinese_numeral_word(s)
+pub(crate) fn is_vo_duration_pair(quant: &str, unit: &str) -> bool {
+    let has_ge = matches!(quant, "半个" | "一个" | "两个" | "几个" | "好几个")
+        || quant
+            .strip_suffix('个')
+            .is_some_and(|stem| !stem.is_empty() && is_chinese_numeral_word(stem));
+    if has_ge {
+        return matches!(unit, "小时" | "钟头" | "星期" | "礼拜" | "月");
+    }
+    let is_bare_quant = matches!(quant, "半" | "几" | "好几" | "整整" | "大半")
+        || is_chinese_numeral_word(quant);
+    is_bare_quant
+        && matches!(
+            unit,
+            "小时" | "分钟" | "钟头" | "星期" | "礼拜" | "个月" | "天" | "年" | "周" | "秒"
+        )
 }
 
 pub(crate) fn lookup_separable_vo_bonus(
@@ -3640,10 +3650,10 @@ fn grammar_transition_bonus(
                 if is_vo_intervening_mod(&last_e.text) {
                     // 允许动宾离合词中间插入 1 个数量/时量修饰语（如「请了+三天+假」「请+一个+假」「休+两天+假」「洗了+个+澡」）
                     return match_verb_after_mod(&mut rev, 0.85);
-                } else if is_vo_duration_unit(&last_e.text) {
-                    // 允许动宾离合词中间插入 2 段「数词/半 + 时量单位」（如「游了+半+小时+泳」「睡了+两+小时+觉」「聊了+十+分钟+天」）
+                } else if is_vo_duration_unit_candidate(&last_e.text) {
+                    // 允许动宾离合词中间插入语法配对的 2 段「数词/半(+个) + 时量单位」（如「游了+半+小时+泳」「请了+一个+月+假」）
                     if let Some(quant_e) = rev.next() {
-                        if !quant_e.is_fuzzy && is_vo_duration_quantifier(&quant_e.text) {
+                        if !quant_e.is_fuzzy && is_vo_duration_pair(&quant_e.text, &last_e.text) {
                             return match_verb_after_mod(&mut rev, 1.0);
                         }
                     }

@@ -2671,15 +2671,48 @@ mod tests {
             assert!(full.contains(&"闯关了吗"), "ctx={ctx} full={full:?}");
         }
 
-        // 3) 2 段时量补语离合动宾（`V(了) + [数词/半] + [时量单位] + O`）
+        // 3) 2 段时量补语离合动宾（`V(了) + [数词/半(+个)] + [时量单位] + O`）与量词配对边界
         for (py, expected) in [
             ("youlebanxiaoshiyong", "游了半小时泳"),
             ("shuileliangxiaoshijiao", "睡了两小时觉"),
             ("kailebanxiaoshihui", "开了半小时会"),
             ("liaoleshifenzhongtian", "聊了十分钟天"),
+            ("qingleyigeyuejia", "请了一个月假"),
+            ("xiulebangeyuejia", "休了半个月假"),
         ] {
             let out = engine.decode(py, AppScene::General, "");
             assert_eq!(out.candidates[0].text, expected, "{py}");
+        }
+        assert!(crate::decoder::is_vo_duration_pair("半", "小时"));
+        assert!(crate::decoder::is_vo_duration_pair("半个", "小时"));
+        assert!(crate::decoder::is_vo_duration_pair("一个", "月"));
+        assert!(crate::decoder::is_vo_duration_pair("一", "个月"));
+        assert!(!crate::decoder::is_vo_duration_pair("一个", "个月"));
+        assert!(!crate::decoder::is_vo_duration_pair("半个", "天"));
+        assert!(!crate::decoder::is_vo_duration_pair("一个", "分钟"));
+
+        // 4) 程度副词修饰「卡」不波及非副词或已带句尾助词/存现词的宿主（如 `很多/超过/挺好的/太好了/略有` 不得触发 +2.35）
+        let ka_edge = crate::lattice::LatticeEdge {
+            start: 0,
+            end: 2,
+            text: "卡".to_string(),
+            code_key: "ka".to_string(),
+            kind: crate::lattice::EdgeKind::ChineseChar,
+            base_cost: 6.0,
+            domain: ime_lexicon::DomainTag::General,
+            syllable_count: 1,
+            is_fuzzy: false,
+            pronunciation_hint: None,
+        };
+        assert!(crate::decoder::word_pair_collocation_bonus("特别", &ka_edge) > 2.0);
+        assert!(crate::decoder::word_pair_collocation_bonus("非常", &ka_edge) > 2.0);
+        assert!(crate::decoder::word_pair_collocation_bonus("真的", &ka_edge) > 2.0);
+        for non_mod in ["很多", "超过", "挺好的", "太好了", "略有", "太好", "最快"] {
+            assert_eq!(
+                crate::decoder::word_pair_collocation_bonus(non_mod, &ka_edge),
+                0.0,
+                "{non_mod}+卡 不应获得副词/后缀加成"
+            );
         }
     }
 }
