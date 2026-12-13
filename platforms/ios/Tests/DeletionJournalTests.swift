@@ -114,4 +114,43 @@ final class DeletionJournalTests: XCTestCase {
         journal.record(.text("a"))
         XCTAssertEqual(journal.undoLastBurst().text, "a")
     }
+
+    // MARK: - 右滑不跨批次
+
+    /// 抬手之后又按下列删键、还什么都没删：右滑不该去捞上一次删掉的内容
+    func testRightSwipeDoesNothingBeforeAnythingIsDeletedInThisGesture() {
+        var journal = DeletionJournal()
+        for ch in "cba" { journal.record(.text(ch)) }
+        journal.sealBurst()
+
+        XCTAssertTrue(journal.undoCharacters(1).isEmpty, "本次按住还没删过东西，右滑不该动")
+        XCTAssertTrue(journal.undoCharacters(3).isEmpty)
+        XCTAssertEqual(journal.count, 3, "日志没被弹走，下滑撤销整批仍然可用")
+        XCTAssertEqual(journal.undoLastBurst().text, "abc")
+    }
+
+    /// 本次按住删了两个字：右滑最多只还原这两个，不会继续往前弹
+    func testRightSwipeStopsAtTheCurrentGesture() {
+        var journal = DeletionJournal()
+        for ch in "edc" { journal.record(.text(ch)) }
+        journal.sealBurst()
+        for ch in "ba" { journal.record(.text(ch)) }
+
+        XCTAssertEqual(journal.undoCharacters(5).text, "ab", "只还原本次按住删的两个字")
+        XCTAssertTrue(journal.undoCharacters(1).isEmpty, "本批次弹完就停，不跨到上一个批次")
+        XCTAssertEqual(journal.count, 3, "上一个批次的记录还在，留给下滑撤销")
+    }
+
+    /// 新内容上屏会作废日志（`InputController` 里做的），日志本身只负责批次边界；
+    /// 这里验证 `removeAll` 之后批次号归零、不会把旧批次当成当前批次
+    func testRemoveAllResetsBurstBoundary() {
+        var journal = DeletionJournal()
+        for ch in "ba" { journal.record(.text(ch)) }
+        journal.sealBurst()
+        journal.removeAll()
+
+        XCTAssertTrue(journal.undoCharacters(1).isEmpty)
+        journal.record(.text("x"))
+        XCTAssertEqual(journal.undoCharacters(1).text, "x", "作废之后新删的内容照常可还原")
+    }
 }

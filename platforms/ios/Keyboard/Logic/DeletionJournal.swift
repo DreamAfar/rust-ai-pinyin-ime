@@ -18,6 +18,13 @@ import Foundation
 ///
 /// 从按下列删键到抬手算一个批次：右滑按字符逐个还原（`undoCharacters`），
 /// 下滑撤销整批（`undoLastBurst`）。纯值类型，不依赖 UIKit，方便直接单测。
+///
+/// **右滑还原不跨批次。** 日志是个只进不出的滚动缓冲（最多 `maxEntries` 条），
+/// 上一轮这里没有批次边界，右滑会从日志尾部一路往回弹 —— 于是「按一下删除键、
+/// 什么都不删、直接往右滑」也会把**上一次甚至上上一次**删掉的字符捞回来，
+/// 插到光标处。用户看到的就是「恢复了之前删除的 1~2 次的内容」。
+/// 右滑的语义应该是「我这次删多了，往回带一点」，所以只在本批次内还原；
+/// 想撤销上一次删除用下滑（`undoLastBurst` 本来就是干这个的）。
 struct DeletionJournal {
     enum Entry: Equatable {
         /// 从宿主输入框删掉的一个字符
@@ -80,13 +87,17 @@ struct DeletionJournal {
     ///
     /// 一批里可能同时有文字和组合：弹出过程中收集到的最旧那条组合快照就是「这几步删除之前」的状态，
     /// 恢复它即可，不需要（也不能）按字符逐个反推。
+    ///
+    /// **只在本批次内还原**：日志尾部那条记录的批次号和当前批次不一致，说明上一次删除已经抬手
+    /// 封批（`sealBurst`），本次按住删除键还没删过任何东西 —— 此时右滑不该动，
+    /// 更不该去捞更早以前删掉的内容。
     mutating func undoCharacters(_ count: Int) -> Restore {
-        guard count > 0 else { return Restore() }
+        guard count > 0, let current = items.last?.burst, current == burst else { return Restore() }
         var text = ""
         var keys = ""
         var composition: String?
         var popped = 0
-        while popped < count, let item = items.last {
+        while popped < count, let item = items.last, item.burst == current {
             if case .composition = item.entry { break }
             items.removeLast()
             switch item.entry {

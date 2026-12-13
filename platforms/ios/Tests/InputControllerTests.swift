@@ -563,6 +563,38 @@ final class InputControllerTests: XCTestCase {
         XCTAssertEqual(output.hostText, "你好世")
     }
 
+    /// 抬手之后重新按下列删键、还什么都没删：右滑不该恢复上一次删掉的内容。
+    ///
+    /// 回归守护：右滑的语义是「我这次删多了，往回带一点」，所以只在本次按住内还原。
+    /// 以前日志没有批次边界，右滑会一路往回弹，把上一次甚至上上一次删掉的字符插回光标处。
+    func testRightSlideAfterSealDoesNotRestoreThePreviousGesture() {
+        output.hostText = "你好世界"
+        controller.hostTextDidChange()
+        XCTAssertTrue(controller.slideDelete(-2))
+        XCTAssertEqual(output.hostText, "你好")
+        controller.sealDeleteBurst()
+
+        XCTAssertFalse(controller.slideDelete(1), "本次按住还没删过东西，右滑不该动")
+        XCTAssertEqual(output.hostText, "你好")
+
+        XCTAssertTrue(controller.undoLastDeletion(), "下滑仍然能撤销上一批")
+        XCTAssertEqual(output.hostText, "你好世界")
+    }
+
+    /// 删完又打了新内容：撤销链断了，右滑不能把之前删掉的字插到新内容后面
+    func testNewInputDropsTheUndoJournal() {
+        output.hostText = "你好世界"
+        controller.hostTextDidChange()
+        XCTAssertTrue(controller.slideDelete(-1))
+        XCTAssertEqual(output.hostText, "你好世")
+
+        controller.typeLiteral("x")
+        XCTAssertEqual(output.hostText, "你好世x")
+
+        XCTAssertFalse(controller.slideDelete(1), "新内容落地后旧删除记录作废")
+        XCTAssertEqual(output.hostText, "你好世x")
+    }
+
     /// 宿主背着键盘改过文字（自动更正、自动填充、点别处定位光标，以及压根不发 `textDidChange` 的 App）时，
     /// 撤销日志必须记**宿主里真正被删掉的那个字**。
     ///

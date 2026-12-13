@@ -53,6 +53,8 @@ final class InputController {
     private(set) var lastContextXpcMs: Double = 0
     /// 删除撤销日志：删除键右滑逐步还原、下滑整批撤销都靠它
     private var journal = DeletionJournal()
+    /// 正在执行右滑 / 下滑还原：此时写回的文字不该反过来把日志清掉
+    private var isRestoring = false
     /// 本批删除是否已经跟宿主对过一次账。
     ///
     /// 每批删除开头读一次代理把上文对齐，之后整批都信本地副本 —— 一批删除里只有键盘自己在改文字，
@@ -523,6 +525,10 @@ final class InputController {
     /// 执行一次还原：写回文字 → 重新键入按键 → 恢复拼音组合，顺序与删除时相反
     private func restore(_ plan: DeletionJournal.Restore) -> Bool {
         guard !plan.isEmpty else { return false }
+        // 还原过程中写回的文字不能反过来把日志清掉（见 `insert`）。要在 `drainPendingLetters`
+        // 之前置位：排空时落地的在途字母也会走 `insert`，那时清日志会把剩下的可还原量一起清掉
+        isRestoring = true
+        defer { isRestoring = false }
         // 还原会重新键入按键、恢复组合，必须排在在途字母解码之后
         drainPendingLetters()
         if !plan.text.isEmpty {
@@ -777,6 +783,12 @@ final class InputController {
 
     private func insert(_ text: String) {
         guard !text.isEmpty else { return }
+        // 有新内容上屏，撤销链就断了：之前删掉的字符再「还原」只会插到新内容后面，
+        // 位置和上下文都不对（删了「今天」、又打了「明天」、右滑把「今天」插到「明天」后面）。
+        // 所以用户输入一旦落地就把日志作废；右滑 / 下滑自己写回文字时不走这条清理。
+        if !isRestoring {
+            journal.removeAll()
+        }
         if pendingRetroactiveDot {
             pendingRetroactiveDot = false
             if context.text?.last == "。", PunctuationMap.shouldRetroactivelyUpgradeDot(followedBy: text) {
