@@ -1082,15 +1082,6 @@ final class KeyboardViewController: UIInputViewController {
         let downloaded = ModelCatalog.all.filter(\.isDownloaded)
         let selected = ModelCatalog.find(settings.localModelID)
         let active = (selected?.isDownloaded == true) ? selected : downloaded.first
-        let subtitle: String
-        if let model = active {
-            let shortTitle = model.title.replacingOccurrences(of: "通义", with: "")
-            subtitle = downloaded.count > 1 && settings.aiMode == .local
-                ? "\(shortTitle) · 切换"
-                : shortTitle
-        } else {
-            subtitle = "去 App 下载"
-        }
         // `.local` / `.off` 模式下尚未探测过 Apple 智能可用性时，绝不在主线程同步访问 `chooser.isAvailable`（会触发 0.6–1.5s 跨进程 XPC 阻塞），
         // 先用缓存值绘制面板并在后台探测后自动刷新
         let appleAvailable: Bool
@@ -1107,7 +1098,6 @@ final class KeyboardViewController: UIInputViewController {
             settings: settings,
             hasFullAccess: effectiveHasFullAccess,
             appleAvailable: appleAvailable,
-            localModelSubtitle: subtitle,
             hasDownloadedLocalModel: active != nil,
             landscape: landscape,
             isUnfolded: isUnfolded,

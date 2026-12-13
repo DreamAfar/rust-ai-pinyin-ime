@@ -190,10 +190,3 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
         }
     }
 }
-
-/// 手指按在候选上也能拖动滚动（UIScrollView 默认不取消 UIControl 上的触摸）
-final class TouchCancellingScrollView: UIScrollView {
-    override func touchesShouldCancel(in view: UIView) -> Bool {
-        true
-    }
-}

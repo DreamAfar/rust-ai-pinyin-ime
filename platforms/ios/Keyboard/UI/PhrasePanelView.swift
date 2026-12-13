@@ -32,7 +32,10 @@ final class PhrasePanelView: UIView, UIScrollViewDelegate {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
     }
 
-    private let scrollView = UIScrollView()
+    /// 必须是 `TouchCancellingScrollView`：行是 `UIControl`，普通 UIScrollView 不会取消
+    /// 落在 `UIControl` 上的触摸，手指压在行上一拖，拖动就被行吃掉、列表一动不动
+    /// （候选栏也是同一个原因换成这个类的）
+    private let scrollView = TouchCancellingScrollView()
     private let emptyLabel = UILabel()
     private var rows: [PhraseRowView] = []
 

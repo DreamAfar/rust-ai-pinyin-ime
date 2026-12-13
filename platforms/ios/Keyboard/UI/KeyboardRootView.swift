@@ -39,7 +39,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     private(set) var voicePanelIfLoaded: VoiceInputPanelView?
     private(set) var clipboardPanelIfLoaded: ClipboardPanelView?
     private(set) var phrasePanelIfLoaded: PhrasePanelView?
-    /// 常用语编辑器：编辑时压在按键区最上面一条，下面照常是字母键（用键盘自己打字）
+    /// 常用语编辑器：编辑时长在工具栏**上方**（键盘整体长高一截，按键区不缩）
     private(set) var phraseEditorIfLoaded: PhraseEditorBar?
 
     var onCreateStrip: ((CompositionStripView) -> Void)?
@@ -78,9 +78,15 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     }
 
     /// 键盘总高度：顶部加四行键。竖屏 272（大屏 280，展开内屏 264），比系统键盘高 14pt 左右，
-    /// 多出来的是拼音条和候选行
-    static func preferredHeight(landscape: Bool, unfolded: Bool = false, width: CGFloat) -> CGFloat {
-        topHeight(landscape: landscape) + 4 * rowPitch(landscape: landscape, unfolded: unfolded, width: width)
+    /// 多出来的是拼音条和候选行。
+    ///
+    /// `editorHeight` 是常用语编辑栏的高度：它长在工具栏**上面**，键盘整体往上长一截，
+    /// 按键区不缩 —— 打字时键盘自己变矮，手会找不到键。
+    static func preferredHeight(
+        landscape: Bool, unfolded: Bool = false, width: CGFloat, editorHeight: CGFloat = 0
+    ) -> CGFloat {
+        editorHeight + topHeight(landscape: landscape)
+            + 4 * rowPitch(landscape: landscape, unfolded: unfolded, width: width)
     }
 
     // MARK: - 懒加载
@@ -232,7 +238,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         }
     }
 
-    /// 常用语正在编辑：按键区最上面多一条编辑栏，下面仍是字母键
+    /// 常用语正在编辑：工具栏上方多一条编辑栏，键盘整体长高，按键区保持原样
     var isEditingPhrase = false {
         didSet {
             guard isEditingPhrase != oldValue else { return }
@@ -316,16 +322,24 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
 
     // MARK: - 布局
 
-    /// 按横竖屏、折叠展开态和键盘宽度更新想要的高度（控制器在 viewWillLayoutSubviews 里调用）
+    /// 按横竖屏、折叠展开态和键盘宽度更新想要的高度（控制器在 viewWillLayoutSubviews 里调用）。
+    /// 常用语编辑中多算一条编辑栏 —— 编辑栏在工具栏上方，键盘整体长高，按键区保持原高。
     func updateHeight(landscape: Bool, unfolded: Bool = false, width: CGFloat) {
-        let height = Self.preferredHeight(landscape: landscape, unfolded: unfolded, width: width)
+        let height = Self.preferredHeight(
+            landscape: landscape,
+            unfolded: unfolded,
+            width: width,
+            editorHeight: showsPhraseEditor ? PhraseEditorBar.height(landscape: landscape) : 0
+        )
         if heightConstraint.constant != height { heightConstraint.constant = height }
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         let barInset = (landscape || unfolded) ? max(safeAreaInsets.left, safeAreaInsets.right) : 0
-        let top = Self.topHeight(landscape: landscape)
+        // 常用语编辑栏长在最上面，顶部条整体下移让位；按键区高度不变（键盘高度已经跟着长了）
+        let editorHeight = showsPhraseEditor ? PhraseEditorBar.height(landscape: landscape) : 0
+        let top = editorHeight + Self.topHeight(landscape: landscape)
         let stripHeight = Self.stripHeight(landscape: landscape)
         let width = bounds.width
         // 展开按钮那一列（含右侧内缩和安全区）从候选区里整个让出来：
@@ -333,37 +347,36 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         let expandColumn = Self.expandColumnWidth + Self.edgeInset + barInset
         let contentWidth = max(0, width - expandColumn)
 
-        toolbar.frame = CGRect(x: 0, y: 0, width: width, height: top)
+        if editorHeight > 0 {
+            phraseEditorIfLoaded?.frame = CGRect(x: 0, y: 0, width: width, height: editorHeight)
+        } else {
+            phraseEditorIfLoaded?.frame = .zero
+        }
+
+        toolbar.frame = CGRect(x: 0, y: editorHeight, width: width, height: Self.topHeight(landscape: landscape))
         toolbar.horizontalInset = barInset
 
-        stripIfLoaded?.frame = CGRect(x: 0, y: 1, width: contentWidth, height: stripHeight)
+        stripIfLoaded?.frame = CGRect(x: 0, y: editorHeight + 1, width: contentWidth, height: stripHeight)
         stripIfLoaded?.horizontalInset = barInset
 
         barIfLoaded?.frame = CGRect(
             x: 0,
-            y: stripHeight + 1,
+            y: editorHeight + stripHeight + 1,
             width: contentWidth,
-            height: max(0, top - stripHeight - 1)
+            height: max(0, top - editorHeight - stripHeight - 1)
         )
         barIfLoaded?.horizontalInset = barInset
 
         let expandX = width - barInset - Self.edgeInset - Self.expandColumnWidth
-        expandButton.frame = CGRect(x: expandX, y: 0, width: Self.expandColumnWidth, height: top)
+        expandButton.frame = CGRect(
+            x: expandX, y: editorHeight, width: Self.expandColumnWidth, height: top - editorHeight)
         let hairline = 1 / max(1, traitCollection.displayScale)
-        expandSeparator.frame = CGRect(x: expandX, y: top * 0.25, width: hairline, height: top * 0.5)
+        expandSeparator.frame = CGRect(
+            x: expandX, y: editorHeight + (top - editorHeight) * 0.25,
+            width: hairline, height: (top - editorHeight) * 0.5)
 
         let keysFrame = CGRect(x: 0, y: top, width: width, height: max(0, bounds.height - top))
-        // 常用语编辑时：编辑栏压在按键区最上面一条，字母键整体下移（行高随之变矮，仍可正常点）
-        let editorHeight = PhraseEditorBar.height(landscape: landscape)
-        if showsPhraseEditor {
-            phraseEditorIfLoaded?.frame = CGRect(x: 0, y: top, width: width, height: editorHeight)
-            keyboard.frame = CGRect(
-                x: 0, y: top + editorHeight, width: width,
-                height: max(0, bounds.height - top - editorHeight))
-        } else {
-            phraseEditorIfLoaded?.frame = .zero
-            keyboard.frame = keysFrame
-        }
+        keyboard.frame = keysFrame
         gridIfLoaded?.frame = keysFrame
         symbolPanelIfLoaded?.frame = isComposing ? keysFrame : bounds
         settingsPanelIfLoaded?.frame = keysFrame
@@ -417,9 +430,12 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
 
     /// 常用语编辑栏是不是真的该显示。显隐和布局共用这一个判断 —— 两处各写一遍迟早走偏，
     /// 那样就会出现「编辑栏藏了但按键区还缩着一条」这种空档。
+    ///
+    /// 不排除「组合态 + 展开候选」：编辑栏在顶部条**上方**，候选网格只占按键区，两者不重叠。
+    /// 排除它的话，打字途中点一下展开候选，键盘会先矮一截再长回来，看着像闪了一下。
     private var showsPhraseEditor: Bool {
         isEditingPhrase && toolPanel == .phrase && !isSettingsExpanded && !isSymbolPanelVisible
-            && !isVoiceActive && !(isComposing && isGridExpanded)
+            && !isVoiceActive
     }
 
     private func updateVisibility() {

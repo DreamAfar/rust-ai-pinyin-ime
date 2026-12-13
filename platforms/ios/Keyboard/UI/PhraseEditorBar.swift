@@ -1,6 +1,9 @@
 import UIKit
 
-/// 键盘里编辑常用语时，压在按键区最上面的一条编辑栏（下面照常是字母键）。
+/// 键盘里编辑常用语时，长在工具栏**上方**的一条编辑栏（正文一个框、别名一个框）。
+///
+/// 它不压按键区：`KeyboardRootView` 会把键盘整体加高 `height()`，所以编辑时按键还是原来那么大，
+/// 手指不用重新找键位。下面照常是工具栏和字母键。
 ///
 /// **为什么不用 `UITextField`**：键盘扩展里没有系统键盘可以给输入框用（扩展自己就是输入视图），
 /// 放一个真输入框要么弹不出来、要么递归地把自己的键盘叫出来。所以这里只负责「显示」，
@@ -36,6 +39,8 @@ final class PhraseEditorBar: UIView {
     private let saveButton = UIButton(type: .system)
     private let textRow = EditorFieldRow(field: .text)
     private let aliasRow = EditorFieldRow(field: .alias)
+    /// 和工具栏之间的分隔线（编辑栏是键盘最上面一条，没有它分不清边界）
+    private let bottomLine = UIView()
 
     private var state = State()
 
@@ -44,7 +49,12 @@ final class PhraseEditorBar: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = KeyboardTheme.background
+        // 和根视图一样透明：键盘整体浮在系统模糊背景上，这里铺一块实色会多出一条割裂的色带。
+        // 两个输入框自己带底色，加一条下边线和工具栏分开就够了
+        backgroundColor = .clear
+
+        bottomLine.backgroundColor = KeyboardTheme.separator
+        addSubview(bottomLine)
 
         cancelButton.setTitle("取消", for: .normal)
         cancelButton.titleLabel?.font = .systemFont(ofSize: 14)
@@ -81,7 +91,9 @@ final class PhraseEditorBar: UIView {
         addSubview(textRow)
         addSubview(aliasRow)
 
-        apply(state)
+        // 不调 apply：`apply` 会拿默认 state 和默认 state 比，相等就直接返回，
+        // 两个框会停在「没配过」的样子（无底色、无占位文字）
+        refreshRows()
     }
 
     required init?(coder: NSCoder) {
@@ -91,20 +103,24 @@ final class PhraseEditorBar: UIView {
     func apply(_ newState: State) {
         guard newState != state else { return }
         state = newState
-        let landscape = newState.landscape
+        refreshRows()
+    }
+
+    private func refreshRows() {
+        let landscape = state.landscape
         textRow.configure(
-            text: newState.text,
+            text: state.text,
             placeholder: "正文",
-            isActive: newState.field == .text,
+            isActive: state.field == .text,
             landscape: landscape
         )
         aliasRow.configure(
-            text: newState.alias,
+            text: state.alias,
             placeholder: "别名（可选，设了只显示别名）",
-            isActive: newState.field == .alias,
+            isActive: state.field == .alias,
             landscape: landscape
         )
-        saveButton.isEnabled = !newState.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        saveButton.isEnabled = !state.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         saveButton.tintColor = saveButton.isEnabled ? KeyboardTheme.pinnedText : KeyboardTheme.secondaryText
         setNeedsLayout()
     }
@@ -118,9 +134,15 @@ final class PhraseEditorBar: UIView {
             x: bounds.maxX - side - buttonWidth, y: 0, width: buttonWidth, height: bounds.height)
         let rowX = cancelButton.frame.maxX + 6
         let rowWidth = max(0, saveButton.frame.minX - 6 - rowX)
+        // 两个框之间留 2pt：贴着会看成一个大框
+        let inset: CGFloat = 3
         let half = floor(bounds.height / 2)
-        textRow.frame = CGRect(x: rowX, y: 0, width: rowWidth, height: half)
-        aliasRow.frame = CGRect(x: rowX, y: half, width: rowWidth, height: bounds.height - half)
+        textRow.frame = CGRect(
+            x: rowX, y: inset, width: rowWidth, height: max(0, half - inset - 1))
+        aliasRow.frame = CGRect(
+            x: rowX, y: half + 1, width: rowWidth, height: max(0, bounds.height - half - 1 - inset))
+        let hairline = 1 / max(1, traitCollection.displayScale)
+        bottomLine.frame = CGRect(x: 0, y: bounds.height - hairline, width: bounds.width, height: hairline)
     }
 }
 
@@ -172,7 +194,8 @@ private final class EditorFieldRow: UIControl {
         if isHighlighted {
             backgroundColor = KeyboardTheme.panelCardPressed
         } else {
-            backgroundColor = isActiveRow ? KeyboardTheme.panelCardActive : .clear
+            // 两个框都要看得见：没在编辑的那一行也铺底色，不然只有一个框，另一个像消失了
+            backgroundColor = isActiveRow ? KeyboardTheme.panelCardActive : KeyboardTheme.panelCard
         }
         if isActiveRow {
             label.textColor = KeyboardTheme.keyText

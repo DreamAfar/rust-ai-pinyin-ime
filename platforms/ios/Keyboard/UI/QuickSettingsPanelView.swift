@@ -23,18 +23,17 @@ protocol QuickSettingsPanelDelegate: AnyObject {
 
 /// 点击工具栏齿轮后，在按键区原位展开的快捷配置面板（不改变键盘高度、不跳出宿主应用）。
 ///
-/// 版式是**一行 4 格的平铺网格**：所有项（AI 模式、各种开关、清空记忆、打开 App）都是同一尺寸的
-/// 磁贴，不再分「3 张大卡片 + 一排小磁贴 + 一条底栏」三套尺寸。放不下就横向翻页，
-/// 页数由按键区高度决定 —— 竖屏一屏放得下 12 格，横屏 8 格（于是横屏会分成两页）。
+/// 版式是**一行 4 格、一屏 3 行的平铺网格**，一格只有「图标 + 一行标题」：
+/// 所有项（AI 模式、各种开关、清空记忆、打开 App）都是同一尺寸的磁贴。
 ///
-/// 为什么要平铺：原来三种尺寸的块混在一起，用户得先认出「这块是模式、那块是开关」；
-/// 而且横屏时底栏会被压到 30pt 以下，文字直接糊成一团。统一成一种格子后，只剩「按哪一格」一个问题。
+/// 为什么去掉副标题：原来每格是「图标 + 标题 + 一行说明」，格子高到一屏只排得下两行，
+/// 而说明里大半是「已开启 / 已关闭」这种颜色已经说清楚的话。去掉之后三行排得下，
+/// 一格只回答「这是什么、开没开」。
 final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
     struct State: Equatable {
         var settings = IMESettings()
         var hasFullAccess = false
         var appleAvailable = false
-        var localModelSubtitle = "未下载"
         var hasDownloadedLocalModel = false
         var landscape = false
         var isUnfolded = false
@@ -57,7 +56,10 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
     }
 
-    private let scrollView = UIScrollView()
+    /// 必须是 `TouchCancellingScrollView`：磁贴是 `UIControl`，普通 UIScrollView 不会取消
+    /// 落在 `UIControl` 上的触摸 —— 而这一页几乎被磁贴铺满，手指永远落在某格上，
+    /// 于是「左右划不动」：拖动被那一格吃掉，翻页手势永远起不来
+    private let scrollView = TouchCancellingScrollView()
     private var pageViews: [UIView] = []
     private let pageControl = UIPageControl()
     private var tiles: [String: ToggleTileButton] = [:]
@@ -66,6 +68,8 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
     private var clearMemoryArmedAt: CFTimeInterval = 0
     /// 刚清空的时刻：面板每次 render 都会重新 configure，靠它把「已清空」多显示几秒
     private var clearMemoryClearedAt: CFTimeInterval = 0
+    /// 3 秒后把「再点一次」变回「清空记忆」：一格只有一行字，停在「再点一次」会看不懂
+    private var clearMemoryResetWork: DispatchWorkItem?
 
     private static let settingsURL = URL(string: "aipinyin://settings")!
 
@@ -107,6 +111,8 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
+
+    deinit { clearMemoryResetWork?.cancel() }
 
     // MARK: - 链接宿主（跳到主 App）
 
@@ -186,70 +192,48 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         let compact = newState.landscape
 
         configure(.mode(.apple), icon: "sparkles", title: "Apple 智能",
-                  subtitle: newState.appleAvailable ? "系统端侧" : "设备不支持",
                   isOn: s.aiMode == .apple, dimmed: !newState.appleAvailable, compact: compact,
                   emphasized: s.aiMode == .apple)
         configure(.mode(.local), icon: "cpu", title: "本地模型",
-                  subtitle: newState.localModelSubtitle,
                   isOn: s.aiMode == .local && newState.hasDownloadedLocalModel,
                   dimmed: !newState.hasDownloadedLocalModel, compact: compact,
                   emphasized: s.aiMode == .local && newState.hasDownloadedLocalModel)
-        configure(.mode(.off), icon: "bolt.slash", title: "关闭 AI", subtitle: "仅词频规则",
+        configure(.mode(.off), icon: "bolt.slash", title: "关闭 AI",
                   isOn: s.aiMode == .off, dimmed: false, compact: compact, emphasized: s.aiMode == .off)
 
-        // 方案切换排在最前面：没有 App Group 权限时这是键盘内唯一能改输入方案的地方
-        configure(.scheme, icon: "keyboard", title: "输入方案", subtitle: s.shuangpin.title,
+        // 方案切换排在最前面：没有 App Group 权限时这是键盘内唯一能改输入方案的地方。
+        // 标题直接写当前方案名（全拼 / 小鹤双拼 …）—— 去掉副标题之后，
+        // 这里是唯一能看出「现在用的是哪个方案」的地方
+        configure(.scheme, icon: "keyboard", title: s.shuangpin.title,
                   isOn: s.shuangpin != .none, dimmed: false, compact: compact)
 
         if newState.isUnfolded {
             configure(.toggle(.splitKeyboard),
                       icon: s.splitUnfoldedKeyboard ? "rectangle.split.2x1.fill" : "rectangle.split.2x1",
                       title: "分离键盘",
-                      subtitle: s.splitUnfoldedKeyboard ? "已开启" : "已关闭",
                       isOn: s.splitUnfoldedKeyboard, dimmed: false, compact: compact)
         }
         configure(.toggle(.emoji), icon: "face.smiling", title: "候选表情",
-                  subtitle: s.emojiCandidates ? "已开启" : "已关闭",
                   isOn: s.emojiCandidates, dimmed: false, compact: compact)
         configure(.toggle(.typoCorrection), icon: "character.textbox", title: "拼写纠错",
-                  subtitle: s.fuzzy.typoCorrection ? "已开启" : "已关闭",
                   isOn: s.fuzzy.typoCorrection, dimmed: false, compact: compact)
-
-        let soundSubtitle: String
-        if !s.keyClickSound {
-            soundSubtitle = "已关闭"
-        } else if !newState.hasFullAccess {
-            soundSubtitle = "需完全访问"
-        } else {
-            soundSubtitle = "已开启"
-        }
+        // 按键音 / 触感在没开完全访问时是「开着但不生效」：颜色照旧点亮，整格压暗提示这一点
         configure(.toggle(.keyClickSound),
                   icon: s.keyClickSound ? "speaker.wave.2" : "speaker.slash",
-                  title: "按键音", subtitle: soundSubtitle,
+                  title: "按键音",
                   isOn: s.keyClickSound, dimmed: s.keyClickSound && !newState.hasFullAccess,
                   compact: compact)
-
-        let hapticsSubtitle: String
-        if !s.haptics {
-            hapticsSubtitle = "已关闭"
-        } else if !newState.hasFullAccess {
-            hapticsSubtitle = "需完全访问"
-        } else {
-            hapticsSubtitle = "已开启"
-        }
-        configure(.toggle(.haptics), icon: "hand.tap", title: "触感反馈", subtitle: hapticsSubtitle,
+        configure(.toggle(.haptics), icon: "hand.tap", title: "触感反馈",
                   isOn: s.haptics, dimmed: s.haptics && !newState.hasFullAccess, compact: compact)
-
         configure(.toggle(.memoryReadout), icon: "memorychip", title: "内存",
-                  subtitle: newState.showsMemoryUsage ? "空格键上显示" : "已关闭",
                   isOn: newState.showsMemoryUsage, dimmed: false, compact: compact)
 
-        configure(.clearMemory, icon: "trash", title: "清空记忆", subtitle: clearMemorySubtitle(),
+        configure(.clearMemory, icon: "trash", title: clearMemoryTitle(),
                   isOn: false, dimmed: false, compact: compact)
 
+        // 没开完全访问时这颗跳不过去，压暗表示「现在按不了」
         configure(.openApp, icon: "arrow.up.forward.app", title: "打开 App",
-                  subtitle: newState.hasFullAccess ? "词库与模型" : "需完全访问",
-                  isOn: false, dimmed: false, compact: compact)
+                  isOn: false, dimmed: !newState.hasFullAccess, compact: compact)
 
         syncLinkHost()
         if layoutChanged { setNeedsLayout() }
@@ -257,12 +241,12 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         setNeedsLayout()
     }
 
-    private func clearMemorySubtitle() -> String {
+    /// 「清空记忆」这一格唯一的一行字：平时是名字，点过一次变「再点一次」，清完短暂显示「已清空」
+    private func clearMemoryTitle() -> String {
         let now = CACurrentMediaTime()
-        let armed = clearMemoryArmedAt > 0 && now - clearMemoryArmedAt < 3
-        let cleared = clearMemoryClearedAt > 0 && now - clearMemoryClearedAt < 3
-        if cleared { return "已清空" }
-        return armed ? "再点一次确认" : "个人词频"
+        if clearMemoryClearedAt > 0 && now - clearMemoryClearedAt < 3 { return "已清空" }
+        if clearMemoryArmedAt > 0 && now - clearMemoryArmedAt < 3 { return "再点一次" }
+        return "清空记忆"
     }
 
     // MARK: - 磁贴
@@ -291,7 +275,6 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         _ item: Item,
         icon: String,
         title: String,
-        subtitle: String,
         isOn: Bool,
         dimmed: Bool,
         compact: Bool,
@@ -300,7 +283,6 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         tile(for: item).configure(
             icon: icon,
             title: title,
-            subtitle: subtitle,
             isOn: isOn,
             dimmed: dimmed,
             compact: compact,
@@ -323,7 +305,8 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         }
     }
 
-    /// 键盘扩展里弹不出 UIAlertController，用「连点两次」做确认：3 秒内第二次点击才真清空
+    /// 键盘扩展里弹不出 UIAlertController，用「连点两次」做确认：3 秒内第二次点击才真清空。
+    /// 这一格只有一行字，所以确认提示直接占用标题本身，3 秒后自己变回来。
     private func handleClearMemoryTap() {
         let now = CACurrentMediaTime()
         let armed = clearMemoryArmedAt > 0 && now - clearMemoryArmedAt < 3
@@ -333,12 +316,26 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
             delegate?.quickSettingsPanelDidTapClearMemory(self)
         } else {
             clearMemoryArmedAt = now
+            clearMemoryClearedAt = 0
         }
-        // 只重画这一格：面板每次 render 都会整盘 configure，这里直接把副标题换掉就行
+        refreshClearMemoryTile()
+
+        clearMemoryResetWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.clearMemoryArmedAt = 0
+            self.clearMemoryClearedAt = 0
+            self.refreshClearMemoryTile()
+        }
+        clearMemoryResetWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+    }
+
+    /// 只重画这一格：面板每次 render 都会整盘 configure，这里直接把标题换掉就行
+    private func refreshClearMemoryTile() {
         tile(for: .clearMemory).configure(
             icon: "trash",
-            title: "清空记忆",
-            subtitle: clearMemorySubtitle(),
+            title: clearMemoryTitle(),
             isOn: false,
             dimmed: false,
             compact: state.landscape
@@ -367,7 +364,9 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         let topPad: CGFloat = compact ? 6 : 8
         let bottomPad: CGFloat = compact ? 6 : 8
         let gap: CGFloat = 8
-        let desiredTileHeight: CGFloat = compact ? 48 : 62
+        // 一格只放「图标 + 一行标题」，所以期望高度可以压到 50 / 42 —— 竖屏一屏正好 3 行。
+        // 之前是 62（图标 + 标题 + 副标题三行字），竖屏只排得下 2 行
+        let desiredTileHeight: CGFloat = compact ? 42 : 50
 
         var usableHeight = max(0, bounds.height - topPad - bottomPad)
         var rows = max(1, Int((usableHeight + gap) / (desiredTileHeight + gap)))
@@ -465,10 +464,13 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
 
 // MARK: - 磁贴
 
+/// 面板上的一格：图标 + 一行标题。
+///
+/// 没有副标题是有意的：一格只回答「这是什么、开没开」，开没开靠颜色和整格底色表达。
+/// 之前每格三行字（图标 + 标题 + 说明），竖屏一屏只排得下两行。
 private final class ToggleTileButton: UIControl {
     private let iconView = UIImageView()
     private let titleLabel = UILabel()
-    private let stateLabel = UILabel()
     private var isOn = false
     private var dimmed = false
     private var compact = false
@@ -495,13 +497,9 @@ private final class ToggleTileButton: UIControl {
 
         titleLabel.textAlignment = .center
         titleLabel.adjustsFontSizeToFitWidth = true
-        titleLabel.minimumScaleFactor = 0.8
+        titleLabel.minimumScaleFactor = 0.75
+        titleLabel.numberOfLines = 1
         addSubview(titleLabel)
-
-        stateLabel.textAlignment = .center
-        stateLabel.adjustsFontSizeToFitWidth = true
-        stateLabel.minimumScaleFactor = 0.7
-        addSubview(stateLabel)
     }
 
     required init?(coder: NSCoder) {
@@ -511,7 +509,6 @@ private final class ToggleTileButton: UIControl {
     func configure(
         icon: String,
         title: String,
-        subtitle: String,
         isOn: Bool,
         dimmed: Bool,
         compact: Bool,
@@ -522,17 +519,15 @@ private final class ToggleTileButton: UIControl {
         self.compact = compact
         self.emphasized = emphasized
 
-        let iconPt: CGFloat = compact ? 14 : 17
+        let iconPt: CGFloat = compact ? 15 : 18
         iconView.image = UIImage(
             systemName: icon,
             withConfiguration: UIImage.SymbolConfiguration(pointSize: iconPt, weight: .medium))
         titleLabel.text = title
         titleLabel.font = .systemFont(ofSize: compact ? 11 : 12, weight: .medium)
-        stateLabel.text = subtitle
-        stateLabel.font = .systemFont(ofSize: compact ? 9 : 10, weight: .regular)
 
         accessibilityLabel = title
-        accessibilityValue = subtitle
+        accessibilityValue = isOn ? "已开启" : "已关闭"
         accessibilityTraits = (isOn || emphasized) ? [.button, .selected] : [.button]
         updateColors()
         setNeedsLayout()
@@ -551,31 +546,25 @@ private final class ToggleTileButton: UIControl {
             ? KeyboardTheme.panelAccentBorder.resolvedColor(with: traitCollection).cgColor
             : nil
 
-        titleLabel.textColor = emphasized ? KeyboardTheme.pinnedText : KeyboardTheme.keyText
-        if (isOn || emphasized) && !dimmed {
-            iconView.tintColor = KeyboardTheme.pinnedText
-            stateLabel.textColor = KeyboardTheme.pinnedText
-        } else {
-            iconView.tintColor = KeyboardTheme.secondaryText
-            stateLabel.textColor = KeyboardTheme.secondaryText
-        }
+        let active = (isOn || emphasized) && !dimmed
+        titleLabel.textColor = (emphasized || active) ? KeyboardTheme.pinnedText : KeyboardTheme.keyText
+        iconView.tintColor = active ? KeyboardTheme.pinnedText : KeyboardTheme.secondaryText
+        // 不可用的项（设备不支持 Apple 智能、本地模型没下载、没开完全访问时的按键音）
+        // 没有副标题可以写原因了，整格压暗来表达「现在按了也没用」
+        alpha = dimmed ? 0.5 : 1
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let iconSize: CGFloat = compact ? 16 : 20
-        let titleH: CGFloat = compact ? 14 : 16
-        let stateH: CGFloat = compact ? 11 : 13
-        let gap1: CGFloat = compact ? 2 : 4
-        let gap2: CGFloat = compact ? 1 : 2
-        let total = iconSize + gap1 + titleH + gap2 + stateH
+        let iconSize: CGFloat = compact ? 18 : 22
+        let titleH: CGFloat = compact ? 15 : 17
+        let gap: CGFloat = compact ? 4 : 5
+        let total = iconSize + gap + titleH
         let top = max(0, floor((bounds.height - total) / 2))
 
         iconView.frame = CGRect(
             x: floor((bounds.width - iconSize) / 2), y: top, width: iconSize, height: iconSize)
         titleLabel.frame = CGRect(
-            x: 4, y: iconView.frame.maxY + gap1, width: max(0, bounds.width - 8), height: titleH)
-        stateLabel.frame = CGRect(
-            x: 4, y: titleLabel.frame.maxY + gap2, width: max(0, bounds.width - 8), height: stateH)
+            x: 4, y: iconView.frame.maxY + gap, width: max(0, bounds.width - 8), height: titleH)
     }
 }
