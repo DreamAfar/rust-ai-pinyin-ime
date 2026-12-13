@@ -246,10 +246,24 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         // 登记进 `UIEvent` **之前**，那一刻 `allTouches` 里根本没有它，`phase` 过滤永远不成立。
         // d3 就是这么废掉的 —— 三组读数里一个 `命` 都没有，等于埋点自己把自己关了。
         if event != nil {
-            KeyboardTapDiagnostics.shared.noteHit(hitTarget(for: hit, at: point))
+            // 同一次落指可能被命中两次（键盘扩展是远程视图，系统侧一次、本地一次），
+            // 不去重的话 `命` 会是真实点按次数的两倍，读数就没法和「点了几下」对账。
+            // 判据用「同一个点 + 40ms 内」：人手不可能在 40ms 内在同一点按两下。
+            let now = CACurrentMediaTime()
+            let repeated = abs(point.x - lastHitPoint.x) < 0.5
+                && abs(point.y - lastHitPoint.y) < 0.5
+                && now - lastHitAt < 0.04
+            if !repeated {
+                lastHitPoint = point
+                lastHitAt = now
+                KeyboardTapDiagnostics.shared.noteHit(hitTarget(for: hit, at: point))
+            }
         }
         return hit
     }
+
+    private var lastHitPoint = CGPoint(x: -1, y: -1)
+    private var lastHitAt: CFTimeInterval = 0
 
     /// 落指命中的是**哪一颗按钮**（不只是「某个按钮」）。
     ///
