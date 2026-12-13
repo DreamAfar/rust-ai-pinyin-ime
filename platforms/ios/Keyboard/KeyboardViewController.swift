@@ -99,16 +99,6 @@ final class KeyboardViewController: UIInputViewController {
     private var hadActiveComposition = false
     /// 本地模型上一次状态回调时是否已加载：只在「刚加载好」那一下请求按 AI 重排
     private var localModelWasLoaded = false
-    /// 快捷设置面板打开的时刻。刚打开的一小段时间内忽略面板上的点按：
-    /// 面板盖住了字母键，快速打字时紧跟着的几下不能误改 AI 模式或开关。
-    /// 0.15s 足够挡住「按键还没抬起来」的余指；原来 0.4s 太钝，会把用户故意快速点开的开关、返回一起吞掉。
-    private var settingsOpenedAt: CFTimeInterval = 0
-    private var settingsOpenGeneration: UInt64 = 0
-    private static let panelTouchLockout: CFTimeInterval = 0.15
-
-    private var panelAcceptsTouches: Bool {
-        CACurrentMediaTime() - settingsOpenedAt >= Self.panelTouchLockout
-    }
 
     private var effectiveHasFullAccess: Bool {
         #if DEBUG
@@ -807,17 +797,10 @@ final class KeyboardViewController: UIInputViewController {
 
     private func setSettingsExpanded(_ expanded: Bool) {
         panelNotice = nil
-        settingsOpenGeneration &+= 1
         if expanded && !rootView.isSettingsExpanded {
-            settingsOpenedAt = CACurrentMediaTime()
-            rootView.settingsPanel.setLinksInteractive(false)
-            let generation = settingsOpenGeneration
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.panelTouchLockout) { [weak self] in
-                guard let self,
-                      self.settingsOpenGeneration == generation,
-                      self.rootView.isSettingsExpanded else { return }
-                self.rootView.settingsPanel.setLinksInteractive(true)
-            }
+            // 面板里的「去 App 下载」等 SwiftUI 链接立即可点：以前靠 0.15s 时间锁挡余指，
+            // 代价是用户真去点时前几下被吞。点得到就该立刻生效。
+            rootView.settingsPanel.setLinksInteractive(true)
         } else if !expanded {
             rootView.settingsPanelIfLoaded?.setLinksInteractive(false)
         }
@@ -970,8 +953,20 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
     }
 
     func candidateBarDidToggleExpand(_ bar: CandidateBarView) {
-        setGridExpanded(!rootView.isGridExpanded)
-        render()
+        let expanded = !rootView.isGridExpanded
+        // 一经按下就有触感与画面反馈：开关候选区这种高频操作，先给回应再谈速度
+        feedback.keyDown()
+        setGridExpanded(expanded)
+        // 展开 / 收起只是候选区这一层覆盖物的显隐，不走整屏 `render()`：
+        // `render()` 要把四十几个键面重新比一遍、候选栏重排、状态行和工具栏重算，
+        // 点下去到画面变化之间那几十毫秒就是这么来的。
+        let pager = input.pager
+        if expanded {
+            rootView.grid.show(pager.candidates, hasMore: pager.hasMore, landscape: rootView.landscape)
+        } else {
+            // 收起时把网格开着期间积累的候选（含后到的 AI 结果）补回候选栏
+            rootView.bar.show(pager.candidates, hasMore: pager.hasMore, landscape: rootView.landscape)
+        }
     }
 
     func candidateGrid(_ grid: CandidateGridView, didSelect index: Int) {
@@ -995,7 +990,6 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
 
 extension KeyboardViewController: QuickSettingsPanelDelegate {
     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didSelectAIMode mode: IMESettings.AIMode) {
-        guard panelAcceptsTouches else { return }
         feedback.keyDown()
         panelNotice = nil
         // 先读最新的设置再改这一项：App 在前台改过的别的设置不能被键盘手里的旧副本覆盖
@@ -1038,7 +1032,6 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
     }
 
     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didToggle item: QuickSettingsToggle) {
-        guard panelAcceptsTouches else { return }
         feedback.keyDown()
         panelNotice = nil
         settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
@@ -1069,7 +1062,6 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
     /// 快捷面板里直接切换输入方案。没有 App Group 写权限时（未开启完全访问）也能生效：
     /// `saveFromKeyboard` 会退回写键盘自己的容器，键盘下次出现时按修改时间取较新的那份。
     func quickSettingsPanelDidTapScheme(_ panel: QuickSettingsPanelView) {
-        guard panelAcceptsTouches else { return }
         feedback.keyDown()
         panelNotice = nil
         // 先读最新设置再改这一项，别用键盘手里的旧副本盖掉 App 端改过的其它设置
@@ -1089,7 +1081,6 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
     }
 
     func quickSettingsPanelDidTapOpenApp(_ panel: QuickSettingsPanelView) {
-        guard panelAcceptsTouches else { return }
         feedback.keyDown()
         // 已开启完全访问时由面板上的原生 SwiftUI Link 直接跳转 aipinyin://settings；未开启时原位提示
         panelNotice = "跳转需开启「允许完全访问」，请从主屏幕打开 AI 拼音"
@@ -1097,7 +1088,6 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
     }
 
     func quickSettingsPanelDidTouchDownLink(_ panel: QuickSettingsPanelView) {
-        guard panelAcceptsTouches else { return }
         feedback.keyDown()
     }
 }

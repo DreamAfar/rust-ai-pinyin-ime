@@ -4,11 +4,11 @@ import UIKit
 /// - 默认：左边是快捷设置按钮 + 状态文字，右边是收起键盘；
 /// - 快捷设置面板展开时：左边变为返回 `<`，中间显示面板标题或提示，右边变为关闭 `⊗`（同元输入法两级防误触交互）。
 final class IdleToolbarView: UIView {
-    private let settingsButton = SafeHitButton(type: .system)
+    private let settingsButton = UIButton(type: .system)
     private let statusLabel = UILabel()
-    private let voiceButton = SafeHitButton(type: .system)
-    private let splitButton = SafeHitButton(type: .system)
-    private let memoryButton = SafeHitButton(type: .system)
+    private let voiceButton = UIButton(type: .system)
+    private let splitButton = UIButton(type: .system)
+    private let memoryButton = UIButton(type: .system)
     private let dismissButton = UIButton(type: .system)
 
     var onToggleSettings: (() -> Void)?
@@ -43,7 +43,9 @@ final class IdleToolbarView: UIView {
         super.init(frame: frame)
 
         settingsButton.tintColor = KeyboardTheme.keyText
-        settingsButton.addAction(UIAction { [weak self] _ in self?.onToggleSettings?() }, for: .touchUpInside)
+        // 按下即响应：等抬手（touchUpInside）期间手指一动就被判成滑走，
+        // 面板的打开 / 返回全靠这一颗键，不能有这样一段真空
+        settingsButton.addAction(UIAction { [weak self] _ in self?.onToggleSettings?() }, for: .touchDown)
         addSubview(settingsButton)
 
         statusLabel.font = .systemFont(ofSize: 13, weight: .regular)
@@ -70,7 +72,7 @@ final class IdleToolbarView: UIView {
             } else {
                 self.onDismiss?()
             }
-        }, for: .touchUpInside)
+        }, for: .touchDown)
         addSubview(dismissButton)
 
         applyAppearance()
@@ -234,13 +236,8 @@ final class IdleToolbarView: UIView {
         let voiceWidth: CGFloat = 42
         let memoryWidth: CGFloat = 40
         let leftWidth: CGFloat = 42
-        let deadZone: CGFloat = isPanelOpen ? 0 : (bounds.height >= 46 ? 4 : 2)
-        // 视觉上与文字、右侧收起按钮严格同高垂直居中；未展开面板时底部留一点防误触死区，避免敲击正下方首行键时误触。
-        // 6pt 偏大，点得稍偏下就落空（用户感觉「点了没反应」），收到 4pt 兼顾防误触与可点性。
-        settingsButton.bottomDeadZone = deadZone
-        voiceButton.bottomDeadZone = deadZone
-        splitButton.bottomDeadZone = deadZone
-        memoryButton.bottomDeadZone = deadZone
+        // 不再留底部「防误触死区」：那一小段不响应触摸，落在这里的点击直接丢给下层，
+        // 用户只会觉得按钮时灵时不灵。这四个按钮的命中区就是它们各自的 frame。
         settingsButton.frame = CGRect(
             x: horizontalInset + 4,
             y: 0,
@@ -294,14 +291,5 @@ final class IdleToolbarView: UIView {
             width: max(0, trailingLimitX - labelX - 8),
             height: bounds.height
         )
-    }
-}
-
-private final class SafeHitButton: UIButton {
-    var bottomDeadZone: CGFloat = 0
-
-    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        guard point.y < bounds.height - bottomDeadZone else { return false }
-        return super.point(inside: point, with: event)
     }
 }

@@ -55,10 +55,12 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
         addSubview(expandSeparator)
         expandButton.tintColor = KeyboardTheme.keyText
         expandButton.accessibilityLabel = "展开候选"
+        // 按下即切换，不等抬手：候选栏很矮，等 `touchUpInside` 的这段时间里手指稍微一动，
+        // 触摸就被判成滑走丢掉，用户只会觉得「点空了」
         expandButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
             self.delegate?.candidateBarDidToggleExpand(self)
-        }, for: .touchUpInside)
+        }, for: .touchDown)
         addSubview(expandButton)
         setExpanded(false)
     }
@@ -89,6 +91,19 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
         expandSeparator.isHidden = newCandidates.isEmpty
         layoutCells()
         if restart { scrollView.contentOffset = .zero }
+    }
+
+    /// 展开按钮向上伸出候选栏、盖住拼音行（`topRowExtraHeight`）。默认的 `hitTest` 只在
+    /// 父视图自己的 bounds 里遍历子视图，伸出去那一段根本收不到触摸——按钮看着在那儿、
+    /// 按上去却没反应，就是因为这里。命中区跟按钮 frame 完全重合。
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        if !expandButton.isHidden, expandButton.frame.contains(point) { return true }
+        return super.point(inside: point, with: event)
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if !expandButton.isHidden, expandButton.frame.contains(point) { return expandButton }
+        return super.hitTest(point, with: event)
     }
 
     override func layoutSubviews() {
