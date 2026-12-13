@@ -41,6 +41,8 @@ pub(crate) struct ViewOut<'a> {
     total_candidates: usize,
     visible_candidates: Vec<CandidateOut<'a>>,
     selected_candidate_index: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    full_sentence_selected: bool,
     composed_full_sentence: &'a str,
     full_sentence_parts: &'a [(String, bool)],
     syllable_spans: &'a [SegmentSpan],
@@ -62,6 +64,7 @@ impl<'a> ViewOut<'a> {
             total_candidates: vm.total_candidates,
             visible_candidates: vm.visible_candidates.iter().map(CandidateOut::new).collect(),
             selected_candidate_index: vm.selected_candidate_index,
+            full_sentence_selected: vm.full_sentence_selected,
             composed_full_sentence: &vm.composed_full_sentence,
             full_sentence_parts: &vm.full_sentence_parts,
             syllable_spans: &vm.syllable_spans,

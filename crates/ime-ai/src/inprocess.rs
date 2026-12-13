@@ -229,7 +229,10 @@ pub fn select_scoring_pool(candidates: &[Candidate]) -> Vec<Candidate> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<Candidate> = Vec::with_capacity(SCORING_POOL_MAX);
     for c in candidates {
-        if c.consumed_len != max_len || c.text.is_empty() || c.tag == "[联想补全]" {
+        if c.consumed_len != max_len
+            || c.text.is_empty()
+            || matches!(c.tag.as_str(), "[联想补全]" | "[记忆联想]")
+        {
             continue;
         }
         if out.is_empty() {
@@ -350,6 +353,11 @@ pub fn choose_by_exact_scores(scores: &[f64], has_context: bool) -> usize {
 /// 取值依据见 [`choose_with_user_priors`]。
 pub const USER_PRIOR_WEIGHT: f64 = 0.25;
 
+/// 无上文时，将解码器 L1 相对代价（`l1_cost[i] - l1_cost[0]`）折算为对数似然先验的权重。
+/// 有上文时为 0（完全尊重模型在真实语境下的条件似然）；无上文且首选非纠错时，防止 0.5B 模型
+/// 仅凭书面/网络词频噪声推翻 L1 已有显著优势的精确整句（如 `戴隐形眼镜` -> `带隐形眼镜`、`并编译好了` -> `病变已好了`）。
+pub const L1_COST_PRIOR_WEIGHT_NO_CONTEXT: f64 = 0.70;
+
 /// 主动改选过（没要首选、点了这个词）的词，个人记忆强度再乘的倍数：最多相当于 9 nat 的先验。
 ///
 /// 空格接受首选只说明用户不反对，主动改选才说明「对我来说模型选错了」。只按记忆强度一视同仁时，
@@ -464,6 +472,38 @@ pub fn choose_with_user_priors(scores: &[f64], priors: &[f32], has_context: bool
     choose_by_exact_scores(&adjusted, has_context)
 }
 
+/// 在 [`choose_with_user_priors`] 基础上，无上文时融合 L1 解码器的相对代价先验：
+/// 有上文时完全等同于 [`choose_with_user_priors`]；无上文时对每个候选扣除
+/// `L1_COST_PRIOR_WEIGHT_NO_CONTEXT * (l1_cost[i] - l1_cost[0]).max(0.0)`，
+/// 使无语境大模型仅在 L1 接近或自身具有压倒性语义优势时才替换 L1 首选。
+pub(crate) fn choose_with_priors_and_l1_costs(
+    scores: &[f64],
+    priors: &[f32],
+    l1_costs: &[f32],
+    has_context: bool,
+) -> usize {
+    if has_context
+        || l1_costs.len() != scores.len()
+        || l1_costs.is_empty()
+        || !l1_costs[0].is_finite()
+    {
+        return choose_with_user_priors(scores, priors, has_context);
+    }
+    let base = l1_costs[0];
+    let adjusted: Vec<f64> = scores
+        .iter()
+        .zip(l1_costs)
+        .map(|(&s, &c)| {
+            if c.is_finite() && c > base {
+                s - L1_COST_PRIOR_WEIGHT_NO_CONTEXT * f64::from(c - base)
+            } else {
+                s
+            }
+        })
+        .collect();
+    choose_with_user_priors(&adjusted, priors, false)
+}
+
 /// 去掉全部空白字符（比较候选文本时忽略中英混排的显示用空格）
 pub(crate) fn strip_whitespace(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
@@ -496,6 +536,8 @@ pub(crate) struct InProcessJob {
     /// 与 `pool` 等长：各候选的先验（[`UserMemory::prior`]，即个人记忆强度，主动改选过的词乘
     /// [`EXPLICIT_CHOICE_PRIOR_FACTOR`]），没有记忆为 0
     pub(crate) priors: Vec<f32>,
+    /// 与 `pool` 等长：各候选的 L1 解码代价（供无上文时融合先验，避免 0.5B 模型仅凭词频噪声推翻高置信 L1 首选）
+    pub(crate) l1_costs: Vec<f32>,
     /// 当前首选（`pool[0]`）是否为模糊音/错音纠错候选；若是，则无上文时也允许模型直接选用更通顺的精确候选（门槛降为 0）
     pub(crate) top_is_fuzzy: bool,
     /// 投递时的缓存清理代次（`InProcessState::invalidation_epoch`）。打分结束时代次变了，
@@ -518,6 +560,7 @@ pub(crate) struct InProcessRequest {
     pub(crate) surrounding_context: String,
     pub(crate) pool: Vec<String>,
     pub(crate) priors: Vec<f32>,
+    pub(crate) l1_costs: Vec<f32>,
     pub(crate) top_is_fuzzy: bool,
 }
 
@@ -711,6 +754,7 @@ impl InProcessShared {
                         surrounding_context: r.surrounding_context,
                         pool: r.pool,
                         priors: r.priors,
+                        l1_costs: r.l1_costs,
                         top_is_fuzzy: r.top_is_fuzzy,
                         invalidation_epoch: epoch,
                     }));
@@ -733,6 +777,7 @@ impl InProcessShared {
                         surrounding_context: r.surrounding_context,
                         pool: r.pool,
                         priors: r.priors,
+                        l1_costs: r.l1_costs,
                         top_is_fuzzy: r.top_is_fuzzy,
                         invalidation_epoch: state.invalidation_epoch,
                     }
@@ -803,7 +848,12 @@ impl InProcessShared {
                 let has_context = !job.surrounding_context.trim().is_empty();
                 // 当前首选若是模糊音/错音纠错候选（`top_is_fuzzy`），候选池其余项均为精确匹配用户原样输入的候选，
                 // 即使没有上文，也不应要求精确候选高出纠错首选 2.3 nat（10 倍似然）才能翻盘。
-                let pick = choose_with_user_priors(&scores, &job.priors, has_context || job.top_is_fuzzy);
+                let pick = choose_with_priors_and_l1_costs(
+                    &scores,
+                    &job.priors,
+                    &job.l1_costs,
+                    has_context || job.top_is_fuzzy,
+                );
                 // 即使这次任务已经被更新的击键取代（取消来得太晚），结果对它自己的缓存键仍然正确：
                 // 照常入缓存，只是不触发刷新
                 notify = self.store(&mut state, &job.cache_key, job.pool[pick].clone(), scorer.short_tag());
@@ -1235,6 +1285,7 @@ mod tests {
             surrounding_context: "上文".to_string(),
             pool: vec!["实验".to_string(), "誓言".to_string()],
             priors: vec![0.0, 0.0],
+            l1_costs: vec![],
             top_is_fuzzy: false,
         };
         // 测试自己扮演后台线程：投递的任务先攒着，什么时候执行由测试决定；超时也由测试直接改时限来模拟
@@ -1303,6 +1354,7 @@ mod tests {
                 surrounding_context: "上文".to_string(),
                 pool: vec!["实验".to_string(), "誓言".to_string()],
                 priors: vec![0.0, 0.0],
+                l1_costs: vec![],
                 top_is_fuzzy: false,
             });
             let queued = &mut self.queued;
@@ -1443,6 +1495,7 @@ mod tests {
                     surrounding_context: String::new(),
                     pool: vec!["麻烦事了".to_string(), "麻烦死了".to_string()],
                     priors: vec![0.0, 0.0],
+                    l1_costs: vec![],
                     top_is_fuzzy,
                 }),
                 &mut |d| dispatched.push(d),
@@ -1455,5 +1508,24 @@ mod tests {
             let picked = shared.cache_get(&key).map(|(w, _)| w);
             assert_eq!(picked.as_deref(), Some(expect), "top_is_fuzzy={top_is_fuzzy}");
         }
+    }
+
+    #[test]
+    fn no_context_l1_cost_prior_guards_confident_l1_without_affecting_context() {
+        // 无上文时：候选 1 虽在 LLM 分数上高出 3.0 nat，但 L1 代价落后 3.0（扣 0.70 * 3.0 = 2.1，净优势 0.9 < 2.3），保持 L1 首选
+        assert_eq!(
+            choose_with_priors_and_l1_costs(&[-22.0, -19.0], &[0.0, 0.0], &[10.0, 13.0], false),
+            0
+        );
+        // 无上文时：若 L1 接近（仅差 0.4）且 LLM 优势足够（+3.0 - 0.28 = +2.72 >= 2.3），仍允许模型纠偏
+        assert_eq!(
+            choose_with_priors_and_l1_costs(&[-22.0, -19.0], &[0.0, 0.0], &[10.0, 10.4], false),
+            1
+        );
+        // 有上文时：忽略 L1 代价差，完全尊重语境条件似然
+        assert_eq!(
+            choose_with_priors_and_l1_costs(&[-22.0, -21.0], &[0.0, 0.0], &[10.0, 14.0], true),
+            1
+        );
     }
 }

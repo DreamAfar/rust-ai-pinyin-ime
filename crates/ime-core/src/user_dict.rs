@@ -326,6 +326,30 @@ impl UserDict {
                 }
             }
         }
+        // 纯汉字多字词（k >= 2）与纯小写拼音编码之间必须满足汉语拼音音系可切分性：
+        // 拦截被历史跨字数误召回或截断写入的错配词条（如 `shishenm -> 是什么印章`、`ssm -> 是什么印章`、`wzj -> 文摘集合`），
+        // 同时完整保留全拼、模糊音、邻键纠错、纯/混简拼（`wzj -> 文摘集`、`shishenmeyz -> 是什么印章`）与末音节未完词（`xiongh -> 凶悍`、`keyiyouhuadedif -> 可以优化的地方`）。
+        if trimmed.chars().all(is_han) && norm.bytes().all(|b| b.is_ascii_lowercase()) {
+            let k = trimmed.chars().count();
+            if k >= 2 {
+                if norm.len() < k || norm.len() > k * 7 {
+                    return true;
+                }
+                let is_xiaohe = norm.len() == k * 2
+                    && norm.as_bytes().chunks_exact(2).all(|p| {
+                        std::str::from_utf8(p)
+                            .ok()
+                            .and_then(|s| crate::pinyin::ShuangpinScheme::Xiaohe.decode_pair(s))
+                            .is_some()
+                    });
+                if !is_xiaohe
+                    && crate::pinyin::split_pinyin_into_k_cuts(&norm, k, false).is_none()
+                    && crate::pinyin::split_pinyin_into_k_cuts(&norm, k, true).is_none()
+                {
+                    return true;
+                }
+            }
+        }
         false
     }
 
@@ -472,17 +496,15 @@ impl UserDict {
         if norm.len() < char_count || !norm.bytes().all(|b| b.is_ascii_lowercase()) {
             return None;
         }
-        if norm.len() == char_count {
-            return Some(norm);
-        }
-        let fuzzy = crate::pinyin::FuzzyPinyinConfig::default();
+        let cuts = crate::pinyin::split_pinyin_into_k_cuts(&norm, char_count, false)
+            .or_else(|| crate::pinyin::split_pinyin_into_k_cuts(&norm, char_count, true))?;
         let mut initials = Vec::with_capacity(char_count);
-        if split_into_k_syllables(&norm, char_count, &fuzzy, false, &mut initials)
-            || split_into_k_syllables(&norm, char_count, &fuzzy, true, &mut initials)
-        {
-            return String::from_utf8(initials).ok();
+        let mut pos = 0usize;
+        for step in cuts {
+            initials.push(*norm.as_bytes().get(pos)?);
+            pos += step;
         }
-        None
+        String::from_utf8(initials).ok()
     }
 
     /// 根据简拼编码（如 `"wzj"`）检索用户曾经输入过的全拼词条（支持精确简拼匹配与 3+ 字母简拼前缀联想）。
@@ -554,8 +576,9 @@ impl UserDict {
 
     /// 末尾未完成音节前缀 `prefix_query` 匹配到的全部个人词库记录（不去重，供 AI 先验裁决与解码器共同使用）。
     ///
-    /// 仅当 `prefix_query` 至少 3 个小写字母、且自身不能切分为完整全拼音节（即末尾确实停在未敲完的声母/半截韵母上，
-    /// 如 `xiongh`、`wuzengj`、`rengongzhin`）时触发，避免输入完整单音节 `xiong` 时把双音节习惯词提前置顶。
+    /// 仅当 `prefix_query` 至少 3 个小写字母、自身不能切分为完整全拼音节（即末尾确实停在未敲完的声母/半截韵母上，
+    /// 如 `xiongh`、`wuzengj`、`rengongzhin`），且命中词条的**最后一个字/词元已经开始输入、仅缺末音节尾字母**时触发，
+    /// 严禁跨字数把尚未输入后面字的更长短语拉起（例如输 `shishenm` 绝不召回 `shishenmeyz -> 是什么印章` 或 `shishenmede -> 是什么的`）。
     pub fn prefix_matches(&self, prefix_query: &str) -> Vec<UserWordRecord> {
         let norm_q = Self::normalize_key(prefix_query);
         if norm_q.len() < 3
@@ -565,6 +588,7 @@ impl UserDict {
             return Vec::new();
         }
         let now_secs = Self::now_secs();
+        let fuzzy = crate::pinyin::FuzzyPinyinConfig::default();
         let mut matches: Vec<(f32, UserWordRecord)> = Vec::new();
         for rec in self.records.values() {
             if Self::is_polluted_entry(&rec.code_key, &rec.text) {
@@ -574,6 +598,7 @@ impl UserDict {
             if rec_norm.len() <= norm_q.len()
                 || rec_norm.len() > norm_q.len() + 5
                 || !rec_norm.starts_with(&norm_q)
+                || !is_last_syllable_prefix_match(&norm_q, &rec_norm, &rec.text, &fuzzy)
             {
                 continue;
             }
@@ -699,6 +724,96 @@ impl UserDict {
     }
 }
 
+#[inline]
+fn is_han(c: char) -> bool {
+    ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c)
+}
+
+/// 校验 `norm_q` 是否严格命中 `(rec_norm, text)` 的「最后一个字/词元已起头、仅缺末音节尾部字母」。
+fn is_last_syllable_prefix_match(
+    norm_q: &str,
+    rec_norm: &str,
+    text: &str,
+    fuzzy: &crate::pinyin::FuzzyPinyinConfig,
+) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || norm_q.len() >= rec_norm.len() {
+        return false;
+    }
+    if trimmed.is_ascii() {
+        return true;
+    }
+    if trimmed.chars().all(is_han) {
+        return han_tail_syllable_boundary_matches(norm_q, rec_norm, trimmed.chars().count(), fuzzy);
+    }
+    // 中英混输词条（如 `趁现在 AI` / `AI 选词`）：按最后一个词元边界对齐，严禁在末词元尚未起头时提前触发
+    if trimmed.chars().any(is_han) && trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
+        if let Some(last_ch) = trimmed.chars().last() {
+            if last_ch.is_ascii_alphanumeric() {
+                let trail_len = trimmed
+                    .chars()
+                    .rev()
+                    .take_while(|c| c.is_ascii_alphanumeric())
+                    .count();
+                return rec_norm.len() > trail_len
+                    && rec_norm.len() - trail_len < norm_q.len();
+            }
+            if is_han(last_ch) {
+                let lead_ascii: String = trimmed
+                    .chars()
+                    .take_while(|c| c.is_ascii())
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                let rem_text = trimmed.trim_start_matches(|c: char| c.is_ascii());
+                if !lead_ascii.is_empty() && !rem_text.is_empty() && rem_text.chars().all(is_han) {
+                    if let (Some(rem_rec), Some(rem_q)) = (
+                        rec_norm.strip_prefix(&lead_ascii),
+                        norm_q.strip_prefix(&lead_ascii),
+                    ) {
+                        return han_tail_syllable_boundary_matches(
+                            rem_q,
+                            rem_rec,
+                            rem_text.chars().count(),
+                            fuzzy,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn han_tail_syllable_boundary_matches(
+    norm_q: &str,
+    rec_norm: &str,
+    char_count: usize,
+    fuzzy: &crate::pinyin::FuzzyPinyinConfig,
+) -> bool {
+    if char_count == 0 || norm_q.len() >= rec_norm.len() {
+        return false;
+    }
+    if char_count == 1 {
+        return crate::pinyin::is_valid_or_alias_syllable(rec_norm)
+            || !fuzzy.expand_fuzzy(rec_norm).is_empty();
+    }
+    let Some(cuts) = crate::pinyin::split_pinyin_into_k_cuts(rec_norm, char_count, false)
+        .or_else(|| crate::pinyin::split_pinyin_into_k_cuts(rec_norm, char_count, true))
+    else {
+        return false;
+    };
+    let Some(&last_len) = cuts.last() else {
+        return false;
+    };
+    let last_start = rec_norm.len().saturating_sub(last_len);
+    let last_syl = &rec_norm[last_start..];
+    last_start < norm_q.len()
+        && last_syl.len() >= 2
+        && (crate::pinyin::is_valid_or_alias_syllable(last_syl)
+            || !fuzzy.expand_fuzzy(last_syl).is_empty())
+}
+
 fn can_segment_as_full_syllables(s: &str) -> bool {
     if s.is_empty() {
         return true;
@@ -708,37 +823,6 @@ fn can_segment_as_full_syllables(s: &str) -> bool {
         if crate::pinyin::is_valid_syllable(&s[..len]) && can_segment_as_full_syllables(&s[len..]) {
             return true;
         }
-    }
-    false
-}
-
-fn split_into_k_syllables(
-    rem: &str,
-    k: usize,
-    fuzzy: &crate::pinyin::FuzzyPinyinConfig,
-    allow_single_consonant: bool,
-    out_initials: &mut Vec<u8>,
-) -> bool {
-    if k == 0 {
-        return rem.is_empty();
-    }
-    if rem.len() < k || rem.len() > k * 6 {
-        return false;
-    }
-    let max_len = (rem.len() - (k - 1)).min(6);
-    for len in (1..=max_len).rev() {
-        let piece = &rem[..len];
-        let is_valid = crate::pinyin::is_valid_syllable(piece)
-            || (len >= 2 && !fuzzy.expand_fuzzy(piece).is_empty())
-            || (allow_single_consonant && len == 1);
-        if !is_valid {
-            continue;
-        }
-        out_initials.push(piece.as_bytes()[0]);
-        if split_into_k_syllables(&rem[len..], k - 1, fuzzy, allow_single_consonant, out_initials) {
-            return true;
-        }
-        out_initials.pop();
     }
     false
 }
@@ -1028,5 +1112,90 @@ mod tests {
         let t_later = t0 + 30 * 86400;
         let boost_later = udict.user_boost_at("jishu", "级数", t_later);
         assert!(boost_later < boost_immediate * 0.15);
+    }
+
+    #[test]
+    fn test_prefix_matches_enforces_last_syllable_boundary_and_sanitize_purges_mismatched_entries() {
+        let mut udict = UserDict::new();
+        udict.record_commit_ex("xionghan", "凶悍", None, false);
+        udict.record_commit_ex("wuzengji", "武增吉", None, true);
+        udict.record_commit_ex("shishenme", "是什么", None, false);
+        udict.record_commit_ex("shishenmeyz", "是什么印章", None, true);
+        udict.record_commit_ex("shishenmyz", "是什么印章", None, true);
+        udict.record_commit_ex("shishenmeyzh", "是什么印章", None, true);
+        udict.record_commit_ex("shishenmeyinz", "是什么印章", None, true);
+        udict.record_commit_ex("shishenmeyinzhang", "是什么印章", None, true);
+        udict.record_commit_ex("shishenmede", "是什么的", None, true);
+        udict.record_commit_ex("nihaoma", "你好吗", None, true);
+        udict.record_commit_ex("tongbudaogithub", "同步到 GitHub", None, true);
+
+        // 合法末音节未完前缀：最后一个字已经起头、仅缺尾字母
+        let pm_xh: Vec<String> = udict.top_prefix_records("xiongh").into_iter().map(|r| r.text).collect();
+        assert_eq!(pm_xh, vec!["凶悍"]);
+        let pm_wzj: Vec<String> = udict.top_prefix_records("wuzengj").into_iter().map(|r| r.text).collect();
+        assert_eq!(pm_wzj, vec!["武增吉"]);
+        let pm_ssm: Vec<String> = udict.top_prefix_records("shishenm").into_iter().map(|r| r.text).collect();
+        assert_eq!(pm_ssm, vec!["是什么"], "shishenm 只能匹配 3 字「是什么」，绝不能跨字数拉起「是什么印章」或「是什么的」");
+        let pm_yz: Vec<String> = udict.top_prefix_records("shishenmeyinzh").into_iter().map(|r| r.text).collect();
+        assert_eq!(pm_yz, vec!["是什么印章"], "敲到第 5 字末音节半截时可正常补全");
+
+        // 尚未敲到末字的前缀不得提前劫持更长词条
+        assert!(udict.prefix_matches("shish").is_empty(), "shish 不得提前拉起 shishenme -> 是什么");
+        assert!(udict.prefix_matches("nih").is_empty(), "nih 不得提前拉起 nihaoma -> 你好吗");
+        assert!(udict.prefix_matches("tongbud").is_empty(), "tongbud 不得在 GitHub 未起头时拉起 同步到 GitHub");
+        let pm_gh: Vec<String> = udict.top_prefix_records("tongbudaogith").into_iter().map(|r| r.text).collect();
+        assert_eq!(pm_gh, vec!["同步到 GitHub"]);
+
+        // 音系错配防污染与历史 user_dict.json 自动自洁
+        assert!(UserDict::is_polluted_entry("shishenm", "是什么印章"));
+        assert!(UserDict::is_polluted_entry("ssm", "是什么印章"));
+        assert!(UserDict::is_polluted_entry("wzj", "文摘集合"));
+        assert!(UserDict::is_polluted_entry("nih", "你好吗"));
+
+        // 合法全拼、混简拼、末音节未完、易错音、邻键错拼、中英混输绝不误杀
+        for (k, v) in [
+            ("shishenmeyz", "是什么印章"),
+            ("shishenmyz", "是什么印章"),
+            ("shishenmeyzh", "是什么印章"),
+            ("shishenm", "是什么"),
+            ("xiongh", "凶悍"),
+            ("wuzengj", "武增吉"),
+            ("wzj", "文摘集"),
+            ("keyiyouhuadedif", "可以优化的地方"),
+            ("hundun", "馄饨"),
+            ("renfuomeishi", "人多没事"),
+            ("chenxianzaiai", "趁现在 AI"),
+            ("github", "GitHub"),
+            ("ci0x0", "词"),
+        ] {
+            assert!(!UserDict::is_polluted_entry(k, v), "legitimate entry ({k}, {v}) must not be flagged");
+        }
+
+        // 模拟旧版本已写入磁盘的污染条目 ("shishenm", "是什么印章")：load_from_file 必须自动清理
+        let dir = TempDir::new("sanitize-mismatched");
+        let path = dir.0.join("user_dict.json");
+        let mut dirty = UserDict::new();
+        dirty.record_commit_ex("shishenmeyz", "是什么印章", None, true);
+        dirty.records.insert(
+            "shishenm\t是什么印章".to_string(),
+            UserWordRecord {
+                text: "是什么印章".to_string(),
+                code_key: "shishenm".to_string(),
+                dynamic_score: 6.5,
+                last_updated_secs: 1_700_000_000,
+                commit_count: 2,
+                last_seq: 99,
+                explicit_count: 1,
+            },
+        );
+        dirty
+            .custom_words
+            .insert("shishenm".to_string(), vec!["是什么印章".to_string()]);
+        dirty.save_to_file(&path).unwrap();
+
+        let cleaned = UserDict::load_from_file(&path).unwrap();
+        assert!(!cleaned.records.contains_key("shishenm\t是什么印章"));
+        assert!(cleaned.top_user_records("shishenm").is_empty());
+        assert!(cleaned.records.contains_key("shishenmeyz\t是什么印章"));
     }
 }

@@ -284,9 +284,13 @@ impl BilingualDecoder {
                     }
                     let mut user_recs = user_dict.top_user_records(raw_slice);
                     if is_whole_input {
+                        let norm_slice = crate::user_dict::UserDict::normalize_key(raw_slice);
                         for jrec in user_dict
                             .top_jianpin_records(raw_slice)
                             .into_iter()
+                            // 晶格图仅注入与简拼长度一致的精确简拼词（如 `wzj -> 文摘集`）；
+                            // 更长词组的简拼前缀联想（如 `ssm -> 是什么印章`、`wzj -> 文摘集合`）交由末尾以 `[记忆联想]` 温和补位，绝不抢占首位或破坏音节切分
+                            .filter(|r| r.text.is_ascii() || r.text.chars().count() == norm_slice.len())
                             .chain(user_dict.top_prefix_records(raw_slice))
                         {
                             if !user_recs.iter().any(|r| r.text == jrec.text) {
@@ -978,7 +982,14 @@ impl BilingualDecoder {
                     None
                 };
                 if let Some(si) = single_diff_idx {
-                    if single_seg_counts[si] >= 2 {
+                    // 单字词段天然存在更多同音汉字（如 `lan` 的 蓝/烂/懒/拦/栏），适度放宽单段首轮限流至 3 席，
+                    // 多字词段仍限 2 席以保留多段联合替换槽位
+                    let seg_cap = if best_seg_spans[si].text.chars().count() == 1 {
+                        3
+                    } else {
+                        2
+                    };
+                    if single_seg_counts[si] >= seg_cap {
                         deferred_single_seg.push(cand);
                         continue;
                     }
@@ -1957,18 +1968,32 @@ impl BilingualDecoder {
         }
 
         // 个人输入记忆首选晋升（User Memory Top Promotion）：
-        // 若用户针对当前完整编码高频输入或主动选择过某个字词句，或输入简拼匹配到历史全拼输入过的词条，直接将其置顶！
+        // 1) 同编码高频记忆、等长简拼召回（如 `wzj -> 文摘集`）及末音节未完前缀召回（如 `xiongh -> 凶悍`、`wuzengj -> 武增吉`）晋升首位；
+        // 2) 字数长于当前简拼输入的前缀联想词（如 `ssm -> 是什么印章`、`wzj -> 文摘集合`）绝不抢占等长首选、也不破坏预编辑音节切分，
+        //    仅以 `[记忆联想]` 紧随首选之后提供点选，点选后按其真实完整编码记回词库。
         if pinned_segments.is_empty() {
+            let norm_input = crate::user_dict::UserDict::normalize_key(&lattice.input);
             let mut user_recs = user_dict.top_user_records(&lattice.input);
             let mut jianpin_set = HashSet::new();
-            for jrec in user_dict
-                .top_jianpin_records(&lattice.input)
-                .into_iter()
-                .chain(user_dict.top_prefix_records(&lattice.input))
-            {
-                jianpin_set.insert(jrec.text.clone());
-                if !user_recs.iter().any(|r| r.text == jrec.text) {
-                    user_recs.push(jrec);
+            let mut assoc_jp_recs = Vec::new();
+            for jrec in user_dict.top_jianpin_records(&lattice.input) {
+                let is_longer_jp_prefix =
+                    !jrec.text.is_ascii() && jrec.text.chars().count() > norm_input.len();
+                if is_longer_jp_prefix {
+                    if !assoc_jp_recs.iter().any(|r: &crate::user_dict::UserWordRecord| r.text == jrec.text) {
+                        assoc_jp_recs.push(jrec);
+                    }
+                } else {
+                    jianpin_set.insert(jrec.text.clone());
+                    if !user_recs.iter().any(|r| r.text == jrec.text) {
+                        user_recs.push(jrec);
+                    }
+                }
+            }
+            for prec in user_dict.top_prefix_records(&lattice.input) {
+                jianpin_set.insert(prec.text.clone());
+                if !user_recs.iter().any(|r| r.text == prec.text) {
+                    user_recs.push(prec);
                 }
             }
             for urec in user_recs.into_iter().take(4).rev() {
@@ -2033,6 +2058,53 @@ impl BilingualDecoder {
                         }
                     }
                 }
+            }
+            if let Some(assoc) = assoc_jp_recs
+                .into_iter()
+                .find(|r| r.commit_count >= 1 && !candidates.iter().any(|c| c.text == r.text))
+            {
+                let has_full_top = candidates.first().is_some_and(|c| c.consumed_len == n);
+                let insert_pos = if has_full_top { 1 } else { 0 };
+                let base_syls = candidates
+                    .first()
+                    .map(|c| c.syllable_spans.clone())
+                    .unwrap_or_else(|| {
+                        vec![SegmentSpan {
+                            start: 0,
+                            end: n,
+                            text: assoc.text.clone(),
+                            code_key: lattice.input.clone(),
+                        }]
+                    });
+                let assoc_score = candidates
+                    .first()
+                    .map(|c| (c.final_score - 0.5).max(1.0))
+                    .unwrap_or(100.0);
+                let assoc_cost = candidates
+                    .first()
+                    .map(|c| c.l1_cost + 0.5)
+                    .unwrap_or(5.0);
+                candidates.insert(
+                    insert_pos,
+                    Candidate {
+                        text: assoc.text.clone(),
+                        preedit: assoc.code_key.clone(),
+                        consumed_len: n,
+                        l1_cost: assoc_cost,
+                        final_score: assoc_score,
+                        ai_boosted: false,
+                        tag: "[记忆联想]".to_string(),
+                        pronunciation_hint: None,
+                        segments: vec![assoc.text.clone()],
+                        segment_spans: vec![SegmentSpan {
+                            start: 0,
+                            end: n,
+                            text: assoc.text,
+                            code_key: lattice.input.clone(),
+                        }],
+                        syllable_spans: base_syls,
+                    },
+                );
             }
         }
 
@@ -2107,7 +2179,7 @@ impl BilingualDecoder {
 fn is_common_sentence_particle(ch: &str) -> bool {
     matches!(
         ch,
-        "的" | "了" | "在" | "是" | "有" | "和" | "与" | "或" | "但" | "而" | "把" | "被"
+        "的" | "了" | "在" | "是" | "有" | "和" | "与" | "或" | "但" | "而" | "并" | "把" | "被"
             | "给" | "让" | "向" | "从" | "到" | "对" | "于" | "上" | "下" | "中" | "里"
             | "内" | "外" | "前" | "后" | "不" | "没" | "很" | "更" | "最" | "也" | "都"
             | "就" | "才" | "又" | "再" | "还" | "吗" | "呢" | "吧" | "啊" | "呀" | "着"
@@ -2301,6 +2373,71 @@ fn is_telic_action_verb(w: &str) -> bool {
     )
 }
 
+/// 数据驱动判定 2 字中文词是否为现代汉语动作/处置动词（零硬编码穷举）：
+/// 直接在零拷贝百万级统计 Bigram 表中验证该词是否带动作体/连词或结果补语搭配
+/// （前接 `并/已/已经/正在/重新/自动` 或后接 `完/成`，并保留既有核心动词兜底）。
+fn is_attested_action_verb(lexicon: &CompiledLexicon, w: &str) -> bool {
+    if is_telic_action_verb(w) {
+        return true;
+    }
+    if w.is_ascii() || w.chars().count() != 2 || lexicon.bigram_count() == 0 {
+        return false;
+    }
+    if w.starts_with(['不', '没', '很', '太', '更', '最', '非', '无']) {
+        return false;
+    }
+    const PRE_VERB_PROBES: [&str; 6] = ["并", "已", "已经", "正在", "重新", "自动"];
+    PRE_VERB_PROBES
+        .iter()
+        .any(|p| lexicon.bigram_bonus(p, w) >= 0.85)
+        || lexicon.bigram_bonus(w, "完") >= 0.90
+}
+
+/// 数据驱动判定 2 字词是否带显式动结完结搭配（可后接结果补语「完 / 完了」而不与时间副词「晚 / 晚了」冲突，
+/// 如区分 `编译/安装/配置/处理/保存 + 完了` 与瞬时/时间动词 `起床/睡觉/出发/到达/发现 + 晚了`、状态变化动词 `变异成`、名词 `天气好/效果好`）。
+fn is_telic_resultative_verb(lexicon: &CompiledLexicon, w: &str) -> bool {
+    if is_telic_action_verb(w) {
+        return true;
+    }
+    if w.is_ascii() || w.chars().count() != 2 || lexicon.bigram_count() == 0 {
+        return false;
+    }
+    if w.starts_with(['不', '没', '很', '太', '更', '最', '非', '无']) {
+        return false;
+    }
+    if lexicon.bigram_bonus(w, "晚") >= 0.85 {
+        return false;
+    }
+    if lexicon.bigram_bonus(w, "完") >= 0.90 {
+        return true;
+    }
+    const PRE_VERB_PROBES: [&str; 6] = ["并", "已", "已经", "正在", "重新", "自动"];
+    lexicon.bigram_bonus(w, "成") >= 0.90
+        && PRE_VERB_PROBES
+            .iter()
+            .any(|p| lexicon.bigram_bonus(p, w) >= 0.85)
+}
+
+/// 离合动宾（吃饭/睡觉/开会/洗澡/看书）：词库 Bigram 里有「V完/V好/V了 + N」的拆开形式，结果补语应插在中间，不应后接
+fn is_separable_vo(lexicon: &CompiledLexicon, w: &str) -> bool {
+    let cs: Vec<char> = w.chars().collect();
+    if cs.len() != 2 {
+        return false;
+    }
+    let (v, n) = (cs[0].to_string(), cs[1].to_string());
+    ["完", "好", "了"]
+        .iter()
+        .any(|m| lexicon.bigram_bonus(&format!("{v}{m}"), &n) >= 1.0)
+}
+
+#[inline]
+fn is_preverb_conj_or_aspect_char(w: &str) -> bool {
+    matches!(
+        w,
+        "并" | "刚" | "先" | "已" | "快" | "又" | "还" | "都" | "也" | "就" | "才"
+    )
+}
+
 #[inline]
 fn is_place_or_play_prefix(w: &str) -> bool {
     matches!(
@@ -2386,17 +2523,43 @@ pub(crate) fn word_pair_collocation_bonus(prev_word: &str, edge: &LatticeEdge) -
         bonus += 3.35;
     }
 
-    // 1b. 现代汉语高产名词性类后缀（[多字实词] + 区/饭/费/群/店/馆/站/卡/券/感/圈/风/版/号/户/娃）构词补偿，
-    //     消除单字后缀因未预组进词库而相对双字动词（如「夫人+去」）额外承受的步长与字频差
+    // 1b. 现代汉语高产名词性类后缀（[多字实词] + 区/饭/费/群/店/馆/站/卡/券/感/圈/风/版/户/娃/栏/框/窗/屏）构词补偿，
+    //     消除单字后缀因未预组进词库而相对高频同音字或双字动词额外承受的步长与字频差；
+    //     同时严格排除程度/频率副词、代词、连词、助动词与否定短语宿主（防止 `非常懒`/`特别烂`/`我们蓝` 误成名词后缀）。
     if !edge.is_fuzzy && edge.syllable_count == 1 && prev_word.chars().count() >= 2 && !prev_word.is_ascii() {
+        let non_nominal_host = prev_word.ends_with(['的', '得', '地', '了', '着', '过', '吗', '呢', '吧', '啊', '呀'])
+            || prev_word.starts_with(['不', '没', '别', '莫', '勿', '很', '太', '更', '最', '挺', '蛮', '超', '真'])
+            || is_prepredicate_modifier_adverb(prev_word)
+            || is_chinese_numeral_word(prev_word)
+            || is_classifier_phrase(prev_word)
+            || matches!(
+                prev_word,
+                "我们" | "你们" | "他们" | "她们" | "它们" | "咱们" | "自己" | "大家"
+                    | "别人" | "有人" | "没人" | "如果" | "因为" | "所以" | "但是" | "虽然"
+                    | "而且" | "或者" | "还是" | "可以" | "能够" | "应该" | "应当" | "需要"
+                    | "必须" | "可能" | "愿意" | "希望" | "觉得" | "感觉" | "认为" | "以为"
+                    | "变得" | "越来越" | "实在" | "过于" | "比较" | "这么" | "那么" | "怎么"
+                    | "什么" | "为何" | "为什么" | "简直" | "居然" | "竟然" | "确实"
+                    | "很多" | "好多" | "不少" | "多少" | "几百" | "几千" | "几万" | "各种"
+                    | "各类" | "所有" | "全部"
+            );
         if w == "区" && !matches!(prev_word, "夫人" | "妇人" | "本人" | "别人" | "有人" | "没人" | "个人") {
             bonus += if prev_word.ends_with('人') { 3.65 } else { 2.35 };
-        } else if matches!(
-            w,
-            "饭" | "费" | "群" | "店" | "馆" | "站" | "卡" | "券" | "感" | "圈" | "风" | "版" | "户" | "娃"
-        ) && !prev_word.ends_with('的')
-        {
-            bonus += 2.35;
+        } else if !non_nominal_host {
+            if matches!(
+                w,
+                "饭" | "费" | "群" | "店" | "馆" | "站" | "卡" | "券" | "感" | "圈" | "风" | "版" | "户" | "娃"
+            ) {
+                bonus += 2.35;
+            } else if w == "栏" {
+                bonus += 2.45;
+            } else if w == "框" {
+                bonus += 3.25;
+            } else if w == "屏" {
+                bonus += 2.95;
+            } else if w == "窗" {
+                bonus += 0.95;
+            }
         }
     }
     if !edge.is_fuzzy && edge.syllable_count == 1 {
@@ -2512,6 +2675,256 @@ pub(crate) fn word_pair_collocation_bonus(prev_word: &str, edge: &LatticeEdge) -
     }
 
     bonus
+}
+
+#[inline]
+fn is_vo_head_verb_char(c: char) -> bool {
+    matches!(
+        c,
+        '付' | '交' | '缴' | '补' | '退' | '免' | '扣' | '欠' | '收' | '省' | '垫' | '还'
+            | '借' | '结' | '续' | '花' | '报' | '逃' | '出' | '算' | '查' | '核' | '办'
+            | '换' | '领' | '买' | '卖' | '订' | '取' | '刷' | '充' | '销' | '检' | '验'
+    )
+}
+
+/// 判断 2~4 字中文词是否为现代汉语「右向中心语」纯名词性费用/票据/证件/卡税款复合词
+/// （如 `快递费`/`手续费`/`运费`/`房租`/`车票`/`发票`/`身份证`/`银行卡`/`增值税`/`尾款`），
+/// 严格排除同尾字的动词性动宾词（如 `免费`/`收费`/`退费`/`交费`/`保证`/`认证`/`出租`/`刷卡`/`付款`）
+/// 与量词/指示词组合（如 `这款`/`一款`/`新款`/`第一款`），返回其右向中心语素字。
+fn pure_billing_or_doc_noun_head(w: &str) -> Option<char> {
+    let chars: Vec<char> = w.chars().collect();
+    let len = chars.len();
+    if !(2..=4).contains(&len) || chars.iter().any(|c| c.is_ascii()) {
+        return None;
+    }
+    let first = chars[0];
+    if matches!(
+        first,
+        '不' | '没' | '无' | '非' | '很' | '更' | '最' | '太' | '也' | '都' | '已' | '正'
+            | '在' | '再' | '又' | '还' | '就' | '才' | '为' | '以' | '与' | '和' | '及'
+            | '并' | '乱' | '应' | '可' | '要' | '能' | '会' | '有' | '是' | '这' | '那'
+            | '哪' | '每' | '各' | '某' | '此' | '该' | '一' | '两' | '二' | '三' | '四'
+            | '五' | '六' | '七' | '八' | '九' | '十' | '几' | '多' | '少' | '全' | '半'
+            | '零' | '第'
+    ) {
+        return None;
+    }
+    let head = chars[len - 1];
+    let prev = chars[len - 2];
+    let ok = match head {
+        '费' => {
+            if len == 2 {
+                !matches!(
+                    prev,
+                    '免' | '消' | '收' | '浪' | '缴' | '花' | '付' | '计' | '交' | '耗' | '续'
+                        | '退' | '扣' | '欠' | '白' | '枉' | '补' | '省' | '垫' | '报' | '逃'
+                        | '取' | '汇' | '租' | '辞' | '破' | '徒' | '费' | '自'
+                )
+            } else {
+                !matches!(
+                    &w[w.len() - prev.len_utf8() - head.len_utf8()..],
+                    "免费" | "收费" | "消费" | "浪费" | "耗费" | "白费" | "枉费"
+                ) && !["完全", "提供", "铺张", "人均", "促进"]
+                    .iter()
+                    .any(|p| w.starts_with(p))
+            }
+        }
+        '票' => {
+            if len == 2 {
+                !matches!(
+                    prev,
+                    '投' | '订' | '购' | '售' | '选' | '退' | '得' | '出' | '买' | '开' | '送'
+                        | '补' | '检' | '免' | '逃' | '卖' | '查' | '验' | '换' | '领' | '取'
+                        | '撕' | '抢' | '囤'
+                )
+            } else {
+                !matches!(
+                    &w[w.len() - prev.len_utf8() - head.len_utf8()..],
+                    "投票" | "送票" | "抢票" | "检票" | "退票" | "买票" | "卖票" | "出票"
+                        | "开票" | "订票" | "购票" | "售票" | "补票" | "选票" | "得票"
+                ) && !matches!(first, '买' | '卖' | '退' | '订' | '补' | '开' | '发' | '代' | '免')
+            }
+        }
+        '证' => {
+            if len == 2 {
+                matches!(prev, '签' | '凭' | '权' | '牌' | '票' | '单')
+            } else {
+                !matches!(
+                    &w[w.len() - prev.len_utf8() - head.len_utf8()..],
+                    "保证" | "认证" | "验证" | "论证" | "公证" | "见证" | "听证" | "考证"
+                        | "辩证" | "印证" | "查证" | "举证" | "质证" | "实证" | "取证"
+                        | "办证" | "领证" | "换证" | "发证"
+                )
+            }
+        }
+        '卡' => {
+            if len == 2 {
+                !matches!(
+                    prev,
+                    '刷' | '制' | '发' | '持' | '插' | '打' | '读' | '办' | '补' | '充' | '取'
+                        | '开' | '挂' | '销' | '退' | '换' | '领' | '消' | '锁' | '剪' | '绑'
+                        | '解' | '卡' | '千'
+                )
+            } else {
+                !matches!(
+                    &w[w.len() - prev.len_utf8() - head.len_utf8()..],
+                    "刷卡" | "打卡" | "发卡" | "办卡" | "补卡" | "开卡" | "充卡" | "插卡"
+                        | "读卡" | "持卡" | "制卡" | "斯卡" | "兰卡"
+                )
+            }
+        }
+        '税' => {
+            if len == 2 {
+                !matches!(
+                    prev,
+                    '纳' | '征' | '免' | '退' | '含' | '涉' | '办' | '避' | '缴' | '减' | '漏'
+                        | '保' | '偷' | '报' | '欠' | '交' | '逃' | '扣' | '补' | '上' | '收'
+                        | '抵' | '核' | '查' | '完' | '抗'
+                )
+            } else {
+                !matches!(
+                    &w[w.len() - prev.len_utf8() - head.len_utf8()..],
+                    "纳税" | "退税" | "免税" | "含税" | "交税" | "缴税" | "报税" | "避税"
+                        | "偷税" | "漏税" | "逃税" | "减税" | "征税" | "扣税" | "补税"
+                        | "欠税" | "收税" | "办税"
+                )
+            }
+        }
+        '租' => {
+            if len == 2 {
+                matches!(prev, '房' | '月' | '地' | '日' | '年' | '车' | '店' | '场' | '摊' | '柜' | '仓' | '铺')
+            } else {
+                matches!(
+                    &w[w.len() - prev.len_utf8() - head.len_utf8()..],
+                    "房租" | "月租" | "地租" | "年租" | "车租" | "店租"
+                )
+            }
+        }
+        '款' => {
+            if len == 2 {
+                !matches!(
+                    prev,
+                    '新' | '老' | '旧' | '同' | '首' | '本' | '大' | '小' | '高' | '低' | '热'
+                        | '爆' | '经' | '贷' | '存' | '罚' | '汇' | '付' | '捐' | '借' | '还'
+                        | '收' | '拨' | '退' | '欠' | '取' | '交' | '缴' | '扣' | '打' | '放'
+                        | '垫' | '赔' | '催' | '追' | '筹' | '募' | '提' | '结' | '划' | '补'
+                        | '落' | '条' | '前' | '后' | '上' | '下'
+                )
+            } else {
+                !matches!(
+                    &w[w.len() - prev.len_utf8() - head.len_utf8()..],
+                    "条款" | "贷款" | "存款" | "罚款" | "汇款" | "付款" | "捐款" | "借款"
+                        | "还款" | "收款" | "退款" | "欠款" | "拨款" | "取款"
+                )
+            }
+        }
+        _ => false,
+    };
+    ok.then_some(head)
+}
+
+#[inline]
+fn lookup_two_char_word_cost(
+    lexicon: &CompiledLexicon,
+    c1: char,
+    s1: &str,
+    c2: char,
+    s2: &str,
+) -> Option<f32> {
+    let syl_trie = lexicon.syllable_trie();
+    let nd1 = syl_trie.advance_node(0, s1)?;
+    let nd_sep = syl_trie.advance_node(nd1, "'")?;
+    let nd2 = syl_trie.advance_node(nd_sep, s2)?;
+    let target_len = c1.len_utf8() + c2.len_utf8();
+    for id in syl_trie.exact_entries(nd2) {
+        let entry = lexicon.entry(id);
+        let et = entry.text();
+        if et.len() == target_len && et.starts_with(c1) && et.ends_with(c2) {
+            return Some(entry.cost());
+        }
+    }
+    None
+}
+
+/// 词库驱动的汉语正序动宾中心语素泛化校验（`V + [X + H]`，如 `补+快递费`、`付+快递费`、`交/缴+快递费`、
+/// `免+快递费`、`退+快递费`、`扣+快递费`、`欠+物业费`、`省+运费`、`垫+快递费`、`补+房租`、`补+身份证`、`补+银行卡`）：
+///
+/// 零硬编码短语表，直接在零拷贝词库 Trie 上做三层验证：
+/// 1. 直接中心语素动宾词 `V + H`（如 `付费`/`交费`/`缴费`/`免费`/`退费`/`扣费`/`欠费`/`补票`/`补卡`/`补税`/`办证`）；
+/// 2. 复合轻动词省并桥接 `V + LV` ∧ `LV + H`（如 `补交`∧`交费`/`交租`、`补办`∧`办证`/`办卡`、`垫付`∧`付费`/`付款`）；
+/// 3. 金额类上位词桥接 `V + 钱`（如 `省钱` → `省+运费/快递费/手续费/房租`）。
+///
+/// 验证通过时返回该动词在宾语中心语素条件下的校准条件代价 `cond_v_cost`（用于贝叶斯 PMI 抵扣稀有动词的一元词频税）。
+pub(crate) fn head_morpheme_vo_support(
+    lexicon: &CompiledLexicon,
+    v_char: char,
+    v_syl: &str,
+    obj_text: &str,
+    obj_code_key: &str,
+) -> Option<f32> {
+    if v_syl.is_empty() || !is_vo_head_verb_char(v_char) {
+        return None;
+    }
+    let head = pure_billing_or_doc_noun_head(obj_text)?;
+    if head == v_char {
+        return None;
+    }
+    let clean_code = obj_code_key.trim_matches('\'');
+    let obj_char_cnt = obj_text.chars().count();
+    let mut syl_cnt = 0usize;
+    let mut head_syl = "";
+    for s in clean_code.split('\'') {
+        if !s.is_empty() {
+            syl_cnt += 1;
+            head_syl = s;
+        }
+    }
+    if syl_cnt != obj_char_cnt || head_syl.is_empty() {
+        return None;
+    }
+
+    // 1) 直接中心语素动宾词 `V + H`（如 付费/交费/缴费/免费/退费/扣费/欠费/补票/补卡/补税/办证/换证/刷卡）
+    if let Some(c) = lookup_two_char_word_cost(lexicon, v_char, v_syl, head, head_syl) {
+        if c < 14.2 {
+            return Some(7.35);
+        }
+    }
+
+    // 2) 复合轻动词省并桥接 `V + LV` ∧ `LV + H`（如 补交+交费→补快递费、补交+交租→补房租、补办+办证→补身份证、垫付+付费→垫快递费）
+    if matches!(
+        v_char,
+        '补' | '垫' | '免' | '欠' | '扣' | '续' | '换' | '交' | '缴' | '收'
+    ) {
+        const LIGHT_VERBS: [(char, &str); 5] = [
+            ('交', "jiao"),
+            ('缴', "jiao"),
+            ('付', "fu"),
+            ('办', "ban"),
+            ('领', "ling"),
+        ];
+        for (lv_char, lv_syl) in LIGHT_VERBS {
+            if lv_char == v_char {
+                continue;
+            }
+            if lookup_two_char_word_cost(lexicon, v_char, v_syl, lv_char, lv_syl)
+                .is_some_and(|c| c < 13.6)
+                && lookup_two_char_word_cost(lexicon, lv_char, lv_syl, head, head_syl)
+                    .is_some_and(|c| c < 14.0)
+            {
+                return Some(7.75);
+            }
+        }
+    }
+
+    // 3) 金额上位词桥接 `V + 钱` → 费用/租/税/款（如 省钱 → 省运费/省快递费/省手续费，垫钱 → 垫房租）
+    if matches!(head, '费' | '租' | '税' | '款')
+        && lookup_two_char_word_cost(lexicon, v_char, v_syl, '钱', "qian")
+            .is_some_and(|c| c < 12.6)
+    {
+        return Some(7.75);
+    }
+
+    None
 }
 
 #[inline]
@@ -2818,8 +3231,12 @@ pub(crate) fn effective_bigram_bonus(
         }
     }
 
-    // (c) 单字动词/介词 + 3~4 字复合名词头/尾双字回退（汉语偏正复合词多为中心语后置，如「戴+隐形[眼镜]」「戴+蓝牙[耳机]」）
-    if prev_chars == 1 && (3..=4).contains(&next_chars) {
+    // (c) 单字动词/介词 + 3~4 字复合名词头/尾双字回退（汉语偏正复合词多为中心语后置，如「戴+隐形[眼镜]」「戴+蓝牙[耳机]」）；
+    //     禁止否定副词「不」在纯名词性费用/票证卡复合词上跨语素回退（如 `*不+手[续费]` 误命中 `不+续费`、`*不+[停车]费` 误命中 `不+停车`）
+    if prev_chars == 1
+        && (3..=4).contains(&next_chars)
+        && !(prev_word == "不" && pure_billing_or_doc_noun_head(next_word).is_some())
+    {
         let head2_end: usize = next_word.chars().take(2).map(char::len_utf8).sum();
         let tail2_start: usize = next_word
             .chars()
@@ -3302,6 +3719,138 @@ fn grammar_transition_bonus(
                 if best_vo_cost.is_finite() {
                     // 统一给予温和的话题前置动宾补偿（不按 VO 静态词频拉大「借款(名词高词频)」与「结款(动词)」的差距）
                     bonus += 2.35;
+                }
+            }
+        }
+    }
+
+    // 0c2. 词库驱动的汉语正序动宾中心语素泛化（`0c` 的正序镜像：`V + [X + H]`，如「补+快递费」「付+快递费」
+    //      「交/缴+快递费」「退+快递费」「免+快递费」「扣+快递费」「欠+物业费」「省+运费」「垫+快递费」「补+房租」「补+身份证」）
+    //      与否定副词「不 / *不」（排除话语标记「要不」）不得直接修饰纯名词性费用/票证卡复合词的句法约束。
+    if !has_common_exact_whole_word
+        && !edge.is_fuzzy
+        && edge.kind == EdgeKind::ChineseWord
+        && !w.is_ascii()
+    {
+        if let Some(prev_e) = state.edges.iter().rev().find(|e| !e.text.is_empty()) {
+            if !prev_e.is_fuzzy && effective_bigram_bonus(lexicon, &prev_e.text, w) == 0.0 {
+                let is_neg_tail = prev_e.text == "不"
+                    || (prev_e.text.ends_with('不')
+                        && !(prev_e.text == "要不" && prev_e.start == 0));
+                if is_neg_tail {
+                    if pure_billing_or_doc_noun_head(w).is_some() {
+                        // 撤销否定副词「不」在纯名词前不成立的虚词步长折扣并施加句法违例罚分；
+                        // 若前词是已融合的 2~3 字否定短语（如 `不要不`、`绝不`、`从不`），需一并抵消其多字词长折扣，避免压死 `不要+补+快递费`
+                        bonus -= if prev_e.text.chars().count() >= 2 {
+                            6.50
+                        } else {
+                            2.15
+                        };
+                    }
+                } else if prev_e.kind == EdgeKind::ChineseChar
+                    && prev_e.syllable_count == 1
+                    && prev_e.text.chars().count() == 1
+                {
+                    if let Some(v_char) = prev_e.text.chars().next() {
+                        let v_syl = prev_e.code_key.trim_matches('\'');
+                        if let Some(cond_v_cost) =
+                            head_morpheme_vo_support(lexicon, v_char, v_syl, w, &edge.code_key)
+                        {
+                            let pmi_lift = (prev_e.base_cost - cond_v_cost).clamp(1.60, 4.65);
+                            let step_refund = if !is_common_sentence_particle(&prev_e.text) {
+                                let existing_pair =
+                                    word_pair_collocation_bonus(&prev_e.text, edge).max(0.0);
+                                (1.50 - existing_pair).max(0.0)
+                            } else {
+                                0.0
+                            };
+                            bonus += pmi_lift + step_refund;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 0c3. 数据驱动的「连词/体副词 + 2字动作动词 + 动结补语（好/完/好了/完了）」构式校准（零硬编码动词表）：
+    //      1) `并/刚/先/快/已/已经/刚刚/终于/总算/还没 + 动作动词`：利用百万级 Bigram 分布判定动作动词并给予统一搭配支撑（扣除已有 Bigram/词对奖分防双重计分）；
+    //         单字 `先/刚/已` 仅在后接统计验证动作动词时退还 1.50 孤立单字步长差，避免全局虚词折扣误伤 `西安/一下班/我编译以后`；
+    //      2) `非离合动作动词 + 好/完/好了/完了`（如 `编译+好`/`配置+好`/`修复+好`/`安装+好`/`整理+好`）：补全汉语动结式结果补语，
+    //         通过词库拆开 Bigram（`吃完+饭`/`睡好+觉`/`开完+会`）自动排除离合动宾，避免 `吃饭晚了/睡觉晚了` 被误拉向 `完了`；
+    //      3) `1 + 2 + 1/2` 完整动结短语框架（如 `并+编译+好`、`刚+编译+好`、`并+修复+好`、`并+整理+好`、`并+部署+好`）
+    //         退还相对偶然双双切分（如 `*病变+一号`、`*病症+利好`、`*病休+符号`、`*并不+书号`）多背负的切分结构税。
+    if !has_common_exact_whole_word && !edge.is_fuzzy && !w.is_ascii() {
+        let mut rev_ne = state.edges.iter().rev().filter(|e| !e.text.is_empty());
+        let prev_e_opt = rev_ne.next();
+        let prev2_e_opt = rev_ne.next();
+        if let Some(prev_e) = prev_e_opt {
+            if !prev_e.is_fuzzy {
+                // (1) 并列连词「并」+ 2 字统计验证动作动词（体副词 `先/刚/已/...` 已由 `word_pair_collocation_bonus` 覆盖，
+                //     避免无结果补语时过度抬高 `先/已 + 动词` 压过 `西安手机 / 一下班 / 一开会 / 一看书`）
+                if edge.kind == EdgeKind::ChineseWord
+                    && edge.syllable_count == 2
+                    && !is_chinese_numeral_word(w)
+                    && !is_strict_unit_word(w)
+                    && prev_e.text == "并"
+                    && is_attested_action_verb(lexicon, w)
+                {
+                    let already = effective_bigram_bonus(lexicon, &prev_e.text, w)
+                        + word_pair_collocation_bonus(&prev_e.text, edge).max(0.0);
+                    let target = 3.15f32;
+                    if target > already {
+                        bonus += target - already;
+                    }
+                }
+                // (2) 2 字统计验证非离合动作动词（或带体副词/否定/介词前缀的 3~4 字动词）+ 结果补语「好 / 完 / 好了 / 完了」
+                let is_res_hao = (edge.kind == EdgeKind::ChineseChar && w == "好")
+                    || (edge.kind == EdgeKind::ChineseWord && w == "好了");
+                let is_res_wan = (edge.kind == EdgeKind::ChineseChar && w == "完")
+                    || (edge.kind == EdgeKind::ChineseWord && w == "完了");
+                if is_res_hao || is_res_wan {
+                    let stripped_stem = if prev_e.text.chars().count() >= 3 {
+                        ["刚刚", "已经", "终于", "总算", "还没", "并", "刚", "先", "快", "已", "没", "不", "在"]
+                            .iter()
+                            .find_map(|p| prev_e.text.strip_prefix(p))
+                    } else {
+                        None
+                    };
+                    let verb_stem = stripped_stem.unwrap_or(prev_e.text.as_str());
+                    let has_single_preverb_frame = prev_e.kind == EdgeKind::ChineseWord
+                        && prev_e.syllable_count == 2
+                        && prev2_e_opt.is_some_and(|p2| {
+                            !p2.is_fuzzy
+                                && p2.kind == EdgeKind::ChineseChar
+                                && is_preverb_conj_or_aspect_char(&p2.text)
+                        });
+                    let prev_verb_ok = if is_res_hao {
+                        is_attested_action_verb(lexicon, verb_stem)
+                            && !is_separable_vo(lexicon, verb_stem)
+                    } else {
+                        lexicon.bigram_bonus(verb_stem, "晚") < 0.85
+                            && !is_separable_vo(lexicon, verb_stem)
+                            && (is_telic_resultative_verb(lexicon, verb_stem)
+                                || ((has_single_preverb_frame || stripped_stem.is_some())
+                                    && is_attested_action_verb(lexicon, verb_stem)))
+                    };
+                    if prev_verb_ok {
+                        let already = effective_bigram_bonus(lexicon, &prev_e.text, w)
+                            + word_pair_collocation_bonus(&prev_e.text, edge).max(0.0);
+                        let target = if is_res_wan { 3.35f32 } else { 3.10f32 };
+                        if target > already {
+                            bonus += target - already;
+                        }
+                        // (3) 完整 `1 + 2 + 1/2` 动结短语（单字连词/体副词 + 2字动作动词 + 好/完/好了/完了）：
+                        //     退还相对偶然 2+2 / 2+1+2 切分（如 `*病变+一号`、`*病变+已+好了`、`*病变+遗忘+了`）的冗余切分结构税；
+                        //     对已移出全局虚词表的 `先/刚/已`，仅在完整动结框架内退还 1.50 孤立单字步长差
+                        if has_single_preverb_frame {
+                            bonus += 4.20;
+                            if prev2_e_opt.is_some_and(|p2| {
+                                matches!(p2.text.as_str(), "先" | "刚" | "已")
+                            }) {
+                                bonus += 1.50;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3992,15 +4541,8 @@ pub(crate) fn split_raw_pinyin_to_char_spans(
         return None;
     }
     let raw = &input[start..end];
-    let mut cuts = Vec::with_capacity(k);
-    if raw.len() == k {
-        cuts.resize(k, 1);
-    } else if !find_k_syllable_cuts(raw, k, false, &mut cuts) {
-        cuts.clear();
-        if !find_k_syllable_cuts(raw, k, true, &mut cuts) {
-            return None;
-        }
-    }
+    let cuts = crate::pinyin::split_pinyin_into_k_cuts(raw, k, false)
+        .or_else(|| crate::pinyin::split_pinyin_into_k_cuts(raw, k, true))?;
     if cuts.len() != k {
         return None;
     }
@@ -4024,80 +4566,6 @@ pub(crate) fn split_raw_pinyin_to_char_spans(
         }
     }
     (out.len() == k).then_some(out)
-}
-
-fn find_k_syllable_cuts(
-    rem: &str,
-    k: usize,
-    allow_fuzzy_or_abbrev: bool,
-    out_cuts: &mut Vec<usize>,
-) -> bool {
-    if k == 0 {
-        return rem.is_empty();
-    }
-    if rem.len() < k || rem.len() > k * 7 {
-        return false;
-    }
-    let lead_apos = rem.bytes().take_while(|&b| b == b'\'').count();
-    let clean = &rem[lead_apos..];
-    if clean.len() < k {
-        return false;
-    }
-    if k == 1 {
-        let ok = if !allow_fuzzy_or_abbrev {
-            crate::pinyin::is_valid_or_alias_syllable(clean)
-        } else {
-            clean.len() <= 6
-        };
-        if ok {
-            out_cuts.push(rem.len());
-            return true;
-        }
-        return false;
-    }
-    let max_len = (clean.len() - (k - 1)).min(6);
-    // 第一轮优先匹配完整合法全拼音节（长音节优先）
-    for len in (2..=max_len).rev() {
-        let piece = &clean[..len];
-        if crate::pinyin::is_valid_or_alias_syllable(piece) {
-            out_cuts.push(lead_apos + len);
-            if find_k_syllable_cuts(&clean[len..], k - 1, allow_fuzzy_or_abbrev, out_cuts) {
-                return true;
-            }
-            out_cuts.pop();
-        }
-    }
-    // 单字母合法韵母音节（a / e / o）
-    if matches!(clean.as_bytes()[0], b'a' | b'e' | b'o') {
-        out_cuts.push(lead_apos + 1);
-        if find_k_syllable_cuts(&clean[1..], k - 1, allow_fuzzy_or_abbrev, out_cuts) {
-            return true;
-        }
-        out_cuts.pop();
-    }
-    // 宽松模式：允许模糊音或单字母声母简拼
-    if allow_fuzzy_or_abbrev {
-        let fuzzy = crate::pinyin::FuzzyPinyinConfig::default();
-        for len in (2..=max_len).rev() {
-            let piece = &clean[..len];
-            if !crate::pinyin::is_valid_syllable(piece)
-                && (!fuzzy.expand_fuzzy(piece).is_empty()
-                    || !crate::pinyin::lookup_adjacent_invalid(piece).is_empty())
-            {
-                out_cuts.push(lead_apos + len);
-                if find_k_syllable_cuts(&clean[len..], k - 1, true, out_cuts) {
-                    return true;
-                }
-                out_cuts.pop();
-            }
-        }
-        out_cuts.push(lead_apos + 1);
-        if find_k_syllable_cuts(&clean[1..], k - 1, true, out_cuts) {
-            return true;
-        }
-        out_cuts.pop();
-    }
-    false
 }
 
 /// 将单条晶格图边（如多字中文词 `0..9 "wo'shi'yong" -> "我使用"`）拆解为逐个独立音节区间

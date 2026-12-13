@@ -22,7 +22,7 @@ extern "C" {
 #define IME_LLM_API
 #endif
 
-#define IME_LLM_ABI_VERSION 2
+#define IME_LLM_ABI_VERSION 3
 
 // ime_llm_load 的 flags 位
 #define IME_LLM_FLAG_VERBOSE 1u // 输出 llama.cpp 日志到 stderr（默认静默）
@@ -38,6 +38,15 @@ extern "C" {
 #define IME_LLM_ERR_EXCEPTION    (-101) // 捕获到 C++ 异常（状态未知，调用方应清空 KV）
 #define IME_LLM_ERR_CONTEXT      (-102) // 上下文已释放且重建失败（状态未变，调用方应清空 KV 后重试）
 // 其余负值为 llama.cpp 的致命错误（状态未知，调用方应清空 KV）
+
+// ime_llm_generate 的负值错误码（>= 0 表示写入 out_utf8 的有效 UTF-8 字节数，不含 NUL）
+#define IME_LLM_GEN_ERR_ARGS      (-100) // 参数不合法
+#define IME_LLM_GEN_ERR_EXCEPTION (-101) // 捕获到 C++ 异常
+#define IME_LLM_GEN_ERR_CONTEXT   (-102) // 创建临时生成上下文失败
+#define IME_LLM_GEN_ERR_ABORTED   (-103) // 被中止回调取消
+#define IME_LLM_GEN_ERR_OVERFLOW  (-104) // prompt 超出本次生成的 n_ctx 上限
+#define IME_LLM_GEN_ERR_LORA      (-105) // 加载或应用 LoRA 适配器失败
+#define IME_LLM_GEN_ERR_DECODE    (-106) // llama_decode 失败
 
 typedef struct ime_llm ime_llm;
 
@@ -103,6 +112,23 @@ IME_LLM_API int32_t ime_llm_decode(ime_llm *h, const int32_t *tokens, const int3
 // 读取最近一次 decode 中第 batch_index 个 token（必须 want != 0）之后的下一 token 对数概率：
 // 对整个词表做精确 log-softmax，out[k] = log P(targets[k])。成功返回 0。
 IME_LLM_API int32_t ime_llm_logprobs(ime_llm *h, int32_t batch_index, const int32_t *targets, int32_t n_targets, double *out);
+
+// 用已加载的同一个模型执行单序列贪心文本生成（可选挂载 LoRA 适配器）。
+// 为控制 iOS 键盘扩展（177 MiB 上限）峰值内存：进入前先释放原打分上下文，使用独立的轻量单序列上下文
+// （n_seq_max = 1, n_outputs_max = 1, n_batch <= 63）推理，结束后立即释放临时上下文与 LoRA 并归还空闲堆页，
+// 原打分上下文留待下次打分按需重建。
+//   prompt / prompt_len  UTF-8 提示词（parse_special = true，支持 <|im_start|>/<|im_end|> 等控制符）
+//   n_ctx                生成上下文长度（<= 0 默认 768，夹紧到 [256, 2048]）
+//   max_tokens           最多生成 token 数（必须 > 0）
+//   stop_str             可选停止串（NULL 或空串表示仅遇 EOG token 停止）
+//   lora_path            可选 LoRA GGUF 路径（NULL 或空串表示不挂载）
+//   lora_scale           LoRA 缩放系数（<= 0 默认 1.0）
+//   out_utf8 / out_cap   输出缓冲（总容量含末尾 NUL，必须 >= 1；按 UTF-8 字符边界安全截断）
+//   err / err_cap        可选错误说明缓冲
+// 返回 >= 0 表示写入 out_utf8 的有效字节数（不含 NUL）；负值见 IME_LLM_GEN_ERR_*。
+IME_LLM_API int32_t ime_llm_generate(ime_llm *h, const char *prompt, int32_t prompt_len, int32_t n_ctx,
+                                     int32_t max_tokens, const char *stop_str, const char *lora_path, float lora_scale,
+                                     char *out_utf8, int32_t out_cap, char *err, int32_t err_cap);
 
 // 当前进程的 phys_footprint（字节）；非 Apple 平台返回 0。
 IME_LLM_API uint64_t ime_llm_phys_footprint(void);

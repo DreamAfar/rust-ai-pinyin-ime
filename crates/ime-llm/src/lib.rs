@@ -124,7 +124,7 @@ mod llama;
 mod scorer;
 pub mod text;
 
-pub use backend::{BackendLimits, BatchItem, CancelFlag, DecodeOutcome, LmBackend};
+pub use backend::{BackendLimits, BatchItem, CancelFlag, DecodeOutcome, GenerateOptions, LmBackend};
 pub use engine::ScoreStats;
 pub use scorer::{LlmOptions, LlmScorer};
 pub use text::{

@@ -701,8 +701,14 @@ impl ImeCoreEngine {
         // 优先注入用户针对当前音节高频记忆的单字或词条（含全拼历史词的简拼联想）
         let end_clamped = preferred_end.min(input.len()).max(start_pos + 1);
         let raw_slice = &input[start_pos..end_clamped];
+        let norm_slice = UserDict::normalize_key(raw_slice);
         let mut user_recs = self.user_dict.top_user_records(raw_slice);
-        for jrec in self.user_dict.top_jianpin_records(raw_slice) {
+        for jrec in self
+            .user_dict
+            .top_jianpin_records(raw_slice)
+            .into_iter()
+            .filter(|r| r.text.is_ascii() || r.text.chars().count() == norm_slice.len())
+        {
             if !user_recs.iter().any(|r| r.text == jrec.text) {
                 user_recs.push(jrec);
             }
@@ -2403,5 +2409,228 @@ mod tests {
             !zhedan_taught.candidates.iter().any(|c| c.tag == "[联想补全]"),
             "taught zhedan->折单 must not keep stale 这单生意 completion"
         );
+    }
+
+    #[test]
+    fn test_shishenm_never_hijacked_or_mis_segmented_by_longer_user_phrase() {
+        // 1) 音系切分器绝不能把 `shishenm` 撕成 `shi sh e n m` 或 `shi s he n m` 来硬凑 5 字
+        assert_eq!(
+            crate::pinyin::split_pinyin_into_k_cuts("shishenm", 5, true),
+            None
+        );
+        assert_eq!(
+            crate::pinyin::split_pinyin_into_k_cuts("shishenm", 3, true),
+            Some(vec![3, 4, 1])
+        );
+
+        let mut engine = build_test_engine();
+        // 模拟用户历史输入过更长短语（混拼/全拼/带助词）以及甚至尝试写入污染条目
+        engine.commit_candidate_ex("shishenmede", "是什么的", None, true);
+        engine.commit_candidate_ex("shishenmeyz", "是什么印章", None, true);
+        engine.commit_candidate_ex("shishenmyz", "是什么印章", None, true);
+        engine.commit_candidate_ex("shishenmeyinzhang", "是什么印章", None, true);
+        engine.commit_candidate_ex("shishenm", "是什么印章", None, true);
+
+        // 2) 输入 `shishenm`（尚未输入最后的 `e`）时：首选必须仍是「是什么」，
+        //    音节栏必须是 `["shi", "shen", "m"]`，绝不出现 `shi sh e n m` 或「是什么印章」抢占首选
+        let out = engine.decode("shishenm", AppScene::General, "");
+        assert_eq!(out.candidates[0].text, "是什么");
+        let syls: Vec<&str> = out.candidates[0]
+            .syllable_spans
+            .iter()
+            .map(|s| s.code_key.as_str())
+            .collect();
+        assert_eq!(syls, vec!["shi", "shen", "m"]);
+        assert!(
+            !out.candidates.iter().take(5).any(|c| c.text == "是什么印章" || c.text == "是什么的"),
+            "shishenm 不得被更长短语劫持: {:?}",
+            out.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+        );
+
+        // 3) 输入 3 字母简拼 `ssm` 时：首选仍为等长 3 字词（绝不被 5 字「是什么印章」抢占），音节栏保持 `["s", "s", "m"]`，
+        //    5 字历史短语「是什么印章」仅以 `[记忆联想]` 温和排在次席
+        let ssm = engine.decode("ssm", AppScene::General, "");
+        assert_eq!(ssm.candidates[0].text.chars().count(), 3);
+        assert_ne!(ssm.candidates[0].text, "是什么印章");
+        let ssm_syls: Vec<&str> = ssm.candidates[0]
+            .syllable_spans
+            .iter()
+            .map(|s| s.code_key.as_str())
+            .collect();
+        assert_eq!(ssm_syls, vec!["s", "s", "m"]);
+        assert!(
+            ssm.candidates
+                .iter()
+                .skip(1)
+                .take(3)
+                .any(|c| c.text == "是什么印章" && c.tag == "[记忆联想]"),
+            "ssm 次席应温和提供 [记忆联想] 是什么印章: {:?}",
+            ssm.candidates.iter().take(5).map(|c| (&c.text, &c.tag)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_canonical_vo_head_morpheme_generalization_and_negation_noun_guard() {
+        let engine = build_test_engine();
+
+        // 1) 正序动宾中心语素泛化：句首与句中单字动词（补/付/交/退/免/扣/欠/省/垫）+ 未预组进词表/Bigram 的复合费用/票证卡名词
+        for (py, expected) in [
+            ("bukuaidifei", "补快递费"),
+            ("buyunfei", "补运费"),
+            ("bushouxufei", "补手续费"),
+            ("budianfei", "补电费"),
+            ("bufangzu", "补房租"),
+            ("buxuefei", "补学费"),
+            ("butingchefei", "补停车费"),
+            ("buwuyefei", "补物业费"),
+            ("bufapiao", "补发票"),
+            ("bushenfenzheng", "补身份证"),
+            ("buyinhangka", "补银行卡"),
+            ("buchepiao", "补车票"),
+            ("bujipiao", "补机票"),
+            ("jiaokuaidifei", "交快递费"),
+            ("fukuaidifei", "付快递费"),
+            ("tuikuaidifei", "退快递费"),
+            ("miankuaidifei", "免快递费"),
+            ("koukuaidifei", "扣快递费"),
+            ("qianwuyefei", "欠物业费"),
+            ("shengyunfei", "省运费"),
+            ("shengkuaidifei", "省快递费"),
+            ("shengshouxufei", "省手续费"),
+            ("diankuaidifei", "垫快递费"),
+            ("dianyunfei", "垫运费"),
+            ("dianfangzu", "垫房租"),
+            ("baokuaidifei", "包快递费"),
+            ("geiwobukuaidifei", "给我补快递费"),
+            ("bangwobukuaidifei", "帮我补快递费"),
+            ("xuyaobukuaidifei", "需要补快递费"),
+            ("buyaobukuaidifei", "不要补快递费"),
+            ("geiwofukuaidifei", "给我付快递费"),
+            ("geiwotuikuaidifei", "给我退快递费"),
+            // 2) 反向对照：合法「不 + 动词/形容词/副词」绝不被误伤
+            ("bujiandan", "不简单"),
+            ("bumianfei", "不免费"),
+            ("butuifei", "不退费"),
+            ("bujiaofei", "不交费"),
+            ("bushoufei", "不收费"),
+            ("bulangfei", "不浪费"),
+            ("bukuaidi", "不快地"),
+        ] {
+            let out = engine.decode(py, AppScene::General, "");
+            assert_eq!(out.candidates[0].text, expected, "{py}");
+        }
+
+        // 3) 句中存在融合短语竞争时（如 `给我叫` vs `给我+交`），目标正序动宾也必须进入整句候选池交由端侧大模型裁决
+        let gwj = engine.decode("geiwojiaokuaidifei", AppScene::General, "");
+        assert!(
+            gwj.candidates
+                .iter()
+                .any(|c| c.consumed_len == "geiwojiaokuaidifei".len() && c.text == "给我交快递费"),
+            "geiwojiaokuaidifei 应保留「给我交快递费」在整句候选池: {:?}",
+            gwj.candidates
+                .iter()
+                .filter(|c| c.consumed_len == "geiwojiaokuaidifei".len())
+                .map(|c| (&c.text, c.l1_cost))
+                .collect::<Vec<_>>()
+        );
+
+        // 4) 高产界面/容器名词后缀（栏/框/窗/屏）泛化与副词/数词/颜色/词库整词保护
+        for (py, expected) in [
+            ("rizhilantaixiaole", "日志栏太小了"),
+            ("rizhilan", "日志栏"),
+            ("liaotianlantaixiaole", "聊天栏太小了"),
+            ("shezhilantaixiaole", "设置栏太小了"),
+            ("shaixuanlantaixiaole", "筛选栏太小了"),
+            ("lishilantaixiaole", "历史栏太小了"),
+            ("rizhikuangtaixiaole", "日志框太小了"),
+            ("shaixuankuangtaixiaole", "筛选框太小了"),
+            ("biaotikuangtaixiaole", "标题框太小了"),
+            ("rizhichuangtaixiaole", "日志窗太小了"),
+            ("yulanchuangtaixiaole", "预览窗太小了"),
+            ("duihuachuangtaixiaole", "对话窗太小了"),
+            // 反向对照：副词/数词/颜色/常规词组绝不被后缀规则误伤
+            ("feichanglan", "非常懒"),
+            ("tebielan", "特别懒"),
+            ("youdianlan", "有点烂"),
+            ("shizailan", "实在懒"),
+            ("chaojilan", "超级懒"),
+            ("tiankonglan", "天空蓝"),
+            ("yuanfenglan", "远峰蓝"),
+            ("shuangrenchuang", "双人床"),
+            ("baowenping", "保温瓶"),
+            ("ershiping", "二十瓶"),
+            ("gongzuokuang", "工作狂"),
+        ] {
+            let out = engine.decode(py, AppScene::General, "");
+            assert_eq!(out.candidates[0].text, expected, "{py}");
+        }
+        assert_ne!(
+            engine.decode("henduoping", AppScene::General, "").candidates[0].text,
+            "很多屏"
+        );
+    }
+
+    #[test]
+    fn test_preverb_conjunction_action_verb_resultative_complement() {
+        let engine = build_test_engine();
+
+        // 1) 「连词/体副词 + 统计验证动作动词 + 结果补语（好/完/好了/完了）」泛化（零硬编码动词表）
+        for (py, expected) in [
+            ("bingbianyihao", "并编译好"),
+            ("bingbianyiwan", "并编译完"),
+            ("bingbianyihaole", "并编译好了"),
+            ("bingbianyiwanle", "并编译完了"),
+            ("bingpeizhihao", "并配置好"),
+            ("bingpeizhihaole", "并配置好了"),
+            ("bingxiufuhao", "并修复好"),
+            ("bingxiufuwanle", "并修复完了"),
+            ("binganzhuanghao", "并安装好"),
+            ("bingdabaohao", "并打包好"),
+            ("bingzhenglihao", "并整理好"),
+            ("bingchulihao", "并处理好"),
+            ("bingtiaoshihao", "并调试好"),
+            ("bingshezhihao", "并设置好"),
+            ("bingbushuhao", "并部署好"),
+            ("bingxiugaihao", "并修改好"),
+            ("binggengxinhao", "并更新好"),
+            ("bingbaocunhao", "并保存好"),
+            ("bingtijiaowan", "并提交完"),
+            ("bingtongbuhao", "并同步好"),
+            ("bingyasuohao", "并压缩好"),
+            ("bingjieyahao", "并解压好"),
+            ("xianbianyihao", "先编译好"),
+            ("xianbianyiwan", "先编译完"),
+            ("gangbianyihao", "刚编译好"),
+            ("yibianyihao", "已编译好"),
+            ("yijingbianyihao", "已经编译好"),
+            ("yijingxiugaibingbianyihaole", "已经修改并编译好了"),
+            ("bianyihao", "编译好"),
+            ("bianyiwanle", "编译完了"),
+            // 2) 反向对照：介词「在…」、离合动宾/时间动词 +「晚了」、否定词「没…」、地名「西安」、以及词库整词绝不被误伤
+            ("zaibaocundeshihou", "在保存的时候"),
+            ("zaianzhuangwanyihou", "在安装完以后"),
+            ("xiantianqi", "西安天气"),
+            ("wobianyiyihou", "我编译以后"),
+            ("meibaocunhao", "没保存好"),
+            ("tachifanwanle", "他吃饭晚了"),
+            ("douchifanwanle", "都吃饭晚了"),
+            ("qichuangwanle", "起床晚了"),
+            ("shuijiaowanle", "睡觉晚了"),
+            ("huijiawanle", "回家晚了"),
+            ("chufawanle", "出发晚了"),
+            ("zaibianyi", "在编译"),
+            ("zaigongzuo", "在工作"),
+            ("bingbianbuwei", "病变部位"),
+            ("bingbianzuzhi", "病变组织"),
+            ("bingliediyi", "并列第一"),
+            ("bingbufuhe", "并不符合"),
+            ("bingbushi", "并不是"),
+            ("bingmeiyou", "并没有"),
+            ("tianqihao", "天气好"),
+            ("xinqinghao", "心情好"),
+        ] {
+            let out = engine.decode(py, AppScene::General, "");
+            assert_eq!(out.candidates[0].text, expected, "{py}");
+        }
     }
 }

@@ -67,6 +67,8 @@ version = "0.2.0"
 dependencies = [
  "cc",
  "ime-ai",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 

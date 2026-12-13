@@ -22,7 +22,7 @@
 //! 没有可打分 token 的候选（空候选，或者它的 token 序列是其余所有候选的公共前缀）：只要别的候选有可打分的
 //! token，它的得分就是 `-inf`，见 [`ScoringEngine::score_tokens`]。
 
-use crate::backend::{BackendLimits, BatchItem, CancelFlag, DecodeOutcome, LmBackend};
+use crate::backend::{BackendLimits, BatchItem, CancelFlag, DecodeOutcome, GenerateOptions, LmBackend};
 use crate::text;
 
 /// 不可中止区段的守卫：创建时进入，析构时离开
@@ -267,6 +267,19 @@ impl<B: LmBackend> ScoringEngine<B> {
     /// 提前重建后端的推理上下文（不重建也行：下一次解码时后端会自动重建）
     pub fn restore_context(&mut self) -> Result<(), LlmError> {
         self.backend.restore_context()
+    }
+
+    /// 用同一个模型执行单序列贪心生成（可选挂载 LoRA）。
+    /// 生成前会清空跨调用的打分 KV 缓存记录，确保下一次 `score` 干净重建。
+    pub fn generate(&mut self, prompt: &str, options: &GenerateOptions) -> Result<String, LlmError> {
+        if self.cancel.is_cancelled() {
+            return Err(LlmError::Cancelled);
+        }
+        self.cancel.set_shielded(false);
+        self.invalidate();
+        let result = self.backend.generate(prompt, options);
+        self.invalidate();
+        result
     }
 
     /// 按 `text` 模块的规则构造每个候选的打分文本并整体分词。

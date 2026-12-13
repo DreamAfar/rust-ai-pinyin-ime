@@ -361,6 +361,11 @@ pub fn is_strict_syllable_prefix(sub: &str) -> bool {
 }
 
 #[inline]
+pub(crate) fn is_pinyin_vowel(b: u8) -> bool {
+    matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'v')
+}
+
+#[inline]
 pub(crate) fn is_pinyin_initial_consonant(b: u8) -> bool {
     matches!(
         b,
@@ -384,6 +389,142 @@ pub(crate) fn is_pinyin_initial_consonant(b: u8) -> bool {
             | b'w'
             | b'y'
     )
+}
+
+/// 按汉语拼音音系规则将原始拼音串 `raw` 精确切分为 `k` 段，返回每段字节长度（支持隔音符 `'`）。
+///
+/// - `allow_fuzzy_or_abbrev = false`：仅允许完整合法音节（含零代价别名 `lue`/`nue` 及 `a`/`e`/`o`）；
+/// - `allow_fuzzy_or_abbrev = true`：允许模糊音、顺序/邻键错拼、简拼声母及句尾未完音节前缀，但严守音系约束：
+///   1. 绝不把 `i`/`u`/`v` 等非法起首字母拆作独立音节；
+///   2. 绝不在无隔音符元音前强拆单声母或双字母翘舌声母（禁止将 `shen` 撕成 `sh + e + n` 或 `s + he + n`）；
+///   3. 绝不把合法音节真前缀（如 `sh`/`zh`/`ch`/`zho`）误判为邻键错拼；
+///   4. 末段（`k == 1`）必须是合法音节、合法音节前缀或模糊/错拼音节，绝不吞下任意长度非法残串。
+pub fn split_pinyin_into_k_cuts(
+    raw: &str,
+    k: usize,
+    allow_fuzzy_or_abbrev: bool,
+) -> Option<Vec<usize>> {
+    fn dfs(
+        rem: &str,
+        k: usize,
+        allow_fuzzy_or_abbrev: bool,
+        fuzzy: &FuzzyPinyinConfig,
+        out_cuts: &mut Vec<usize>,
+    ) -> bool {
+        if k == 0 {
+            return rem.is_empty();
+        }
+        if rem.len() < k || rem.len() > k * 7 {
+            return false;
+        }
+        let lead_apos = rem.bytes().take_while(|&b| b == b'\'').count();
+        let clean = &rem[lead_apos..];
+        if clean.len() < k {
+            return false;
+        }
+        if k == 1 {
+            let trimmed = clean.trim_end_matches('\'');
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_lowercase()) {
+                return false;
+            }
+            let ok = if !allow_fuzzy_or_abbrev {
+                is_valid_or_alias_syllable(trimmed)
+            } else {
+                trimmed.len() <= 6
+                    && (is_valid_or_alias_syllable(trimmed)
+                        || is_strict_syllable_prefix(trimmed)
+                        || (trimmed.len() >= 2
+                            && (!fuzzy.expand_fuzzy(trimmed).is_empty()
+                                || !lookup_adjacent_invalid(trimmed).is_empty())))
+            };
+            if ok {
+                out_cuts.push(rem.len());
+                return true;
+            }
+            return false;
+        }
+        let max_len = (clean.len() - (k - 1)).min(6);
+        // 1) 优先匹配完整合法全拼音节（长音节优先）
+        for len in (2..=max_len).rev() {
+            let piece = &clean[..len];
+            if piece.bytes().all(|b| b.is_ascii_lowercase()) && is_valid_or_alias_syllable(piece) {
+                out_cuts.push(lead_apos + len);
+                if dfs(&clean[len..], k - 1, allow_fuzzy_or_abbrev, fuzzy, out_cuts) {
+                    return true;
+                }
+                out_cuts.pop();
+            }
+        }
+        // 2) 单字母合法零声母音节（a / e / o）
+        if matches!(clean.as_bytes()[0], b'a' | b'e' | b'o') {
+            out_cuts.push(lead_apos + 1);
+            if dfs(&clean[1..], k - 1, allow_fuzzy_or_abbrev, fuzzy, out_cuts) {
+                return true;
+            }
+            out_cuts.pop();
+        }
+        // 3) 宽松模式：允许双字母声母简拼（仅非元音前）、模糊/错拼音节、以及单字母声母简拼（仅非元音前且不撕裂 zh/ch/sh+元音）
+        if allow_fuzzy_or_abbrev {
+            for len in (2..=max_len).rev() {
+                let piece = &clean[..len];
+                if !piece.bytes().all(|b| b.is_ascii_lowercase())
+                    || is_valid_or_alias_syllable(piece)
+                {
+                    continue;
+                }
+                let rest = &clean[len..];
+                let rest_starts_with_vowel =
+                    rest.as_bytes().first().copied().is_some_and(is_pinyin_vowel);
+                let allowed = if matches!(piece, "zh" | "ch" | "sh") {
+                    !rest_starts_with_vowel
+                } else if !fuzzy.expand_fuzzy(piece).is_empty() {
+                    true
+                } else if !is_strict_syllable_prefix(piece)
+                    && !lookup_adjacent_invalid(piece).is_empty()
+                {
+                    len >= 3 || !rest_starts_with_vowel
+                } else {
+                    false
+                };
+                if allowed {
+                    out_cuts.push(lead_apos + len);
+                    if dfs(rest, k - 1, true, fuzzy, out_cuts) {
+                        return true;
+                    }
+                    out_cuts.pop();
+                }
+            }
+            let b0 = clean.as_bytes()[0];
+            let rest = &clean[1..];
+            let rest_starts_with_vowel =
+                rest.as_bytes().first().copied().is_some_and(is_pinyin_vowel);
+            let splits_retroflex_before_vowel = matches!(b0, b'z' | b'c' | b's')
+                && rest.as_bytes().first() == Some(&b'h')
+                && rest.as_bytes().get(1).copied().is_some_and(is_pinyin_vowel);
+            if is_pinyin_initial_consonant(b0)
+                && !rest_starts_with_vowel
+                && !splits_retroflex_before_vowel
+            {
+                out_cuts.push(lead_apos + 1);
+                if dfs(rest, k - 1, true, fuzzy, out_cuts) {
+                    return true;
+                }
+                out_cuts.pop();
+            }
+        }
+        false
+    }
+
+    if k == 0 || raw.is_empty() {
+        return None;
+    }
+    let fuzzy = FuzzyPinyinConfig::default();
+    let mut cuts = Vec::with_capacity(k);
+    if dfs(raw, k, allow_fuzzy_or_abbrev, &fuzzy, &mut cuts) && cuts.len() == k {
+        Some(cuts)
+    } else {
+        None
+    }
 }
 
 impl FuzzyPinyinConfig {

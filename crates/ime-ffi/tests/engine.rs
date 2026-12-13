@@ -2394,3 +2394,79 @@ fn c_abi_voice_vocabulary_and_correction_smoke() {
         ime_engine_free(engine);
     }
 }
+
+#[test]
+fn desktop_keys_and_set_english_c_abi() {
+    let engine = engine();
+    engine
+        .configure(r#"{"page_size":5,"touch_syllable_editing":false}"#)
+        .expect("configure desktop settings");
+
+    // 1) 输入 zhedan -> 下移高亮第 2 项「这单生意」后按桌面空格直接上屏，且不污染 zhedan
+    let view0 = type_letters(&engine, "zhedan");
+    assert_eq!(top_text(&view0), "这单");
+    assert_eq!(view0["view"]["selected_candidate_index"], 0);
+    assert!(view0["view"].get("full_sentence_selected").is_none());
+
+    let after_down = json(&engine.key(IME_KEY_DOWN, 0));
+    assert_eq!(after_down["action"], "update");
+    assert_eq!(after_down["view"]["selected_candidate_index"], 1);
+    let second_text = after_down["view"]["visible_candidates"][1]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(second_text, "这单生意");
+
+    let commit_selected = json(&engine.key(IME_KEY_SPACE_SELECTED, 0));
+    assert_eq!(commit_selected["action"], "commit");
+    assert_eq!(commit_selected["text"], "这单生意");
+    assert!(engine.user_dict_count() >= 1);
+
+    // 2) 上方向键从第 0 项切到「整句」行，视图输出 full_sentence_selected: true
+    let _ = type_letters(&engine, "nihao");
+    let up = json(&engine.key(IME_KEY_UP, 0));
+    assert_eq!(up["view"]["full_sentence_selected"], true);
+    let back_down = json(&engine.key(IME_KEY_DOWN, 0));
+    assert!(back_down["view"].get("full_sentence_selected").is_none());
+    let commit_digit = json(&engine.key(IME_KEY_DIGIT, 1));
+    assert_eq!(commit_digit["action"], "commit");
+    assert_eq!(commit_digit["text"], "你好");
+
+    // 3) 翻页后桌面 AI 刷新不会把用户拉回第 0 页
+    let _ = type_letters(&engine, "shi");
+    let p1 = json(&engine.key(IME_KEY_PAGE_DOWN, 0));
+    assert_eq!(p1["view"]["page_index"], 1);
+    let desktop_refreshed = json(&engine.refresh_after_ai_desktop());
+    assert_eq!(desktop_refreshed["page_index"], 1);
+    engine.reset();
+
+    // 4) 幂等设置英文模式（输入中途切英文会先把原样字母上屏）
+    assert!(!engine.is_english());
+    let same_cn = json(&engine.set_english(false));
+    assert_eq!(same_cn["action"], "update");
+    assert!(!engine.is_english());
+
+    let _ = type_letters(&engine, "hello");
+    let to_en = json(&engine.set_english(true));
+    assert_eq!(to_en["action"], "commit");
+    assert_eq!(to_en["text"], "hello");
+    assert!(engine.is_english());
+
+    let same_en = json(&engine.set_english(true));
+    assert_eq!(same_en["action"], "update");
+    assert!(engine.is_english());
+
+    let back_cn = json(&engine.set_english(false));
+    assert_eq!(back_cn["action"], "update");
+    assert!(!engine.is_english());
+
+    // 5) 桌面光标逐字移动 + Home/End + Delete
+    let _ = type_letters(&engine, "nihao");
+    let _ = engine.key(IME_KEY_HOME, 0);
+    let _ = engine.key(IME_KEY_CURSOR_RIGHT_CHAR, 0);
+    let _ = engine.key(IME_KEY_DELETE, 0);
+    let _ = engine.key(IME_KEY_END, 0);
+    let after_edit = json(&engine.key(IME_KEY_ENTER, 0));
+    assert_eq!(after_edit["action"], "commit");
+    assert_eq!(after_edit["text"], "nhao");
+}

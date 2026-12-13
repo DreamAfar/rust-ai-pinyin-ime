@@ -1724,9 +1724,9 @@ impl KeySession {
                 ghost_text: ghost,
             };
         }
-        if chosen.tag == "[联想补全]" {
-            // 搭配补全候选（如输入 `zhedan` 点选 `这单生意`）：整词直接上屏，
-            // 按补全词自身的完整全拼（如 `zhedanshengyi`）记入个人词频，绝不污染原短编码 `zhedan` 的首选
+        if chosen.tag == "[联想补全]" || chosen.tag == "[记忆联想]" {
+            // 搭配补全或更长短语的简拼记忆联想（如输入 `zhedan` 点选 `这单生意`、输入 `ssm` 点选 `是什么印章`）：
+            // 整词直接上屏，按词条自身的完整拼音编码记入个人词频，绝不污染原短编码的首选
             let full_pinyin: String = chosen
                 .preedit
                 .chars()
@@ -3874,5 +3874,44 @@ mod tests {
             !s.current_candidates.iter().any(|c| c.tag == "[联想补全]"),
             "when context memory flips top1 to 遮挡, stale 这单生意 completion must be dropped"
         );
+    }
+
+    #[test]
+    fn test_shishenm_and_ssm_longer_memory_association_never_pollutes_short_key() {
+        let mut s = new_test_session();
+        s.core.commit_candidate_ex("shishenmeyz", "是什么印章", None, true);
+        s.core.commit_candidate_ex("shishenmeyinzhang", "是什么印章", None, true);
+
+        // 1) 输入 shishenm（未输完 shishenme 的最后字母）首选稳居「是什么」且音节为 shi / shen / m
+        type_str(&mut s, "shishenm");
+        assert_eq!(s.current_candidates[0].text, "是什么");
+        let syls: Vec<&str> = s.last_syllable_spans.iter().map(|sp| sp.code_key.as_str()).collect();
+        assert_eq!(syls, vec!["shi", "shen", "m"]);
+        s.cancel_composition();
+
+        // 2) 输入 ssm：首选保持等长 3 字词，次席出现 [记忆联想]「是什么印章」；
+        //    点选「是什么印章」后应按真实完整编码记回，绝不污染短简拼 `ssm`
+        type_str(&mut s, "ssm");
+        let ssm_top_before = s.current_candidates[0].text.clone();
+        assert_eq!(ssm_top_before.chars().count(), 3);
+        assert_ne!(ssm_top_before, "是什么印章");
+        let assoc_idx = s
+            .current_candidates
+            .iter()
+            .position(|c| c.text == "是什么印章" && c.tag == "[记忆联想]")
+            .expect("ssm should offer [记忆联想] 是什么印章");
+        assert!(assoc_idx > 0);
+        match s.select_candidate(assoc_idx) {
+            KeyAction::EatAndCommit { committed_text, .. } => assert_eq!(committed_text, "是什么印章"),
+            other => panic!("expected EatAndCommit, got {other:?}"),
+        }
+        assert!(
+            s.core.user_dict.top_user_records("ssm").is_empty(),
+            "ssm must not be polluted with 5-char phrase"
+        );
+
+        // 再次输入 ssm，首选仍保持等长 3 字词
+        type_str(&mut s, "ssm");
+        assert_eq!(s.current_candidates[0].text, ssm_top_before);
     }
 }

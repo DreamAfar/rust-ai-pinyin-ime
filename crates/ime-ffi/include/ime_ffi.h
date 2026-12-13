@@ -30,7 +30,11 @@ extern "C" {
 // 2：新增 ime_engine_candidates、ime_engine_reload_user_dict；空格和 refresh_after_ai 先回到第 0 页；
 //    正在输入时整句上屏一定上屏、光标键不再 pass；load_llm 先卸载已有模型；拼音串有长度上限
 // 3：新增 ime_engine_voice_vocabulary、ime_engine_correct_voice_text
-#define IME_FFI_ABI_VERSION 3
+// 4：新增桌面键码（UP/DOWN/DIGIT/DELETE/TAB/HOME/END/CURSOR_RIGHT_CHAR/SPACE_SELECTED）、
+//    ime_engine_set_english、ime_engine_refresh_after_ai_desktop、ime_engine_user_dict_count，
+//    以及可选配置字段 touch_syllable_editing / ghost_text
+// 5：新增 ime_local_llm_generate、ime_local_llm_cancel_generate（端侧本地模型文本生成与可选 LoRA 挂载）
+#define IME_FFI_ABI_VERSION 5
 
 typedef struct ime_engine ime_engine;
 
@@ -52,6 +56,15 @@ enum {
     IME_KEY_PAGE_DOWN = 7,
     IME_KEY_CURSOR_LEFT = 8,    // 拼音光标按音节左移。正在输入时这两个键一定返回 update，空闲时 pass
     IME_KEY_CURSOR_RIGHT = 9,   // 拼音光标按音节右移，移过最后一个音节回到整句
+    IME_KEY_UP = 10,            // 桌面端：上一个候选（位于第 1 页首项时移至「整句」行）
+    IME_KEY_DOWN = 11,          // 桌面端：下一个候选（位于「整句」行时回到首项）
+    IME_KEY_DIGIT = 12,         // 桌面端：value 为 1..=9，提交当前页第 value 个候选
+    IME_KEY_DELETE = 13,        // 桌面端：前向删除光标右侧字母
+    IME_KEY_TAB = 14,           // 桌面端：空闲时采纳 Ghost Text，输入中途选第一个英文候选
+    IME_KEY_HOME = 15,          // 桌面端：拼音光标跳至首个音节
+    IME_KEY_END = 16,           // 桌面端：拼音光标回到句尾整句模式
+    IME_KEY_CURSOR_RIGHT_CHAR = 17, // 桌面端：拼音光标逐字母右移（便于音节内部改错）
+    IME_KEY_SPACE_SELECTED = 18,    // 桌面端：提交当前页高亮候选（或已选中的整句行），不强制回第 0 页
 };
 
 int32_t ime_ffi_abi_version(void);
@@ -87,6 +100,12 @@ char *ime_engine_candidates(ime_engine *engine, uint32_t offset, uint32_t count)
 // 异步 AI 结果到达后调用：重排候选，返回新视图。引擎先回到第 0 页再重排，所以返回的总是第 0 页，
 // 宿主此前用 PAGE_DOWN 翻到后面也照常应用结果。光标停在某个音节上时列表是该音节的候选，不受影响
 char *ime_engine_refresh_after_ai(ime_engine *engine);
+// 桌面端版本：仅在用户尚未翻页、未移动高亮项、未切到「整句」行时应用异步 AI 重排，避免数字选词错位
+char *ime_engine_refresh_after_ai_desktop(ime_engine *engine);
+// 幂等设置中/英直通模式：状态不变时无副作用；正在输入中切到英文会先把已锁定词块与剩余字母原样上屏
+char *ime_engine_set_english(ime_engine *engine, bool english);
+// 当前个人词库已学习的词条总数；engine 为 NULL 返回 0
+uint32_t ime_engine_user_dict_count(const ime_engine *engine);
 
 // 光标前的文本，作为解码和 AI 选词的上文。NULL 表示拿不到（退回引擎自己的上屏历史）
 void ime_engine_set_context(ime_engine *engine, const char *text_before_cursor);
@@ -118,9 +137,11 @@ bool ime_engine_ai_pending(const ime_engine *engine);
 //    "emoji":true,               常用词候选（中文词，和英文词库里的 ok、lol 等）后面跟上对应的表情
 //                                （默认开；表情候选的 tag 是 "[表情]"，选中只上屏表情）
 //    "memory_blocks_model":false, 个人记忆首选是否连本地模型也不问（默认否：记忆与模型分数一起裁决）
-//    "chooser_memory":"taught"   个人记忆首选遇到宿主选词器时：blocked = 不问，contested = 候选里至少两个词
+//    "chooser_memory":"taught",  个人记忆首选遇到宿主选词器时：blocked = 不问，contested = 候选里至少两个词
 //                                  都有近期个人记忆才问，always = 有上文就问，taught = 首选曾被主动改选过、
 //                                  记忆强度仍在门槛以上、而且没有争议时不问，其余有上文就问（默认）
+//    "touch_syllable_editing":true, 触屏音节改写语义（iOS 默认 true；macOS 桌面端设为 false）
+//    "ghost_text":false          是否开启上屏后 Tab 续写预测（默认 false）
 //   }
 // 成功返回 0，JSON 解析失败返回 -1（设置保持不变）。
 int32_t ime_engine_configure(ime_engine *engine, const char *settings_json);
@@ -210,6 +231,28 @@ void ime_trim_local_model_context(void);
 // - model_path 为 NULL：只要进程缓存里当前驻留着任意本地模型就返回 true；
 // - model_path 非 NULL：进程缓存里驻留着该路径对应的同一份模型文件（规范路径、大小、修改时间一致）时返回 true。
 bool ime_is_local_model_cached(const char *model_path);
+
+// 用本地 GGUF 模型执行单序列贪心文本生成（可选临时挂载 LoRA GGUF 适配器），供语音整理等端侧任务使用。
+// - 若进程共享缓存 SHARED_LLM 已驻留同一份 model_path，直接复用已 mmap 的模型权重不重复加载；
+//   生成期间先释放原打分上下文以压低峰值内存，结束后立即释放生成上下文与 LoRA 并归还空闲堆页。
+// - 若未命中 SHARED_LLM，则以最小单序列参数临时加载模型并在本次生成结束后立即释放。
+// - lora_path / stop_str 均可为 NULL（不挂载 LoRA / 仅遇 EOG 停止）；lora_scale <= 0 默认 1.0；
+//   n_ctx <= 0 默认 768；max_tokens <= 0 默认 160。
+// - 成功返回生成的 UTF-8 字符串（用 ime_string_free 释放）；失败或取消返回 NULL，*error_out（可为 NULL）写入原因。
+// - 耗时操作，绝不可在主线程调用。
+char *ime_local_llm_generate(
+    const char *model_path,
+    const char *lora_path,
+    float lora_scale,
+    const char *prompt,
+    int32_t n_ctx,
+    int32_t max_tokens,
+    const char *stop_str,
+    char **error_out
+);
+
+// 取消正在进行的 ime_local_llm_generate；可在任意线程随时调用，不阻塞。
+void ime_local_llm_cancel_generate(void);
 
 void ime_string_free(char *string);
 

@@ -21,6 +21,14 @@ thiserror.workspace = true
 [build-dependencies]
 cc = { version = "1", optional = true }
 
+[dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
 [[example]]
 name = "lmscore_bench"
+required-features = ["llama"]
+
+[[example]]
+name = "gen_bench"
 required-features = ["llama"]

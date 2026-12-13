@@ -269,7 +269,9 @@ impl OpenAiCompatibleClient {
 
         let mut out = Vec::with_capacity(4);
         for c in candidates {
-            if c.consumed_len != max_len || c.tag == "[联想补全]" {
+            if c.consumed_len != max_len
+                || matches!(c.tag.as_str(), "[联想补全]" | "[记忆联想]")
+            {
                 continue;
             }
             if out.is_empty() {

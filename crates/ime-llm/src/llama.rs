@@ -1,6 +1,6 @@
 //! llama.cpp 后端：通过 `shim/ime_llm_shim.h` 定义的窄 C ABI 调用，Rust 一侧只持有一个不透明句柄。
 
-use crate::backend::{BackendLimits, BatchItem, CancelFlag, DecodeOutcome, LmBackend};
+use crate::backend::{BackendLimits, BatchItem, CancelFlag, DecodeOutcome, GenerateOptions, LmBackend};
 use crate::scorer::LlmOptions;
 use crate::LlmError;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -9,7 +9,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 /// 必须与 `ime_llm_shim.h` 中的 `IME_LLM_ABI_VERSION` 一致
-const SHIM_ABI_VERSION: i32 = 2;
+const SHIM_ABI_VERSION: i32 = 3;
 
 const FLAG_VERBOSE: u32 = 1;
 const FLAG_NO_MMAP: u32 = 2;
@@ -20,6 +20,14 @@ const DECODE_NO_SLOT: i32 = 1;
 const DECODE_ABORTED: i32 = 2;
 const DECODE_BAD_INPUT: i32 = -1;
 const ERR_ARGS: i32 = -100;
+
+const GEN_ERR_ARGS: i32 = -100;
+const GEN_ERR_EXCEPTION: i32 = -101;
+const GEN_ERR_CONTEXT: i32 = -102;
+const GEN_ERR_ABORTED: i32 = -103;
+const GEN_ERR_OVERFLOW: i32 = -104;
+const GEN_ERR_LORA: i32 = -105;
+const GEN_ERR_DECODE: i32 = -106;
 
 #[repr(C)]
 struct RawHandle {
@@ -71,6 +79,20 @@ mod sys {
         ) -> i32;
         fn ime_llm_logprobs(h: *mut RawHandle, batch_index: i32, targets: *const i32, n_targets: i32, out: *mut f64)
             -> i32;
+        fn ime_llm_generate(
+            h: *mut RawHandle,
+            prompt: *const c_char,
+            prompt_len: i32,
+            n_ctx: i32,
+            max_tokens: i32,
+            stop_str: *const c_char,
+            lora_path: *const c_char,
+            lora_scale: f32,
+            out_utf8: *mut c_char,
+            out_cap: i32,
+            err: *mut c_char,
+            err_cap: i32,
+        ) -> i32;
         fn ime_llm_phys_footprint() -> u64;
     }
 
@@ -192,6 +214,30 @@ mod sys {
         ) -> i32 {
             unsafe { ime_llm_logprobs(h, batch_index, targets, n_targets, out) }
         }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(super) unsafe fn generate(
+            &self,
+            h: *mut RawHandle,
+            prompt: *const c_char,
+            prompt_len: i32,
+            n_ctx: i32,
+            max_tokens: i32,
+            stop_str: *const c_char,
+            lora_path: *const c_char,
+            lora_scale: f32,
+            out_utf8: *mut c_char,
+            out_cap: i32,
+            err: *mut c_char,
+            err_cap: i32,
+        ) -> i32 {
+            unsafe {
+                ime_llm_generate(
+                    h, prompt, prompt_len, n_ctx, max_tokens, stop_str, lora_path, lora_scale, out_utf8, out_cap, err,
+                    err_cap,
+                )
+            }
+        }
     }
 
     pub(super) fn phys_footprint_bytes() -> Option<u64> {
@@ -243,6 +289,20 @@ mod sys {
         kv_seq_cp_fn: unsafe extern "C" fn(*mut RawHandle, i32, i32, i32, i32),
         decode_fn: unsafe extern "C" fn(*mut RawHandle, *const i32, *const i32, *const i32, *const u8, i32) -> i32,
         logprobs_fn: unsafe extern "C" fn(*mut RawHandle, i32, *const i32, i32, *mut f64) -> i32,
+        generate_fn: unsafe extern "C" fn(
+            *mut RawHandle,
+            *const c_char,
+            i32,
+            i32,
+            i32,
+            *const c_char,
+            *const c_char,
+            f32,
+            *mut c_char,
+            i32,
+            *mut c_char,
+            i32,
+        ) -> i32,
     }
 
     unsafe impl Send for ShimApi {}
@@ -309,6 +369,7 @@ mod sys {
                 kv_seq_cp_fn: lookup(lib, c"ime_llm_kv_seq_cp")?,
                 decode_fn: lookup(lib, c"ime_llm_decode")?,
                 logprobs_fn: lookup(lib, c"ime_llm_logprobs")?,
+                generate_fn: lookup(lib, c"ime_llm_generate")?,
             })
         }
     }
@@ -426,6 +487,30 @@ mod sys {
             out: *mut f64,
         ) -> i32 {
             unsafe { (self.logprobs_fn)(h, batch_index, targets, n_targets, out) }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(super) unsafe fn generate(
+            &self,
+            h: *mut RawHandle,
+            prompt: *const c_char,
+            prompt_len: i32,
+            n_ctx: i32,
+            max_tokens: i32,
+            stop_str: *const c_char,
+            lora_path: *const c_char,
+            lora_scale: f32,
+            out_utf8: *mut c_char,
+            out_cap: i32,
+            err: *mut c_char,
+            err_cap: i32,
+        ) -> i32 {
+            unsafe {
+                (self.generate_fn)(
+                    h, prompt, prompt_len, n_ctx, max_tokens, stop_str, lora_path, lora_scale, out_utf8, out_cap, err,
+                    err_cap,
+                )
+            }
         }
     }
 
@@ -705,6 +790,89 @@ impl LmBackend for LlamaBackend {
         let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy().into_owned();
         Err(LlmError::Backend(if msg.is_empty() { format!("重建推理上下文失败，返回值 {r}") } else { msg }))
     }
+
+    fn generate(&mut self, prompt: &str, options: &GenerateOptions) -> Result<String, LlmError> {
+        if prompt.is_empty() || prompt.len() > i32::MAX as usize / 2 {
+            return Err(LlmError::Backend("生成提示词为空或过长".to_string()));
+        }
+        let max_tokens = options.max_tokens.clamp(1, 1024) as i32;
+        let n_ctx = options.context_size.min(2048) as i32;
+        let c_stop = match options.stop.as_deref() {
+            Some(s) if !s.is_empty() => {
+                Some(CString::new(s).map_err(|_| LlmError::Backend("停止串包含 NUL 字符".to_string()))?)
+            }
+            _ => None,
+        };
+        let c_lora = match options.lora_path.as_deref() {
+            Some(path) => {
+                let s = path
+                    .to_str()
+                    .ok_or_else(|| LlmError::Backend(format!("LoRA 路径不是合法的 UTF-8: {}", path.display())))?;
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(CString::new(s).map_err(|_| LlmError::Backend("LoRA 路径包含 NUL 字符".to_string()))?)
+                }
+            }
+            None => None,
+        };
+
+        // 单个中文 token 最多约 6–12 字节；预留充裕输出缓冲（上限 32 KiB）
+        let out_cap = ((max_tokens as usize) * 16 + 256).clamp(1024, 32 * 1024);
+        let mut out_buf = vec![0u8; out_cap];
+        let mut err_buf = [0 as c_char; 512];
+
+        // 垫片会释放原打分上下文，批缓冲随之清空以释放内存
+        self.buf_tokens = Vec::new();
+        self.buf_pos = Vec::new();
+        self.buf_seq = Vec::new();
+        self.buf_want = Vec::new();
+
+        // SAFETY: 所有指针与容量均在本次调用期间有效，垫片保证写入 NUL 结尾与合法 UTF-8 前缀
+        let r = unsafe {
+            self.shim.generate(
+                self.handle.as_ptr(),
+                prompt.as_ptr() as *const c_char,
+                prompt.len() as i32,
+                n_ctx,
+                max_tokens,
+                c_stop.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                c_lora.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                options.lora_scale,
+                out_buf.as_mut_ptr() as *mut c_char,
+                out_cap as i32,
+                err_buf.as_mut_ptr(),
+                err_buf.len() as i32,
+            )
+        };
+        if r >= 0 {
+            let written = (r as usize).min(out_cap.saturating_sub(1));
+            let text = String::from_utf8_lossy(&out_buf[..written]).into_owned();
+            return Ok(text);
+        }
+        // SAFETY: 垫片保证 err_buf 以 NUL 结尾
+        let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }.to_string_lossy().into_owned();
+        let detail = |fallback: &str| {
+            if msg.is_empty() {
+                fallback.to_string()
+            } else {
+                msg.clone()
+            }
+        };
+        match r {
+            GEN_ERR_ABORTED => Err(LlmError::Cancelled),
+            GEN_ERR_OVERFLOW => Err(LlmError::ContextOverflow {
+                needed: prompt.len(),
+                capacity: if n_ctx <= 0 { 768 } else { n_ctx as usize },
+            }),
+            GEN_ERR_LORA => Err(LlmError::Backend(format!("LoRA 适配器加载失败: {}", detail("未知错误")))),
+            GEN_ERR_CONTEXT => Err(LlmError::Backend(format!("创建生成上下文失败: {}", detail("未知错误")))),
+            GEN_ERR_DECODE => Err(LlmError::Backend(format!("生成解码失败: {}", detail("未知错误")))),
+            GEN_ERR_ARGS => Err(LlmError::Backend(format!("生成参数非法: {}", detail("未知错误")))),
+            GEN_ERR_EXCEPTION => Err(LlmError::Backend(format!("生成过程捕获异常: {}", detail("未知错误")))),
+            other => Err(LlmError::Backend(format!("本地生成失败（{other}）: {}", detail("未知错误")))),
+        }
+    }
 }
 
 #[cfg(all(test, not(feature = "llama-dlopen")))]
@@ -816,5 +984,45 @@ mod tests {
             .collect();
         assert_eq!(backend.decode(&batch).unwrap(), DecodeOutcome::Ok);
         assert!(!backend.context_released());
+    }
+
+    /// 真实模型生成 + 打分上下文自动恢复验证（需设置 IME_LLM_TEST_MODEL）
+    #[test]
+    fn generate_round_trip_and_scoring_recovery_with_real_model() {
+        use crate::LlmScorer;
+        let Some(path) = std::env::var_os("IME_LLM_TEST_MODEL").filter(|p| !p.is_empty()) else {
+            eprintln!("跳过模型生成测试：未设置 IME_LLM_TEST_MODEL");
+            return;
+        };
+        let scorer = LlmScorer::load(Path::new(&path), LlmOptions::default()).expect("加载模型");
+        let cands = ["誓言", "食盐", "试验"];
+        let scores_before = scorer.score("我对天发誓这是我的", &cands).expect("生成前打分");
+
+        let prompt = "<|im_start|>system\n你是中文语音文本整理器，只输出整理后的文本。<|im_end|>\n\
+                      <|im_start|>user\n原文：嗯那个我明天下午三点到公司<|im_end|>\n\
+                      <|im_start|>assistant\n";
+        let opts = GenerateOptions {
+            context_size: 512,
+            max_tokens: 48,
+            stop: Some("<|im_end|>".to_string()),
+            lora_path: None,
+            lora_scale: 1.0,
+        };
+        let out = scorer.generate(prompt, &opts).expect("本地文本生成");
+        assert!(!out.trim().is_empty(), "生成结果不应为空");
+
+        // 不存在的 LoRA 路径应返回错误且不污染模型状态
+        let bad_lora_opts = GenerateOptions {
+            lora_path: Some("/nonexistent/voice-polish-lora.gguf".into()),
+            ..opts
+        };
+        assert!(scorer.generate(prompt, &bad_lora_opts).is_err());
+
+        // 生成结束后再次打分，上下文自动按需重建，排序不变
+        let scores_after = scorer.score("我对天发誓这是我的", &cands).expect("生成后恢复打分");
+        assert_eq!(
+            ime_ai::choose_by_exact_scores(&scores_before, true),
+            ime_ai::choose_by_exact_scores(&scores_after, true)
+        );
     }
 }

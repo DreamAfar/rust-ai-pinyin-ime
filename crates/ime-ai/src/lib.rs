@@ -504,6 +504,23 @@ impl DualModeAiOrchestrator {
             let mut pool = Vec::new();
             if llm_wanted {
                 pool = select_scoring_pool(&report.candidates);
+                // 无实质上文且 L1 首选为非纠错多段承接分句（首段为单字纯连词，如「并+编译+好」）时，
+                // 句首打分前缀 `下面是一句通顺自然、没有错别字的中文：` 对句首孤立承接连词天然存在 -7~-10 nat 的句首位置偏置（BOS bias），
+                // 导致无语境下生造名词块（如 `病变一号`、`病痛不好`）误胜；
+                // 此时仅保留同句首连词候选参与模型消歧（如 `并编译好` vs `并变异好`、`并配置好` vs `并配制好`，公共前缀 `：并` 被自动剥离，零 BOS 偏置）。
+                // 不对 `再/已` 收窄：`在/再`、`已/一/以` 属于真实同音歧义，必须留给模型裁决。
+                if !has_lexical_context && !top_is_fuzzy_l1 {
+                    let leading_continuation: Option<String> = pool.first().and_then(|c| {
+                        (c.segments.len() >= 2)
+                            .then(|| c.segments.first().map(|s| s.as_str()))
+                            .flatten()
+                            .filter(|s| matches!(*s, "并" | "且" | "而" | "但" | "却"))
+                            .map(|s| s.to_string())
+                    });
+                    if let Some(lead) = leading_continuation {
+                        pool.retain(|c| c.text.starts_with(&lead));
+                    }
+                }
                 if is_chooser && !has_lexical_context && !top_is_fuzzy_l1 {
                     if let Some(best_cost) = pool.first().map(|c| c.l1_cost) {
                         let mut idx = 0usize;
@@ -528,6 +545,7 @@ impl DualModeAiOrchestrator {
                         pinyin_input: pinyin_input.to_string(),
                         surrounding_context: surrounding_context.to_string(),
                         priors: pool.iter().map(|c| user_memory(&c.text).prior()).collect(),
+                        l1_costs: pool.iter().map(|c| c.l1_cost).collect(),
                         top_is_fuzzy,
                         pool: pool_texts,
                     });
@@ -1418,5 +1436,66 @@ mod tests {
             !seen.lock().unwrap().is_empty(),
             "fuzzy typo input without context should still allow HostChooser disambiguation"
         );
+    }
+
+    #[test]
+    fn test_no_context_continuation_clause_filters_cross_boundary_bos_bias() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(root).unwrap();
+        let core = ImeCoreEngine::new(lexicon);
+        let mut ai = DualModeAiOrchestrator::default();
+        ai.cloud_client.config.enabled = true;
+
+        let seen: Arc<Mutex<Vec<ChooserRequest>>> = Arc::default();
+        let seen_clone = Arc::clone(&seen);
+        ai.set_host_chooser(Some(HostChooser::new(
+            "bos-test",
+            "端侧AI",
+            Arc::new(move |ev| {
+                if let ChooserEvent::Request(req) = ev {
+                    seen_clone.lock().unwrap().push(req);
+                }
+            }),
+        )));
+
+        // 1) 无上文输入 `bingbianyihao`（L1 首选为单字连词开头的承接分句「并+编译+好」）：
+        //    剔除受 BOS 偏置虚高的跨切分名词「病变一号」后，无同前缀竞争候选时不再发请求（若有同前缀竞争则只保留「并…」候选）
+        let l1_no_ctx = core.decode("bingbianyihao", AppScene::General, "");
+        assert_eq!(l1_no_ctx.candidates[0].text, "并编译好");
+        let rep_no_ctx = ai.rerank("bingbianyihao", "", AppScene::General, l1_no_ctx.candidates);
+        assert_eq!(rep_no_ctx.candidates[0].text, "并编译好");
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        {
+            let reqs = seen.lock().unwrap();
+            assert!(
+                reqs.iter()
+                    .all(|r| r.candidates.iter().all(|c| c.starts_with('并'))),
+                "no-context continuation pool should never mix cross-boundary non-并 candidates: {:?}",
+                reqs
+            );
+        }
+        seen.lock().unwrap().clear();
+
+        // 2) 有真实语义上文时（如「检查发现」），不做句首同前缀收窄，保留完整语境候选池供模型按上文裁决
+        let l1_ctx = core.decode("bingbianyihao", AppScene::General, "检查发现");
+        let _ = ai.rerank("bingbianyihao", "检查发现", AppScene::General, l1_ctx.candidates);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while seen.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        {
+            let reqs = seen.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert!(
+                reqs[0].candidates.iter().any(|c| c == "病变一号"),
+                "with real context, pool should still include 病变一号 for semantic disambiguation: {:?}",
+                reqs[0].candidates
+            );
+        }
     }
 }

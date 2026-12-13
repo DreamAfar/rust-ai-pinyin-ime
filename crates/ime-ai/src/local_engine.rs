@@ -392,7 +392,7 @@ impl OnDeviceAiEngine {
         let max_len = candidates.iter().map(|c| c.consumed_len).max().unwrap_or(0);
 
         for cand in &mut candidates {
-            if cand.tag == "[联想补全]" {
+            if matches!(cand.tag.as_str(), "[联想补全]" | "[记忆联想]") {
                 continue;
             }
             let mut ai_bonus = 0.0f32;
@@ -518,11 +518,15 @@ impl OnDeviceAiEngine {
             }
         }
 
-        // 暂存 `[联想补全]` 项，避免其参与顶层竞争池排序（既杜绝因首选扣分而误升为第 1，
-        // 也避免被 `final_score >= 90.0` 的模糊纠错项挤到后面）；若重排后首选已变更且不再匹配该前缀则直接丢弃
+        // 暂存 `[联想补全]` 与 `[记忆联想]` 项，避免其参与顶层竞争池排序（既杜绝因首选扣分而误升为第 1，
+        // 也避免被 `final_score >= 90.0` 的模糊纠错项挤到后面）；`[联想补全]` 若重排后首选已变更且不再匹配前缀则直接丢弃
         let completion_cand = candidates
             .iter()
             .position(|c| c.tag == "[联想补全]")
+            .map(|idx| candidates.remove(idx));
+        let mem_assoc_cand = candidates
+            .iter()
+            .position(|c| c.tag == "[记忆联想]")
             .map(|idx| candidates.remove(idx));
 
         // 仅对属于「整句/全词顶层竞争池」（`consumed_len == max_len && final_score >= 90.0`）的候选项按 AI 融合得分重排，
@@ -574,6 +578,19 @@ impl OnDeviceAiEngine {
                     prev_score - 0.005
                 };
                 candidates.insert(insert_pos, colloc);
+            }
+        }
+        if let Some(mut assoc) = mem_assoc_cand {
+            if !candidates.iter().any(|c| c.text == assoc.text) {
+                let insert_pos = if candidates.first().is_some_and(|c| c.consumed_len == max_len) {
+                    1
+                } else {
+                    0
+                };
+                if insert_pos > 0 {
+                    assoc.final_score = (candidates[0].final_score - 0.5).max(1.0);
+                }
+                candidates.insert(insert_pos, assoc);
             }
         }
 

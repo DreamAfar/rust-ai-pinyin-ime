@@ -27,6 +27,10 @@ user_dict*.json
 ime_config*.json
 *.log
 
+# Python 缓存
+__pycache__/
+*.py[cod]
+
 # 编辑器 / 系统文件
 .vscode/
 .idea/

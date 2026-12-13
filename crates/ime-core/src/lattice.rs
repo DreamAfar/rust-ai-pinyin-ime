@@ -908,8 +908,8 @@ fn collect_chinese_edges<'a>(
                         // 长句中绝不用模糊音单字去拼凑碎片；短输入时最多保留前 3 个高频模糊单字
                         if n > 6 { 0 } else { 3 }
                     } else if n > 6 {
-                        // 句中音节保留前 8 个高频单字（覆盖「钱/区/饭/娃/账」等常用字），句首保留前 4 个供整句解码（首音节分步候选由解码器单独补齐）
-                        if origin_start > 0 { 8 } else { 4 }
+                        // 句首与句中统一保留前 8 个高频单字（覆盖「补/省/盖/钱/区/饭/娃/账」等常用实词单字，避免句首单字动词被截断；其余低频动词由 RC3 按词库搭配打捞）
+                        8
                     } else {
                         24
                     }
@@ -1462,7 +1462,7 @@ fn rescue_pruned_edges_with_bigrams(
     let n = input.len();
     let mut incoming_words: Vec<Vec<(f32, usize, String, String)>> = vec![Vec::new(); n + 1];
     let mut incoming_chars: Vec<Vec<(f32, String, String)>> = vec![Vec::new(); n + 1];
-    let mut outgoing_words: Vec<Vec<(f32, String)>> = vec![Vec::new(); n + 1];
+    let mut outgoing_words: Vec<Vec<(f32, String, String)>> = vec![Vec::new(); n + 1];
     let mut outgoing_chars: Vec<Vec<(f32, String)>> = vec![Vec::new(); n + 1];
 
     for (pos, edges) in edges_from.iter().enumerate() {
@@ -1472,8 +1472,8 @@ fn rescue_pruned_edges_with_bigrams(
             }
             match e.kind {
                 EdgeKind::ChineseWord => {
-                    if !outgoing_words[pos].iter().any(|(_, t)| t == &e.text) {
-                        outgoing_words[pos].push((e.base_cost, e.text.clone()));
+                    if !outgoing_words[pos].iter().any(|(_, t, _)| t == &e.text) {
+                        outgoing_words[pos].push((e.base_cost, e.text.clone(), e.code_key.clone()));
                     }
                     if e.end <= n
                         && !incoming_words[e.end]
@@ -1535,7 +1535,7 @@ fn rescue_pruned_edges_with_bigrams(
 
     for start_pos in 0..n {
         let mut to_add: Vec<LatticeEdge> = Vec::new();
-        let char_take_limit = if start_pos > 0 { 8 } else { 4 };
+        let char_take_limit = 8usize;
 
         for sp in &spans_at[start_pos] {
             if sp.fuzzy_penalty > 0.0 || sp.end > n {
@@ -1562,13 +1562,27 @@ fn rescue_pruned_edges_with_bigrams(
                         crate::decoder::effective_bigram_bonus(lexicon, prev, text) >= CHAR_RESCUE_THRESHOLD
                     }) || incoming_chars[start_pos].iter().any(|(_, prev, _)| {
                         crate::decoder::effective_bigram_bonus(lexicon, prev, text) >= CHAR_RESCUE_THRESHOLD
-                    }) || outgoing_words[sp.end].iter().any(|(_, next)| {
+                    }) || outgoing_words[sp.end].iter().any(|(_, next, _)| {
                         crate::decoder::effective_bigram_bonus(lexicon, text, next) >= CHAR_RESCUE_THRESHOLD
                     }) || outgoing_chars[sp.end].iter().any(|(_, next)| {
                         crate::decoder::effective_bigram_bonus(lexicon, text, next) >= CHAR_RESCUE_THRESHOLD
                     });
+                    // 词库中心语素正序动宾打捞（如 `付+快递费` ← `付费`、`欠+物业费` ← `欠费`、`缴+快递费` ← `缴费`、`垫+快递费` ← `垫付+付费`）
+                    let head_vo_supported = !bigram_supported
+                        && text.chars().next().is_some_and(|vc| {
+                            outgoing_words[sp.end].iter().any(|(_, next_text, next_code)| {
+                                crate::decoder::head_morpheme_vo_support(
+                                    lexicon,
+                                    vc,
+                                    &sp.syllable,
+                                    next_text,
+                                    next_code,
+                                )
+                                .is_some()
+                            })
+                        });
                     let mut cand_edge = None;
-                    let vo_supported = if !bigram_supported {
+                    let vo_supported = if !bigram_supported && !head_vo_supported {
                         let tmp = LatticeEdge {
                             start: start_pos,
                             end: sp.end,
@@ -1613,7 +1627,7 @@ fn rescue_pruned_edges_with_bigrams(
                     } else {
                         false
                     };
-                    if bigram_supported || vo_supported {
+                    if bigram_supported || head_vo_supported || vo_supported {
                         to_add.push(cand_edge.unwrap_or_else(|| LatticeEdge {
                             start: start_pos,
                             end: sp.end,
@@ -1668,7 +1682,7 @@ fn rescue_pruned_edges_with_bigrams(
                             }) || incoming_chars[start_pos].iter().any(|(_, prev, _)| {
                                 crate::decoder::effective_bigram_bonus(lexicon, prev, text)
                                     >= WORD_RESCUE_THRESHOLD
-                            }) || outgoing_words[sp2.end].iter().any(|(_, next)| {
+                            }) || outgoing_words[sp2.end].iter().any(|(_, next, _)| {
                                 crate::decoder::effective_bigram_bonus(lexicon, text, next)
                                     >= WORD_RESCUE_THRESHOLD
                             }) || outgoing_chars[sp2.end].iter().any(|(_, next)| {

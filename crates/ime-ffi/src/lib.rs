@@ -39,21 +39,23 @@ use ime_ai::{
 };
 use ime_core::{AppScene, ImeCoreEngine};
 use ime_lexicon::CompiledLexicon;
-use ime_llm::{LlmOptions, LlmScorer};
+use ime_llm::{GenerateOptions, LlmOptions, LlmScorer};
 use ime_session::{CompositionSnapshot, KeyAction, KeySession, VirtualKey};
 use serde::Deserialize;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 /// 接口版本。2：新增 `ime_engine_candidates`、`ime_engine_reload_user_dict`；空格与
 /// `ime_engine_refresh_after_ai` 先回到第 0 页；正在输入时整句上屏 / 空格 / 光标键不再出现
 /// 「什么也没做」或 pass；`ime_engine_load_llm` 先卸载已有模型；拼音串有长度上限
 /// 3：新增 `ime_engine_voice_vocabulary`、`ime_engine_correct_voice_text`
-pub const IME_FFI_ABI_VERSION: i32 = 3;
+/// 4：新增桌面键码、`ime_engine_set_english`、`ime_engine_refresh_after_ai_desktop`、`ime_engine_user_dict_count`
+/// 5：新增 `ime_local_llm_generate`、`ime_local_llm_cancel_generate`（端侧文本生成与可选 LoRA 挂载）
+pub const IME_FFI_ABI_VERSION: i32 = 5;
 
 pub const IME_KEY_CHAR: i32 = 0;
 pub const IME_KEY_SPACE: i32 = 1;
@@ -65,6 +67,15 @@ pub const IME_KEY_PAGE_UP: i32 = 6;
 pub const IME_KEY_PAGE_DOWN: i32 = 7;
 pub const IME_KEY_CURSOR_LEFT: i32 = 8;
 pub const IME_KEY_CURSOR_RIGHT: i32 = 9;
+pub const IME_KEY_UP: i32 = 10;
+pub const IME_KEY_DOWN: i32 = 11;
+pub const IME_KEY_DIGIT: i32 = 12;
+pub const IME_KEY_DELETE: i32 = 13;
+pub const IME_KEY_TAB: i32 = 14;
+pub const IME_KEY_HOME: i32 = 15;
+pub const IME_KEY_END: i32 = 16;
+pub const IME_KEY_CURSOR_RIGHT_CHAR: i32 = 17;
+pub const IME_KEY_SPACE_SELECTED: i32 = 18;
 
 /// 触屏键盘的候选栏可以横向滚动，一页多给一些
 pub const DEFAULT_PAGE_SIZE: usize = 30;
@@ -162,6 +173,10 @@ struct SettingsIn {
     chooser_memory: Option<ChooserMemoryPolicy>,
     /// 常用词候选后面跟上对应的表情（默认开）
     emoji: Option<bool>,
+    /// 触屏音节改写模式（iOS 默认 true；桌面端可设为 false）
+    touch_syllable_editing: Option<bool>,
+    /// 上屏后 Tab 续写预测（默认 false）
+    ghost_text: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -228,6 +243,11 @@ static ACTIVE_LLM_ENGINES: AtomicUsize = AtomicUsize::new(0);
 
 /// 进程级 `load_llm` 串行锁：防止同一进程里两个引擎并发加载模型瞬间翻倍超过 iOS 177MB 内存上限
 static LLM_LOAD_LOCK: Mutex<()> = Mutex::new(());
+
+/// 当前正在执行 `local_llm_generate` 的本地模型弱引用，供跨线程即时取消
+static ACTIVE_GEN_SCORER: Mutex<Option<Weak<LlmScorer>>> = Mutex::new(None);
+/// 本地文本生成取消世代：每次 `cancel_local_llm_generate` 递增，用于拦截尚未进入 `generate` 的竞态取消
+static GEN_CANCEL_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn load_or_reuse_lexicon(lexicon_path: &Path) -> Result<CompiledLexicon, String> {
     if let Ok(meta) = std::fs::metadata(lexicon_path) {
@@ -381,6 +401,27 @@ impl ImeEngine {
             IME_KEY_CURSOR_LEFT => Self::move_cursor(&mut session, VirtualKey::Left),
             // 状态机里 → 是逐字母移动、Ctrl+→ 才是按音节；触屏上按音节移动更合用
             IME_KEY_CURSOR_RIGHT => Self::move_cursor(&mut session, VirtualKey::CtrlRight),
+            IME_KEY_UP => session.process_key(VirtualKey::Up),
+            IME_KEY_DOWN => session.process_key(VirtualKey::Down),
+            IME_KEY_DIGIT => {
+                if (1..=9).contains(&value) {
+                    session.process_key(VirtualKey::Digit(value as u8))
+                } else {
+                    KeyAction::PassThrough
+                }
+            }
+            IME_KEY_DELETE => session.process_key(VirtualKey::Delete),
+            IME_KEY_TAB => session.process_key(VirtualKey::Tab),
+            IME_KEY_HOME => Self::move_cursor(&mut session, VirtualKey::Home),
+            IME_KEY_END => Self::move_cursor(&mut session, VirtualKey::End),
+            IME_KEY_CURSOR_RIGHT_CHAR => Self::move_cursor(&mut session, VirtualKey::Right),
+            IME_KEY_SPACE_SELECTED => {
+                if session.is_composing() && session.current_candidates.is_empty() {
+                    session.process_key(VirtualKey::Enter)
+                } else {
+                    session.process_key(VirtualKey::Space)
+                }
+            }
             _ => KeyAction::PassThrough,
         };
         self.finish(&session, action)
@@ -495,6 +536,33 @@ impl ImeEngine {
         let vm = session.refresh_candidates_after_ai();
         self.sync_flags(&session);
         view::view_json(&vm)
+    }
+
+    /// 桌面端异步 AI 刷新：保留用户当前的翻页与高亮光标状态，正在翻页选词时不打断列表
+    pub fn refresh_after_ai_desktop(&self) -> String {
+        let mut session = self.session();
+        let vm = session.refresh_candidates_after_ai();
+        self.sync_flags(&session);
+        view::view_json(&vm)
+    }
+
+    /// 幂等设置中/英直通模式：状态不变时直接返回当前视图，不触发额外上屏或抖动
+    pub fn set_english(&self, english: bool) -> String {
+        let mut session = self.session();
+        if session.english_passthrough_mode == english {
+            let vm = session.build_view_model();
+            return self.finish(&session, KeyAction::EatAndUpdateUi(vm));
+        }
+        let action = match session.process_key(VirtualKey::Shift) {
+            KeyAction::PassThrough => KeyAction::EatAndUpdateUi(session.build_view_model()),
+            other => other,
+        };
+        self.finish(&session, action)
+    }
+
+    /// 个人词库已学习的词条总数
+    pub fn user_dict_count(&self) -> usize {
+        self.session().core.user_dict.records.len()
     }
 
     /// 个人词库文件若被别的键盘进程改过（修改时间或大小与本引擎上次读写时不同）就重新读入。
@@ -628,6 +696,12 @@ impl ImeEngine {
         if let Some(enabled) = settings.emoji {
             policy_changed |= session.emoji_candidates_enabled != enabled;
             session.emoji_candidates_enabled = enabled;
+        }
+        if let Some(touch_edit) = settings.touch_syllable_editing {
+            session.touch_syllable_editing = touch_edit;
+        }
+        if let Some(ghost) = settings.ghost_text {
+            session.ghost_text_enabled = ghost;
         }
         if policy_changed {
             session.refresh_candidates();
@@ -948,6 +1022,104 @@ pub fn trim_local_model_context() {
     release_allocator_pressure();
 }
 
+/// 取消当前正在进行的本地文本生成（无锁阻塞，可在任意线程随时调用）
+pub fn cancel_local_llm_generate() {
+    GEN_CANCEL_EPOCH.fetch_add(1, Ordering::SeqCst);
+    let active = lock_ignoring_poison(&ACTIVE_GEN_SCORER)
+        .as_ref()
+        .and_then(Weak::upgrade);
+    if let Some(scorer) = active {
+        scorer.cancel();
+    }
+}
+
+/// 用本地 GGUF 模型（可选挂载 LoRA 适配器）执行单序列贪心文本生成。
+/// 优先复用 `SHARED_LLM` 已 mmap 的同路径模型；未命中时按最小单序列参数临时加载并在结束后立刻释放。
+pub fn local_llm_generate(
+    model_path: &Path,
+    prompt: &str,
+    options: &GenerateOptions,
+) -> Result<String, String> {
+    if !LlmScorer::is_supported() {
+        return Err("当前构建未启用本地模型支持".to_string());
+    }
+    if prompt.is_empty() {
+        return Err("生成提示词为空".to_string());
+    }
+    let cancel_epoch = GEN_CANCEL_EPOCH.load(Ordering::SeqCst);
+
+    let file_key = std::fs::metadata(model_path).ok().map(|meta| {
+        let canon = std::fs::canonicalize(model_path).unwrap_or_else(|_| model_path.to_path_buf());
+        (canon, meta.len(), meta.modified().ok())
+    });
+    let find_shared = |key: &Option<(PathBuf, u64, Option<SystemTime>)>| -> Option<Arc<LlmScorer>> {
+        let (canon, len, modified) = key.as_ref()?;
+        let guard = lock_ignoring_poison(&SHARED_LLM);
+        let cached = guard.as_ref()?;
+        if &cached.path == canon && cached.len == *len && cached.modified == *modified {
+            Some(Arc::clone(&cached.scorer))
+        } else {
+            None
+        }
+    };
+
+    let mut transient = false;
+    let scorer = if let Some(reused) = find_shared(&file_key) {
+        reused
+    } else {
+        let _loading = lock_ignoring_poison(&LLM_LOAD_LOCK);
+        if GEN_CANCEL_EPOCH.load(Ordering::SeqCst) != cancel_epoch {
+            return Err("生成请求已取消".to_string());
+        }
+        if let Some(reused) = find_shared(&file_key) {
+            reused
+        } else {
+            // 释放不同模型的空闲缓存或临时裁剪其打分上下文，严控 iOS 177 MiB 内存上限
+            if ACTIVE_LLM_ENGINES.load(Ordering::Acquire) == 0 {
+                let old = lock_ignoring_poison(&SHARED_LLM).take();
+                drop(old);
+                release_allocator_pressure();
+            } else {
+                trim_local_model_context();
+            }
+            let lean = LlmOptions {
+                context_size: 256,
+                threads: 0,
+                gpu_layers: 0,
+                max_parallel: 1,
+                max_outputs: 1,
+                use_mmap: true,
+                repack_weights: false,
+                verbose: false,
+            };
+            let loaded = Arc::new(LlmScorer::load(model_path, lean).map_err(|e| e.to_string())?);
+            transient = true;
+            loaded
+        }
+    };
+
+    struct ActiveGenGuard;
+    impl Drop for ActiveGenGuard {
+        fn drop(&mut self) {
+            *lock_ignoring_poison(&ACTIVE_GEN_SCORER) = None;
+        }
+    }
+    *lock_ignoring_poison(&ACTIVE_GEN_SCORER) = Some(Arc::downgrade(&scorer));
+    let _active_guard = ActiveGenGuard;
+
+    if GEN_CANCEL_EPOCH.load(Ordering::SeqCst) != cancel_epoch {
+        return Err("生成请求已取消".to_string());
+    }
+
+    let result = scorer.generate(prompt, options).map_err(|e| e.to_string());
+    drop(_active_guard);
+    if transient {
+        drop(scorer);
+        release_allocator_pressure();
+    }
+    result
+}
+
 /// 在后台以低优先级分批把词库文件的页读进内存，免得冷启动时与首帧渲染或模型加载争抢闪存带宽。
 /// 这些是只读文件页，不计入进程的内存配额，内存紧张时系统可以随时丢弃
 fn spawn_page_warmup(lexicon: CompiledLexicon) {
@@ -1224,6 +1396,38 @@ pub unsafe extern "C" fn ime_engine_candidates(
 pub unsafe extern "C" fn ime_engine_refresh_after_ai(engine: *mut ime_engine) -> *mut c_char {
     // SAFETY: 调用方保证指针有效
     unsafe { call_json(engine, view::idle_view_json, |e| e.refresh_after_ai()) }
+}
+
+/// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_refresh_after_ai_desktop(
+    engine: *mut ime_engine,
+) -> *mut c_char {
+    // SAFETY: 调用方保证指针有效
+    unsafe { call_json(engine, view::idle_view_json, |e| e.refresh_after_ai_desktop()) }
+}
+
+/// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_set_english(
+    engine: *mut ime_engine,
+    english: bool,
+) -> *mut c_char {
+    // SAFETY: 调用方保证指针有效
+    unsafe { call_json(engine, pass_json, |e| e.set_english(english)) }
+}
+
+/// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_user_dict_count(engine: *const ime_engine) -> u32 {
+    // SAFETY: 调用方保证指针有效
+    let Some(engine) = (unsafe { engine.as_ref() }) else {
+        return 0;
+    };
+    catch_unwind(AssertUnwindSafe(|| engine.user_dict_count() as u32)).unwrap_or(0)
 }
 
 /// 返回 1 = 重新读入了，0 = 没有变化或没有启用持久化，-1 = 读取失败（或 `engine` 为 NULL）
@@ -1574,6 +1778,62 @@ pub unsafe extern "C" fn ime_is_local_model_cached(model_path: *const c_char) ->
 }
 
 /// # Safety
+/// `model_path` 与 `prompt` 必须是以 NUL 结尾的 UTF-8 字符串；`lora_path`、`stop_str`、`error_out` 可为 NULL
+#[no_mangle]
+pub unsafe extern "C" fn ime_local_llm_generate(
+    model_path: *const c_char,
+    lora_path: *const c_char,
+    lora_scale: f32,
+    prompt: *const c_char,
+    n_ctx: i32,
+    max_tokens: i32,
+    stop_str: *const c_char,
+    error_out: *mut *mut c_char,
+) -> *mut c_char {
+    if !error_out.is_null() {
+        // SAFETY: 调用方保证 error_out 可写
+        unsafe { *error_out = std::ptr::null_mut() };
+    }
+    let result = match (unsafe { borrow_str(model_path) }, unsafe { borrow_str(prompt) }) {
+        (Some(model), Some(prompt_str)) => {
+            let lora = unsafe { borrow_str(lora_path) }
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let stop = unsafe { borrow_str(stop_str) }
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let opts = GenerateOptions {
+                context_size: if n_ctx <= 0 { 768 } else { n_ctx as u32 },
+                max_tokens: if max_tokens <= 0 { 160 } else { max_tokens as u32 },
+                stop,
+                lora_path: lora,
+                lora_scale: if lora_scale > 0.0 { lora_scale } else { 1.0 },
+            };
+            catch_unwind(AssertUnwindSafe(|| {
+                local_llm_generate(Path::new(model), prompt_str, &opts)
+            }))
+            .unwrap_or_else(|_| Err("本地文本生成发生内部错误".to_string()))
+        }
+        _ => Err("model_path 或 prompt 为空".to_string()),
+    };
+    match result {
+        Ok(text) => into_c_string(text),
+        Err(message) => {
+            if !error_out.is_null() {
+                // SAFETY: 调用方保证 error_out 可写
+                unsafe { *error_out = into_c_string(message) };
+            }
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ime_local_llm_cancel_generate() {
+    let _ = catch_unwind(AssertUnwindSafe(cancel_local_llm_generate));
+}
+
+/// # Safety
 /// `string` 必须是 NULL 或本库返回且尚未释放的字符串
 #[no_mangle]
 pub unsafe extern "C" fn ime_string_free(string: *mut c_char) {
@@ -1777,5 +2037,13 @@ mod tests {
         *lock_ignoring_poison(&callbacks.chooser) = None;
         callbacks.fire_chooser(7, &ChooserEvent::Cancel { id: 3 });
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn local_llm_generate_rejects_empty_and_missing_model() {
+        assert!(local_llm_generate(Path::new("/nonexistent/model.gguf"), "", &GenerateOptions::default()).is_err());
+        assert!(local_llm_generate(Path::new("/nonexistent/model.gguf"), "hello", &GenerateOptions::default()).is_err());
+        // 取消无在途任务时安全无副作用
+        cancel_local_llm_generate();
     }
 }
