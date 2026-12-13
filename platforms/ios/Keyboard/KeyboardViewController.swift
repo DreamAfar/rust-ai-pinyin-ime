@@ -176,6 +176,22 @@ final class KeyboardViewController: UIInputViewController {
 
     // MARK: - 生命周期
 
+    /// 屏幕左右边缘是系统手势区（返回手势等）。落在这一带的触摸会被系统「手势门控」
+    /// 压住等判定：抬手太快（一次轻点）触摸直接被取消，**根本没送到键盘**；按住够久才放行。
+    ///
+    /// 实测症状与它完全吻合：
+    /// - 顶部条最左的齿轮（离左边缘 4~46pt）、最右的展开候选（15~59pt）点不动；
+    /// - 中间的内存（63~103pt）、语音（103~145pt）正常；
+    /// - 慢慢点照样丢（与速度无关），长按却能立刻触发（触摸送到了，只是被压着）；
+    /// - `命中` 计数显示 6 次落指只有 1 次进了键盘视图。
+    ///
+    /// 声明左右两条边「需要多滑一次」，第一次触摸就立刻交给键盘，不再被压住。
+    /// 只声明左右：底边是 Home 指示条，顶部是控制中心，都不该在这里抢。
+    /// 代价是键盘弹出时，宿主 App 的左缘返回手势需要多滑一次 —— 对输入法来说是值得的。
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge {
+        [.left, .right]
+    }
+
     override func loadView() {
         let start = KeyboardTrace.now
         KeyboardTrace.controllerCreated(phase: "loadView")
@@ -822,9 +838,9 @@ final class KeyboardViewController: UIInputViewController {
     /// **两行**：拼成一行时工具栏状态区（约 200pt）放不下，「卡120ms」会被截掉。
     /// 第一行内存、第二行点击统计，断点可控，也方便扫读。
     private var diagnosticStatusText: String {
-        // 行尾的 `d5` 是诊断版本号：这个读数一改，就靠它确认装的是不是带新埋点的包。
+        // 行尾的 `d6` 是诊断版本号：这个读数一改，就靠它确认装的是不是带新埋点的包。
         // 上一轮「改完还是老样子」没法区分是修复无效还是装的旧包，白白多跑一轮。
-        var text = KeyboardMemory.statusText + " d5"
+        var text = KeyboardMemory.statusText + " d6"
         let taps = KeyboardTapDiagnostics.shared.summary
         if !taps.isEmpty { text += "\n" + taps }
         return text
