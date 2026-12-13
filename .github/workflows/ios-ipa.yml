@@ -1,7 +1,9 @@
 # 编译 iOS 安装包（.ipa）。
 #
 # 手动触发：Actions → iOS IPA → Run workflow，选 Release 或 Debug。
-# 打标签 ios-v* 也会触发，并把 ipa 挂到该 tag 的 release 上。
+# 推 ios-* 分支也会自动编一次（Debug）：Swift 在本机（Windows）没有编译器，
+# 只有这个工作流能证明它编得过，所以拿它当「提交前必须过的编译闸门」用。
+# 打标签 ios-v* 也会触发（Release），并把 ipa 挂到该 tag 的 release 上。
 #
 # 三样产物都不在版本库里，这里现场补齐（见 platforms/ios/scripts/build-rust.sh 的说明）：
 #   1. third_party/llama/ImeLlama.xcframework  —— AIPinyinAux 硬依赖，shim 直接调 llama_*，
@@ -31,6 +33,11 @@ on:
         options: [Release, Debug]
         default: Release
   push:
+    # 推分支就跑一次，让「Swift 改完到底编不编得过」在推送当时就有答案。
+    # 只跟 ios-* 前缀：iOS 工程只在这些分支上（main 上没有 platforms/ios/project.yml，
+    # 跑了也会被下面的守卫步骤拦住）。
+    branches:
+      - 'ios-*'
     tags:
       - 'ios-v*'
 
@@ -54,7 +61,9 @@ jobs:
       LEXICON_URL: 'https://github.com/hellomyworkid-tech/rust-ai-pinyin-ime/releases/download/lexicon-2026.12.05/merged_lexicon-2026.12.05.bin.xz'
       # 解压后（键盘 mmap 的那个文件）的 SHA-256，与 platforms/ios/Shared/LexiconCatalog.swift 里的 installedSHA256 一致
       LEXICON_SHA256: 'b8e2c7d1b90558c501c931c29c0698bb0b53b5cea90d9d25c2d3a9ffa035d52a'
-      CONFIGURATION: ${{ inputs.configuration || 'Release' }}
+      # 手动触发用弹窗里选的；打 tag 出包用 Release；分支推送用 Debug（不做 LTO / 剥离，编得快，
+      # 产物里还带完整词库，可以直接装机验证）
+      CONFIGURATION: ${{ inputs.configuration || (startsWith(github.ref, 'refs/tags/') && 'Release' || 'Debug') }}
       HAS_SIGNING: ${{ secrets.APPSTORE_KEY_ID != '' && secrets.APPSTORE_ISSUER_ID != '' && secrets.APPSTORE_PRIVATE_KEY != '' && secrets.IOS_TEAM_ID != '' }}
 
     steps:
