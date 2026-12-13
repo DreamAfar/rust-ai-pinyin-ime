@@ -233,7 +233,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     /// 和 `stripTouchCounter`（手势）分工不同：手势只在**触摸派发到本视图**之后才回调，
     /// 而 `hitTest` 是 UIKit 把触摸交给键盘视图树的入口。于是两组读数一比就能分清两种完全
     /// 不同的故障：
-    /// - `命6B` + `点2`：触摸六次都打到了按钮上，是控件没接住（`UIControl` / action 派发）；
+    /// - `命6齿轮` + `点2`：触摸六次都打到了齿轮上，是控件没接住（`UIControl` / action 派发）；
     /// - `命2`：触摸压根没进键盘视图，问题在系统 / 宿主那一层，改控件永远改不好。
     ///
     /// 这一项**不跟 `isEnabled` 走**：它就是用来验证「计数本身是不是漏了」的，
@@ -242,19 +242,29 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         let hit = super.hitTest(point, with: event)
         // `event == nil` 是布局 / 无障碍探测，不是真手指；只认带 `.began` 触摸的事件
         if let event, event.allTouches?.contains(where: { $0.phase == .began }) == true {
-            KeyboardTapDiagnostics.shared.noteHit(hitCode(for: hit))
+            KeyboardTapDiagnostics.shared.noteHit(hitTarget(for: hit, at: point))
         }
         return hit
     }
 
-    /// 命中的视图属于哪一层：`B` 工具栏按钮、`T` 工具栏本体、`C` 候选栏、`K` 按键区、`?` 其它
-    private func hitCode(for view: UIView?) -> String {
+    /// 落指命中的是**哪一颗按钮**（不只是「某个按钮」）。
+    ///
+    /// 用户实测：齿轮（最左）和展开候选（最右）点不动，中间的内存 / 语音正常。
+    /// 光记「B = 按钮」分不清「打到了齿轮但没响应」和「打到了别处」，
+    /// 这里直接记名字，一次就能对上号。没命中按钮时退回层级码：
+    /// `栏` 工具栏本体、`候选栏` 候选栏本体、`键` 按键区、`?` 其它、`-` 没命中
+    private func hitTarget(for view: UIView?, at point: CGPoint) -> String {
         guard let view else { return "-" }
         var current: UIView? = view
         while let node = current {
-            if node === toolbar { return view === toolbar ? "T" : "B" }
-            if let bar = barIfLoaded, node === bar { return "C" }
-            if node === keyboard { return "K" }
+            if node === toolbar {
+                if view === toolbar { return "栏" }
+                return toolbar.touchTargetName(at: convert(point, to: toolbar)) ?? "?"
+            }
+            if let bar = barIfLoaded, node === bar {
+                return bar.touchTargetName(at: convert(point, to: bar)) ?? "候选栏"
+            }
+            if node === keyboard { return "键" }
             current = node.superview
         }
         return "?"
@@ -408,7 +418,8 @@ final class KeyboardTapDiagnostics {
     /// 这个数的是「UIKit 把触摸交给键盘视图树」本身。`命` 多而 `点` 少 = 控件没接住；
     /// 两个都少 = 触摸没派发到键盘，改控件改不好。
     private(set) var hitCount = 0
-    /// 最近一次落指命中的是哪一层：`B` 工具栏按钮、`T` 工具栏本体、`C` 候选栏、`K` 按键区
+    /// 最近一次落指命中的是哪一颗按钮（`齿轮` / `展开候选` …），
+    /// 没命中按钮时是层级码：`栏` 工具栏本体、`候选栏`、`键` 按键区、`?` 其它、`-` 没命中
     private(set) var hitTargetCode = "-"
     /// 落在顶部条上、但没命中任何按钮的触摸（手指点偏、点在状态文字或按钮间隙）。
     ///
@@ -493,12 +504,13 @@ final class KeyboardTapDiagnostics {
         onChange?()
     }
 
-    /// 状态行里的那一段：`点2/2·命6B·空3·取消0·延20·卡4`
+    /// 状态行里的那一段：`点2/2·命6齿轮·空3·取消0·延20·卡4`
     ///
     /// - 点 a/b：命中按钮的触摸数 / 真正执行了动作的次数
-    /// - 命 N + 一层：落指进入键盘视图树的次数 + 最近一次落在哪一层（`B` 按钮 / `T` 工具栏 /
-    ///   `C` 候选栏 / `K` 按键区）。**`命` 比 `点` 多说明触摸到了键盘却没到按钮；`命` 本身也少
-    ///   说明触摸没派发到键盘** —— 这两种故障的改法完全不同，必须能一眼分开
+    /// - 命 N + 哪颗按钮：落指进入键盘视图树的次数 + 最近一次落在哪颗按钮上
+    ///   （没命中按钮时是层级码：`栏` / `候选栏` / `键` / `?`）。
+    ///   **`命` 比 `点` 多说明触摸到了键盘却没到按钮；`命` 本身也少说明触摸没派发到键盘**
+    ///   —— 这两种故障的改法完全不同，必须能一眼分开
     /// - 漏：到了按钮上却没执行（`a - b`）
     /// - 空：落在顶部条上但没命中任何按钮 —— 手指点偏，不是按钮的锅
     /// - 取消：触摸被系统取消（`touchesCancelled`）
