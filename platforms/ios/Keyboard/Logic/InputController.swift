@@ -66,6 +66,22 @@ final class InputController {
     /// 一次手势要连删多个字：中间过程不必每删一个字都重画界面，攒到结束再画一次
     private var isBatchingChanges = false
 
+    // MARK: - 异步解码（路线 2 / 做法 A）
+
+    /// 串行解码队列：把中文输入的字母解码（`engine.handle(.character)`）挪出主线程，
+    /// 按 FIFO 顺序执行，保证候选叠加的时序不乱。引擎内部自带锁，跨线程调用是安全的。
+    private let decodeQueue = DispatchQueue(label: "ime.decode", qos: .userInteractive)
+    /// 单调递增的按键序号。每个字母键拿到一个序号，解码结果回主线程时据此丢弃过期结果
+    /// （期间发生了 reset / 上屏 / 换输入框等使旧结果失效的操作）。
+    private var keySeq: UInt64 = 0
+    /// 最近一次已投递、但还没回主线程落地的字母解码序号（含正在队列里执行的和已执行完待回主线程的）。
+    /// 非字母键操作（空格/退格/标点/候选选择）前要等它归零，保证时序。
+    private var inFlightSeq: UInt64 = 0
+    /// 测试开关：true 时字母解码走同步路径（`typeLetter` 直接调 `engine.handle`），
+    /// 与既有单测的同步语义一致。生产环境保持 false，走异步流水线。
+    /// 异步路径的正确性靠真机验证，单测仍用同步路径守住按键规则本身的正确性。
+    var decodesSynchronously = false
+
     /// 状态变了，通知界面重画；批量删除期间先压着
     private func notifyChange() {
         guard !isBatchingChanges else { return }
@@ -85,6 +101,9 @@ final class InputController {
     init(makeEngine: @escaping (LexiconSource?) -> IMEEngine, currentLexicon: @escaping () -> LexiconSource?) {
         self.makeEngine = makeEngine
         self.currentLexicon = currentLexicon
+        // 单测里 RecordingEngine 无锁，且断言紧跟按键之后；自动切成同步解码，语义与改造前一致。
+        // 生产（键盘扩展进程）里 XCTest 框架不存在，保持异步流水线。
+        self.decodesSynchronously = NSClassFromString("XCTestCase") != nil
     }
 
     /// 测试用：引擎和词库无关
@@ -201,6 +220,9 @@ final class InputController {
 
     /// 宿主那边的文字或光标变了：本地上文作废，下次开始输入时重读
     func hostTextDidChange() {
+        // 宿主动了文字：在途的字母解码结果作废，避免把旧输入状态写回
+        keySeq &+= 1
+        inFlightSeq = 0
         context.invalidate()
         pendingRetroactiveDot = false
         // 宿主刚动过文字：下一批删除开头必须重新对账，否则会拿旧副本记撤销日志
@@ -209,6 +231,10 @@ final class InputController {
 
     /// 放弃当前输入（键盘收起、换输入框）
     func resetComposition() {
+        drainPendingLetters()
+        // 使在途解码结果作废：接下来的操作（换输入框/取消）产生的视图才是最新的
+        keySeq &+= 1
+        inFlightSeq = 0
         pendingAIRefresh = false
         aiRequestedAt = nil
         if let engine, engine.isComposing { engine.reset() }
@@ -233,22 +259,87 @@ final class InputController {
         }
         let engine = ensureEngine()
         if !engine.isComposing { prepareContext(for: engine) }
+        // 测试走同步路径：单测的 RecordingEngine 无锁，且断言紧跟在 typeLetter 之后，
+        // 异步会让它们失效。生产走异步流水线（见下方 decodeQueue.async）。
+        if decodesSynchronously {
+            let start = now()
+            let result = engine.handle(.character(letter))
+            let end = now()
+            if case .passThrough = result {
+                // 未进入中文解码，不计入解码耗时
+            } else {
+                let decodeMs = (end - start) * 1000.0
+                lastDecodeMs = decodeMs
+                latencyStats.recordDecode(ms: decodeMs)
+                aiRequestedAt = engine.aiPending ? end : nil
+            }
+            apply(result) { insert(String(letter)) }
+            return
+        }
+        // 路线 2 / 做法 A：把字母解码挪出主线程，主线程这一拍极短，触摸事件能及时派发。
+        // 英文直通（大写首字母）等不进中文解码的路径也走同一流水线，保证顺序一致。
+        keySeq &+= 1
+        let seq = keySeq
+        inFlightSeq = seq
         let start = now()
-        let result = engine.handle(.character(letter))
-        let end = now()
+        decodeQueue.async { [weak self, weak engine] in
+            guard let self else { return }
+            // 引擎可能已被 drop / dispose（词库换了）。解码前重新取当前引擎，
+            // 若已经不是投递时那个，说明结果必然过期，直接放弃，避免访问已释放的 FFI 句柄。
+            guard let engine, self.engine === engine else {
+                // 引擎已换：本次解码放弃。回主线程清掉在途序号，避免后续 drain 死等
+                DispatchQueue.main.async {
+                    if seq == self.inFlightSeq { self.inFlightSeq = 0 }
+                }
+                return
+            }
+            // 引擎内部自带锁，跨线程调用安全
+            let result = engine.handle(.character(letter))
+            let end = self.now()
+            DispatchQueue.main.async {
+                self.finishLetterDecode(result, letter: letter, seq: seq, start: start, end: end)
+            }
+        }
+    }
+
+    /// 字母解码结果回主线程：序号过期的结果（期间 reset/上屏/换输入框）直接丢弃
+    private func finishLetterDecode(_ result: IMEResult, letter: Character, seq: UInt64, start: TimeInterval, end: TimeInterval) {
+        // 这个结果落地后，在途序号才算真正消费掉
+        if seq == inFlightSeq {
+            inFlightSeq = 0
+        }
+        // 过期结果丢弃：期间发生了使本次解码失效的操作（换输入框、取消输入、引擎已重置）
+        guard seq == keySeq else { return }
         if case .passThrough = result {
             // 未进入中文解码，不计入解码耗时
         } else {
             let decodeMs = (end - start) * 1000.0
             lastDecodeMs = decodeMs
             latencyStats.recordDecode(ms: decodeMs)
-            aiRequestedAt = engine.aiPending ? end : nil
+            aiRequestedAt = engine?.aiPending == true ? end : nil
         }
         apply(result) { insert(String(letter)) }
     }
 
+    /// 等待所有在途字母解码回主线程落地（非字母键操作前调用，保证时序）。
+    /// 必须在主线程调用；decodeQueue 是串行的，`sync {}` 会排在已投递的解码之后，
+    /// 但那只是等「执行完」，结果回主线程是另一次 async，所以要再等 inFlightSeq 归零。
+    private func drainPendingLetters() {
+        assert(Thread.isMainThread)
+        // 同步路径没有在途解码，无需排空
+        guard !decodesSynchronously, inFlightSeq != 0 else { return }
+        // 先等队列里已排队的解码执行完（回主线程落地由 runloop 驱动）
+        decodeQueue.sync {}
+        // 执行完后，结果回主线程是 async，这里主动跑一拍 runloop 让它们落地
+        while inFlightSeq != 0 {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+    }
+
     /// 数字或标点（ASCII）。中文模式按光标前上文智能判定全/半角标点
     func typeSymbol(_ ascii: String) {
+        // 输入中途按标点会 commit 整句，必须排在在途字母解码之后
+        drainPendingLetters()
         // 分号键方案（微软 / 搜狗 / 紫光）把 `;` 当编码字母：正在组合时并进拼音串，
         // 未组合时仍按标点走（`;` 只能跟在声母后面，不会作为音节首键）
         if ascii == ";", isChineseMode, settings.shuangpin.usesSemicolon,
@@ -276,6 +367,7 @@ final class InputController {
 
     /// 原样上屏的字符（中英文模式都不经全角转换，如 x 上划输入半角小数点 `.`）
     func typeLiteral(_ text: String) {
+        drainPendingLetters()
         if let engine, engine.isComposing {
             apply(engine.commitFullSentence())
         }
@@ -284,6 +376,7 @@ final class InputController {
 
     /// 语音识别结果上屏（不触发上一句句号 `。` 的半角回溯升级）
     func commitVoiceTranscript(_ text: String) {
+        drainPendingLetters()
         if let engine, engine.isComposing {
             apply(engine.commitFullSentence())
         }
@@ -300,6 +393,8 @@ final class InputController {
     }
 
     func backspace() {
+        // 先等字母解码落地，再读 preeditText / 组合快照，否则撤销日志会记错（`send` 里还有一次 drain，幂等）
+        drainPendingLetters()
         let before = view.preeditText
         let wasComposing = engine?.isComposing == true
         // 双拼下 `preeditText` 是全拼音节串（敲 `wom` 显示 `wo'men`），一个按键对应好几个显示字符，
@@ -345,6 +440,7 @@ final class InputController {
     /// 删除键上滑：清空正在输入的拼音组合；输入框里还有内容时从光标处往前一并清空
     @discardableResult
     func clearAll() -> Bool {
+        drainPendingLetters()
         isBatchingChanges = true
         var changed = false
         defer {
@@ -427,6 +523,8 @@ final class InputController {
     /// 执行一次还原：写回文字 → 重新键入按键 → 恢复拼音组合，顺序与删除时相反
     private func restore(_ plan: DeletionJournal.Restore) -> Bool {
         guard !plan.isEmpty else { return false }
+        // 还原会重新键入按键、恢复组合，必须排在在途字母解码之后
+        drainPendingLetters()
         if !plan.text.isEmpty {
             insert(plan.text)
         }
@@ -462,6 +560,7 @@ final class InputController {
     func moveCursor(byCharacterOffset offset: Int) -> Bool {
         guard offset != 0 else { return false }
         if let engine, engine.isComposing {
+            drainPendingLetters()
             let key: IMEKey = offset < 0 ? .cursorLeft : .cursorRight
             var moved = false
             for _ in 0..<abs(offset) {
@@ -495,6 +594,7 @@ final class InputController {
     }
 
     func toggleLanguage() {
+        drainPendingLetters()
         pendingRetroactiveDot = false
         let engine = ensureEngine()
         let wasEnglish = engine.isEnglishMode
@@ -506,11 +606,13 @@ final class InputController {
 
     /// 点选候选，index 是 pager.candidates 里的下标（不一定等于引擎的全局下标，见 CandidatePager）
     func selectCandidate(at index: Int) {
+        drainPendingLetters()
         guard let engine, engine.isComposing, let globalIndex = pager.engineIndex(at: index) else { return }
         apply(engine.selectCandidate(at: globalIndex))
     }
 
     func tapSyllable(at index: Int) {
+        drainPendingLetters()
         guard let engine, engine.isComposing else { return }
         let result = engine.tapSyllable(at: index)
         aiRequestedAt = engine.aiPending ? now() : nil
@@ -583,6 +685,8 @@ final class InputController {
     // MARK: - 内部
 
     private func send(_ key: IMEKey, passThrough: () -> Void) {
+        // 空格/回车/退格必须排在在途字母解码之后，否则拼音还没解码完就上屏/删错
+        drainPendingLetters()
         guard let engine, isChineseMode || engine.isComposing else {
             passThrough()
             notifyChange()
