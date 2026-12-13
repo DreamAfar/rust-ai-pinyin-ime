@@ -47,6 +47,10 @@ final class InputController {
     private var latencyStats = KeyboardTrace.KeystrokeLatencyStats()
     /// 最近一次触发异步 AI 重排的按键完成时刻；AI 结果返回或输入结束时清空
     private var aiRequestedAt: TimeInterval?
+    /// 最近一次按键解码耗时（毫秒），供键盘内实时诊断读数显示（不落盘、不含输入内容）
+    private(set) var lastDecodeMs: Double = 0
+    /// 最近一次 `documentContextBeforeInput` 跨进程读耗时（毫秒），同上
+    private(set) var lastContextXpcMs: Double = 0
     /// 删除撤销日志：删除键右滑逐步还原、下滑整批撤销都靠它
     private var journal = DeletionJournal()
     /// 本批删除是否已经跟宿主对过一次账。
@@ -235,7 +239,9 @@ final class InputController {
         if case .passThrough = result {
             // 未进入中文解码，不计入解码耗时
         } else {
-            latencyStats.recordDecode(ms: (end - start) * 1000.0)
+            let decodeMs = (end - start) * 1000.0
+            lastDecodeMs = decodeMs
+            latencyStats.recordDecode(ms: decodeMs)
             aiRequestedAt = engine.aiPending ? end : nil
         }
         apply(result) { insert(String(letter)) }
@@ -601,7 +607,9 @@ final class InputController {
 
     private func prepareContext(for engine: IMEEngine) {
         if !context.isFresh {
+            let start = now()
             context.refresh(from: output?.documentContextBeforeInput)
+            lastContextXpcMs = (now() - start) * 1000.0
         }
         // 刚问过宿主：给 nil（空输入框通常如此）就是没有上文。传 nil 会让引擎沿用之前输入框里的上屏历史
         engine.setContext(context.text ?? "")

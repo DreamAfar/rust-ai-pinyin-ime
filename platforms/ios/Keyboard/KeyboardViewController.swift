@@ -709,6 +709,10 @@ final class KeyboardViewController: UIInputViewController {
         // 空格键右上角角标：中文下报当前拼音方案（全拼 / 小鹤…），英文下报「英文」。
         // 设置还没从磁盘读回来时先留空，免得把默认的全拼名闪一下再改
         config.schemeBadge = chinese ? (hasLoadedSettings ? settings.shuangpin.badgeTitle : nil) : "英文"
+        // 空格键左下角角标：调试开关打开时显示解码/上文耗时。这里不放内存读数——
+        // 内存读数仍留在工具栏状态行；解码/上文耗时才是「按钮不跟手」要看的两个数，
+        // 而它们只在打字/展开候选时变，工具栏那时又被盖住，所以挂到始终可见的空格键上。
+        config.diagnosticBadge = showsMemoryUsage ? diagnosticTimingText : nil
         rootView.keyboard.apply(config)
 
         rootView.isComposing = composing
@@ -765,7 +769,7 @@ final class KeyboardViewController: UIInputViewController {
             // 内存读数开着时状态行只显示占用/额度，不再挂「中文 · AI 选词已关闭」这类一次性状态：
             // 那半句把这一行挤得很长，尤其 34/77MB 本来一眼就能读完（工具栏状态行是给内存读数让位的）。
             // 关掉内存读数后走上面的状态文字，原来的中文/AI 状态照常恢复。
-            status = KeyboardMemory.statusText
+            status = diagnosticStatusText
             statusIsTransient = false
         }
         rootView.toolbar.setStatus(status, transient: statusIsTransient)
@@ -792,6 +796,17 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    /// 工具栏状态行的内存读数（内存读数开着时，状态行只显示占用/额度）
+    private var diagnosticStatusText: String {
+        KeyboardMemory.statusText
+    }
+
+    /// 空格键左下角的调试读数：只含解码 / 上文耗时（这是「按钮不跟手」要盯的两个数）。
+    /// 内存读数留在工具栏状态行，两者分开放，避免一行挤太长。
+    private var diagnosticTimingText: String {
+        "解码\(Int(input.lastDecodeMs.rounded()))ms·上文\(Int(input.lastContextXpcMs.rounded()))ms"
+    }
+
     /// 内存占用每秒都在变，而 `render()` 只在按键时才跑：开着显示时单独挂一个 1 秒的定时器，
     /// 只重设状态文字（不整屏重排）。用 `.common` 模式，手指按在候选上滚动时也照常刷新。
     private func syncMemoryTicker() {
@@ -802,7 +817,7 @@ final class KeyboardViewController: UIInputViewController {
             guard let self, self.showsMemoryUsage else { return }
             // 与 render() 一致：内存读数开着时状态行只显示占用/额度，不带中文/AI 状态前缀
             self.rootView.toolbar.setStatus(
-                KeyboardMemory.statusText,
+                self.diagnosticStatusText,
                 transient: false
             )
         }

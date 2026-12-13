@@ -46,6 +46,8 @@ final class KeyboardView: UIView {
         var isComposing = false
         /// 空格键右上角角标：当前输入方案（中英文模式下都可给，nil 表示不显示）
         var schemeBadge: String? = nil
+        /// 空格键左下角角标：调试读数（解码/上文耗时），仅调试开关打开时非 nil
+        var diagnosticBadge: String? = nil
     }
 
     weak var delegate: KeyboardViewDelegate?
@@ -157,6 +159,7 @@ final class KeyboardView: UIView {
             if spec.action == .space, !newConfig.split || spaceOrdinal == 0 {
                 // 分离键盘有两个空格键，角标只挂在左边那个
                 face.cornerBadge = newConfig.schemeBadge
+                face.bottomCornerBadge = newConfig.diagnosticBadge
             }
             keyViews[i].configure(face,
                                   accessibilityLabel: accessibilityTitle(for: spec),
