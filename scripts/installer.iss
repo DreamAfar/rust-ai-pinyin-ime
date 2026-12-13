@@ -24,7 +24,7 @@
 #define MyTipDir "RustAIPinyin"
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.5"
+  #define MyAppVersion "0.2.7"
 #endif
 
 ; build_installer.ps1 会把组装好的目录绝对路径传进来
@@ -42,7 +42,9 @@ AppPublisherURL={#MyAppUrl}
 AppSupportURL={#MyAppUrl}
 AppUpdatesURL={#MyAppUrl}
 ; 让 Explorer 的「详细信息」里能看到版本号，否则是空的
-VersionInfoVersion={#MyAppVersion}
+; 必须是四段 major.minor.rev.build；只写三段时第四段会填进一个非数字字符，
+; Windows 属性页与「程序和功能」的版本列就会显示成 0.2.6X 这种怪样子
+VersionInfoVersion={#MyAppVersion}.0
 VersionInfoProductName={#MyAppName}
 VersionInfoDescription={#MyAppName} 安装程序
 DefaultDirName={autopf}\{#MyAppName}

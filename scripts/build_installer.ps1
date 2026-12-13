@@ -10,7 +10,7 @@
 #   -TargetDir            cargo 构建目录（默认 C:\rust-build\rust-ai-pinyin-ime-dist，纯英文路径避免 MinGW 编码问题）
 #   -SkipLexiconDownload  跳过联网下载，仅用 data/seed 内置种子词库（离线可用）
 #   -RebuildLexicon       强制重新编译二进制词库
-#   -InstallX86Toolchain  缺失时自动安装 32 位 i686 工具链（生成 32 位 TSF DLL）
+#   -InstallX86Toolchain  缺失时自动添加 32 位 target（i686-pc-windows-msvc，生成 32 位 TSF DLL）
 #   -NoZip                只组装目录，不打 zip
 #   -NoSetup              不打 setup.exe（默认检测到 Inno Setup 就打）
 #
@@ -85,32 +85,40 @@ try {
     $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=C:\build --remap-path-prefix=$RootDir=C:\src"
     Invoke-Cargo @("build", "--release", "-p", "ime-tsf-win", "--target-dir", $TargetDir)
 
-    $x86Dll = Join-Path $TargetDir "i686-pc-windows-gnu\release\ime_tsf_win.dll"
-    $x86Ok = Test-Path $x86Dll
-    if ($x86Ok) {
-        Write-Host "已找到 32 位 TSF DLL：$x86Dll"
+    # 32 位 TSF 组件。优先 i686-pc-windows-msvc：它只是给现有 x86_64-msvc 工具链加一个交叉
+    # target，链接器直接用本机 Visual Studio 的 x86 库，不需要另装 MinGW。
+    # 回退 i686-pc-windows-gnu（老路径，要求本机有 i686 MinGW 的 gcc/ld）。
+    #
+    # 注意：这里每次都走一遍 cargo，不复用上次的产物 —— 增量编译在没有改动时几乎不花时间，
+    # 而「文件存在就跳过」会让改了代码却打进旧的 32 位 DLL。
+    $x86Targets = @("i686-pc-windows-msvc", "i686-pc-windows-gnu")
+    $x86Target = $null
+    $x86Dll = $null
+    $x86Ok = $false
+    $installed = (& rustup target list --installed 2>$null) -join "`n"
+    foreach ($t in $x86Targets) {
+        if ($installed -notmatch [regex]::Escape($t) -and $InstallX86Toolchain) {
+            Write-Host "添加 32 位 target $t ..." -ForegroundColor Yellow
+            & rustup target add $t
+            if ($LASTEXITCODE -eq 0) { $installed = (& rustup target list --installed 2>$null) -join "`n" }
+            else { Write-Warning "target $t 安装失败。" }
+        }
+        if ($installed -match [regex]::Escape($t)) { $x86Target = $t; break }
+    }
+    if (-not $x86Target) {
+        Write-Warning "未安装 32 位 target，跳过 32 位 DLL（x64 本地测试不受影响）。"
+        Write-Host "如需支持 WPS 等 32 位程序，安装后重跑并加 -InstallX86Toolchain，或手动执行："
+        Write-Host "  rustup target add i686-pc-windows-msvc"
     } else {
         Write-Step "编译 Release 版（x86 TSF 组件）"
-        $toolchains = (& rustup toolchain list 2>$null) -join "`n"
-        if ($toolchains -notmatch "i686-pc-windows-gnu") {
-            if ($InstallX86Toolchain) {
-                Write-Host "安装 i686-pc-windows-gnu 工具链 ..." -ForegroundColor Yellow
-                & rustup toolchain install stable-i686-pc-windows-gnu --profile minimal --force-non-host
-                if ($LASTEXITCODE -ne 0) { Write-Warning "32 位工具链安装失败，跳过 x86 DLL。" }
-                else { $toolchains = (& rustup toolchain list 2>$null) -join "`n" }
-            } else {
-                Write-Warning "未安装 i686 工具链，跳过 32 位 DLL（x64 本地测试不受影响）。"
-                Write-Host "如需支持 WPS 等 32 位程序，安装后重跑并加 -InstallX86Toolchain："
-                Write-Host "  rustup toolchain install stable-i686-pc-windows-gnu --profile minimal --force-non-host"
-            }
-        }
-        if ($toolchains -match "i686-pc-windows-gnu") {
-            try {
-                Invoke-Cargo @("+stable-i686-pc-windows-gnu", "build", "--release", "-p", "ime-tsf-win", "--lib", "--target", "i686-pc-windows-gnu", "--target-dir", $TargetDir)
-                $x86Ok = Test-Path $x86Dll
-            } catch {
-                Write-Warning "32 位 DLL 编译失败，安装包将不含 x86 组件：$_"
-            }
+        try {
+            Invoke-Cargo @("build", "--release", "-p", "ime-tsf-win", "--lib", "--target", $x86Target, "--target-dir", $TargetDir)
+            $x86Dll = Join-Path $TargetDir "$x86Target\release\ime_tsf_win.dll"
+            $x86Ok = Test-Path $x86Dll
+            if (-not $x86Ok) { Write-Warning "编译完成但没找到 $x86Dll。" }
+        } catch {
+            Write-Warning "32 位 DLL 编译失败，安装包将不含 x86 组件：$_"
+            $x86Ok = $false
         }
     }
 
@@ -199,7 +207,7 @@ try {
     Write-Host "`n目录内容：" -ForegroundColor Green
     Get-ChildItem $Stage | Select-Object Name, Length | Format-Table -AutoSize | Out-Host
     Write-Host "双拼使用：状态栏 设置 -> 输入与纠错 -> 输入方案 -> 双拼 -> 小鹤双拼，保存后生效。"
-    if (-not $x86Ok) { Write-Warning "本次未包含 32 位 TSF DLL；如需 WPS 等 32 位程序支持，请安装 i686 工具链后重跑。" }
+    if (-not $x86Ok) { Write-Warning "本次未包含 32 位 TSF DLL；如需 WPS 等 32 位程序支持，先 rustup target add i686-pc-windows-msvc 再重跑。" }
 } finally {
     Pop-Location
     if ([System.Environment]::GetEnvironmentVariable("RUSTFLAGS", "Process")) {
