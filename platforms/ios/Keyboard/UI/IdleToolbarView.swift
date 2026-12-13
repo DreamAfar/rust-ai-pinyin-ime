@@ -30,6 +30,8 @@ final class IdleToolbarView: UIView {
     private var isTransientStatus = false
     /// 提示自动淡出的待办；文字一变就换新的，旧的取消
     private var hideStatusWork: DispatchWorkItem?
+    /// 这一轮点击里「按下已经触发过」的键名，用来让抬手那次不重复触发（见 `attach`）
+    private var firedOnDown: Set<String> = []
 
     /// 一次性提示停留多久后淡出
     private static let transientStatusDuration: TimeInterval = 1.0
@@ -51,10 +53,7 @@ final class IdleToolbarView: UIView {
         settingsButton.tintColor = KeyboardTheme.keyText
         // 按下即响应：等抬手（touchUpInside）期间手指一动就被判成滑走，
         // 面板的打开 / 返回全靠这一颗键，不能有这样一段真空
-        settingsButton.addAction(UIAction { [weak self] _ in
-            guard let self else { return }
-            KeyboardTapDiagnostics.shared.runAction("齿轮") { self.onToggleSettings?() }
-        }, for: .touchDown)
+        attach(settingsButton, "齿轮") { [weak self] in self?.onToggleSettings?() }
         addSubview(settingsButton)
 
         statusLabel.font = .systemFont(ofSize: 12.5, weight: .regular)
@@ -73,39 +72,52 @@ final class IdleToolbarView: UIView {
         // 多等一次抬手只会让点按变成「点了没反应」。
         // 五颗键都过一遍点击读数，触点 / 响应才配得平（只包一部分的话，
         // 没包的那几颗会一直算成「到了没响应」）。
-        voiceButton.addAction(UIAction { [weak self] _ in
-            guard let self else { return }
-            KeyboardTapDiagnostics.shared.runAction("语音") { self.onToggleVoice?() }
-        }, for: .touchDown)
+        attach(voiceButton, "语音") { [weak self] in self?.onToggleVoice?() }
         addSubview(voiceButton)
 
-        splitButton.addAction(UIAction { [weak self] _ in
-            guard let self else { return }
-            KeyboardTapDiagnostics.shared.runAction("分离") { self.onToggleSplit?() }
-        }, for: .touchDown)
+        attach(splitButton, "分离") { [weak self] in self?.onToggleSplit?() }
         addSubview(splitButton)
 
         // 诊断用：点一下在状态文字里显示键盘的 phys_footprint / 额度，再点一下收回去
-        memoryButton.addAction(UIAction { [weak self] _ in
-            guard let self else { return }
-            KeyboardTapDiagnostics.shared.runAction("内存") { self.onToggleMemory?() }
-        }, for: .touchDown)
+        attach(memoryButton, "内存") { [weak self] in self?.onToggleMemory?() }
         addSubview(memoryButton)
 
         dismissButton.tintColor = KeyboardTheme.keyText
-        dismissButton.addAction(UIAction { [weak self] _ in
+        attach(dismissButton, "收起键盘") { [weak self] in
             guard let self else { return }
-            KeyboardTapDiagnostics.shared.runAction("收起键盘") {
-                if self.isPanelOpen {
-                    self.onToggleSettings?()
-                } else {
-                    self.onDismiss?()
-                }
+            if self.isPanelOpen {
+                self.onToggleSettings?()
+            } else {
+                self.onDismiss?()
             }
-        }, for: .touchDown)
+        }
         addSubview(dismissButton)
 
         applyAppearance()
+    }
+
+    /// 给一颗按钮接上「按下即响应，抬手兜底」。
+    ///
+    /// 两个事件都注册同一个回调：正常情况按下那一下就跑了，抬手这一次由 `firedOnDown` 挡掉；
+    /// 万一按下这一下没派发到控件（正是「点了没反应」要修的那种），还有抬手这一次能救回来。
+    /// 不用时间窗口去重 —— 用户连点可以快到 100ms 一次，窗口要么挡不住重复、要么吃掉连点。
+    private func attach(_ button: UIButton, _ name: String, _ action: @escaping () -> Void) {
+        button.addAction(UIAction { [weak self] _ in
+            self?.trigger(name, onTouchDown: true, action)
+        }, for: .touchDown)
+        button.addAction(UIAction { [weak self] _ in
+            self?.trigger(name, onTouchDown: false, action)
+        }, for: .touchUpInside)
+    }
+
+    private func trigger(_ name: String, onTouchDown down: Bool, _ action: () -> Void) {
+        if down {
+            firedOnDown.insert(name)
+        } else if firedOnDown.remove(name) != nil {
+            // 按下那一下已经触发过，这次抬手属于同一次点击
+            return
+        }
+        KeyboardTapDiagnostics.shared.runAction(name, action)
     }
 
     required init?(coder: NSCoder) {

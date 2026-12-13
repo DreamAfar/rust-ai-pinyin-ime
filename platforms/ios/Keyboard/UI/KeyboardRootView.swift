@@ -228,6 +228,38 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     /// 打开按键音（UIDevice.playInputClick 需要）
     var enableInputClicksWhenVisible: Bool { true }
 
+    /// 每一次「手指落下」都会先走这里 —— 这是诊断里最外一层的证据。
+    ///
+    /// 和 `stripTouchCounter`（手势）分工不同：手势只在**触摸派发到本视图**之后才回调，
+    /// 而 `hitTest` 是 UIKit 把触摸交给键盘视图树的入口。于是两组读数一比就能分清两种完全
+    /// 不同的故障：
+    /// - `命6B` + `点2`：触摸六次都打到了按钮上，是控件没接住（`UIControl` / action 派发）；
+    /// - `命2`：触摸压根没进键盘视图，问题在系统 / 宿主那一层，改控件永远改不好。
+    ///
+    /// 这一项**不跟 `isEnabled` 走**：它就是用来验证「计数本身是不是漏了」的，
+    /// 再让一个开关决定它记不记，等于把证据也关掉了。开销只是一次自增。
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let hit = super.hitTest(point, with: event)
+        // `event == nil` 是布局 / 无障碍探测，不是真手指；只认带 `.began` 触摸的事件
+        if let event, event.allTouches?.contains(where: { $0.phase == .began }) == true {
+            KeyboardTapDiagnostics.shared.noteHit(hitCode(for: hit))
+        }
+        return hit
+    }
+
+    /// 命中的视图属于哪一层：`B` 工具栏按钮、`T` 工具栏本体、`C` 候选栏、`K` 按键区、`?` 其它
+    private func hitCode(for view: UIView?) -> String {
+        guard let view else { return "-" }
+        var current: UIView? = view
+        while let node = current {
+            if node === toolbar { return view === toolbar ? "T" : "B" }
+            if let bar = barIfLoaded, node === bar { return "C" }
+            if node === keyboard { return "K" }
+            current = node.superview
+        }
+        return "?"
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         let barInset = (landscape || unfolded) ? max(safeAreaInsets.left, safeAreaInsets.right) : 0
@@ -370,6 +402,14 @@ final class KeyboardTapDiagnostics {
 
     private(set) var touchCount = 0
     private(set) var actionCount = 0
+    /// 有多少次落指真的进了键盘视图树（`KeyboardRootView.hitTest` 被调用）。
+    ///
+    /// 和 `touchCount` 是两层：`touchCount` 数的是「到了某颗按钮框里的触摸」，
+    /// 这个数的是「UIKit 把触摸交给键盘视图树」本身。`命` 多而 `点` 少 = 控件没接住；
+    /// 两个都少 = 触摸没派发到键盘，改控件改不好。
+    private(set) var hitCount = 0
+    /// 最近一次落指命中的是哪一层：`B` 工具栏按钮、`T` 工具栏本体、`C` 候选栏、`K` 按键区
+    private(set) var hitTargetCode = "-"
     /// 落在顶部条上、但没命中任何按钮的触摸（手指点偏、点在状态文字或按钮间隙）。
     ///
     /// 单独计数而不是并进 `touchCount`：只记命中的话，「点了 6 下只显示 2 次」分不清是
@@ -397,12 +437,22 @@ final class KeyboardTapDiagnostics {
     func reset() {
         touchCount = 0
         actionCount = 0
+        hitCount = 0
+        hitTargetCode = "-"
         blankTouchCount = 0
         cancelCount = 0
         maxLatencyMs = 0
         maxBlockMs = 0
         touchBeganAt.removeAll()
         onChange?()
+    }
+
+    /// 手指落下进入了键盘视图树。**故意不判 `isEnabled`**：这一项是用来验证
+    /// 「计数链路本身有没有漏」的，再挂一个开关上去，故障时就没有可信的基准了。
+    func noteHit(_ code: String) {
+        hitCount += 1
+        hitTargetCode = code
+        if isEnabled { onChange?() }
     }
 
     func noteCancel() {
@@ -443,23 +493,29 @@ final class KeyboardTapDiagnostics {
         onChange?()
     }
 
-    /// 状态行里的那一段：`点12/12·漏1·空2·取消3·延3ms·卡3ms`
+    /// 状态行里的那一段：`点2/2·命6B·空3·取消0·延20·卡4`
     ///
     /// - 点 a/b：命中按钮的触摸数 / 真正执行了动作的次数
+    /// - 命 N + 一层：落指进入键盘视图树的次数 + 最近一次落在哪一层（`B` 按钮 / `T` 工具栏 /
+    ///   `C` 候选栏 / `K` 按键区）。**`命` 比 `点` 多说明触摸到了键盘却没到按钮；`命` 本身也少
+    ///   说明触摸没派发到键盘** —— 这两种故障的改法完全不同，必须能一眼分开
     /// - 漏：到了按钮上却没执行（`a - b`）
     /// - 空：落在顶部条上但没命中任何按钮 —— 手指点偏，不是按钮的锅
-    /// - 取消：触摸被系统取消（`touchesCancelled`）—— 视图在触摸序列中途重排的典型症状
+    /// - 取消：触摸被系统取消（`touchesCancelled`）
+    /// - 延 / 卡：落指到动作开始的间隔 / 动作自身耗时（毫秒，单位省略换一个字符的位置）
     var summary: String {
-        guard touchCount > 0 || actionCount > 0 || blankTouchCount > 0 || cancelCount > 0 else {
+        guard touchCount > 0 || actionCount > 0 || blankTouchCount > 0
+            || cancelCount > 0 || hitCount > 0 else {
             return ""
         }
         var text = "点\(touchCount)/\(actionCount)"
+        if hitCount > 0 { text += "·命\(hitCount)\(hitTargetCode)" }
         let missed = touchCount - actionCount
         if missed > 0 { text += "·漏\(missed)" }
         if blankTouchCount > 0 { text += "·空\(blankTouchCount)" }
         if cancelCount > 0 { text += "·取消\(cancelCount)" }
-        if maxLatencyMs >= 1 { text += "·延\(Int(maxLatencyMs.rounded()))ms" }
-        if maxBlockMs >= 1 { text += "·卡\(Int(maxBlockMs.rounded()))ms" }
+        if maxLatencyMs >= 1 { text += "·延\(Int(maxLatencyMs.rounded()))" }
+        if maxBlockMs >= 1 { text += "·卡\(Int(maxBlockMs.rounded()))" }
         return text
     }
 }

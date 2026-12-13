@@ -822,7 +822,9 @@ final class KeyboardViewController: UIInputViewController {
     /// **两行**：拼成一行时工具栏状态区（约 200pt）放不下，「卡120ms」会被截掉。
     /// 第一行内存、第二行点击统计，断点可控，也方便扫读。
     private var diagnosticStatusText: String {
-        var text = KeyboardMemory.statusText
+        // 行尾的 `d2` 是诊断版本号：这个读数一改，就靠它确认装的是不是带新埋点的包。
+        // 上一轮「改完还是老样子」没法区分是修复无效还是装的旧包，白白多跑一轮。
+        var text = KeyboardMemory.statusText + " d2"
         let taps = KeyboardTapDiagnostics.shared.summary
         if !taps.isEmpty { text += "\n" + taps }
         return text
