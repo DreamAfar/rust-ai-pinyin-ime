@@ -176,21 +176,10 @@ final class KeyboardViewController: UIInputViewController {
 
     // MARK: - 生命周期
 
-    /// 屏幕左右边缘是系统手势区（返回手势等）。落在这一带的触摸会被系统「手势门控」
-    /// 压住等判定：抬手太快（一次轻点）触摸直接被取消，**根本没送到键盘**；按住够久才放行。
-    ///
-    /// 实测症状与它完全吻合：
-    /// - 顶部条最左的齿轮（离左边缘 4~46pt）、最右的展开候选（15~59pt）点不动；
-    /// - 中间的内存（63~103pt）、语音（103~145pt）正常；
-    /// - 慢慢点照样丢（与速度无关），长按却能立刻触发（触摸送到了，只是被压着）；
-    /// - `命中` 计数显示 6 次落指只有 1 次进了键盘视图。
-    ///
-    /// 声明左右两条边「需要多滑一次」，第一次触摸就立刻交给键盘，不再被压住。
-    /// 只声明左右：底边是 Home 指示条，顶部是控制中心，都不该在这里抢。
-    /// 代价是键盘弹出时，宿主 App 的左缘返回手势需要多滑一次 —— 对输入法来说是值得的。
-    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge {
-        [.left, .right]
-    }
+    // 试过 `preferredScreenEdgesDeferringSystemGestures = [.left, .right]`（d6），
+    // 想让左右边缘的系统手势门控「多滑一次」、把第一次触摸让给键盘 —— **实测无效**。
+    // 键盘扩展是远程视图，这个属性由宿主窗口的根控制器决定，扩展里声明了也轮不到它。
+    // 已撤掉：留着只会让宿主 App 的左缘返回手势白多滑一次。
 
     override func loadView() {
         let start = KeyboardTrace.now
@@ -204,6 +193,9 @@ final class KeyboardViewController: UIInputViewController {
     override func viewDidLoad() {
         let start = KeyboardTrace.now
         super.viewDidLoad()
+        // 进程代次 +1：键盘扩展被系统回收重启后，内存里的诊断计数会归零，
+        // 只有这个数（存 UserDefaults）能证明「中途重启过」
+        KeyboardTapDiagnostics.shared.noteProcessStart()
         feedback = KeyFeedback(view: rootView)
         rootView.keyboard.delegate = self
         rootView.keyboard.globeButton.addTarget(
@@ -838,10 +830,13 @@ final class KeyboardViewController: UIInputViewController {
     /// **两行**：拼成一行时工具栏状态区（约 200pt）放不下，「卡120ms」会被截掉。
     /// 第一行内存、第二行点击统计，断点可控，也方便扫读。
     private var diagnosticStatusText: String {
-        // 行尾的 `d6` 是诊断版本号：这个读数一改，就靠它确认装的是不是带新埋点的包。
-        // 上一轮「改完还是老样子」没法区分是修复无效还是装的旧包，白白多跑一轮。
-        var text = KeyboardMemory.statusText + " d6"
-        let taps = KeyboardTapDiagnostics.shared.summary
+        // 行尾是诊断版本号和两个跨进程的数：
+        // - `d7` 诊断版本号：确认装的是不是带新埋点的包
+        // - `g3` 键盘扩展进程被创建过几次：中途变大就是被系统回收重启了
+        // - `Σ6` 跨进程累计的落指次数：`Σ` 涨而 `点` 不涨 = 计数被重启清掉了
+        let diag = KeyboardTapDiagnostics.shared
+        var text = "\(KeyboardMemory.statusText) d7 g\(diag.generation) Σ\(diag.lifetimeTouchCount)"
+        let taps = diag.summary
         if !taps.isEmpty { text += "\n" + taps }
         return text
     }

@@ -456,6 +456,26 @@ final class KeyboardTapDiagnostics {
         didSet { if isEnabled != oldValue, isEnabled { reset() } }
     }
 
+    /// 键盘扩展进程被创建过几次（跨进程累计，存 UserDefaults）。
+    ///
+    /// 进程被系统回收重启后，本类所有内存计数都会归零。`点1/1` 这种读数因此有两种解释：
+    /// 「只有 1 次触摸到了」还是「计数被重启清掉了」。`g` 变大就是重启过。
+    var generation = 0
+
+    private static let lifetimeKey = "keyboard.diag.lifetimeTouches"
+    private static let generationKey = "keyboard.diag.generation"
+
+    /// 跨进程累计的落指次数（存 UserDefaults，`reset()` 不清）。
+    /// 和 `touchCount` 一比就知道有没有被重启清零过：`Σ` 涨而 `点` 不涨 = 中途重启了。
+    private(set) var lifetimeTouchCount = UserDefaults.standard.integer(forKey: lifetimeKey)
+
+    /// 进程启动时调用一次：`g` 自增并存盘
+    func noteProcessStart() {
+        let next = UserDefaults.standard.integer(forKey: Self.generationKey) + 1
+        UserDefaults.standard.set(next, forKey: Self.generationKey)
+        generation = next
+    }
+
     /// 每颗按钮最近一次手指落下的时刻（算「延」用）；同一颗键再来一次就覆盖。
     ///
     /// 存的是 `UITouch.timestamp`（硬件落指时刻，与 `CACurrentMediaTime()` 同一时钟），
@@ -500,6 +520,10 @@ final class KeyboardTapDiagnostics {
         }
         touchCount += 1
         touchBeganAt[name] = touchTime
+        // 跨进程累计：重启后 `touchCount` 归零，这个数还在，用来分辨
+        // 「只到了 1 次」和「计数被重启清掉了」
+        lifetimeTouchCount += 1
+        UserDefaults.standard.set(lifetimeTouchCount, forKey: Self.lifetimeKey)
         onChange?()
     }
 
