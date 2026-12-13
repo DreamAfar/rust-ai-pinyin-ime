@@ -49,7 +49,7 @@ const char *sense_voice_lang_str(int id) {
     return nullptr;
 }
 
-static ggml_backend_buffer_type_t sense_voice_default_buffer_type(const sense_voice_context_params &params) {
+[[maybe_unused]] static ggml_backend_buffer_type_t sense_voice_default_buffer_type(const sense_voice_context_params &params) {
     if (!params.use_gpu) {
         return ggml_backend_cpu_buffer_type();
     }
@@ -98,18 +98,25 @@ bool sense_voice_model_load(const char *path_model, sense_voice_context &sctx) {
         return false;
     }
 
-    // kv data
-    {
-        SENSE_VOICE_LOG_INFO("%s: version:      %d\n", __func__,
-                            gguf_get_version(gguf_ctx));
-        SENSE_VOICE_LOG_INFO("%s: alignment:   %zu\n", __func__,
-                            gguf_get_alignment(gguf_ctx));
-        SENSE_VOICE_LOG_INFO("%s: data offset: %zu\n", __func__,
-                            gguf_get_data_offset(gguf_ctx));
+    struct GgufGuard {
+        struct gguf_context *ctx;
+        explicit GgufGuard(struct gguf_context *c) : ctx(c) {}
+        ~GgufGuard() {
+            if (ctx) {
+                gguf_free(ctx);
+            }
+        }
+        void release() {
+            if (ctx) {
+                gguf_free(ctx);
+                ctx = nullptr;
+            }
+        }
+    } gguf_guard(gguf_ctx);
 
-        const int n_kv = gguf_get_n_kv(gguf_ctx);
-
-        SENSE_VOICE_LOG_DEBUG("%s: n_kv: %d\n", __func__, n_kv);
+    if (gguf_get_n_kv(gguf_ctx) <= 0 || gguf_get_kv_type(gguf_ctx, 0) != GGUF_TYPE_STRING) {
+        SENSE_VOICE_LOG_ERROR("%s: invalid gguf kv header in '%s'\n", __func__, path_model);
+        return false;
     }
 
     SENSE_VOICE_LOG_INFO("%s: loading model\n", __func__);
@@ -123,34 +130,43 @@ bool sense_voice_model_load(const char *path_model, sense_voice_context &sctx) {
     auto &vocab = sctx.vocab;
     auto &hparams = sense_voice.hparams;
     sense_voice.model_type = gguf_get_val_str(gguf_ctx, 0);
+
+    auto read_req_i32 = [&](const char *key, int32_t &out) -> bool {
+        const int64_t idx = gguf_find_key(gguf_ctx, key);
+        if (idx < 0 || gguf_get_kv_type(gguf_ctx, idx) != GGUF_TYPE_INT32) {
+            SENSE_VOICE_LOG_ERROR("%s: missing or invalid int32 key '%s'\n", __func__, key);
+            return false;
+        }
+        out = gguf_get_val_i32(gguf_ctx, idx);
+        return true;
+    };
+
     // load hparams
     {
-        if (gguf_find_key(gguf_ctx, "general.file_type") != -1) {
-            hparams.ftype = gguf_get_val_u32(
-                    gguf_ctx, gguf_find_key(gguf_ctx, "general.file_type"));
+        const int64_t ft_idx = gguf_find_key(gguf_ctx, "general.file_type");
+        if (ft_idx >= 0 && gguf_get_kv_type(gguf_ctx, ft_idx) == GGUF_TYPE_UINT32) {
+            hparams.ftype = static_cast<int32_t>(gguf_get_val_u32(gguf_ctx, ft_idx));
         }
-        hparams.n_vocab = gguf_get_val_i32(
-                gguf_ctx, gguf_find_key(gguf_ctx, "tokenizer.vocab_size"));
-        hparams.n_encoder_hidden_state =
-                gguf_get_val_i32(gguf_ctx, gguf_find_key(gguf_ctx, "encoder.output_size"));
-        hparams.n_encoder_linear_units = gguf_get_val_i32(
-                gguf_ctx, gguf_find_key(gguf_ctx, "encoder.linear_units"));
-        hparams.n_encoder_attention_heads = gguf_get_val_i32(
-                gguf_ctx, gguf_find_key(gguf_ctx, "encoder.attention_heads"));
-        hparams.n_encoder_layers = gguf_get_val_i32(
-                gguf_ctx, gguf_find_key(gguf_ctx, "encoder.num_blocks"));
-        hparams.n_tp_encoder_layers = gguf_get_val_i32(
-                gguf_ctx, gguf_find_key(gguf_ctx, "encoder.tp_blocks"));
+        if (!read_req_i32("tokenizer.vocab_size", hparams.n_vocab) ||
+            !read_req_i32("encoder.output_size", hparams.n_encoder_hidden_state) ||
+            !read_req_i32("encoder.linear_units", hparams.n_encoder_linear_units) ||
+            !read_req_i32("encoder.attention_heads", hparams.n_encoder_attention_heads) ||
+            !read_req_i32("encoder.num_blocks", hparams.n_encoder_layers) ||
+            !read_req_i32("encoder.tp_blocks", hparams.n_tp_encoder_layers)) {
+            return false;
+        }
+        if (hparams.n_vocab <= 0 || hparams.n_encoder_layers < 1 || hparams.n_tp_encoder_layers < 0) {
+            SENSE_VOICE_LOG_ERROR("%s: invalid SenseVoice architecture dimensions\n", __func__);
+            return false;
+        }
 
         if (sense_voice.model_type == "SenseVoiceLarge") {
-            hparams.n_decoder_hidden_state =
-                    gguf_get_val_i32(gguf_ctx, gguf_find_key(gguf_ctx, "model.inner_dim"));
-            hparams.n_decoder_linear_units = gguf_get_val_i32(
-                    gguf_ctx, gguf_find_key(gguf_ctx, "decoder.linear_units"));
-            hparams.n_decoder_attention_heads = gguf_get_val_i32(
-                    gguf_ctx, gguf_find_key(gguf_ctx, "decoder.attention_heads"));
-            hparams.n_decoder_layers = gguf_get_val_i32(
-                    gguf_ctx, gguf_find_key(gguf_ctx, "decoder.num_blocks"));
+            if (!read_req_i32("model.inner_dim", hparams.n_decoder_hidden_state) ||
+                !read_req_i32("decoder.linear_units", hparams.n_decoder_linear_units) ||
+                !read_req_i32("decoder.attention_heads", hparams.n_decoder_attention_heads) ||
+                !read_req_i32("decoder.num_blocks", hparams.n_decoder_layers)) {
+                return false;
+            }
         }
 
         // for the big tensors, we have the option to store the data in 16-bit
@@ -192,8 +208,16 @@ bool sense_voice_model_load(const char *path_model, sense_voice_context &sctx) {
     {
         std::string word;
 
-        const int token_idx = gguf_find_key(gguf_ctx, "tokenizer.ggml.tokens");
-        const int n_vocab = gguf_get_arr_n(gguf_ctx, token_idx);
+        const int64_t token_idx = gguf_find_key(gguf_ctx, "tokenizer.ggml.tokens");
+        if (token_idx < 0 || gguf_get_kv_type(gguf_ctx, token_idx) != GGUF_TYPE_ARRAY ||
+            gguf_get_arr_type(gguf_ctx, token_idx) != GGUF_TYPE_STRING) {
+            SENSE_VOICE_LOG_ERROR("%s: missing tokenizer.ggml.tokens array\n", __func__);
+            return false;
+        }
+        const int n_vocab = static_cast<int>(gguf_get_arr_n(gguf_ctx, token_idx));
+        if (n_vocab <= 0) {
+            return false;
+        }
 
         if (n_vocab != sense_voice.hparams.n_vocab) {
             SENSE_VOICE_LOG_ERROR(
@@ -219,14 +243,12 @@ bool sense_voice_model_load(const char *path_model, sense_voice_context &sctx) {
         // iOS 键盘扩展硬内存红线约 177 MiB：强制使用只读 mmap 映射权重页（洁净文件页不计入 phys_footprint）
         int fd = open(path_model, O_RDONLY);
         if (fd < 0) {
-            gguf_free(gguf_ctx);
             SENSE_VOICE_LOG_ERROR("%s: failed to open %s for mmap\n", __func__, path_model);
             return false;
         }
         struct stat st{};
         if (fstat(fd, &st) != 0 || st.st_size <= 0) {
             close(fd);
-            gguf_free(gguf_ctx);
             SENSE_VOICE_LOG_ERROR("%s: fstat failed for %s\n", __func__, path_model);
             return false;
         }
@@ -234,7 +256,6 @@ bool sense_voice_model_load(const char *path_model, sense_voice_context &sctx) {
         void *mapped = mmap(nullptr, file_size, PROT_READ, MAP_SHARED, fd, 0);
         close(fd);
         if (mapped == MAP_FAILED) {
-            gguf_free(gguf_ctx);
             SENSE_VOICE_LOG_ERROR("%s: mmap failed for %s\n", __func__, path_model);
             return false;
         }
@@ -246,25 +267,22 @@ bool sense_voice_model_load(const char *path_model, sense_voice_context &sctx) {
             munmap(mapped, file_size);
             sctx.model.mmap_addr = nullptr;
             sctx.model.mmap_size = 0;
-            gguf_free(gguf_ctx);
             SENSE_VOICE_LOG_ERROR("%s: failed to create mmap backend buffer\n", __func__);
             return false;
         }
 
-        const int n_tensors = gguf_get_n_tensors(gguf_ctx);
+        const int64_t n_tensors = gguf_get_n_tensors(gguf_ctx);
         const size_t data_offset = gguf_get_data_offset(gguf_ctx);
-        for (int i = 0; i < n_tensors; ++i) {
+        for (int64_t i = 0; i < n_tensors; ++i) {
             const std::string name = gguf_get_tensor_name(gguf_ctx, i);
             struct ggml_tensor *cur = ggml_get_tensor(sctx.model.ctx, name.c_str());
             if (!cur) {
-                gguf_free(gguf_ctx);
                 SENSE_VOICE_LOG_ERROR("%s: missing tensor %s\n", __func__, name.c_str());
                 return false;
             }
             const size_t offset = data_offset + gguf_get_tensor_offset(gguf_ctx, i);
             const size_t nbytes = ggml_nbytes(cur);
             if (offset > file_size || nbytes > file_size - offset) {
-                gguf_free(gguf_ctx);
                 SENSE_VOICE_LOG_ERROR("%s: tensor %s out of file bounds\n", __func__, name.c_str());
                 return false;
             }
@@ -273,7 +291,7 @@ bool sense_voice_model_load(const char *path_model, sense_voice_context &sctx) {
             cur->data = static_cast<uint8_t *>(mapped) + offset;
         }
         ggml_backend_buffer_set_usage(sctx.model.buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        gguf_free(gguf_ctx);
+        gguf_guard.release();
     }
 
     {
@@ -320,6 +338,16 @@ bool sense_voice_model_load(const char *path_model, sense_voice_context &sctx) {
 
             sense_voice.model->ctc_out_linear_weight = sense_voice.tensors["ctc.ctc_lo.weight"];
             sense_voice.model->ctc_out_linear_bias = sense_voice.tensors["ctc.ctc_lo.bias"];
+            if (!sense_voice.model->embedding ||
+                !sense_voice.model->encoder->e_after_norm_w ||
+                !sense_voice.model->encoder->e_after_norm_b ||
+                !sense_voice.model->encoder->e_tp_norm_w ||
+                !sense_voice.model->encoder->e_tp_norm_b ||
+                !sense_voice.model->ctc_out_linear_weight ||
+                !sense_voice.model->ctc_out_linear_bias) {
+                SENSE_VOICE_LOG_ERROR("%s: missing required SenseVoice core tensors\n", __func__);
+                return false;
+            }
         }
     }
 
@@ -456,7 +484,7 @@ static bool sense_voice_sched_graph_init(
     auto &sched = allocr.sched;
     auto &meta = allocr.meta;
 
-    sched = ggml_backend_sched_new(backends.data(), nullptr, backends.size(), SENSE_VOICE_MAX_NODES, false, true);
+    sched = ggml_backend_sched_new(backends.data(), nullptr, static_cast<int>(backends.size()), SENSE_VOICE_MAX_NODES, false, true);
 
     meta.resize(ggml_tensor_overhead() * SENSE_VOICE_MAX_NODES +
                 ggml_graph_overhead());
@@ -603,7 +631,7 @@ struct sense_voice_state *sense_voice_init_state(sense_voice_context *ctx) {
 
 //  500 -> 00:05.000
 // 6000 -> 01:00.000
-static std::string to_timestamp(int64_t t, bool comma = false) {
+[[maybe_unused]] static std::string to_timestamp(int64_t t, bool comma = false) {
     int64_t msec = t * 10;
     int64_t hr = msec / (1000 * 60 * 60);
     msec = msec - hr * (1000 * 60 * 60);
@@ -672,14 +700,14 @@ struct sense_voice_context *sense_voice_small_init_from_file_with_params(const c
 int sense_voice_pcm_to_feature_with_state(struct sense_voice_context *ctx,
                                           struct sense_voice_state *state,
                                           std::vector<double> &pcmf32,
-                                          bool debug,
+                                          bool /*debug*/,
                                           int n_threads) {
     const int64_t t_start_us = ggml_time_us();
 
     struct sense_voice_cmvn cmvn;
     cmvn.cmvn_means = std::vector<float>(CMVN_MEANS, CMVN_MEANS + cmvn_length);
     cmvn.cmvn_vars = std::vector<float>(CMVN_VARS, CMVN_VARS + cmvn_length);
-    if (!fbank_lfr_cmvn_feature(pcmf32, pcmf32.size(),
+    if (!fbank_lfr_cmvn_feature(pcmf32, static_cast<int>(pcmf32.size()),
                                 state->feature.frame_size,
                                 state->feature.frame_step,
                                 state->feature.n_mel,
@@ -704,7 +732,7 @@ int sense_voice_pcm_to_feature_with_state(struct sense_voice_context *ctx,
         state->feature.tensor = nullptr;
         
         // init features
-        state->feature.n_len = state->feature.data.size() / (state->feature.n_mel * state->feature.lfr_m);
+        state->feature.n_len = static_cast<int>(state->feature.data.size() / (state->feature.n_mel * state->feature.lfr_m));
         state->feature.ctx = ggml_init({ggml_tensor_overhead(), nullptr, true});
         state->feature.tensor = ggml_new_tensor_2d(state->feature.ctx,
                                                    GGML_TYPE_F32,
@@ -789,11 +817,11 @@ int sense_voice_full_parallel(struct sense_voice_context *ctx,
                               sense_voice_full_params &params,
                               std::vector<double> &pcmf32,
                               int n_samples,
-                              int n_processors) {
+                              int /*n_processors*/) {
     return sense_voice_full_with_state(ctx, ctx->state, params, pcmf32, n_samples);
 }
 
-void sense_voice_print_output(struct sense_voice_context *ctx, bool need_prefix, bool use_itn, bool refresh_self) {
+void sense_voice_print_output(struct sense_voice_context *ctx, bool need_prefix, bool /*use_itn*/, bool refresh_self) {
     for (size_t i = (need_prefix ? 0 : 4); i < ctx->state->ids.size(); i++) {
         int id = ctx->state->ids[i];
         if (i > 0 && ctx->state->ids[i - 1] == ctx->state->ids[i])
@@ -806,7 +834,7 @@ void sense_voice_print_output(struct sense_voice_context *ctx, bool need_prefix,
 
 int sense_voice_batch_pcm_to_feature_with_state(struct sense_voice_context *ctx,
                                                 struct sense_voice_state *state,
-                                                bool debug,
+                                                bool /*debug*/,
                                                 int n_threads) {
     const int64_t t_start_us = ggml_time_us();
     struct sense_voice_cmvn cmvn;
@@ -823,7 +851,7 @@ int sense_voice_batch_pcm_to_feature_with_state(struct sense_voice_context *ctx,
             pcmf32.insert(pcmf32.end(), max_len - pcmf32.size(), 0);
         }
         // 这里实际上可以const。
-        fbank_lfr_cmvn_feature(pcmf32, pcmf32.size(),
+        fbank_lfr_cmvn_feature(pcmf32, static_cast<int>(pcmf32.size()),
                                state->feature.frame_size,
                                state->feature.frame_step,
                                state->feature.n_mel,
@@ -847,7 +875,7 @@ int sense_voice_batch_pcm_to_feature_with_state(struct sense_voice_context *ctx,
         state->feature.tensor = nullptr;
         
         // init features
-        state->feature.n_len = state->feature.data.size() / (state->feature.n_mel * state->feature.lfr_m);
+        state->feature.n_len = static_cast<int>(state->feature.data.size() / (state->feature.n_mel * state->feature.lfr_m));
         state->feature.ctx = ggml_init({ggml_tensor_overhead(), nullptr, true});
         state->feature.tensor = ggml_new_tensor_3d(state->feature.ctx,
                                                    GGML_TYPE_F32,
@@ -967,11 +995,11 @@ int sense_voice_batch_pcmf(struct sense_voice_context *ctx, const sense_voice_fu
     return 0;
 }
 
-void sense_voice_batch_print_output(struct sense_voice_context *ctx, bool need_prefix, bool use_itn, bool refresh_self) {
+void sense_voice_batch_print_output(struct sense_voice_context *ctx, bool need_prefix, bool /*use_itn*/, bool refresh_self) {
     SENSE_VOICE_LOG_INFO("=======================================\n");
     SENSE_VOICE_LOG_INFO("batch size: %ld\n", ctx->state->segmentIDs.size());
     for (size_t i = 0; i < ctx->state->segmentIDs.size(); i++) {
-        const int resultID = ctx->state->segmentIDs[i];
+        const size_t resultID = ctx->state->segmentIDs[i];
         const sense_voice_segment &result = ctx->state->result_all[resultID];
         printf("[%.2f-%.2f]", result.t0 * 1.0 / SENSE_VOICE_SAMPLE_RATE, result.t1 * 1.0 / SENSE_VOICE_SAMPLE_RATE);
         for (size_t j = (need_prefix ? 0 : 4); j < result.tokens.size(); j++) {

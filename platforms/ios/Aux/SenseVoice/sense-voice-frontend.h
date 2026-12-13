@@ -132,14 +132,14 @@ bool load_wav_file(const char *filename, int32_t *sampling_rate,
 
 
 template<typename T>
-bool vad_energy_zcr(const typename std::vector<T>::const_iterator& pcmf32, size_t siz, int sample_rate, T energy_threshold = 0.01, T zcr_threshold = 0.2, bool verbose = false)
+bool vad_energy_zcr(const typename std::vector<T>::const_iterator& pcmf32, size_t siz, int /*sample_rate*/, T energy_threshold = 0.01, T zcr_threshold = 0.2, bool verbose = false)
 {
     const int frame_size = 256; // 16ms at 16kHz
     const int frame_shift = 128; // 50% overlap
     
     if (siz < frame_size) return false;
 
-    int num_frames = (siz - frame_size) / frame_shift + 1;
+    int num_frames = static_cast<int>((siz - frame_size) / frame_shift + 1);
     std::vector<T> energies(num_frames);
     std::vector<T> zcrs(num_frames);
 

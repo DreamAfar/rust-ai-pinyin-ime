@@ -49,10 +49,10 @@ static struct ggml_tensor * ggml_mul_mat_pad(struct ggml_context * ctx, struct g
 #define ggml_mul_mat ggml_mul_mat_pad
 #endif
 
-static const size_t MB = 1ull * 1024 * 1024;
+[[maybe_unused]] static const size_t MB = 1ull * 1024 * 1024;
 
 
-struct sense_voice_context *sense_voice_init(struct gguf_context *g_context) {
+struct sense_voice_context *sense_voice_init(struct gguf_context * /*g_context*/) {
     ggml_time_init();
 
     struct sense_voice_context *ctx = new sense_voice_context;
@@ -131,8 +131,8 @@ static struct ggml_tensor *encoder_layer_sanm_forward(const sense_voice_hparams 
         struct ggml_tensor *V;
         struct ggml_tensor *V_h;
 
-        int n_ctx = cur->ne[1];
-        int n_batch = cur->ne[2];
+        int n_ctx = static_cast<int>(cur->ne[1]);
+        int n_batch = static_cast<int>(cur->ne[2]);
         Q = ggml_add(ctx0,
                      ggml_mul_mat_pad(ctx0, layer.e_attn_ln_q_w, cur),
                      layer.e_attn_ln_q_b);

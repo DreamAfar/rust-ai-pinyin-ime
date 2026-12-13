@@ -19,7 +19,7 @@
 // and X_1 and Y_1 are the remaining views. X_1 and Y_1 end up being small matrices that can be processed with more
 // general-purpose kernels
 //
-static struct ggml_tensor * ggml_mul_mat_pad(struct ggml_context * ctx, struct ggml_tensor * x, struct ggml_tensor * y, int pad = 32) {
+[[maybe_unused]] static struct ggml_tensor * ggml_mul_mat_pad(struct ggml_context * ctx, struct ggml_tensor * x, struct ggml_tensor * y, int pad = 32) {
     // use padding only if dimension 0 is at least 8 times larger than the padding
     // else we won't get much benefit from the optimization
     const int n_pad_req = 8;
@@ -123,13 +123,13 @@ bool sense_voice_decode_internal(sense_voice_context &ctx,
                 ggml_backend_tensor_get(argmax_logit, state.ids.data(), 0, sizeof(int) * argmax_logit->ne[0]);
             }
             else {
-                const int32_t n_logits = argmax_logit->ne[0] * argmax_logit->ne[1];
+                const int32_t n_logits = static_cast<int32_t>(argmax_logit->ne[0] * argmax_logit->ne[1]);
                 // Get the tensor data into a temporary buffer
                 std::vector<int> temp_buffer(n_logits);
                 ggml_backend_tensor_get(argmax_logit, temp_buffer.data(), 0, sizeof(int) * n_logits);
                 for(int32_t i = 0; i < argmax_logit->ne[1]; i++)
                 {
-                    int posL = i * argmax_logit->ne[0];
+                    int posL = static_cast<int>(i * argmax_logit->ne[0]);
                     state.result_all[state.segmentIDs[i]].tokens = std::vector<int>(temp_buffer.begin() + posL, temp_buffer.begin() + posL + argmax_logit->ne[0]);
                 }
             }

@@ -20,7 +20,7 @@ std::vector<double> w_(SIN_COS_N_COUNT / 2);
 void rdft(int n, int isgn, double *a, int *ip, double *w);
 
 static void rfft(const std::vector<double> &in) {
-  int n = in.size();
+  int n = static_cast<int>(in.size());
   rdft(n, 1, (double *)in.data(), ip_.data(), (double *)w_.data());
 
 }
@@ -76,7 +76,7 @@ static void fbank_feature_worker_thread(int ith,
 
     {
         // init window default 0, initialization values may result in NaN on arm cpu.
-        for (int k = frame_size; k < window.size(); k++) {
+        for (size_t k = static_cast<size_t>(frame_size); k < window.size(); k++) {
             window[k] = 0;
         }
     }
@@ -280,7 +280,7 @@ static void fbank_feature_worker_thread_float(int ith,
 
     {
         // init window default 0, initialization values may result in NaN on arm cpu.
-        for (int k = frame_size; k < window.size(); k++) {
+        for (size_t k = static_cast<size_t>(frame_size); k < window.size(); k++) {
             window[k] = 0;
         }
     }

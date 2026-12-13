@@ -29,8 +29,8 @@ private func ime_sv_free_string(_ text: UnsafeMutablePointer<CChar>?)
 /// - `finish()` / `cancel()` 完成后立即调用 `ime_sv_free` 释放计算图缓冲，把内存交还给后续的本地 LLM 整理或选词。
 @MainActor
 final class SenseVoiceTranscriber {
-    private static let targetSampleRate: Double = 16_000
-    private static let inferenceThreads: Int32 = 4
+    nonisolated private static let targetSampleRate: Double = 16_000
+    nonisolated private static let inferenceThreads: Int32 = 4
 
     /// 跨线程共享的原生句柄与取消标志：所有 `ime_sv_*` 调用都在同一条串行队列上执行，确保无数据竞争。
     private final class NativeRuntime: @unchecked Sendable {
