@@ -2,7 +2,11 @@ import UIKit
 
 /// 没在输入时候选栏位置上的工具条：
 /// - 默认：左边是快捷设置按钮 + 状态文字，右边是收起键盘；
-/// - 快捷设置面板展开时：左边变为返回 `<`，中间显示面板标题或提示，右边变为关闭 `⊗`（同元输入法两级防误触交互）。
+/// - 快捷设置面板展开时：左边变为返回 `<`，中间显示面板标题或提示，右边变为关闭 `⊗`。
+///
+/// 所有按钮的 frame 都在本视图 bounds 之内，并且**左右两端各留 `edgeInset` 的内缩**：
+/// 屏幕边缘是系统手势区，落在那一带的触摸会被系统压住判定，轻点容易被吞掉
+/// （齿轮在离左边缘 4pt 时就是这个症状：慢慢点也丢，按住却能触发）。
 final class IdleToolbarView: UIView {
     private let settingsButton = UIButton(type: .system)
     private let statusLabel = UILabel()
@@ -30,12 +34,13 @@ final class IdleToolbarView: UIView {
     private var isTransientStatus = false
     /// 提示自动淡出的待办；文字一变就换新的，旧的取消
     private var hideStatusWork: DispatchWorkItem?
-    /// 这一轮点击里「按下已经触发过」的键名，用来让抬手那次不重复触发（见 `attach`）
-    private var firedOnDown: Set<String> = []
 
     /// 一次性提示停留多久后淡出
     private static let transientStatusDuration: TimeInterval = 1.0
     private static let transientStatusFadeDuration: TimeInterval = 0.25
+
+    /// 左右两端的内缩，避开屏幕边缘的系统手势区
+    static let edgeInset: CGFloat = 14
 
     var horizontalInset: CGFloat = 0 {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
@@ -45,7 +50,7 @@ final class IdleToolbarView: UIView {
         super.init(frame: frame)
 
         // 这一排不是独占触摸区：工具栏上全是「点一下就切状态」的按钮，没有拖拽语义。
-        // 之前给齿轮设了 `isExclusiveTouch`（想让它的触摸不被别的视图抢走），副作用是
+        // 以前给齿轮设了 `isExclusiveTouch`（想让它的触摸不被别的视图抢走），副作用是
         // 手指还压着齿轮时，同一窗口里其它手指的触摸会被整片丢掉 —— 快速连点、拇指换手、
         // 打字途中顺手点一下，都会表现成「点了像没点」。多指各自生效才是按键区一直以来的规则。
         isMultipleTouchEnabled = true
@@ -53,16 +58,14 @@ final class IdleToolbarView: UIView {
         settingsButton.tintColor = KeyboardTheme.keyText
         // 按下即响应：等抬手（touchUpInside）期间手指一动就被判成滑走，
         // 面板的打开 / 返回全靠这一颗键，不能有这样一段真空
-        attach(settingsButton, "齿轮") { [weak self] in self?.onToggleSettings?() }
+        settingsButton.addAction(UIAction { [weak self] _ in self?.fire(.settings) }, for: .touchDown)
         addSubview(settingsButton)
 
         statusLabel.font = .systemFont(ofSize: 12.5, weight: .regular)
         statusLabel.textColor = KeyboardTheme.secondaryText
-        // 诊断读数（内存 + 点击统计）一行放不下，会被截成「延 20…」—— 后面「卡120ms」整段看不到，
-        // 而那正是判断「这个动作自己太重」的唯一依据，等于白测。
+        // 诊断读数（内存 + 点击统计）一行放不下，会被截成「延 20…」—— 后面「卡120ms」整段看不到。
         // 改成两行、按字符断行（中文没有空格，`byWordWrapping` 断不开）。
-        // 多行时 `adjustsFontSizeToFitWidth` 根本不生效，所以关掉它 ——
-        // 原来那个 0.8 倍下限也只是让截断来得晚一点，仍然看不全。
+        // 多行时 `adjustsFontSizeToFitWidth` 根本不生效，所以关掉它。
         statusLabel.numberOfLines = 2
         statusLabel.lineBreakMode = .byCharWrapping
         statusLabel.adjustsFontSizeToFitWidth = false
@@ -70,54 +73,21 @@ final class IdleToolbarView: UIView {
 
         // 工具栏这一排全部按下即触发：这里没有需要「按住不放」的操作，
         // 多等一次抬手只会让点按变成「点了没反应」。
-        // 五颗键都过一遍点击读数，触点 / 响应才配得平（只包一部分的话，
-        // 没包的那几颗会一直算成「到了没响应」）。
-        attach(voiceButton, "语音") { [weak self] in self?.onToggleVoice?() }
+        voiceButton.addAction(UIAction { [weak self] _ in self?.fire(.voice) }, for: .touchDown)
         addSubview(voiceButton)
 
-        attach(splitButton, "分离") { [weak self] in self?.onToggleSplit?() }
+        splitButton.addAction(UIAction { [weak self] _ in self?.fire(.split) }, for: .touchDown)
         addSubview(splitButton)
 
         // 诊断用：点一下在状态文字里显示键盘的 phys_footprint / 额度，再点一下收回去
-        attach(memoryButton, "内存") { [weak self] in self?.onToggleMemory?() }
+        memoryButton.addAction(UIAction { [weak self] _ in self?.fire(.memory) }, for: .touchDown)
         addSubview(memoryButton)
 
         dismissButton.tintColor = KeyboardTheme.keyText
-        attach(dismissButton, "收起键盘") { [weak self] in
-            guard let self else { return }
-            if self.isPanelOpen {
-                self.onToggleSettings?()
-            } else {
-                self.onDismiss?()
-            }
-        }
+        dismissButton.addAction(UIAction { [weak self] _ in self?.fire(.dismiss) }, for: .touchDown)
         addSubview(dismissButton)
 
         applyAppearance()
-    }
-
-    /// 给一颗按钮接上「按下即响应，抬手兜底」。
-    ///
-    /// 两个事件都注册同一个回调：正常情况按下那一下就跑了，抬手这一次由 `firedOnDown` 挡掉；
-    /// 万一按下这一下没派发到控件（正是「点了没反应」要修的那种），还有抬手这一次能救回来。
-    /// 不用时间窗口去重 —— 用户连点可以快到 100ms 一次，窗口要么挡不住重复、要么吃掉连点。
-    private func attach(_ button: UIButton, _ name: String, _ action: @escaping () -> Void) {
-        button.addAction(UIAction { [weak self] _ in
-            self?.trigger(name, onTouchDown: true, action)
-        }, for: .touchDown)
-        button.addAction(UIAction { [weak self] _ in
-            self?.trigger(name, onTouchDown: false, action)
-        }, for: .touchUpInside)
-    }
-
-    private func trigger(_ name: String, onTouchDown down: Bool, _ action: () -> Void) {
-        if down {
-            firedOnDown.insert(name)
-        } else if firedOnDown.remove(name) != nil {
-            // 按下那一下已经触发过，这次抬手属于同一次点击
-            return
-        }
-        KeyboardTapDiagnostics.shared.runAction(name, action)
     }
 
     required init?(coder: NSCoder) {
@@ -278,16 +248,16 @@ final class IdleToolbarView: UIView {
         let voiceWidth: CGFloat = 42
         let memoryWidth: CGFloat = 40
         let leftWidth: CGFloat = 42
-        // 不再留底部「防误触死区」：那一小段不响应触摸，落在这里的点击直接丢给下层，
-        // 用户只会觉得按钮时灵时不灵。这四个按钮的命中区就是它们各自的 frame。
+        // 左右两端各留 `edgeInset`：按钮不贴屏幕边缘（见类型注释）。
+        // 中间那几颗照旧从右边往回排，命中区就是它们各自的 frame。
         settingsButton.frame = CGRect(
-            x: horizontalInset + 4,
+            x: horizontalInset + Self.edgeInset,
             y: 0,
             width: leftWidth,
             height: bounds.height
         )
         dismissButton.frame = CGRect(
-            x: bounds.maxX - horizontalInset - rightWidth,
+            x: bounds.maxX - horizontalInset - Self.edgeInset - rightWidth,
             y: 0,
             width: rightWidth,
             height: bounds.height
@@ -346,24 +316,61 @@ final class IdleToolbarView: UIView {
         super.touchesEnded(touches, with: event)
         guard isPanelOpen, let touch = touches.first else { return }
         // 再判一次：万一某颗按钮没接住自己的触摸，冒泡上来也不该被当成「点空白」
-        guard touchTargetName(at: touch.location(in: self)) == nil else { return }
+        guard target(at: touch.location(in: self)) == nil else { return }
         onToggleSettings?()
     }
 
-    /// 诊断用：本视图坐标系里的这个点落在哪颗按钮上（没落在按钮上返回 nil）。
-    /// 状态文字、按钮之间的空隙都不算 —— 那里的点击本来就没有对应动作，
-    /// 混进来会把「触点 / 响应」的对比搅浑。
-    func touchTargetName(at point: CGPoint) -> String? {
-        guard !isHidden, window != nil else { return nil }
-        let targets: [(String, UIButton)] = [
-            ("齿轮", settingsButton),
-            ("收起键盘", dismissButton),
-            ("语音", voiceButton),
-            ("分离", splitButton),
-            ("内存", memoryButton),
+    /// 兜底：万一某颗按钮没接住自己的触摸（触摸落到了本视图而不是按钮上），按落点再路由一次。
+    ///
+    /// 落点确实在按钮上时 UIKit 会把触摸直接交给按钮，本方法根本不会被调用，所以不会重复触发；
+    /// `touch.view === self` 再兜一层 —— 某些版本里 `UIControl` 会把 `touchesBegan` 往上传，
+    /// 那样就会「按下 + 兜底」各触发一次，开关面板瞬间一开一关，看起来还是「点了没反应」。
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesBegan(touches, with: event)
+        guard let touch = touches.first, touch.view === self else { return }
+        guard let hit = target(at: touch.location(in: self)) else { return }
+        fire(hit)
+    }
+
+    // MARK: - 触发
+
+    /// 工具栏上的五颗键。路由和触发都走这一个枚举，避免「判定按名字、执行按按钮」两套逻辑对不上
+    private enum Target {
+        case settings, voice, split, memory, dismiss
+    }
+
+    private func fire(_ target: Target) {
+        switch target {
+        case .settings:
+            onToggleSettings?()
+        case .voice:
+            onToggleVoice?()
+        case .split:
+            onToggleSplit?()
+        case .memory:
+            onToggleMemory?()
+        case .dismiss:
+            // 面板展开时这一颗是「关闭设置」，回到键盘
+            if isPanelOpen {
+                onToggleSettings?()
+            } else {
+                onDismiss?()
+            }
+        }
+    }
+
+    /// 这个点落在哪颗键上（没落在任何一颗上返回 nil）
+    private func target(at point: CGPoint) -> Target? {
+        // 顺序和视觉上的层级无关：这五颗键的 frame 互不重叠，命中哪一颗都是唯一的
+        let candidates: [(Target, UIButton)] = [
+            (.settings, settingsButton),
+            (.dismiss, dismissButton),
+            (.voice, voiceButton),
+            (.split, splitButton),
+            (.memory, memoryButton),
         ]
-        for (name, button) in targets where !button.isHidden && button.frame.contains(point) {
-            return name
+        for (target, button) in candidates where !button.isHidden && button.frame.contains(point) {
+            return target
         }
         return nil
     }

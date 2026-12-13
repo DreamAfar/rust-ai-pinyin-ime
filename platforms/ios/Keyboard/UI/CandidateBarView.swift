@@ -8,16 +8,19 @@ protocol CandidateBarDelegate: AnyObject {
     func candidateBar(_ bar: CandidateBarView, isTouching: Bool)
     /// 滑到了末尾，需要下一页
     func candidateBarNeedsMore(_ bar: CandidateBarView)
-    func candidateBarDidToggleExpand(_ bar: CandidateBarView)
 }
 
-/// 横向滚动的候选栏，右侧是展开候选网格的按钮。候选格子复用。
+/// 横向滚动的候选栏。候选格子复用。
+///
+/// 这里**只有候选**：展开 / 收起候选的那颗按钮已经移到 `KeyboardRootView` 的顶部条上，
+/// 因为它的热区要盖住拼音行 + 候选行，而那块区域横跨两个视图。以前它长在这个视图里、
+/// 用负 y 的 frame 伸到父视图外面，于是这里必须重写 `point(inside:)` 和 `hitTest`
+/// 才能让它被点中 —— 命中区一旦靠重写维持，就很难再讲清楚「触摸到底该归谁」。
+/// 现在这个视图的 frame 就是它的全部，不需要任何命中重写。
 final class CandidateBarView: UIView, UIScrollViewDelegate {
     weak var delegate: CandidateBarDelegate?
 
     private let scrollView = TouchCancellingScrollView()
-    private let expandButton = UIButton(type: .system)
-    private let expandSeparator = UIView()
     /// 展开网格时候选栏位置上的提示
     private let summaryLabel = UILabel()
     private var cells: [CandidateCell] = []
@@ -26,17 +29,8 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
     private var landscape = false
     private var requestedMore = false
 
-    static let expandButtonWidth: CGFloat = 44
-
     var horizontalInset: CGFloat = 0 {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
-    }
-
-    /// 候选栏上方的拼音（编码）行高度，由 `KeyboardRootView` 在布局时给。
-    /// 展开按钮的可点区域要覆盖「拼音行 + 候选行」整行，跟空闲工具栏的收起键盘按钮一样大，
-    /// 不能只有候选词那么高（那样图标和词一样大，手指很难点中）。
-    var topRowExtraHeight: CGFloat = 0 {
-        didSet { if topRowExtraHeight != oldValue { setNeedsLayout() } }
     }
 
     override init(frame: CGRect) {
@@ -53,24 +47,11 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
         summaryLabel.font = .systemFont(ofSize: 15, weight: .medium)
         summaryLabel.textColor = KeyboardTheme.secondaryText
         addSubview(summaryLabel)
-        expandSeparator.backgroundColor = KeyboardTheme.separator
-        addSubview(expandSeparator)
-        expandButton.tintColor = KeyboardTheme.keyText
-        expandButton.accessibilityLabel = "展开候选"
-        // 展开 / 收起是打字途中最高频的「点一下就切状态」，没有拖拽语义，多指各自生效。
-        // 以前这里设了 `isExclusiveTouch`，想让展开按钮的触摸不被候选 cell 抢走；代价是
-        // 手指压着展开按钮期间（按下到抬手），同一窗口里其它手指的触摸会被整片丢掉 ——
-        // 快速连点、另一只手同时在候选栏上找词，都会表现成「点了像没点」。
+
+        // 这一排不是独占触摸区：候选格各自响应，多指互不影响。
+        // 以前这里设过 `isExclusiveTouch`，代价是手指压着候选时其它手指的触摸被整片丢掉，
+        // 快速连点、另一只手同时在候选栏上找词都会表现成「点了像没点」。
         isMultipleTouchEnabled = true
-        // 按下即切换，不等抬手：候选栏很矮，等 `touchUpInside` 的这段时间里手指稍微一动，
-        // 触摸就被判成滑走丢掉，用户只会觉得「点空了」
-        expandButton.addAction(UIAction { [weak self] _ in
-            guard let self else { return }
-            KeyboardTapDiagnostics.shared.runAction("展开候选") {
-                self.delegate?.candidateBarDidToggleExpand(self)
-            }
-        }, for: .touchDown)
-        addSubview(expandButton)
         setExpanded(false)
     }
 
@@ -78,12 +59,8 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
         fatalError("init(coder:) has not been implemented")
     }
 
+    /// 展开网格时，候选栏位置换成一行「全部候选」的提示
     func setExpanded(_ expanded: Bool) {
-        expandButton.setImage(
-            KeyboardSymbolCache.image(named: expanded ? "chevron.up" : "chevron.down", pointSize: 16, weight: .semibold),
-            for: .normal
-        )
-        expandButton.accessibilityLabel = expanded ? "收起候选" : "展开候选"
         scrollView.isHidden = expanded
         summaryLabel.isHidden = !expanded
     }
@@ -96,46 +73,21 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
         let restart = newCandidates.first != candidates.first || newCandidates.count < candidates.count
         candidates = newCandidates
         landscape = newLandscape
-        expandButton.isHidden = newCandidates.isEmpty
-        expandSeparator.isHidden = newCandidates.isEmpty
         layoutCells()
         if restart { scrollView.contentOffset = .zero }
     }
 
-    /// 展开按钮向上伸出候选栏、盖住拼音行（`topRowExtraHeight`）。默认的 `hitTest` 只在
-    /// 父视图自己的 bounds 里遍历子视图，伸出去那一段根本收不到触摸——按钮看着在那儿、
-    /// 按上去却没反应，就是因为这里。命中区跟按钮 frame 完全重合。
-    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        if !expandButton.isHidden, expandButton.frame.contains(point) { return true }
-        return super.point(inside: point, with: event)
-    }
-
-    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        if !expandButton.isHidden, expandButton.frame.contains(point) { return expandButton }
-        return super.hitTest(point, with: event)
-    }
-
-    /// 诊断用：本视图坐标系里的这个点是否落在展开按钮上（按钮向上盖住拼音行，`frame` 的 y 是负的，
-    /// 传进来的点已经换算到这个坐标系，不用再补高度）。
-    /// 名字用固定的「展开候选」而不是 `accessibilityLabel`：后者会在展开 / 收起之间变，
-    /// 和动作那一侧记的名字对不上，延迟就配不起来了。
-    func touchTargetName(at point: CGPoint) -> String? {
-        guard !isHidden, window != nil, !expandButton.isHidden, expandButton.frame.contains(point) else { return nil }
-        return "展开候选"
-    }
-
     override func layoutSubviews() {
         super.layoutSubviews()
-        let buttonX = bounds.maxX - Self.expandButtonWidth - horizontalInset
-        // 热区从候选栏向上盖住拼音行，高度 = 拼音行 + 候选行，与收起键盘按钮等高。
-        let fullHeight = bounds.height + topRowExtraHeight
-        expandButton.frame = CGRect(x: buttonX, y: -topRowExtraHeight, width: Self.expandButtonWidth, height: fullHeight)
-        expandSeparator.frame = CGRect(x: buttonX, y: -topRowExtraHeight + fullHeight * 0.25,
-                                       width: 1 / max(1, traitCollection.displayScale), height: fullHeight * 0.5)
-        let newFrame = CGRect(x: horizontalInset, y: 0, width: buttonX - horizontalInset, height: bounds.height)
-        summaryLabel.frame = newFrame.insetBy(dx: 12, dy: 0)
-        if scrollView.frame != newFrame {
-            scrollView.frame = newFrame
+        let frame = CGRect(
+            x: horizontalInset,
+            y: 0,
+            width: max(0, bounds.width - horizontalInset * 2),
+            height: bounds.height
+        )
+        summaryLabel.frame = frame.insetBy(dx: 12, dy: 0)
+        if scrollView.frame != frame {
+            scrollView.frame = frame
             layoutCells()
         }
     }

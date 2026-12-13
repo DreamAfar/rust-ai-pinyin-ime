@@ -193,9 +193,6 @@ final class KeyboardViewController: UIInputViewController {
     override func viewDidLoad() {
         let start = KeyboardTrace.now
         super.viewDidLoad()
-        // 进程代次 +1：键盘扩展被系统回收重启后，内存里的诊断计数会归零，
-        // 只有这个数（存 UserDefaults）能证明「中途重启过」
-        KeyboardTapDiagnostics.shared.noteProcessStart()
         feedback = KeyFeedback(view: rootView)
         rootView.keyboard.delegate = self
         rootView.keyboard.globeButton.addTarget(
@@ -236,15 +233,17 @@ final class KeyboardViewController: UIInputViewController {
         }
         // 下面这几个工具栏回调都挂在按钮的 `.touchDown` 上（按下即响应，不等抬手）。
         //
-        // **必须用 `scheduleRender()` 而不是 `render()`**：`.touchDown` 触发时这根手指的
-        // 触摸序列还没走完（up 还没到），同步 `render()` 里的 `setNeedsLayout` 会立刻重排
-        // 工具栏按钮的 frame —— UIKit 一旦发现触摸所在的视图几何变了，就把这次触摸判成无效，
-        // 后续 touch 全丢。表现就是「点齿轮没反应」，而且读数是「点了 6 下只记到 2 次、空 0」：
-        // 空 0 说明触摸压根没到根视图手势，不是点偏。
+        // 这里一律走 `scheduleRender()`：`.touchDown` 触发时这根手指的触摸序列还没走完
+        // （up 还没到），同步重排视图有被 UIKit 判成触摸无效的风险。异步到下一个 runloop，
+        // 触摸序列先正常结束，视觉上仍是「按下即变」（一帧，人眼看不出来）。
         //
-        // 反过来，点工具栏空白走的是 `touchesEnded`（序列末尾），所以那一侧 3/3 都记到了 ——
-        // 这个对比就是定位到这里的依据。异步到下一个 runloop，触摸序列先正常结束，
-        // 视觉上仍是「按下即变」（一帧，人眼看不出来）。
+        // 注意：这条**不是**「点齿轮没反应」的根因。那一轮试过把 `render()` 换成
+        // `scheduleRender()`，实测完全无效（读数一点没变）。一帧只有 16ms，而手指按住
+        // 50~150ms，照样落在序列中途。真正的修复是把边缘按钮从屏幕边缘内缩 14pt，
+        // 并让展开按钮搬出候选栏、不再靠负 frame 伸到父视图外 —— 见 `KeyboardRootView`。
+        rootView.onToggleExpand = { [weak self] in
+            self?.topBarDidToggleExpand()
+        }
         rootView.toolbar.onToggleSettings = { [weak self] in
             guard let self else { return }
             self.ensureSettingsLoaded()
@@ -303,9 +302,6 @@ final class KeyboardViewController: UIInputViewController {
         // 期间到达的触摸事件（比如点「展开候选」）只能排队等，表现就是「点了没反应，要多点几次」。
         // 改成合帧后，解码与重绘拆成两个 runloop，触摸事件在两者之间就能被派发，按钮立刻有反应。
         input.onChange = { [weak self] in self?.scheduleRender() }
-        // 顶部条按钮的点击读数（触点 / 响应 / 漏 / 延 / 卡）变了就只重刷状态行文字：
-        // 齿轮、展开这些动作不都走 `render()`，等下一次打字才刷新的话读数就看不见了
-        KeyboardTapDiagnostics.shared.onChange = { [weak self] in self?.refreshDiagnosticReadout() }
         input.onEngineCreated = { [weak self] engine in self?.ai.attach(engine) }
         input.onEngineDropped = { [weak self] in self?.aiStorage?.detachEngine() }
         let center = NotificationCenter.default
@@ -732,10 +728,8 @@ final class KeyboardViewController: UIInputViewController {
         // 设置还没从磁盘读回来时先留空，免得把默认的全拼名闪一下再改
         config.schemeBadge = chinese ? (hasLoadedSettings ? settings.shuangpin.badgeTitle : nil) : "英文"
         // 空格键左下角角标：调试开关打开时显示解码/上文耗时。这里不放内存读数——
-        // 内存读数仍留在工具栏状态行；解码/上文耗时才是「按钮不跟手」要看的两个数，
+        // 内存读数留在工具栏状态行；解码/上文耗时才是「按钮不跟手」要看的两个数，
         // 而它们只在打字/展开候选时变，工具栏那时又被盖住，所以挂到始终可见的空格键上。
-        // 顶部条按钮的点击读数（触点 / 响应 / 漏 / 延 / 卡）放在状态行，见 KeyboardTapDiagnostics。
-        KeyboardTapDiagnostics.shared.isEnabled = showsMemoryUsage
         config.diagnosticBadge = showsMemoryUsage ? diagnosticTimingText : nil
         rootView.keyboard.apply(config)
 
@@ -748,10 +742,13 @@ final class KeyboardViewController: UIInputViewController {
             let pager = input.pager
             rootView.strip.show(CompositionModel(view: input.view), landscape: landscape)
             rootView.bar.show(pager.candidates, hasMore: pager.hasMore, landscape: landscape)
+            // 展开按钮只在真有候选时出现；没有候选时点开也是空的
+            rootView.isExpandAvailable = !pager.candidates.isEmpty
             if rootView.isGridExpanded {
                 rootView.grid.show(pager.candidates, hasMore: pager.hasMore, landscape: landscape)
             }
         } else {
+            rootView.isExpandAvailable = false
             if hadActiveComposition {
                 hadActiveComposition = false
                 if pendingDeferredRestore == nil, pendingCompositions.mayHaveEntries, let docID = documentID {
@@ -793,7 +790,7 @@ final class KeyboardViewController: UIInputViewController {
             // 内存读数开着时状态行只显示占用/额度，不再挂「中文 · AI 选词已关闭」这类一次性状态：
             // 那半句把这一行挤得很长，尤其 34/77MB 本来一眼就能读完（工具栏状态行是给内存读数让位的）。
             // 关掉内存读数后走上面的状态文字，原来的中文/AI 状态照常恢复。
-            status = diagnosticStatusText
+            status = KeyboardMemory.statusText
             statusIsTransient = false
         }
         rootView.toolbar.setStatus(status, transient: statusIsTransient)
@@ -820,39 +817,10 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    /// 工具栏状态行的内存读数（内存读数开着时，状态行只显示占用/额度），
-    /// 后面再挂顶部条按钮的点击读数：`点触点/响应·漏N·延Xms·卡Yms`。
-    ///
-    /// 放在这里而不是空格键角标：角标宽度上限是键宽的一半（见 `KeyView` 布局），
-    /// 现有「解码 / 上文」已经占满，再塞会把字号缩到看不清。状态行有整条工具栏的宽度，
-    /// 而且空闲时（正是点齿轮、展开的时候）它一直在屏幕上。
-    ///
-    /// **两行**：拼成一行时工具栏状态区（约 200pt）放不下，「卡120ms」会被截掉。
-    /// 第一行内存、第二行点击统计，断点可控，也方便扫读。
-    private var diagnosticStatusText: String {
-        // 行尾是诊断版本号和两个跨进程的数：
-        // - `d7` 诊断版本号：确认装的是不是带新埋点的包
-        // - `g3` 键盘扩展进程被创建过几次：中途变大就是被系统回收重启了
-        // - `Σ6` 跨进程累计的落指次数：`Σ` 涨而 `点` 不涨 = 计数被重启清掉了
-        let diag = KeyboardTapDiagnostics.shared
-        var text = "\(KeyboardMemory.statusText) d7 g\(diag.generation) Σ\(diag.lifetimeTouchCount)"
-        let taps = diag.summary
-        if !taps.isEmpty { text += "\n" + taps }
-        return text
-    }
-
-    /// 空格键左下角的调试读数：只含解码 / 上文耗时（这是「按钮不跟手」要盯的两个数）。
-    /// 内存读数与按钮点击读数留在工具栏状态行，两者分开放，避免一行挤太长。
+    /// 空格键左下角的调试读数：只含解码 / 上文耗时。
+    /// 内存读数留在工具栏状态行，两者分开放，避免一行挤太长。
     private var diagnosticTimingText: String {
         "解码\(Int(input.lastDecodeMs.rounded()))ms·上文\(Int(input.lastContextXpcMs.rounded()))ms"
-    }
-
-    /// 点击读数变化时重刷诊断行。
-    /// 只改文字、不整屏 `render()`：那几十毫秒的重排正好落在「量按钮响应延迟」的枪口上。
-    /// 面板展开期间状态行是标题，`setStatus` 内部只在非面板态才会写文字，不会把标题覆盖掉。
-    private func refreshDiagnosticReadout() {
-        guard isViewLoaded, showsMemoryUsage else { return }
-        rootView.toolbar.setStatus(diagnosticStatusText, transient: false)
     }
 
     /// 内存占用每秒都在变，而 `render()` 只在按键时才跑：开着显示时单独挂一个 1 秒的定时器，
@@ -865,7 +833,7 @@ final class KeyboardViewController: UIInputViewController {
             guard let self, self.showsMemoryUsage else { return }
             // 与 render() 一致：内存读数开着时状态行只显示占用/额度，不带中文/AI 状态前缀
             self.rootView.toolbar.setStatus(
-                self.diagnosticStatusText,
+                KeyboardMemory.statusText,
                 transient: false
             )
         }
@@ -1040,7 +1008,8 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         input.loadMoreCandidates()
     }
 
-    func candidateBarDidToggleExpand(_ bar: CandidateBarView) {
+    /// 顶部条最右侧的展开 / 收起按钮（由 `KeyboardRootView` 自己持有，不再挂在候选栏上）
+    func topBarDidToggleExpand() {
         let expanded = !rootView.isGridExpanded
         // 一经按下就有触感与画面反馈：开关候选区这种高频操作，先给回应再谈速度
         feedback.keyDown()

@@ -29,6 +29,7 @@ ime_config*.json
 
 # 本地 AI 协作工具的工作目录（项目记忆、会话日志），不进版本库
 .workbuddy-ai/
+.workbuddy/
 
 # 编辑器 / 系统文件
 .vscode/
