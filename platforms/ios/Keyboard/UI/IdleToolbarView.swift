@@ -323,6 +323,18 @@ final class IdleToolbarView: UIView {
         )
     }
 
+    /// 面板展开时，点工具栏的空白处（状态文字、按钮之间的缝）也返回键盘。
+    ///
+    /// 返回箭头在最左、关闭键在最右，中间这一大片原本是死的：用户点上去毫无反应，
+    /// 就会以为「面板卡住了、关不掉」。落在按钮上的触摸由按钮自己消化，不会走到这里。
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesEnded(touches, with: event)
+        guard isPanelOpen, let touch = touches.first else { return }
+        // 再判一次：万一某颗按钮没接住自己的触摸，冒泡上来也不该被当成「点空白」
+        guard touchTargetName(at: touch.location(in: self)) == nil else { return }
+        onToggleSettings?()
+    }
+
     /// 诊断用：本视图坐标系里的这个点落在哪颗按钮上（没落在按钮上返回 nil）。
     /// 状态文字、按钮之间的空隙都不算 —— 那里的点击本来就没有对应动作，
     /// 混进来会把「触点 / 响应」的对比搅浑。

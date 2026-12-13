@@ -274,7 +274,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         if name == nil {
             name = toolbar.touchTargetName(at: convert(point, to: toolbar))
         }
-        guard let name else { return }
+        // 没命中按钮也记（记为「空」）：只记命中的话，「点了 6 下只显示 2 次」分不清是
+        // 手指点偏了还是触摸根本没到 —— 前者不用修，后者才是要找的问题
         KeyboardTapDiagnostics.shared.noteTouch(name, at: touchTime)
     }
 
@@ -366,6 +367,11 @@ final class KeyboardTapDiagnostics {
 
     private(set) var touchCount = 0
     private(set) var actionCount = 0
+    /// 落在顶部条上、但没命中任何按钮的触摸（手指点偏、点在状态文字或按钮间隙）。
+    ///
+    /// 单独计数而不是并进 `touchCount`：只记命中的话，「点了 6 下只显示 2 次」分不清是
+    /// 手指点偏了（用户操作）还是触摸被吞了（真要修的问题）。有「空N」就能一眼区分。
+    private(set) var blankTouchCount = 0
     private(set) var maxLatencyMs: Double = 0
     private(set) var maxBlockMs: Double = 0
 
@@ -385,14 +391,21 @@ final class KeyboardTapDiagnostics {
     func reset() {
         touchCount = 0
         actionCount = 0
+        blankTouchCount = 0
         maxLatencyMs = 0
         maxBlockMs = 0
         touchBeganAt.removeAll()
         onChange?()
     }
 
-    func noteTouch(_ name: String, at touchTime: CFTimeInterval) {
+    /// `name == nil` 表示这次触摸没命中任何按钮，只计入「空点」
+    func noteTouch(_ name: String?, at touchTime: CFTimeInterval) {
         guard isEnabled else { return }
+        guard let name else {
+            blankTouchCount += 1
+            onChange?()
+            return
+        }
         touchCount += 1
         touchBeganAt[name] = touchTime
         onChange?()
@@ -417,12 +430,17 @@ final class KeyboardTapDiagnostics {
         onChange?()
     }
 
-    /// 空格键角标里的那一段：`点12/12·卡3ms`（触点 / 响应，漏 = 到了但没响应）
+    /// 状态行里的那一段：`点12/12·漏1·空2·延3ms·卡3ms`
+    ///
+    /// - 点 a/b：命中按钮的触摸数 / 真正执行了动作的次数
+    /// - 漏：到了按钮上却没执行（`a - b`）
+    /// - 空：落在顶部条上但没命中任何按钮 —— 手指点偏，不是按钮的锅
     var summary: String {
-        guard touchCount > 0 || actionCount > 0 else { return "" }
+        guard touchCount > 0 || actionCount > 0 || blankTouchCount > 0 else { return "" }
         var text = "点\(touchCount)/\(actionCount)"
         let missed = touchCount - actionCount
         if missed > 0 { text += "·漏\(missed)" }
+        if blankTouchCount > 0 { text += "·空\(blankTouchCount)" }
         if maxLatencyMs >= 1 { text += "·延\(Int(maxLatencyMs.rounded()))ms" }
         if maxBlockMs >= 1 { text += "·卡\(Int(maxBlockMs.rounded()))ms" }
         return text
