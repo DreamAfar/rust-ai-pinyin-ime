@@ -57,10 +57,16 @@ final class IdleToolbarView: UIView {
         }, for: .touchDown)
         addSubview(settingsButton)
 
-        statusLabel.font = .systemFont(ofSize: 13, weight: .regular)
+        statusLabel.font = .systemFont(ofSize: 12.5, weight: .regular)
         statusLabel.textColor = KeyboardTheme.secondaryText
-        statusLabel.adjustsFontSizeToFitWidth = true
-        statusLabel.minimumScaleFactor = 0.8
+        // 诊断读数（内存 + 点击统计）一行放不下，会被截成「延 20…」—— 后面「卡120ms」整段看不到，
+        // 而那正是判断「这个动作自己太重」的唯一依据，等于白测。
+        // 改成两行、按字符断行（中文没有空格，`byWordWrapping` 断不开）。
+        // 多行时 `adjustsFontSizeToFitWidth` 根本不生效，所以关掉它 ——
+        // 原来那个 0.8 倍下限也只是让截断来得晚一点，仍然看不全。
+        statusLabel.numberOfLines = 2
+        statusLabel.lineBreakMode = .byCharWrapping
+        statusLabel.adjustsFontSizeToFitWidth = false
         addSubview(statusLabel)
 
         // 工具栏这一排全部按下即触发：这里没有需要「按住不放」的操作，
@@ -242,7 +248,7 @@ final class IdleToolbarView: UIView {
             dismissButton.accessibilityLabel = "收起键盘"
 
             statusLabel.text = normalStatus
-            statusLabel.font = .systemFont(ofSize: 13, weight: .regular)
+            statusLabel.font = .systemFont(ofSize: 12.5, weight: .regular)
             statusLabel.textColor = KeyboardTheme.secondaryText
             // 只有「还没排过淡出」才排（首次设置、从面板退回键盘）。
             // 展开 / 收起键盘、语音按钮显隐这类纯外观刷新不该把已经淡出的提示重新点亮。

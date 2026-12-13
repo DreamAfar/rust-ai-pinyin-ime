@@ -807,10 +807,13 @@ final class KeyboardViewController: UIInputViewController {
     /// 放在这里而不是空格键角标：角标宽度上限是键宽的一半（见 `KeyView` 布局），
     /// 现有「解码 / 上文」已经占满，再塞会把字号缩到看不清。状态行有整条工具栏的宽度，
     /// 而且空闲时（正是点齿轮、展开的时候）它一直在屏幕上。
+    ///
+    /// **两行**：拼成一行时工具栏状态区（约 200pt）放不下，「卡120ms」会被截掉。
+    /// 第一行内存、第二行点击统计，断点可控，也方便扫读。
     private var diagnosticStatusText: String {
         var text = KeyboardMemory.statusText
         let taps = KeyboardTapDiagnostics.shared.summary
-        if !taps.isEmpty { text += " · \(taps)" }
+        if !taps.isEmpty { text += "\n" + taps }
         return text
     }
 
