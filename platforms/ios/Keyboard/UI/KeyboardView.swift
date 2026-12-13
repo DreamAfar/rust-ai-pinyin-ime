@@ -48,6 +48,9 @@ final class KeyboardView: UIView {
         var schemeBadge: String? = nil
         /// 空格键左下角角标：调试读数（解码/上文耗时），仅调试开关打开时非 nil
         var diagnosticBadge: String? = nil
+        /// 空格键右下角角标：键盘内存占用（如「34/77MB」），仅调试开关打开时非 nil。
+        /// 以前这个读数挂在工具栏状态行上，打字时候选栏一出现就被盖住了，而空格键始终可见
+        var memoryBadge: String? = nil
     }
 
     weak var delegate: KeyboardViewDelegate?
@@ -119,6 +122,19 @@ final class KeyboardView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    /// 只更新空格键右下角的内存读数。每秒刷一次，走这里就不必让 `apply` 把四十几个键面重配一遍
+    func setMemoryBadge(_ text: String?) {
+        guard config.memoryBadge != text else { return }
+        config.memoryBadge = text
+        var spaceOrdinal = 0
+        for (i, spec) in specs.enumerated() where spec.action == .space {
+            // 分离键盘有两个空格键，角标只挂在左边那个
+            if config.split && spaceOrdinal > 0 { break }
+            spaceOrdinal += 1
+            keyViews[i].setTrailingBottomBadge(text)
+        }
+    }
+
     func apply(_ newConfig: Config, force: Bool = false) {
         let forceBuild = force || !isConfigured
         guard forceBuild || newConfig != config else { return }
@@ -160,6 +176,7 @@ final class KeyboardView: UIView {
                 // 分离键盘有两个空格键，角标只挂在左边那个
                 face.cornerBadge = newConfig.schemeBadge
                 face.bottomCornerBadge = newConfig.diagnosticBadge
+                face.trailingBottomBadge = newConfig.memoryBadge
             }
             keyViews[i].configure(face,
                                   accessibilityLabel: accessibilityTitle(for: spec),

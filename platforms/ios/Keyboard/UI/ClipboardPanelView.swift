@@ -5,15 +5,19 @@ protocol ClipboardPanelDelegate: AnyObject {
     func clipboardPanel(_ panel: ClipboardPanelView, didSelect text: String)
     func clipboardPanel(_ panel: ClipboardPanelView, didDelete id: UUID)
     func clipboardPanelDidTapClear(_ panel: ClipboardPanelView)
-    func clipboardPanelDidTapBack(_ panel: ClipboardPanelView)
     /// 任何点按都给一次触感（面板不知道按键音开没开，交给控制器）
     func clipboardPanelDidTouchDown(_ panel: ClipboardPanelView)
 }
 
-/// 剪贴板面板：占满整个键盘（和符号面板一样），自带底部「返回 / 清空」条。
+/// 剪贴板面板：只占按键区（工具栏留在上面），一条条记录上下滚动浏览。
 ///
 /// 历史存在键盘自己的容器里（`ClipboardStore`）。系统剪贴板只在面板打开时读一次 ——
 /// iOS 不允许键盘后台监听剪贴板，读一次就会弹一次「允许粘贴」，这是系统行为。
+///
+/// 布局要点：
+/// - **列表左右留边距**，行是浮在背景上的圆角卡片，不贴着屏幕边（贴边时手指一滑就出屏）；
+/// - 底部一条 30pt 的页脚放「共 N 条」和「清空」，不再像以前那样占一条整高的返回条 ——
+///   收起面板靠工具栏上那颗剪贴板键再点一次，和语音面板一样。
 final class ClipboardPanelView: UIView, UIScrollViewDelegate {
     struct State: Equatable {
         var entries: [ClipboardEntry] = []
@@ -32,17 +36,18 @@ final class ClipboardPanelView: UIView, UIScrollViewDelegate {
     private let emptyLabel = UILabel()
     private var rows: [ClipboardRowView] = []
 
-    private let bottomBar = UIView()
-    private let bottomTopLine = UIView()
-    private let backButton = UIButton(type: .system)
-    private let titleLabel = UILabel()
+    private let footer = UIView()
+    private let footerTopLine = UIView()
+    private let countLabel = UILabel()
     private let clearButton = UIButton(type: .system)
 
     private var state = State()
 
-    private static let portraitRowHeight: CGFloat = 56
+    private static let portraitRowHeight: CGFloat = 58
     private static let landscapeRowHeight: CGFloat = 46
-    private static let bottomBarHeight: CGFloat = 40
+    private static let footerHeight: CGFloat = 30
+    /// 列表左右边距：行不贴屏幕边
+    private static let sideMargin: CGFloat = 10
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -61,33 +66,18 @@ final class ClipboardPanelView: UIView, UIScrollViewDelegate {
         emptyLabel.textColor = KeyboardTheme.secondaryText
         addSubview(emptyLabel)
 
-        bottomBar.backgroundColor = KeyboardTheme.background
-        addSubview(bottomBar)
+        addSubview(footer)
+        footerTopLine.backgroundColor = KeyboardTheme.separator
+        footer.addSubview(footerTopLine)
 
-        bottomTopLine.backgroundColor = KeyboardTheme.separator
-        bottomBar.addSubview(bottomTopLine)
-
-        backButton.setTitle("返回", for: .normal)
-        backButton.titleLabel?.font = .systemFont(ofSize: 14)
-        backButton.tintColor = KeyboardTheme.keyText
-        backButton.accessibilityLabel = "返回"
-        backButton.addAction(UIAction { [weak self] _ in
-            guard let self else { return }
-            self.delegate?.clipboardPanelDidTouchDown(self)
-            self.delegate?.clipboardPanelDidTapBack(self)
-        }, for: .touchUpInside)
-        bottomBar.addSubview(backButton)
-
-        titleLabel.text = "剪贴板"
-        titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
-        titleLabel.textColor = KeyboardTheme.secondaryText
-        titleLabel.textAlignment = .center
-        bottomBar.addSubview(titleLabel)
+        countLabel.font = .systemFont(ofSize: 12)
+        countLabel.textColor = KeyboardTheme.secondaryText
+        footer.addSubview(countLabel)
 
         // 清空是破坏性操作：点两次才执行（键盘扩展里弹不出确认框），和「清空记忆」同一个套路
         clearButton.setTitle("清空", for: .normal)
-        clearButton.titleLabel?.font = .systemFont(ofSize: 14)
-        clearButton.tintColor = KeyboardTheme.keyText
+        clearButton.titleLabel?.font = .systemFont(ofSize: 12.5)
+        clearButton.tintColor = KeyboardTheme.secondaryText
         clearButton.accessibilityLabel = "清空剪贴板历史"
         clearButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
@@ -99,7 +89,7 @@ final class ClipboardPanelView: UIView, UIScrollViewDelegate {
                 self.armClear()
             }
         }, for: .touchUpInside)
-        bottomBar.addSubview(clearButton)
+        footer.addSubview(clearButton)
     }
 
     required init?(coder: NSCoder) {
@@ -120,7 +110,7 @@ final class ClipboardPanelView: UIView, UIScrollViewDelegate {
             guard let self else { return }
             self.clearArmed = false
             self.clearButton.setTitle("清空", for: .normal)
-            self.clearButton.tintColor = KeyboardTheme.keyText
+            self.clearButton.tintColor = KeyboardTheme.secondaryText
         }
         clearDisarmWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
@@ -131,7 +121,7 @@ final class ClipboardPanelView: UIView, UIScrollViewDelegate {
         clearDisarmWork = nil
         clearArmed = false
         clearButton.setTitle("清空", for: .normal)
-        clearButton.tintColor = KeyboardTheme.keyText
+        clearButton.tintColor = KeyboardTheme.secondaryText
     }
 
     // MARK: - 内容
@@ -158,21 +148,23 @@ final class ClipboardPanelView: UIView, UIScrollViewDelegate {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let barHeight = Self.bottomBarHeight
+        let footerHeight = Self.footerHeight
         let listFrame = CGRect(
-            x: 0, y: 0, width: bounds.width, height: max(0, bounds.height - barHeight))
+            x: 0, y: 0, width: bounds.width, height: max(0, bounds.height - footerHeight))
         if scrollView.frame != listFrame { scrollView.frame = listFrame }
-        emptyLabel.frame = listFrame.insetBy(dx: 24, dy: 0)
+        let side = Self.sideMargin + horizontalInset
+        emptyLabel.frame = listFrame.insetBy(dx: max(side, 24), dy: 0)
 
-        bottomBar.frame = CGRect(x: 0, y: bounds.height - barHeight, width: bounds.width, height: barHeight)
-        bottomTopLine.frame = CGRect(
-            x: 0, y: 0, width: bounds.width, height: 1 / max(1, traitCollection.displayScale))
-        backButton.frame = CGRect(x: horizontalInset + 8, y: 0, width: 64, height: barHeight)
+        footer.frame = CGRect(
+            x: 0, y: bounds.height - footerHeight, width: bounds.width, height: footerHeight)
+        footerTopLine.frame = CGRect(
+            x: side, y: 0, width: max(0, bounds.width - side * 2),
+            height: 1 / max(1, traitCollection.displayScale))
+        countLabel.frame = CGRect(x: side + 2, y: 0, width: 120, height: footerHeight)
+        let clearWidth = clearArmed ? 76 : 48
         clearButton.frame = CGRect(
-            x: bounds.width - horizontalInset - 8 - 82, y: 0, width: 82, height: barHeight)
-        let titleX = backButton.frame.maxX + 4
-        titleLabel.frame = CGRect(
-            x: titleX, y: 0, width: max(0, clearButton.frame.minX - 4 - titleX), height: barHeight)
+            x: bounds.width - side - clearWidth, y: 0, width: clearWidth, height: footerHeight)
+        countLabel.text = "共 \(state.entries.count) 条"
         clearButton.isHidden = state.entries.isEmpty
 
         layoutRows()
@@ -183,7 +175,8 @@ final class ClipboardPanelView: UIView, UIScrollViewDelegate {
         let width = scrollView.bounds.width
         guard width > 0 else { return }
         let height = rowHeight
-        let inset = horizontalInset
+        let side = Self.sideMargin + horizontalInset
+        let rowWidth = max(0, width - side * 2)
 
         while rows.count < state.entries.count {
             let row = ClipboardRowView()
@@ -197,7 +190,7 @@ final class ClipboardPanelView: UIView, UIScrollViewDelegate {
                 continue
             }
             row.isHidden = false
-            row.frame = CGRect(x: inset, y: y, width: max(0, width - inset * 2), height: height - 6)
+            row.frame = CGRect(x: side, y: y, width: rowWidth, height: height - 6)
             y += height
         }
         scrollView.contentSize = CGSize(width: width, height: y)

@@ -94,6 +94,19 @@ final class KeyboardLogicTests: XCTestCase {
         }
     }
 
+    /// 空格键右下角那个紧凑读数：`34/77MB`。拿不到额度时退化成 `34MB`，不能出现 `0/0MB`
+    func testKeyboardMemoryBadgeText() {
+        XCTAssertGreaterThan(KeyboardMemory.usedBytes, 1_000_000, "phys_footprint 应该是个真实数值")
+        XCTAssertTrue(KeyboardMemory.badgeText.hasSuffix("MB"))
+        if KeyboardMemory.limitBytes == 0 {
+            XCTAssertFalse(KeyboardMemory.badgeText.contains("/"), "拿不到额度时不该出现 `已用/额度`")
+        } else {
+            XCTAssertTrue(KeyboardMemory.badgeText.contains("/"))
+        }
+        // 角标只有半个键宽，不能把整句「内存 已用…/上限…MB」塞进去
+        XCTAssertLessThan(KeyboardMemory.badgeText.count, 12)
+    }
+
     // MARK: - 删除键滑动删除
 
     /// 造一个只有一个删除键的跟踪器，键帽占满 0..100 × 0..54

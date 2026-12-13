@@ -7,8 +7,7 @@ enum QuickSettingsToggle: CaseIterable {
     case typoCorrection
     case keyClickSound
     case haptics
-    /// 内存读数（调试用）：打开后工具栏状态行显示键盘的内存占用 / 额度。
-    /// 原来它是工具栏上的一颗芯片按钮，为了给剪贴板 / 常用语腾位置挪到这里
+    /// 内存读数（调试用）：打开后空格键右下角显示键盘的内存占用 / 额度
     case memoryReadout
 }
 
@@ -22,8 +21,15 @@ protocol QuickSettingsPanelDelegate: AnyObject {
     func quickSettingsPanelDidTouchDownLink(_ panel: QuickSettingsPanelView)
 }
 
-/// 点击工具栏左上角设置按钮后，在按键区原位展开的快捷配置面板（不改变键盘高度、不直接跳出当前宿主应用）。
-final class QuickSettingsPanelView: UIView {
+/// 点击工具栏齿轮后，在按键区原位展开的快捷配置面板（不改变键盘高度、不跳出宿主应用）。
+///
+/// 版式是**一行 4 格的平铺网格**：所有项（AI 模式、各种开关、清空记忆、打开 App）都是同一尺寸的
+/// 磁贴，不再分「3 张大卡片 + 一排小磁贴 + 一条底栏」三套尺寸。放不下就横向翻页，
+/// 页数由按键区高度决定 —— 竖屏一屏放得下 12 格，横屏 8 格（于是横屏会分成两页）。
+///
+/// 为什么要平铺：原来三种尺寸的块混在一起，用户得先认出「这块是模式、那块是开关」；
+/// 而且横屏时底栏会被压到 30pt 以下，文字直接糊成一团。统一成一种格子后，只剩「按哪一格」一个问题。
+final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
     struct State: Equatable {
         var settings = IMESettings()
         var hasFullAccess = false
@@ -36,96 +42,285 @@ final class QuickSettingsPanelView: UIView {
         var showsMemoryUsage = false
     }
 
+    /// 面板上的一格
+    private enum Item {
+        case mode(IMESettings.AIMode)
+        case scheme
+        case toggle(QuickSettingsToggle)
+        case clearMemory
+        case openApp
+    }
+
     weak var delegate: QuickSettingsPanelDelegate?
 
     var horizontalInset: CGFloat = 0 {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
     }
 
-    private let appleCard = ModeCardButton()
-    private let localCard = ModeCardButton()
-    private let offCard = ModeCardButton()
+    private let scrollView = UIScrollView()
+    private var pageViews: [UIView] = []
+    private let pageControl = UIPageControl()
+    private var tiles: [String: ToggleTileButton] = [:]
 
-    private let splitTile = ToggleTileButton()
-    private let schemeTile = ToggleTileButton()
-    private let emojiTile = ToggleTileButton()
-    private let typoTile = ToggleTileButton()
-    private let soundTile = ToggleTileButton()
-    private let hapticsTile = ToggleTileButton()
-    /// 内存读数（调试用），见 `QuickSettingsToggle.memoryReadout`
-    private let memoryTile = ToggleTileButton()
-    /// 「清空记忆」是动作按钮，不是开关；点两次才执行（键盘扩展里没法弹确认框）
-    private let clearMemoryTile = ToggleTileButton()
     /// 第一次点「清空记忆」的时刻；3 秒内再点一次才真的清空
     private var clearMemoryArmedAt: CFTimeInterval = 0
     /// 刚清空的时刻：面板每次 render 都会重新 configure，靠它把「已清空」多显示几秒
     private var clearMemoryClearedAt: CFTimeInterval = 0
 
-    private let openAppButton = OpenAppRowButton()
-
     private static let settingsURL = URL(string: "aipinyin://settings")!
-    private static let aiURL = URL(string: "aipinyin://ai")!
 
     private var openAppLinkHost: AuxLinkHostControlling?
-    private var localModelLinkHost: AuxLinkHostControlling?
     private var linksInteractive = false
 
     private var state = State()
+
+    /// 每行 4 格
+    private static let columns = 4
+    private static let pageControlHeight: CGFloat = 14
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = KeyboardTheme.background
 
-        let modePairs: [(ModeCardButton, IMESettings.AIMode)] = [
-            (appleCard, .apple),
-            (localCard, .local),
-            (offCard, .off),
-        ]
-        for (card, mode) in modePairs {
-            card.addAction(UIAction { [weak self] _ in
-                guard let self else { return }
-                self.delegate?.quickSettingsPanel(self, didSelectAIMode: mode)
-            }, for: .touchUpInside)
-            addSubview(card)
-        }
+        scrollView.isPagingEnabled = true
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.alwaysBounceHorizontal = true
+        scrollView.alwaysBounceVertical = false
+        scrollView.delaysContentTouches = false
+        scrollView.hideEdgeEffects()
+        scrollView.delegate = self
+        addSubview(scrollView)
 
-        let togglePairs: [(ToggleTileButton, QuickSettingsToggle)] = [
-            (splitTile, .splitKeyboard),
-            (emojiTile, .emoji),
-            (typoTile, .typoCorrection),
-            (soundTile, .keyClickSound),
-            (hapticsTile, .haptics),
-            (memoryTile, .memoryReadout),
-        ]
-        for (tile, item) in togglePairs {
-            tile.addAction(UIAction { [weak self] _ in
-                guard let self else { return }
-                self.delegate?.quickSettingsPanel(self, didToggle: item)
-            }, for: .touchUpInside)
-            addSubview(tile)
-        }
-
-        // 输入方案不是开关而是多选一（全拼 / 小鹤双拼），点一下切到下一个方案。
-        // 具体切到哪个由控制器按「刚从磁盘读到的最新设置」决定，面板手里这份可能已经旧了
-        schemeTile.addAction(UIAction { [weak self] _ in
+        pageControl.hidesForSinglePage = true
+        pageControl.pageIndicatorTintColor = KeyboardTheme.separator
+        pageControl.currentPageIndicatorTintColor = KeyboardTheme.secondaryText
+        pageControl.addAction(UIAction { [weak self] _ in
             guard let self else { return }
-            self.delegate?.quickSettingsPanelDidTapScheme(self)
-        }, for: .touchUpInside)
-        addSubview(schemeTile)
-
-        openAppButton.addAction(UIAction { [weak self] _ in
-            guard let self else { return }
-            self.delegate?.quickSettingsPanelDidTapOpenApp(self)
-        }, for: .touchUpInside)
-        addSubview(openAppButton)
-
-        clearMemoryTile.addAction(UIAction { [weak self] _ in
-            guard let self else { return }
-            self.handleClearMemoryTap()
-        }, for: .touchUpInside)
-        addSubview(clearMemoryTile)
+            self.scrollToPage(self.pageControl.currentPage)
+        }, for: .valueChanged)
+        addSubview(pageControl)
 
         apply(state)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    // MARK: - 链接宿主（跳到主 App）
+
+    /// 按需从 `AIPinyinAux.framework` 挂载原生 SwiftUI `Link` 子控制器：
+    /// 仅在用户主动点开设置面板时才触发加载 `SwiftUI.framework`，正常呼出键盘全程零 SwiftUI 初始化开销。
+    func installLinkHosts(in parent: UIViewController) {
+        guard openAppLinkHost == nil, let bridge = AuxBridgeLoader.shared() else { return }
+        let params = makeOpenAppLinkParams(for: state)
+        let host = bridge.makeLinkHost(
+            destination: Self.settingsURL,
+            isInteractive: linksInteractive,
+            accessibilityLabel: params.label,
+            accessibilityValue: params.value,
+            onPressChanged: params.onPressChanged
+        )
+        let vc = host.viewController
+        parent.addChild(vc)
+        addSubview(vc.view)
+        vc.didMove(toParent: parent)
+        openAppLinkHost = host
+        syncLinkHost()
+        setNeedsLayout()
+    }
+
+    /// 内存警告释放隐藏面板时，完整解除 SwiftUI 子控制器绑定
+    func removeLinkHosts() {
+        guard let host = openAppLinkHost else { return }
+        let vc = host.viewController
+        vc.willMove(toParent: nil)
+        vc.view.removeFromSuperview()
+        vc.removeFromParent()
+        openAppLinkHost = nil
+    }
+
+    func setLinksInteractive(_ interactive: Bool) {
+        guard linksInteractive != interactive else { return }
+        linksInteractive = interactive
+        if !interactive { tiles[itemKey(.openApp)]?.isLinkHighlighted = false }
+        syncLinkHost()
+    }
+
+    private func syncLinkHost() {
+        let canOpenSettings = state.hasFullAccess
+        tiles[itemKey(.openApp)]?.isAccessibilityElement = !canOpenSettings
+        if !canOpenSettings { tiles[itemKey(.openApp)]?.isLinkHighlighted = false }
+        guard let host = openAppLinkHost else { return }
+        host.viewController.view.isHidden = !canOpenSettings
+        let params = makeOpenAppLinkParams(for: state)
+        host.update(
+            destination: Self.settingsURL,
+            isInteractive: linksInteractive,
+            accessibilityLabel: params.label,
+            accessibilityValue: params.value,
+            onPressChanged: params.onPressChanged
+        )
+    }
+
+    private func makeOpenAppLinkParams(for state: State) -> (label: String, value: String, onPressChanged: (Bool) -> Void) {
+        let subtitle = state.hasFullAccess ? "模糊音 · 词库与模型下载" : "模糊音 · 模型下载（需完全访问跳转）"
+        return (
+            label: "打开 AI 拼音设置",
+            value: subtitle,
+            onPressChanged: { [weak self] pressed in
+                guard let self else { return }
+                self.tiles[self.itemKey(.openApp)]?.isLinkHighlighted = pressed
+                if pressed { self.delegate?.quickSettingsPanelDidTouchDownLink(self) }
+            }
+        )
+    }
+
+    // MARK: - 内容
+
+    func apply(_ newState: State) {
+        let layoutChanged = newState.landscape != state.landscape || newState.isUnfolded != state.isUnfolded
+        state = newState
+        let s = newState.settings
+        let compact = newState.landscape
+
+        configure(.mode(.apple), icon: "sparkles", title: "Apple 智能",
+                  subtitle: newState.appleAvailable ? "系统端侧" : "设备不支持",
+                  isOn: s.aiMode == .apple, dimmed: !newState.appleAvailable, compact: compact,
+                  emphasized: s.aiMode == .apple)
+        configure(.mode(.local), icon: "cpu", title: "本地模型",
+                  subtitle: newState.localModelSubtitle,
+                  isOn: s.aiMode == .local && newState.hasDownloadedLocalModel,
+                  dimmed: !newState.hasDownloadedLocalModel, compact: compact,
+                  emphasized: s.aiMode == .local && newState.hasDownloadedLocalModel)
+        configure(.mode(.off), icon: "bolt.slash", title: "关闭 AI", subtitle: "仅词频规则",
+                  isOn: s.aiMode == .off, dimmed: false, compact: compact, emphasized: s.aiMode == .off)
+
+        // 方案切换排在最前面：没有 App Group 权限时这是键盘内唯一能改输入方案的地方
+        configure(.scheme, icon: "keyboard", title: "输入方案", subtitle: s.shuangpin.title,
+                  isOn: s.shuangpin != .none, dimmed: false, compact: compact)
+
+        if newState.isUnfolded {
+            configure(.toggle(.splitKeyboard),
+                      icon: s.splitUnfoldedKeyboard ? "rectangle.split.2x1.fill" : "rectangle.split.2x1",
+                      title: "分离键盘",
+                      subtitle: s.splitUnfoldedKeyboard ? "已开启" : "已关闭",
+                      isOn: s.splitUnfoldedKeyboard, dimmed: false, compact: compact)
+        }
+        configure(.toggle(.emoji), icon: "face.smiling", title: "候选表情",
+                  subtitle: s.emojiCandidates ? "已开启" : "已关闭",
+                  isOn: s.emojiCandidates, dimmed: false, compact: compact)
+        configure(.toggle(.typoCorrection), icon: "character.textbox", title: "拼写纠错",
+                  subtitle: s.fuzzy.typoCorrection ? "已开启" : "已关闭",
+                  isOn: s.fuzzy.typoCorrection, dimmed: false, compact: compact)
+
+        let soundSubtitle: String
+        if !s.keyClickSound {
+            soundSubtitle = "已关闭"
+        } else if !newState.hasFullAccess {
+            soundSubtitle = "需完全访问"
+        } else {
+            soundSubtitle = "已开启"
+        }
+        configure(.toggle(.keyClickSound),
+                  icon: s.keyClickSound ? "speaker.wave.2" : "speaker.slash",
+                  title: "按键音", subtitle: soundSubtitle,
+                  isOn: s.keyClickSound, dimmed: s.keyClickSound && !newState.hasFullAccess,
+                  compact: compact)
+
+        let hapticsSubtitle: String
+        if !s.haptics {
+            hapticsSubtitle = "已关闭"
+        } else if !newState.hasFullAccess {
+            hapticsSubtitle = "需完全访问"
+        } else {
+            hapticsSubtitle = "已开启"
+        }
+        configure(.toggle(.haptics), icon: "hand.tap", title: "触感反馈", subtitle: hapticsSubtitle,
+                  isOn: s.haptics, dimmed: s.haptics && !newState.hasFullAccess, compact: compact)
+
+        configure(.toggle(.memoryReadout), icon: "memorychip", title: "内存",
+                  subtitle: newState.showsMemoryUsage ? "空格键上显示" : "已关闭",
+                  isOn: newState.showsMemoryUsage, dimmed: false, compact: compact)
+
+        configure(.clearMemory, icon: "trash", title: "清空记忆", subtitle: clearMemorySubtitle(),
+                  isOn: false, dimmed: false, compact: compact)
+
+        configure(.openApp, icon: "arrow.up.forward.app", title: "打开 App",
+                  subtitle: newState.hasFullAccess ? "词库与模型" : "需完全访问",
+                  isOn: false, dimmed: false, compact: compact)
+
+        syncLinkHost()
+        if layoutChanged { setNeedsLayout() }
+        // 项的显隐（分离键盘只在展开内屏出现）会改页数
+        setNeedsLayout()
+    }
+
+    private func clearMemorySubtitle() -> String {
+        let now = CACurrentMediaTime()
+        let armed = clearMemoryArmedAt > 0 && now - clearMemoryArmedAt < 3
+        let cleared = clearMemoryClearedAt > 0 && now - clearMemoryClearedAt < 3
+        if cleared { return "已清空" }
+        return armed ? "再点一次确认" : "个人词频"
+    }
+
+    // MARK: - 磁贴
+
+    /// 一格的稳定 key（用来在多次 `apply` 之间复用同一个磁贴视图）
+    private func itemKey(_ item: Item) -> String {
+        switch item {
+        case .mode(let mode): return "mode.\(mode.rawValue)"
+        case .scheme: return "scheme"
+        case .toggle(let item): return "toggle.\(item)"
+        case .clearMemory: return "clearMemory"
+        case .openApp: return "openApp"
+        }
+    }
+
+    private func tile(for item: Item) -> ToggleTileButton {
+        let key = itemKey(item)
+        if let existing = tiles[key] { return existing }
+        let created = ToggleTileButton()
+        created.addAction(UIAction { [weak self] _ in self?.handleTap(item) }, for: .touchUpInside)
+        tiles[key] = created
+        return created
+    }
+
+    private func configure(
+        _ item: Item,
+        icon: String,
+        title: String,
+        subtitle: String,
+        isOn: Bool,
+        dimmed: Bool,
+        compact: Bool,
+        emphasized: Bool = false
+    ) {
+        tile(for: item).configure(
+            icon: icon,
+            title: title,
+            subtitle: subtitle,
+            isOn: isOn,
+            dimmed: dimmed,
+            compact: compact,
+            emphasized: emphasized
+        )
+    }
+
+    private func handleTap(_ item: Item) {
+        switch item {
+        case .mode(let mode):
+            delegate?.quickSettingsPanel(self, didSelectAIMode: mode)
+        case .scheme:
+            delegate?.quickSettingsPanelDidTapScheme(self)
+        case .toggle(let toggle):
+            delegate?.quickSettingsPanel(self, didToggle: toggle)
+        case .openApp:
+            delegate?.quickSettingsPanelDidTapOpenApp(self)
+        case .clearMemory:
+            handleClearMemoryTap()
+        }
     }
 
     /// 键盘扩展里弹不出 UIAlertController，用「连点两次」做确认：3 秒内第二次点击才真清空
@@ -136,335 +331,148 @@ final class QuickSettingsPanelView: UIView {
             clearMemoryArmedAt = 0
             clearMemoryClearedAt = now
             delegate?.quickSettingsPanelDidTapClearMemory(self)
-            refreshClearMemoryTile(subtitle: "已清空")
         } else {
             clearMemoryArmedAt = now
-            refreshClearMemoryTile(subtitle: "再点一次确认")
         }
-    }
-
-    private func refreshClearMemoryTile(subtitle: String? = nil) {
-        let now = CACurrentMediaTime()
-        let armed = clearMemoryArmedAt > 0 && now - clearMemoryArmedAt < 3
-        let cleared = clearMemoryClearedAt > 0 && now - clearMemoryClearedAt < 3
-        // 优先显示外来的明确副标题（刚点完是「已清空」），其次按状态推
-        let resolved = subtitle
-            ?? (cleared ? "已清空" : (armed ? "再点一次确认" : "个人词频与搭配"))
-        clearMemoryTile.configure(
+        // 只重画这一格：面板每次 render 都会整盘 configure，这里直接把副标题换掉就行
+        tile(for: .clearMemory).configure(
             icon: "trash",
             title: "清空记忆",
-            subtitle: resolved,
+            subtitle: clearMemorySubtitle(),
             isOn: false,
             dimmed: false,
             compact: state.landscape
         )
     }
 
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
+    /// 当前要显示的项（顺序就是平铺顺序）。分离键盘只在展开内屏出现
+    private func currentItems() -> [Item] {
+        var items: [Item] = [.mode(.apple), .mode(.local), .mode(.off), .scheme]
+        if state.isUnfolded { items.append(.toggle(.splitKeyboard)) }
+        items.append(contentsOf: [
+            .toggle(.emoji), .toggle(.typoCorrection), .toggle(.keyClickSound),
+            .toggle(.haptics), .toggle(.memoryReadout), .clearMemory, .openApp,
+        ])
+        return items
     }
 
-    /// 按需从 `AIPinyinAux.framework` 挂载原生 SwiftUI `Link` 子控制器：
-    /// 仅在用户主动点开设置面板时才触发加载 `SwiftUI.framework`，正常呼出键盘全程零 SwiftUI 映射与初始化开销。
-    func installLinkHosts(in parent: UIViewController) {
-        guard openAppLinkHost == nil, let bridge = AuxBridgeLoader.shared() else { return }
-
-        let openParams = makeOpenAppLinkParams(for: state)
-        let openHost = bridge.makeLinkHost(
-            destination: Self.settingsURL,
-            isInteractive: linksInteractive,
-            accessibilityLabel: openParams.label,
-            accessibilityValue: openParams.value,
-            onPressChanged: openParams.onPressChanged
-        )
-        let openVC = openHost.viewController
-        parent.addChild(openVC)
-        addSubview(openVC.view)
-        openVC.didMove(toParent: parent)
-        openAppLinkHost = openHost
-
-        let localParams = makeLocalModelLinkParams(for: state)
-        let localHost = bridge.makeLinkHost(
-            destination: Self.aiURL,
-            isInteractive: linksInteractive,
-            accessibilityLabel: localParams.label,
-            accessibilityValue: localParams.value,
-            onPressChanged: localParams.onPressChanged
-        )
-        let localVC = localHost.viewController
-        parent.addChild(localVC)
-        addSubview(localVC.view)
-        localVC.didMove(toParent: parent)
-        localModelLinkHost = localHost
-
-        syncLinkHosts()
-    }
-
-    /// 内存警告释放隐藏面板时，完整解除 SwiftUI 子控制器绑定
-    func removeLinkHosts() {
-        for host in [openAppLinkHost, localModelLinkHost].compactMap({ $0 }) {
-            let vc = host.viewController
-            vc.willMove(toParent: nil)
-            vc.view.removeFromSuperview()
-            vc.removeFromParent()
-        }
-        openAppLinkHost = nil
-        localModelLinkHost = nil
-    }
-
-    func setLinksInteractive(_ interactive: Bool) {
-        guard linksInteractive != interactive else { return }
-        linksInteractive = interactive
-        if !interactive {
-            openAppButton.isLinkHighlighted = false
-            localCard.isLinkHighlighted = false
-        }
-        syncLinkHosts()
-    }
-
-    func apply(_ newState: State) {
-        let layoutChanged = newState.landscape != state.landscape || newState.isUnfolded != state.isUnfolded
-        state = newState
-        let s = newState.settings
-        let compact = newState.landscape
-
-        appleCard.configure(
-            icon: "sparkles",
-            title: "Apple 智能",
-            subtitle: newState.appleAvailable ? "系统端侧" : "设备不支持",
-            selected: s.aiMode == .apple,
-            compact: compact
-        )
-        localCard.configure(
-            icon: "cpu",
-            title: "本地模型",
-            subtitle: newState.localModelSubtitle,
-            selected: s.aiMode == .local && newState.hasDownloadedLocalModel,
-            compact: compact
-        )
-        offCard.configure(
-            icon: "bolt.slash",
-            title: "关闭 AI",
-            subtitle: "仅词频规则",
-            selected: s.aiMode == .off,
-            compact: compact
-        )
-
-        splitTile.isHidden = !newState.isUnfolded
-        if newState.isUnfolded {
-            splitTile.configure(
-                icon: s.splitUnfoldedKeyboard ? "rectangle.split.2x1.fill" : "rectangle.split.2x1",
-                title: "分离键盘",
-                subtitle: s.splitUnfoldedKeyboard ? "已开启" : "已关闭",
-                isOn: s.splitUnfoldedKeyboard,
-                dimmed: false,
-                compact: compact
-            )
-        }
-
-        // 方案切换排在最前面：没有 App Group 权限时这是键盘内唯一能改输入方案的地方
-        schemeTile.configure(
-            icon: "keyboard",
-            title: "输入方案",
-            subtitle: s.shuangpin.title,
-            isOn: s.shuangpin != .none,
-            dimmed: false,
-            compact: compact
-        )
-        emojiTile.configure(
-            icon: "face.smiling",
-            title: "候选表情",
-            subtitle: s.emojiCandidates ? "已开启" : "已关闭",
-            isOn: s.emojiCandidates,
-            dimmed: false,
-            compact: compact
-        )
-        typoTile.configure(
-            icon: "character.textbox",
-            title: "拼写纠错",
-            subtitle: s.fuzzy.typoCorrection ? "已开启" : "已关闭",
-            isOn: s.fuzzy.typoCorrection,
-            dimmed: false,
-            compact: compact
-        )
-
-        let soundSubtitle: String
-        if !s.keyClickSound {
-            soundSubtitle = "已关闭"
-        } else if !newState.hasFullAccess {
-            soundSubtitle = "需完全访问"
-        } else {
-            soundSubtitle = "已开启"
-        }
-        soundTile.configure(
-            icon: s.keyClickSound ? "speaker.wave.2" : "speaker.slash",
-            title: "按键音",
-            subtitle: soundSubtitle,
-            isOn: s.keyClickSound,
-            dimmed: s.keyClickSound && !newState.hasFullAccess,
-            compact: compact
-        )
-
-        let hapticsSubtitle: String
-        if !s.haptics {
-            hapticsSubtitle = "已关闭"
-        } else if !newState.hasFullAccess {
-            hapticsSubtitle = "需完全访问"
-        } else {
-            hapticsSubtitle = "已开启"
-        }
-        hapticsTile.configure(
-            icon: "hand.tap",
-            title: "触感反馈",
-            subtitle: hapticsSubtitle,
-            isOn: s.haptics,
-            dimmed: s.haptics && !newState.hasFullAccess,
-            compact: compact
-        )
-
-        memoryTile.configure(
-            icon: "memorychip",
-            title: "内存",
-            subtitle: newState.showsMemoryUsage ? "已开启" : "已关闭",
-            isOn: newState.showsMemoryUsage,
-            dimmed: false,
-            compact: compact
-        )
-
-        openAppButton.configure(
-            hasFullAccess: newState.hasFullAccess,
-            compact: compact
-        )
-        refreshClearMemoryTile()
-
-        syncLinkHosts()
-
-        if layoutChanged {
-            setNeedsLayout()
-        }
-    }
-
-    private func syncLinkHosts() {
-        let canOpenSettings = state.hasFullAccess
-        let canOpenAIDownload = state.hasFullAccess && !state.hasDownloadedLocalModel
-
-        openAppButton.isAccessibilityElement = !canOpenSettings
-        if !canOpenSettings { openAppButton.isLinkHighlighted = false }
-        if let openHost = openAppLinkHost {
-            openHost.viewController.view.isHidden = !canOpenSettings
-            let p = makeOpenAppLinkParams(for: state)
-            openHost.update(
-                destination: Self.settingsURL,
-                isInteractive: linksInteractive,
-                accessibilityLabel: p.label,
-                accessibilityValue: p.value,
-                onPressChanged: p.onPressChanged
-            )
-        }
-
-        localCard.isAccessibilityElement = !canOpenAIDownload
-        if !canOpenAIDownload { localCard.isLinkHighlighted = false }
-        if let localHost = localModelLinkHost {
-            localHost.viewController.view.isHidden = !canOpenAIDownload
-            let p = makeLocalModelLinkParams(for: state)
-            localHost.update(
-                destination: Self.aiURL,
-                isInteractive: linksInteractive,
-                accessibilityLabel: p.label,
-                accessibilityValue: p.value,
-                onPressChanged: p.onPressChanged
-            )
-        }
-    }
-
-    private func makeOpenAppLinkParams(for state: State) -> (label: String, value: String, onPressChanged: (Bool) -> Void) {
-        let subtitle = state.hasFullAccess ? "模糊音 · 词库与模型下载" : "模糊音 · 模型下载（需完全访问跳转）"
-        return (
-            label: "打开 AI 拼音设置",
-            value: subtitle,
-            onPressChanged: { [weak self] pressed in
-                guard let self else { return }
-                self.openAppButton.isLinkHighlighted = pressed
-                if pressed {
-                    self.delegate?.quickSettingsPanelDidTouchDownLink(self)
-                }
-            }
-        )
-    }
-
-    private func makeLocalModelLinkParams(for state: State) -> (label: String, value: String, onPressChanged: (Bool) -> Void) {
-        (
-            label: "本地模型",
-            value: state.localModelSubtitle,
-            onPressChanged: { [weak self] pressed in
-                guard let self else { return }
-                self.localCard.isLinkHighlighted = pressed
-                if pressed {
-                    self.delegate?.quickSettingsPanelDidTouchDownLink(self)
-                }
-            }
-        )
-    }
+    // MARK: - 布局
 
     override func layoutSubviews() {
         super.layoutSubviews()
         let compact = state.landscape
+        let items = currentItems()
         let padX = horizontalInset + 10
-        let topPad: CGFloat = compact ? 4 : 6
+        let contentWidth = max(0, bounds.width - padX * 2)
+        let topPad: CGFloat = compact ? 6 : 8
         let bottomPad: CGFloat = compact ? 6 : 8
-        let rowGap: CGFloat = compact ? 6 : 8
-        let colGap: CGFloat = 8
+        let gap: CGFloat = 8
+        let desiredTileHeight: CGFloat = compact ? 48 : 62
 
-        let contentWidth = max(0, bounds.width - 2 * padX)
-        let usableHeight = max(0, bounds.height - topPad - bottomPad - 2 * rowGap)
+        var usableHeight = max(0, bounds.height - topPad - bottomPad)
+        var rows = max(1, Int((usableHeight + gap) / (desiredTileHeight + gap)))
+        var pages = max(1, Int(ceil(Double(items.count) / Double(rows * Self.columns))))
+        // 多页时底部留一条放页码点
+        if pages > 1 { usableHeight = max(0, usableHeight - Self.pageControlHeight) }
+        rows = max(1, Int((usableHeight + gap) / (desiredTileHeight + gap)))
+        let perPage = rows * Self.columns
+        pages = max(1, Int(ceil(Double(items.count) / Double(perPage))))
 
-        let aiHeight = round(usableHeight * 0.30)
-        let toggleHeight = round(usableHeight * 0.44)
-        let openHeight = max(0, usableHeight - aiHeight - toggleHeight)
+        let pageHeight = topPad + usableHeight + bottomPad
+        scrollView.frame = CGRect(x: 0, y: 0, width: bounds.width, height: pageHeight)
+        scrollView.contentSize = CGSize(width: bounds.width * CGFloat(pages), height: pageHeight)
+        // 只有一页时别让用户拖动：拖了弹回去，看着像坏了
+        scrollView.isScrollEnabled = pages > 1
+        scrollView.alwaysBounceHorizontal = pages > 1
 
-        // 第一行：3 个 AI 选词模式卡片
-        let modeCards = [appleCard, localCard, offCard]
-        let modeWidth = max(0, floor((contentWidth - 2 * colGap) / 3))
-        for (idx, card) in modeCards.enumerated() {
-            let x = padX + CGFloat(idx) * (modeWidth + colGap)
-            let w = idx == modeCards.count - 1 ? max(0, padX + contentWidth - x) : modeWidth
-            card.frame = CGRect(x: x, y: topPad, width: w, height: aiHeight)
+        while pageViews.count < pages {
+            let page = UIView()
+            scrollView.addSubview(page)
+            pageViews.append(page)
         }
-        localModelLinkHost?.viewController.view.frame = localCard.frame
-
-        // 第二行：常用开关磁贴（展开内屏时额外展示「分离键盘」）
-        let tiles = state.isUnfolded
-            ? [splitTile, schemeTile, emojiTile, typoTile, soundTile, hapticsTile, memoryTile]
-            : [schemeTile, emojiTile, typoTile, soundTile, hapticsTile, memoryTile]
-        let tileY = topPad + aiHeight + rowGap
-        let tileCount = CGFloat(tiles.count)
-        let tileWidth = max(0, floor((contentWidth - (tileCount - 1) * colGap) / tileCount))
-        for (idx, tile) in tiles.enumerated() {
-            let x = padX + CGFloat(idx) * (tileWidth + colGap)
-            let w = idx == tiles.count - 1 ? max(0, padX + contentWidth - x) : tileWidth
-            tile.frame = CGRect(x: x, y: tileY, width: w, height: toggleHeight)
+        for (index, page) in pageViews.enumerated() {
+            if index < pages {
+                page.isHidden = false
+                page.frame = CGRect(
+                    x: bounds.width * CGFloat(index), y: 0, width: bounds.width, height: pageHeight)
+            } else {
+                page.isHidden = true
+                page.frame = .zero
+            }
         }
 
-        // 第三行：清空个人记忆（左）+ 打开宿主 App 入口（右）。
-        // 清空必须留在键盘进程里做：个人词库存在键盘扩展自己的容器，App 侧删不到
-        let openY = tileY + toggleHeight + rowGap
-        let clearWidth = min(132, floor(contentWidth * 0.34))
-        clearMemoryTile.frame = CGRect(x: padX, y: openY, width: clearWidth, height: openHeight)
-        let openX = padX + clearWidth + colGap
-        let openW = max(0, padX + contentWidth - openX)
-        openAppButton.frame = CGRect(x: openX, y: openY, width: openW, height: openHeight)
-        openAppLinkHost?.viewController.view.frame = openAppButton.frame
+        let tileWidth = max(0, (contentWidth - CGFloat(Self.columns - 1) * gap) / CGFloat(Self.columns))
+        let tileHeight = max(0, (usableHeight - CGFloat(rows - 1) * gap) / CGFloat(rows))
+
+        for (index, item) in items.enumerated() {
+            let pageIndex = min(pages - 1, index / perPage)
+            let slot = index % perPage
+            let row = slot / Self.columns
+            let column = slot % Self.columns
+            let tile = tile(for: item)
+            let page = pageViews[pageIndex]
+            if tile.superview !== page { page.addSubview(tile) }
+            tile.isHidden = false
+            tile.frame = CGRect(
+                x: padX + CGFloat(column) * (tileWidth + gap),
+                y: topPad + CGFloat(row) * (tileHeight + gap),
+                width: tileWidth,
+                height: tileHeight)
+        }
+        // 不再显示的项（比如折叠态下的分离键盘）收起来
+        let visibleKeys = Set(items.map { itemKey($0) })
+        for (key, tile) in tiles where !visibleKeys.contains(key) {
+            tile.isHidden = true
+        }
+
+        pageControl.numberOfPages = pages
+        pageControl.frame = CGRect(
+            x: 0, y: bounds.height - Self.pageControlHeight,
+            width: bounds.width, height: Self.pageControlHeight)
+        let pageWidth = max(1, scrollView.bounds.width)
+        pageControl.currentPage = min(pages - 1, Int((scrollView.contentOffset.x / pageWidth).rounded()))
+
+        layoutLinkHost()
+    }
+
+    /// 打开 App 那颗磁贴上的 SwiftUI Link 浮层：跟着磁贴走，翻到别的页就藏起来
+    private func layoutLinkHost() {
+        guard let host = openAppLinkHost else { return }
+        let tile = tiles[itemKey(.openApp)]
+        guard let tile, !tile.isHidden, let page = tile.superview else {
+            host.viewController.view.isHidden = true
+            return
+        }
+        host.viewController.view.isHidden = !state.hasFullAccess
+        host.viewController.view.frame = page.convert(tile.frame, to: self)
+    }
+
+    private func scrollToPage(_ page: Int) {
+        let width = scrollView.bounds.width
+        guard width > 0 else { return }
+        scrollView.setContentOffset(CGPoint(x: width * CGFloat(page), y: 0), animated: true)
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        let pageWidth = max(1, scrollView.bounds.width)
+        let page = Int((scrollView.contentOffset.x / pageWidth).rounded())
+        if pageControl.currentPage != page {
+            pageControl.currentPage = min(pageControl.numberOfPages - 1, max(0, page))
+        }
+        layoutLinkHost()
     }
 }
 
-// MARK: - 子控件
+// MARK: - 磁贴
 
-private final class ModeCardButton: UIControl {
+private final class ToggleTileButton: UIControl {
     private let iconView = UIImageView()
     private let titleLabel = UILabel()
-    private let subtitleLabel = UILabel()
-    private var isChosen = false
+    private let stateLabel = UILabel()
+    private var isOn = false
+    private var dimmed = false
     private var compact = false
+    private var emphasized = false
 
     override var isHighlighted: Bool {
         didSet { updateColors() }
@@ -474,95 +482,6 @@ private final class ModeCardButton: UIControl {
         didSet {
             if isLinkHighlighted != oldValue { updateColors() }
         }
-    }
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        layer.cornerRadius = 11
-        layer.cornerCurve = .continuous
-        isAccessibilityElement = true
-
-        iconView.contentMode = .scaleAspectFit
-        addSubview(iconView)
-
-        titleLabel.textAlignment = .left
-        titleLabel.adjustsFontSizeToFitWidth = true
-        titleLabel.minimumScaleFactor = 0.8
-        addSubview(titleLabel)
-
-        subtitleLabel.textAlignment = .left
-        subtitleLabel.adjustsFontSizeToFitWidth = true
-        subtitleLabel.minimumScaleFactor = 0.75
-        addSubview(subtitleLabel)
-
-        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
-            self.updateColors()
-        }
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    func configure(icon: String, title: String, subtitle: String, selected: Bool, compact: Bool) {
-        isChosen = selected
-        self.compact = compact
-        let pt: CGFloat = compact ? 13 : 14.5
-        iconView.image = UIImage(systemName: icon, withConfiguration: UIImage.SymbolConfiguration(pointSize: pt, weight: .semibold))
-        titleLabel.text = title
-        titleLabel.font = .systemFont(ofSize: compact ? 12.5 : 13.5, weight: .semibold)
-        subtitleLabel.text = subtitle
-        subtitleLabel.font = .systemFont(ofSize: compact ? 10 : 11, weight: .regular)
-
-        accessibilityLabel = title
-        accessibilityValue = subtitle
-        accessibilityTraits = selected ? [.button, .selected] : [.button]
-        updateColors()
-        setNeedsLayout()
-    }
-
-    private func updateColors() {
-        if isHighlighted || isLinkHighlighted {
-            backgroundColor = KeyboardTheme.panelCardPressed
-        } else {
-            backgroundColor = isChosen ? KeyboardTheme.panelAccentFill : KeyboardTheme.panelCard
-        }
-        layer.borderWidth = isChosen ? 1.2 : 0
-        layer.borderColor = isChosen ? KeyboardTheme.panelAccentBorder.resolvedColor(with: traitCollection).cgColor : nil
-
-        let fg = isChosen ? KeyboardTheme.pinnedText : KeyboardTheme.keyText
-        iconView.tintColor = fg
-        titleLabel.textColor = fg
-        subtitleLabel.textColor = isChosen ? KeyboardTheme.pinnedText : KeyboardTheme.secondaryText
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        let padX: CGFloat = 10
-        let iconSize: CGFloat = compact ? 15 : 17
-        let topHeight: CGFloat = compact ? 17 : 20
-        let subHeight: CGFloat = compact ? 13 : 15
-        let gap: CGFloat = compact ? 1 : 3
-        let totalH = topHeight + gap + subHeight
-        let startY = floor((bounds.height - totalH) / 2)
-
-        iconView.frame = CGRect(x: padX, y: startY + floor((topHeight - iconSize) / 2), width: iconSize, height: iconSize)
-        let titleX = iconView.frame.maxX + 5
-        titleLabel.frame = CGRect(x: titleX, y: startY, width: max(0, bounds.width - titleX - 6), height: topHeight)
-        subtitleLabel.frame = CGRect(x: padX, y: startY + topHeight + gap, width: max(0, bounds.width - 2 * padX), height: subHeight)
-    }
-}
-
-private final class ToggleTileButton: UIControl {
-    private let iconView = UIImageView()
-    private let titleLabel = UILabel()
-    private let stateLabel = UILabel()
-    private var isOn = false
-    private var dimmed = false
-    private var compact = false
-
-    override var isHighlighted: Bool {
-        didSet { updateColors() }
     }
 
     override init(frame: CGRect) {
@@ -581,7 +500,7 @@ private final class ToggleTileButton: UIControl {
 
         stateLabel.textAlignment = .center
         stateLabel.adjustsFontSizeToFitWidth = true
-        stateLabel.minimumScaleFactor = 0.75
+        stateLabel.minimumScaleFactor = 0.7
         addSubview(stateLabel)
     }
 
@@ -589,138 +508,74 @@ private final class ToggleTileButton: UIControl {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(icon: String, title: String, subtitle: String, isOn: Bool, dimmed: Bool, compact: Bool) {
+    func configure(
+        icon: String,
+        title: String,
+        subtitle: String,
+        isOn: Bool,
+        dimmed: Bool,
+        compact: Bool,
+        emphasized: Bool = false
+    ) {
         self.isOn = isOn
         self.dimmed = dimmed
         self.compact = compact
+        self.emphasized = emphasized
 
-        let iconPt: CGFloat = compact ? 15 : 19
-        iconView.image = UIImage(systemName: icon, withConfiguration: UIImage.SymbolConfiguration(pointSize: iconPt, weight: .medium))
+        let iconPt: CGFloat = compact ? 14 : 17
+        iconView.image = UIImage(
+            systemName: icon,
+            withConfiguration: UIImage.SymbolConfiguration(pointSize: iconPt, weight: .medium))
         titleLabel.text = title
-        titleLabel.font = .systemFont(ofSize: compact ? 11.5 : 12.5, weight: .medium)
+        titleLabel.font = .systemFont(ofSize: compact ? 11 : 12, weight: .medium)
         stateLabel.text = subtitle
-        stateLabel.font = .systemFont(ofSize: compact ? 9.5 : 10.5, weight: .regular)
+        stateLabel.font = .systemFont(ofSize: compact ? 9 : 10, weight: .regular)
 
         accessibilityLabel = title
         accessibilityValue = subtitle
-        accessibilityTraits = isOn ? [.button, .selected] : [.button]
+        accessibilityTraits = (isOn || emphasized) ? [.button, .selected] : [.button]
         updateColors()
         setNeedsLayout()
     }
 
     private func updateColors() {
-        if isHighlighted {
+        if isHighlighted || isLinkHighlighted {
             backgroundColor = KeyboardTheme.panelCardPressed
+        } else if emphasized {
+            backgroundColor = KeyboardTheme.panelAccentFill
         } else {
             backgroundColor = isOn ? KeyboardTheme.panelCardActive : KeyboardTheme.panelCard
         }
-        if isOn && !dimmed {
+        layer.borderWidth = emphasized ? 1.2 : 0
+        layer.borderColor = emphasized
+            ? KeyboardTheme.panelAccentBorder.resolvedColor(with: traitCollection).cgColor
+            : nil
+
+        titleLabel.textColor = emphasized ? KeyboardTheme.pinnedText : KeyboardTheme.keyText
+        if (isOn || emphasized) && !dimmed {
             iconView.tintColor = KeyboardTheme.pinnedText
             stateLabel.textColor = KeyboardTheme.pinnedText
         } else {
             iconView.tintColor = KeyboardTheme.secondaryText
             stateLabel.textColor = KeyboardTheme.secondaryText
         }
-        titleLabel.textColor = KeyboardTheme.keyText
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let iconSize: CGFloat = compact ? 17 : 22
-        let titleH: CGFloat = compact ? 15 : 17
-        let stateH: CGFloat = compact ? 12 : 14
-        let gap1: CGFloat = compact ? 2 : 5
+        let iconSize: CGFloat = compact ? 16 : 20
+        let titleH: CGFloat = compact ? 14 : 16
+        let stateH: CGFloat = compact ? 11 : 13
+        let gap1: CGFloat = compact ? 2 : 4
         let gap2: CGFloat = compact ? 1 : 2
         let total = iconSize + gap1 + titleH + gap2 + stateH
-        let top = floor((bounds.height - total) / 2)
+        let top = max(0, floor((bounds.height - total) / 2))
 
-        iconView.frame = CGRect(x: floor((bounds.width - iconSize) / 2), y: top, width: iconSize, height: iconSize)
-        titleLabel.frame = CGRect(x: 4, y: iconView.frame.maxY + gap1, width: max(0, bounds.width - 8), height: titleH)
-        stateLabel.frame = CGRect(x: 4, y: titleLabel.frame.maxY + gap2, width: max(0, bounds.width - 8), height: stateH)
-    }
-}
-
-private final class OpenAppRowButton: UIControl {
-    private let leadingIcon = UIImageView()
-    private let titleLabel = UILabel()
-    private let subtitleLabel = UILabel()
-    private let trailingIcon = UIImageView()
-    private var compact = false
-
-    override var isHighlighted: Bool {
-        didSet { updateBackground() }
-    }
-
-    var isLinkHighlighted = false {
-        didSet {
-            if isLinkHighlighted != oldValue { updateBackground() }
-        }
-    }
-
-    private func updateBackground() {
-        backgroundColor = (isHighlighted || isLinkHighlighted)
-            ? KeyboardTheme.panelCardPressed
-            : KeyboardTheme.panelCardActive
-    }
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        layer.cornerRadius = 11
-        layer.cornerCurve = .continuous
-        backgroundColor = KeyboardTheme.panelCardActive
-        isAccessibilityElement = true
-        accessibilityLabel = "打开 AI 拼音设置"
-        accessibilityTraits = [.button]
-
-        leadingIcon.contentMode = .scaleAspectFit
-        leadingIcon.tintColor = KeyboardTheme.pinnedText
-        addSubview(leadingIcon)
-
-        titleLabel.textColor = KeyboardTheme.keyText
-        addSubview(titleLabel)
-
-        subtitleLabel.textColor = KeyboardTheme.secondaryText
-        subtitleLabel.textAlignment = .right
-        subtitleLabel.adjustsFontSizeToFitWidth = true
-        subtitleLabel.minimumScaleFactor = 0.8
-        addSubview(subtitleLabel)
-
-        trailingIcon.contentMode = .scaleAspectFit
-        trailingIcon.tintColor = KeyboardTheme.secondaryText
-        addSubview(trailingIcon)
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    func configure(hasFullAccess: Bool, compact: Bool) {
-        self.compact = compact
-        let pt: CGFloat = compact ? 14 : 15.5
-        leadingIcon.image = UIImage(systemName: "slider.horizontal.3", withConfiguration: UIImage.SymbolConfiguration(pointSize: pt, weight: .medium))
-        trailingIcon.image = UIImage(systemName: "arrow.up.forward.app", withConfiguration: UIImage.SymbolConfiguration(pointSize: compact ? 13 : 14, weight: .medium))
-        titleLabel.text = "打开 AI 拼音"
-        titleLabel.font = .systemFont(ofSize: compact ? 13 : 14, weight: .medium)
-        subtitleLabel.text = hasFullAccess ? "模糊音 · 词库与模型下载" : "模糊音 · 模型下载（需完全访问跳转）"
-        subtitleLabel.font = .systemFont(ofSize: compact ? 11 : 12, weight: .regular)
-        accessibilityValue = subtitleLabel.text
-        setNeedsLayout()
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        let padX: CGFloat = 12
-        let iconSize: CGFloat = compact ? 17 : 19
-        let trailingSize: CGFloat = compact ? 15 : 16
-        leadingIcon.frame = CGRect(x: padX, y: floor((bounds.height - iconSize) / 2), width: iconSize, height: iconSize)
-        trailingIcon.frame = CGRect(x: bounds.width - padX - trailingSize, y: floor((bounds.height - trailingSize) / 2), width: trailingSize, height: trailingSize)
-
-        let titleX = leadingIcon.frame.maxX + 8
-        let titleWidth: CGFloat = 96
-        titleLabel.frame = CGRect(x: titleX, y: 0, width: titleWidth, height: bounds.height)
-
-        let subX = titleLabel.frame.maxX + 6
-        let subW = max(0, trailingIcon.frame.minX - 6 - subX)
-        subtitleLabel.frame = CGRect(x: subX, y: 0, width: subW, height: bounds.height)
+        iconView.frame = CGRect(
+            x: floor((bounds.width - iconSize) / 2), y: top, width: iconSize, height: iconSize)
+        titleLabel.frame = CGRect(
+            x: 4, y: iconView.frame.maxY + gap1, width: max(0, bounds.width - 8), height: titleH)
+        stateLabel.frame = CGRect(
+            x: 4, y: titleLabel.frame.maxY + gap2, width: max(0, bounds.width - 8), height: stateH)
     }
 }

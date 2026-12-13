@@ -43,6 +43,16 @@ enum KeyboardMemory {
             : String(format: "内存 已用%.0fMB", used)
     }
 
+    /// 空格键右下角的紧凑读数：`34/77MB`；拿不到额度时只显示已用。
+    /// 这个位置只有半个键宽，装不下「内存 已用…/上限…MB」那种整句
+    static var badgeText: String {
+        let used = Double(usedBytes) / megabyte
+        let limit = Double(limitBytes) / megabyte
+        return limit > 0
+            ? String(format: "%.0f/%.0fMB", used, limit)
+            : String(format: "%.0fMB", used)
+    }
+
     /// 无障碍朗读用的完整描述
     static var accessibilityText: String {
         let used = Double(usedBytes) / megabyte

@@ -39,8 +39,13 @@ struct Phrase: Codable, Identifiable, Equatable {
 
 /// 常用语的读写。
 ///
-/// 存 App Group 的 `phrases.json`：**App 写、键盘读**。键盘在未开启「允许完全访问」时
-/// 对 App Group 只读（见 `AppGroup`），所以编辑只能放在 App 里，键盘端不提供任何写入口。
+/// 主存是 App Group 的 `phrases.json`：App 与键盘共用。
+/// 但键盘在未开启「允许完全访问」时对 App Group **只读**（见 `AppGroup`），
+/// 而键盘里也要能增删改，所以键盘写不进去时退回自己容器里的 `phrases_override.json`，
+/// 读的时候两份取较新的一份 —— 和 `settings_override.json` 是同一套规则。
+///
+/// 已知代价：没开完全访问时键盘里的修改只存在键盘容器里，App 看不到（App 读不到扩展的容器）。
+/// 开启完全访问后键盘直接写共享文件，两边就一致了。
 enum PhraseStore {
     /// 最多存这么多条：键盘面板一屏放不下更多，也没有人真的会翻两百条常用语
     static let maxCount = 200
@@ -64,5 +69,31 @@ enum PhraseStore {
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONEncoder().encode(Array(cleaned)).write(to: url, options: .atomic)
+    }
+
+    // MARK: - 键盘侧
+
+    /// 键盘读：App Group 与键盘自己的副本取较新的一份
+    static func loadForKeyboard(overrideURL: URL?) -> [Phrase] {
+        let appDate = modificationDate(url)
+        let overrideDate = modificationDate(overrideURL)
+        if let overrideDate, appDate == nil || overrideDate > appDate! {
+            return load(from: overrideURL)
+        }
+        return load(from: url)
+    }
+
+    /// 键盘写：优先写 App Group（App 立刻能看到）；没开「允许完全访问」时写不进去，
+    /// 退回键盘自己的容器。返回是否落盘成功（都失败时界面仍要更新，只是下次启动会丢）
+    @discardableResult
+    static func saveFromKeyboard(_ phrases: [Phrase], overrideURL: URL?) -> Bool {
+        if (try? save(phrases, to: url)) != nil { return true }
+        guard let overrideURL else { return false }
+        return (try? save(phrases, to: overrideURL)) != nil
+    }
+
+    private static func modificationDate(_ url: URL?) -> Date? {
+        guard let url else { return nil }
+        return (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
     }
 }

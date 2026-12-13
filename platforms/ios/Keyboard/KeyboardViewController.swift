@@ -156,6 +156,17 @@ final class KeyboardViewController: UIInputViewController {
     /// 剪贴板历史。存在键盘自己的容器里（没开「允许完全访问」也能写），面板打开时才读写
     private let clipboardStore = ClipboardStore()
 
+    /// 往宿主输入框写字的默认通道。编辑常用语时会临时换成 `phraseEditing`，
+    /// 让拼音解码、候选、退格全落进编辑缓冲而不是宿主
+    private lazy var proxyOutput = ProxyTextOutput(controller: self)
+    /// 非 nil 表示正在键盘里编辑常用语
+    private var phraseEditing: PhraseEditingOutput?
+    /// 编辑中的草稿：`text` / `alias` 两栏，编辑缓冲里只放当前这一栏
+    private var phraseDraftID = UUID()
+    private var phraseDraftText = ""
+    private var phraseDraftAlias = ""
+    private var phraseField: PhraseEditorBar.Field = .text
+
     private enum RestorePolicy {
         /// 冷启动首帧前：零磁盘 I/O、零宿主 XPC，留到 viewDidAppear 首帧之后恢复
         case deferAll
@@ -240,6 +251,13 @@ final class KeyboardViewController: UIInputViewController {
         rootView.onCreatePhrasePanel = { [weak self] panel in
             panel.delegate = self
         }
+        rootView.onCreatePhraseEditor = { [weak self] bar in
+            guard let self else { return }
+            bar.onCancel = { [weak self] in self?.cancelPhraseEditing() }
+            bar.onSave = { [weak self] in self?.savePhraseEditing() }
+            bar.onSelectField = { [weak self] field in self?.switchPhraseField(to: field) }
+            bar.onTouchDown = { [weak self] in self?.feedback.keyDown() }
+        }
         // 下面这几个工具栏回调都挂在按钮的 `.touchDown` 上（按下即响应，不等抬手）。
         //
         // 这里一律走 `scheduleRender()`：`.touchDown` 触发时这根手指的触摸序列还没走完
@@ -283,7 +301,8 @@ final class KeyboardViewController: UIInputViewController {
             self.scheduleRender()
         }
         rootView.toolbar.onDismiss = { [weak self] in self?.dismissKeyboard() }
-        // 剪贴板 / 常用语：打开时把另一个关掉，两个面板都占满整个键盘
+        // 剪贴板 / 常用语：只占按键区，工具栏留在上面；再点同一颗键收起。
+        // 两个面板互斥（都占按键区），开一个就把另一个关掉
         rootView.toolbar.onToggleClipboard = { [weak self] in
             guard let self else { return }
             self.feedback.keyDown()
@@ -308,7 +327,7 @@ final class KeyboardViewController: UIInputViewController {
             self.render()
         }
 
-        input.output = ProxyTextOutput(controller: self)
+        input.output = proxyOutput
         // 打字热路径的刷新合帧：按键 → 引擎解码 → onChange 在同一个 runloop 里同步走完，
         // 若这里直接 `render()`（四十几个键面重比 + 候选栏重排 + 状态行重算），主线程会整段被占住，
         // 期间到达的触摸事件（比如点「展开候选」）只能排队等，表现就是「点了没反应，要多点几次」。
@@ -518,6 +537,8 @@ final class KeyboardViewController: UIInputViewController {
         memoryTicker?.invalidate()
         memoryTicker = nil
         voiceStorage?.cancel()
+        // 收起键盘时放弃编辑（草稿不落盘），并把输出通道换回宿主
+        endPhraseEditing()
         rootView.keyboard.cancelActiveTouches()
         saveCurrentComposition()
         pendingDeferredRestore = nil
@@ -580,6 +601,8 @@ final class KeyboardViewController: UIInputViewController {
             return
         }
         if newID != documentID || currentTraits() != traits {
+            // 宿主换输入框了：编辑中的常用语作废（草稿本来就不该跟输入框走）
+            endPhraseEditing()
             // 换了输入框（或同一输入框在消失后重新获得焦点）：首帧前或异步收尾未完时不抢做磁盘/XPC
             let policy: RestorePolicy = (!isVisible || appearSetupPending) ? .deferAll : .immediate
             syncField(policy: policy)
@@ -606,6 +629,9 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func saveCurrentComposition() {
+        // 编辑常用语时的拼音属于编辑缓冲，不是宿主的未完成输入：存下来只会在回到这个输入框时
+        // 把半截拼音还原到宿主里
+        guard phraseEditing == nil else { return }
         guard let docID = documentID else { return }
         if let snapshot = input.compositionSnapshot() {
             pendingCompositions.save(snapshot, for: docID, traits: traits, contextBefore: input.context.text)
@@ -739,10 +765,11 @@ final class KeyboardViewController: UIInputViewController {
         // 空格键右上角角标：中文下报当前拼音方案（全拼 / 小鹤…），英文下报「英文」。
         // 设置还没从磁盘读回来时先留空，免得把默认的全拼名闪一下再改
         config.schemeBadge = chinese ? (hasLoadedSettings ? settings.shuangpin.badgeTitle : nil) : "英文"
-        // 空格键左下角角标：调试开关打开时显示解码/上文耗时。这里不放内存读数——
-        // 内存读数留在工具栏状态行；解码/上文耗时才是「按钮不跟手」要看的两个数，
-        // 而它们只在打字/展开候选时变，工具栏那时又被盖住，所以挂到始终可见的空格键上。
+        // 空格键左下角角标：调试开关打开时显示解码/上文耗时。
+        // 内存读数挂在**右下角**（见 `memoryBadge`）：它每秒都在变，而工具栏在打字时会被候选栏顶掉，
+        // 空格键是唯一始终可见的地方。
         config.diagnosticBadge = showsMemoryUsage ? diagnosticTimingText : nil
+        config.memoryBadge = showsMemoryUsage ? KeyboardMemory.badgeText : nil
         rootView.keyboard.apply(config)
 
         rootView.isComposing = composing
@@ -751,10 +778,8 @@ final class KeyboardViewController: UIInputViewController {
             if rootView.isSettingsExpanded {
                 setSettingsExpanded(false)
             }
-            // 剪贴板 / 常用语面板只属于空闲态：一开始打字就收起来，不然候选栏被它盖住
-            if rootView.toolPanel != nil {
-                rootView.toolPanel = nil
-            }
+            // 工具面板不再因为开始打字就被关掉：它只占按键区，组合态下由显隐逻辑自己藏起来，
+            // 选完字回到空闲态就原样回来（以前这里直接清空，打个拼音面板就没了）
             let pager = input.pager
             rootView.strip.show(CompositionModel(view: input.view), landscape: landscape)
             rootView.bar.show(pager.candidates, hasMore: pager.hasMore, landscape: landscape)
@@ -776,7 +801,8 @@ final class KeyboardViewController: UIInputViewController {
         // 状态文字分两类：
         // - 一次性提示（「中文 · AI选词已关闭」「基础词库，去 App 下载」）：显示 1 秒后自动淡出，
         //   不然这行字会一直挂在候选栏位置上报错一样地待着；
-        // - 进行中的实时状态（触控板、语音输入、DEBUG 内存占用）：一直显示。
+        // - 进行中的实时状态（触控板、语音输入）：一直显示。
+        // 内存读数不在这一行：它挂在空格键右下角（见 `config.memoryBadge`）
         var statusIsTransient = true
         let mode = chinese ? "中文" : "英文"
         var status = aiStatus.isEmpty ? mode : "\(mode) · \(aiStatus)"
@@ -787,6 +813,11 @@ final class KeyboardViewController: UIInputViewController {
         }
         let voiceActive = voiceStorage?.isActive == true && !composing
         rootView.isVoiceActive = voiceActive
+        // 语音面板占的也是按键区：开语音就把工具面板收掉（编辑中的常用语一并作废）
+        if voiceActive && rootView.toolPanel != nil {
+            endPhraseEditing()
+            rootView.toolPanel = nil
+        }
         if voiceActive, let vc = voiceStorage {
             status = "语音输入中"
             statusIsTransient = false
@@ -800,16 +831,14 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
         let showSettings = !composing && !voiceActive && rootView.isSettingsExpanded
-        if showsMemoryUsage {
-            // 内存读数开着时状态行只显示占用/额度，不再挂「中文 · AI 选词已关闭」这类一次性状态：
-            // 那半句把这一行挤得很长，尤其 34/77MB 本来一眼就能读完（工具栏状态行是给内存读数让位的）。
-            // 关掉内存读数后走上面的状态文字，原来的中文/AI 状态照常恢复。
-            status = KeyboardMemory.statusText
-            statusIsTransient = false
-        }
+        // 内存读数不再占工具栏：它挂到空格键右下角了（见上面的 `config.memoryBadge`）。
+        // 状态行照旧显示「中文 · AI 选词」这类信息，不再被内存读数挤掉
         rootView.toolbar.setStatus(status, transient: statusIsTransient)
-        rootView.toolbar.setVoiceControl(visible: settings.voiceInput && !composing, active: voiceActive)
+        rootView.toolbar.setVoiceControl(visible: settings.voiceInput && !composing && !rootView.isEditingPhrase, active: voiceActive)
         rootView.toolbar.setSplitControl(visible: unfolded, isSplit: split)
+        rootView.toolbar.setToolControl(
+            clipboardActive: rootView.toolPanel == .clipboard,
+            phraseActive: rootView.toolPanel == .phrase)
         rootView.toolbar.setPanelOpen(showSettings, notice: panelNotice)
         if showSettings {
             rootView.settingsPanel.apply(makeSettingsPanelState(landscape: landscape, isUnfolded: unfolded))
@@ -824,6 +853,9 @@ final class KeyboardViewController: UIInputViewController {
             rootView.clipboardPanelIfLoaded?.setLandscape(landscape)
         } else if rootView.toolPanel == .phrase {
             rootView.phrasePanelIfLoaded?.setLandscape(landscape)
+        }
+        if rootView.isEditingPhrase {
+            refreshPhraseEditor()
         }
     }
 
@@ -844,18 +876,15 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     /// 内存占用每秒都在变，而 `render()` 只在按键时才跑：开着显示时单独挂一个 1 秒的定时器，
-    /// 只重设状态文字（不整屏重排）。用 `.common` 模式，手指按在候选上滚动时也照常刷新。
+    /// 只换空格键右下角那个角标（不整盘重配键面，也不碰工具栏状态行）。
+    /// 用 `.common` 模式，手指按在候选上滚动时也照常刷新。
     private func syncMemoryTicker() {
         memoryTicker?.invalidate()
         memoryTicker = nil
         guard showsMemoryUsage else { return }
         let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             guard let self, self.showsMemoryUsage else { return }
-            // 与 render() 一致：内存读数开着时状态行只显示占用/额度，不带中文/AI 状态前缀
-            self.rootView.toolbar.setStatus(
-                KeyboardMemory.statusText,
-                transient: false
-            )
+            self.rootView.keyboard.setMemoryBadge(KeyboardMemory.badgeText)
         }
         RunLoop.main.add(timer, forMode: .common)
         memoryTicker = timer
@@ -873,7 +902,8 @@ final class KeyboardViewController: UIInputViewController {
             // 面板里的「去 App 下载」等 SwiftUI 链接立即可点：以前靠 0.15s 时间锁挡余指，
             // 代价是用户真去点时前几下被吞。点得到就该立刻生效。
             rootView.settingsPanel.setLinksInteractive(true)
-            // 工具面板和设置面板互斥
+            // 工具面板和设置面板互斥（都占按键区）
+            endPhraseEditing()
             rootView.toolPanel = nil
         } else if !expanded {
             rootView.settingsPanelIfLoaded?.setLinksInteractive(false)
@@ -886,10 +916,13 @@ final class KeyboardViewController: UIInputViewController {
     private func toggleToolPanel(_ panel: KeyboardToolPanel) {
         setSettingsExpanded(false)
         if rootView.toolPanel == panel {
+            endPhraseEditing()
             rootView.toolPanel = nil
             scheduleRender()
             return
         }
+        // 换面板就是放弃正在编辑的那条
+        endPhraseEditing()
         rootView.toolPanel = panel
         switch panel {
         case .clipboard:
@@ -922,9 +955,116 @@ final class KeyboardViewController: UIInputViewController {
 
     private func refreshPhrasePanel() {
         rootView.phrasePanel.apply(.init(
-            phrases: PhraseStore.load(),
+            phrases: PhraseStore.loadForKeyboard(overrideURL: EngineFactory.phrasesOverrideURL),
             landscape: rootView.landscape
         ))
+    }
+
+    // MARK: - 常用语编辑
+
+    /// 进入编辑。`phrase == nil` 表示新增。
+    ///
+    /// 编辑期间把 `input.output` 换成编辑缓冲：拼音解码、候选、退格、空格全走原来那条路，
+    /// 只是文字落进缓冲而不是宿主输入框 —— 键盘扩展里没法给 `UITextField` 提供系统键盘，
+    /// 只能这样复用自己这盘键来输入中文。
+    private func startPhraseEditing(_ phrase: Phrase?) {
+        // 宿主那边还挂着的半截拼音先落地上屏，再切通道；否则它会在切换后被写进编辑缓冲
+        input.resetComposition()
+        let capture = PhraseEditingOutput()
+        capture.onChange = { [weak self] in self?.refreshPhraseEditor() }
+        phraseEditing = capture
+        phraseDraftID = phrase?.id ?? UUID()
+        phraseDraftText = phrase?.text ?? ""
+        phraseDraftAlias = phrase?.trimmedAlias ?? ""
+        phraseField = .text
+        capture.replace(with: phraseDraftText)
+        input.output = capture
+        input.hostTextDidChange()
+        rootView.isEditingPhrase = true
+        render()
+    }
+
+    /// 切换「编正文 / 编别名」：把缓冲里那栏写回草稿，再把另一栏装进缓冲
+    private func switchPhraseField(to field: PhraseEditorBar.Field) {
+        guard field != phraseField, phraseEditing != nil else { return }
+        commitPhraseFieldBuffer()
+        phraseField = field
+        phraseEditing?.replace(with: field == .text ? phraseDraftText : phraseDraftAlias)
+        // 换栏等于换了上文：引擎要按新的内容重排候选
+        input.hostTextDidChange()
+        refreshPhraseEditor()
+    }
+
+    /// 把编辑缓冲里的内容写回当前这一栏的草稿
+    private func commitPhraseFieldBuffer() {
+        guard let capture = phraseEditing else { return }
+        if phraseField == .text {
+            phraseDraftText = capture.text
+        } else {
+            phraseDraftAlias = capture.text
+        }
+    }
+
+    private func refreshPhraseEditor() {
+        guard rootView.isEditingPhrase, let capture = phraseEditing else { return }
+        var text = phraseDraftText
+        var alias = phraseDraftAlias
+        if phraseField == .text {
+            text = capture.text
+        } else {
+            alias = capture.text
+        }
+        rootView.phraseEditor.apply(.init(
+            text: text,
+            alias: alias,
+            field: phraseField,
+            landscape: rootView.landscape
+        ))
+    }
+
+    private func savePhraseEditing() {
+        guard phraseEditing != nil else { return }
+        commitPhraseFieldBuffer()
+        let text = phraseDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        let alias = phraseDraftAlias.trimmingCharacters(in: .whitespacesAndNewlines)
+        var phrases = PhraseStore.loadForKeyboard(overrideURL: EngineFactory.phrasesOverrideURL)
+        let entry = Phrase(id: phraseDraftID, text: text, alias: alias.isEmpty ? nil : alias)
+        if let index = phrases.firstIndex(where: { $0.id == phraseDraftID }) {
+            phrases[index] = entry
+        } else {
+            phrases.insert(entry, at: 0)
+        }
+        PhraseStore.saveFromKeyboard(phrases, overrideURL: EngineFactory.phrasesOverrideURL)
+        endPhraseEditing()
+        refreshPhrasePanel()
+        render()
+    }
+
+    private func cancelPhraseEditing() {
+        guard phraseEditing != nil else { return }
+        endPhraseEditing()
+        refreshPhrasePanel()
+        render()
+    }
+
+    /// 退出编辑：**先**把组合排空再换回宿主通道，否则排空时落地的在途字母会写进宿主输入框
+    private func endPhraseEditing() {
+        guard phraseEditing != nil else { return }
+        input.resetComposition()
+        phraseEditing?.onChange = nil
+        phraseEditing = nil
+        input.output = proxyOutput
+        // 上文重新按宿主输入框来
+        input.hostTextDidChange()
+        rootView.isEditingPhrase = false
+    }
+
+    private func deletePhrase(_ phrase: Phrase) {
+        var phrases = PhraseStore.loadForKeyboard(overrideURL: EngineFactory.phrasesOverrideURL)
+        phrases.removeAll { $0.id == phrase.id }
+        PhraseStore.saveFromKeyboard(phrases, overrideURL: EngineFactory.phrasesOverrideURL)
+        refreshPhrasePanel()
     }
 
     private func makeSettingsPanelState(landscape: Bool, isUnfolded: Bool) -> QuickSettingsPanelView.State {
@@ -999,7 +1139,12 @@ extension KeyboardViewController: KeyboardViewDelegate {
         case .space:
             input.space()
         case .returnKey:
-            input.returnKey()
+            // 编辑常用语时回车就是「保存」：常用语里塞换行没意义，而这里正好少一颗保存键
+            if rootView.isEditingPhrase {
+                savePhraseEditing()
+            } else {
+                input.returnKey()
+            }
         case .toggleLanguage:
             input.toggleLanguage()
         case .page(let newPage):
@@ -1295,8 +1440,7 @@ extension KeyboardViewController: SymbolPanelDelegate {
 
 extension KeyboardViewController: ClipboardPanelDelegate {
     func clipboardPanel(_ panel: ClipboardPanelView, didSelect text: String) {
-        // 先收起面板再上屏：面板盖着按键区，不收起用户还得自己点返回
-        rootView.toolPanel = nil
+        // 面板只占按键区，上屏后不用收起来：连续粘贴几条更顺手，收起靠工具栏那颗键
         input.commitExternalText(text)
         render()
     }
@@ -1311,11 +1455,6 @@ extension KeyboardViewController: ClipboardPanelDelegate {
         refreshClipboardPanel()
     }
 
-    func clipboardPanelDidTapBack(_ panel: ClipboardPanelView) {
-        rootView.toolPanel = nil
-        render()
-    }
-
     func clipboardPanelDidTouchDown(_ panel: ClipboardPanelView) {
         feedback.keyDown()
     }
@@ -1325,15 +1464,22 @@ extension KeyboardViewController: ClipboardPanelDelegate {
 
 extension KeyboardViewController: PhrasePanelDelegate {
     func phrasePanel(_ panel: PhrasePanelView, didSelect phrase: Phrase) {
-        rootView.toolPanel = nil
-        // 上屏的是正文，界面上从来只显示 `displayTitle`（有别名就是别名）
+        // 上屏的是正文，界面上从来只显示 `displayTitle`（有别名就是别名）。
+        // 面板不收起来，一次可以连着插几条
         input.commitExternalText(phrase.trimmedText)
         render()
     }
 
-    func phrasePanelDidTapBack(_ panel: PhrasePanelView) {
-        rootView.toolPanel = nil
-        render()
+    func phrasePanel(_ panel: PhrasePanelView, didDelete phrase: Phrase) {
+        deletePhrase(phrase)
+    }
+
+    func phrasePanel(_ panel: PhrasePanelView, didTapEdit phrase: Phrase) {
+        startPhraseEditing(phrase)
+    }
+
+    func phrasePanelDidTapAdd(_ panel: PhrasePanelView) {
+        startPhraseEditing(nil)
     }
 
     func phrasePanelDidTouchDown(_ panel: PhrasePanelView) {

@@ -57,6 +57,10 @@ enum EngineFactory {
     /// 剪贴板历史：同样存在键盘自己的容器里，没开「允许完全访问」也能记
     static var clipboardURL: URL? { appSupportDirectory?.appendingPathComponent("clipboard.json") }
 
+    /// 键盘里增删改过的常用语：没开「允许完全访问」时写不进 App Group，退回这里存。
+    /// 读的时候和 App Group 那份取较新的（见 `PhraseStore.loadForKeyboard`）
+    static var phrasesOverrideURL: URL? { appSupportDirectory?.appendingPathComponent("phrases_override.json") }
+
     /// 键盘生命周期与耗时的滚动诊断记录（上限 64KB × 2，不含任何用户输入内容），可直接经 devicectl 从键盘容器拉回
     static var traceLogURL: URL? { appSupportDirectory?.appendingPathComponent("trace.log") }
 

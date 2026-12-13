@@ -1,15 +1,19 @@
 import UIKit
 
 /// 没在输入时候选栏位置上的工具条：
-/// - 默认：左边是快捷设置 / 剪贴板 / 常用语，中间状态文字，右边是语音 / 分离 / 收起键盘；
+/// - 默认：左边是快捷设置，中间状态文字，右边依次是剪贴板 / 常用语 / 语音 / 分离 / 收起键盘；
 /// - 快捷设置面板展开时：左边变为返回 `<`，中间显示面板标题或提示，右边变为关闭 `⊗`。
+///
+/// 剪贴板和常用语**放在右边**、和语音键排在一起：它们打开后只占按键区，工具栏原样留着，
+/// 再点一次同一颗键就收起来（和语音一样）。放在左边时离屏幕左缘太近，
+/// 而且左侧被「齿轮」占着，用户点开面板后手会下意识回右上角找关闭。
 ///
 /// 所有按钮的 frame 都在本视图 bounds 之内，并且**左右两端各留 `edgeInset` 的内缩**：
 /// 屏幕边缘是系统手势区，落在那一带的触摸会被系统压住判定，轻点容易被吞掉
 /// （齿轮在离左边缘 4pt 时就是这个症状：慢慢点也丢，按住却能触发）。
 ///
-/// 内存读数那颗芯片按钮挪进了快捷设置面板：工具栏要放下剪贴板 / 常用语两颗新键，
-/// 而内存读数是个调试开关（Release 默认关），不该跟高频功能抢位置。
+/// 内存读数不再占工具栏：它挂到空格键右下角去了（打字时工具栏会被候选栏顶掉，空格键始终在）。
+/// 开关留在快捷设置面板里。
 final class IdleToolbarView: UIView {
     private let settingsButton = UIButton(type: .system)
     private let clipboardButton = UIButton(type: .system)
@@ -31,6 +35,9 @@ final class IdleToolbarView: UIView {
     private var isVoiceActive = false
     private var showsSplitToggle = false
     private var isSplitActive = false
+    /// 剪贴板 / 常用语面板开着时对应那颗键亮着（再点一次收起）
+    private var isClipboardActive = false
+    private var isPhraseActive = false
     private var normalStatus = ""
     private var panelNotice: String?
     /// 当前状态文字是不是「一次性提示」（见 `setStatus(_:transient:)`）
@@ -161,6 +168,14 @@ final class IdleToolbarView: UIView {
         applyAppearance()
     }
 
+    /// 剪贴板 / 常用语面板开着时把对应那颗键点亮（和语音键「正在用」的样子一致）
+    func setToolControl(clipboardActive: Bool, phraseActive: Bool) {
+        guard clipboardActive != isClipboardActive || phraseActive != isPhraseActive else { return }
+        isClipboardActive = clipboardActive
+        isPhraseActive = phraseActive
+        applyAppearance()
+    }
+
     func setPanelOpen(_ open: Bool, notice: String? = nil) {
         guard open != isPanelOpen || notice != panelNotice else {
             // 面板状态没变：只保证文字是正常态，绝不碰淡出计时 ——
@@ -206,6 +221,11 @@ final class IdleToolbarView: UIView {
 
             clipboardButton.isHidden = false
             phraseButton.isHidden = false
+            // 面板开着的那一颗点亮，再点一次就收起
+            clipboardButton.tintColor = isClipboardActive ? KeyboardTheme.pinnedText : KeyboardTheme.keyText
+            phraseButton.tintColor = isPhraseActive ? KeyboardTheme.pinnedText : KeyboardTheme.keyText
+            clipboardButton.accessibilityValue = isClipboardActive ? "已展开" : nil
+            phraseButton.accessibilityValue = isPhraseActive ? "已展开" : nil
 
             voiceButton.isHidden = !showsVoiceButton
             if showsVoiceButton {
@@ -247,23 +267,14 @@ final class IdleToolbarView: UIView {
         let toolWidth: CGFloat = 40
         let leftWidth: CGFloat = 42
         // 左右两端各留 `edgeInset`：按钮不贴屏幕边缘（见类型注释）。
-        // 左边一组从左往右排（齿轮 / 剪贴板 / 常用语），右边一组从右往左排
-        // （收起键盘 / 分离 / 语音），中间剩下的宽度归状态文字。
+        // 左边只有齿轮；右边从右往左依次是 收起键盘 / 分离 / 语音 / 常用语 / 剪贴板，
+        // 中间剩下的宽度归状态文字。
         settingsButton.frame = CGRect(
             x: horizontalInset + Self.edgeInset,
             y: 0,
             width: leftWidth,
             height: bounds.height
         )
-        var leadingLimitX = settingsButton.frame.maxX
-        for button in [clipboardButton, phraseButton] {
-            if button.isHidden {
-                button.frame = .zero
-            } else {
-                button.frame = CGRect(x: leadingLimitX, y: 0, width: toolWidth, height: bounds.height)
-                leadingLimitX = button.frame.maxX
-            }
-        }
         dismissButton.frame = CGRect(
             x: bounds.maxX - horizontalInset - Self.edgeInset - rightWidth,
             y: 0,
@@ -271,29 +282,17 @@ final class IdleToolbarView: UIView {
             height: bounds.height
         )
         var trailingLimitX = dismissButton.frame.minX
-        if !splitButton.isHidden {
-            splitButton.frame = CGRect(
-                x: trailingLimitX - splitWidth,
-                y: 0,
-                width: splitWidth,
-                height: bounds.height
-            )
-            trailingLimitX = splitButton.frame.minX
-        } else {
-            splitButton.frame = .zero
+        for (button, width) in [(splitButton, splitWidth), (voiceButton, voiceWidth),
+                                (phraseButton, toolWidth), (clipboardButton, toolWidth)] {
+            if button.isHidden {
+                button.frame = .zero
+            } else {
+                button.frame = CGRect(
+                    x: trailingLimitX - width, y: 0, width: width, height: bounds.height)
+                trailingLimitX = button.frame.minX
+            }
         }
-        if !voiceButton.isHidden {
-            voiceButton.frame = CGRect(
-                x: trailingLimitX - voiceWidth,
-                y: 0,
-                width: voiceWidth,
-                height: bounds.height
-            )
-            trailingLimitX = voiceButton.frame.minX
-        } else {
-            voiceButton.frame = .zero
-        }
-        let labelX = leadingLimitX + 4
+        let labelX = settingsButton.frame.maxX + 4
         statusLabel.frame = CGRect(
             x: labelX,
             y: 0,
