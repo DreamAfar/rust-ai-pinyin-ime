@@ -33,16 +33,20 @@ final class CandidateCell: UIControl {
         fatalError("init(coder:) has not been implemented")
     }
 
-    static func font(isFirst: Bool, landscape: Bool) -> UIFont {
-        .systemFont(ofSize: landscape ? 17 : 20, weight: isFirst ? .semibold : .regular)
+    /// `scale` 是设置里的候选字号倍率（1 为标准）。宽度必须和字号一起算：
+    /// 只改字号不改宽度，候选会被裁掉尾巴
+    static func font(isFirst: Bool, landscape: Bool, scale: CGFloat = 1) -> UIFont {
+        .systemFont(ofSize: (landscape ? 17 : 20) * scale, weight: isFirst ? .semibold : .regular)
     }
 
-    static func hintFont(landscape: Bool) -> UIFont {
-        .systemFont(ofSize: landscape ? 11.5 : 13, weight: .regular)
+    static func hintFont(landscape: Bool, scale: CGFloat = 1) -> UIFont {
+        .systemFont(ofSize: (landscape ? 11.5 : 13) * scale, weight: .regular)
     }
 
-    static func attributedTitle(for candidate: IMECandidate, isFirst: Bool, landscape: Bool) -> NSAttributedString {
-        let primaryFont = font(isFirst: isFirst, landscape: landscape)
+    static func attributedTitle(
+        for candidate: IMECandidate, isFirst: Bool, landscape: Bool, scale: CGFloat = 1
+    ) -> NSAttributedString {
+        let primaryFont = font(isFirst: isFirst, landscape: landscape, scale: scale)
         let result = NSMutableAttributedString(
             string: candidate.text,
             attributes: [
@@ -58,7 +62,7 @@ final class CandidateCell: UIControl {
             result.append(NSAttributedString(
                 string: hint,
                 attributes: [
-                    .font: hintFont(landscape: landscape),
+                    .font: hintFont(landscape: landscape, scale: scale),
                     .foregroundColor: KeyboardTheme.secondaryText,
                 ]
             ))
@@ -67,21 +71,26 @@ final class CandidateCell: UIControl {
     }
 
     /// 按文字算出这个候选需要的宽度
-    static func width(for text: String, isFirst: Bool, landscape: Bool) -> CGFloat {
-        let size = (text as NSString).size(withAttributes: [.font: font(isFirst: isFirst, landscape: landscape)])
+    static func width(for text: String, isFirst: Bool, landscape: Bool, scale: CGFloat = 1) -> CGFloat {
+        let size = (text as NSString).size(
+            withAttributes: [.font: font(isFirst: isFirst, landscape: landscape, scale: scale)])
         return max(minimumWidth, ceil(size.width) + 2 * horizontalPadding)
     }
 
     /// 按完整候选（含可选的正音提示）算出需要的宽度
-    static func width(for candidate: IMECandidate, isFirst: Bool, landscape: Bool) -> CGFloat {
+    static func width(
+        for candidate: IMECandidate, isFirst: Bool, landscape: Bool, scale: CGFloat = 1
+    ) -> CGFloat {
         guard let hint = candidate.pronunciationHint, !hint.isEmpty else {
-            return width(for: candidate.text, isFirst: isFirst, landscape: landscape)
+            return width(for: candidate.text, isFirst: isFirst, landscape: landscape, scale: scale)
         }
-        let attr = attributedTitle(for: candidate, isFirst: isFirst, landscape: landscape)
+        let attr = attributedTitle(for: candidate, isFirst: isFirst, landscape: landscape, scale: scale)
         return max(minimumWidth, ceil(attr.size().width) + 2 * horizontalPadding)
     }
 
-    func configure(_ candidate: IMECandidate, index: Int, isFirst: Bool, landscape: Bool) {
+    func configure(
+        _ candidate: IMECandidate, index: Int, isFirst: Bool, landscape: Bool, scale: CGFloat = 1
+    ) {
         // 已经是这个候选了就别再配一遍：拼富文本、设 label、设无障碍属性都是主线程上的实打实开销，
         // 键盘每次刷新、每次布局都会走到这里，重复配置纯属白烧
         let boosted = Self.isAIBoosted(candidate)
@@ -89,6 +98,7 @@ final class CandidateCell: UIControl {
                                hint: candidate.pronunciationHint ?? "",
                                isFirst: isFirst,
                                landscape: landscape,
+                               scale: scale,
                                boosted: boosted)
         guard key != configuredKey else {
             self.index = index
@@ -96,7 +106,8 @@ final class CandidateCell: UIControl {
         }
         configuredKey = key
         self.index = index
-        label.attributedText = Self.attributedTitle(for: candidate, isFirst: isFirst, landscape: landscape)
+        label.attributedText = Self.attributedTitle(
+            for: candidate, isFirst: isFirst, landscape: landscape, scale: scale)
         marker.isHidden = !boosted
         backdrop.backgroundColor = isFirst ? KeyboardTheme.firstCandidateBackground : .clear
         accessibilityIdentifier = candidate.text
@@ -109,6 +120,7 @@ final class CandidateCell: UIControl {
         let hint: String
         let isFirst: Bool
         let landscape: Bool
+        let scale: CGFloat
         let boosted: Bool
     }
 

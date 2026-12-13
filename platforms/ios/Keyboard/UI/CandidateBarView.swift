@@ -28,9 +28,18 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
     private var hasMore = false
     private var landscape = false
     private var requestedMore = false
+    /// 候选字号倍率（设置里的「候选栏 › 候选词大小」）。改了要重排：宽度是按字号算的
+    private var fontScale: CGFloat = 1
 
     var horizontalInset: CGFloat = 0 {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
+    }
+
+    /// 改候选字号。候选列表没变也要重排一遍 —— 每格的宽度都是按旧字号算出来的
+    func setFontScale(_ scale: CGFloat) {
+        guard scale != fontScale else { return }
+        fontScale = scale
+        layoutCells()
     }
 
     override init(frame: CGRect) {
@@ -114,7 +123,8 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
                 continue
             }
             let isFirst = i == 0
-            let width = CandidateCell.width(for: candidates[i], isFirst: isFirst, landscape: landscape)
+            let width = CandidateCell.width(
+                for: candidates[i], isFirst: isFirst, landscape: landscape, scale: fontScale)
             cell.isHidden = false
             cell.frame = CGRect(x: x, y: 0, width: width, height: height)
             x += width
@@ -134,7 +144,8 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
         guard width > 0 else {
             // 还没走完首次布局（bounds 是 0）：先按条数配几个，等 layoutSubviews 再补全
             for (i, cell) in cells.prefix(8).enumerated() where i < candidates.count {
-                cell.configure(candidates[i], index: i, isFirst: i == 0, landscape: landscape)
+                cell.configure(
+                    candidates[i], index: i, isFirst: i == 0, landscape: landscape, scale: fontScale)
             }
             return
         }
@@ -142,7 +153,8 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
         let visible = scrollView.bounds.insetBy(dx: -max(width, 120), dy: 0)
         for (i, cell) in cells.enumerated() where i < candidates.count {
             guard !cell.isHidden, cell.frame.intersects(visible) else { continue }
-            cell.configure(candidates[i], index: i, isFirst: i == 0, landscape: landscape)
+            cell.configure(
+                candidates[i], index: i, isFirst: i == 0, landscape: landscape, scale: fontScale)
         }
     }
 

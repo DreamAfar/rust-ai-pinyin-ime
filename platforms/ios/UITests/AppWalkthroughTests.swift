@@ -100,17 +100,31 @@ final class AppWalkthroughTests: XCTestCase {
         XCTAssertTrue(button("mode-local").isSelected)
         shot("04-ai-local")
 
-        // 输入设置
+        // 输入设置：总览四段，开关都在二级页里
         tab("输入设置")
+        let fuzzyLink = element("link-fuzzy")
+        XCTAssertTrue(fuzzyLink.waitForExistence(timeout: 5))
+        shot("05-input-settings")
+
+        scrollTo(fuzzyLink)
+        fuzzyLink.tap()
         let zh = app.switches["toggle-z / zh"].firstMatch
         XCTAssertTrue(zh.waitForExistence(timeout: 5))
         flip(zh)
-        flip(app.switches["toggle-in / ing"].firstMatch)
-        shot("05-input-settings")
-        app.swipeUp()
+        let inIng = app.switches["toggle-in / ing"].firstMatch
+        scrollTo(inIng)
+        flip(inIng)
+        shot("05b-fuzzy")
+        app.navigationBars.buttons.firstMatch.tap()
+
+        let keyLink = element("link-keyGesture")
+        scrollTo(keyLink)
+        keyLink.tap()
         let haptics = app.switches["toggle-haptics"].firstMatch
-        if haptics.waitForExistence(timeout: 2) { flip(haptics) }
-        shot("06-input-settings-bottom")
+        XCTAssertTrue(haptics.waitForExistence(timeout: 5))
+        flip(haptics)
+        shot("06-key-gesture")
+        app.navigationBars.buttons.firstMatch.tap()
 
         // 关于
         tab("关于")

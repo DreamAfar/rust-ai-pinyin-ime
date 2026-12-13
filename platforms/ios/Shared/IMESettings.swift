@@ -88,6 +88,33 @@ struct IMESettings: Codable, Equatable {
         }
     }
 
+    /// 候选词字号。基准是「标准」（竖屏 20pt、横屏 17pt），其余按倍率缩放。
+    /// 上限只到 1.15：候选行高是固定的（竖屏 44pt 上下），再大就要把拼音行挤掉。
+    enum CandidateFontScale: String, Codable, CaseIterable {
+        case small
+        case medium
+        case large
+
+        static var pickerOrder: [Self] { [.small, .medium, .large] }
+
+        var title: String {
+            switch self {
+            case .small: return "小"
+            case .medium: return "标准"
+            case .large: return "大"
+            }
+        }
+
+        /// 相对「标准」的倍率
+        var multiplier: Double {
+            switch self {
+            case .small: return 0.9
+            case .medium: return 1
+            case .large: return 1.15
+            }
+        }
+    }
+
     /// 模糊音开关，字段和默认值都与 Rust 侧 FuzzyPinyinConfig 一一对应
     /// （平翘舌、前后鼻音默认开，n/l、f/h 默认关——和 Windows 版一致，词库回归也是在这组默认值下做的）
     struct Fuzzy: Codable, Equatable {
@@ -136,6 +163,12 @@ struct IMESettings: Codable, Equatable {
     var voiceInput = true
     /// 使用 Apple 端侧模型最小改动整理语音结果（默认关闭：多等约 1 秒且仅支持 Apple 智能的设备生效）
     var voicePolish = false
+    /// 在键盘顶部工具栏显示剪贴板按钮。关掉之后键盘里就没有入口了，只能回这里改回来
+    var toolbarClipboard = true
+    /// 在键盘顶部工具栏显示常用语按钮（同上，关掉后键盘里没有入口）
+    var toolbarPhrase = true
+    /// 候选词字号（小 / 标准 / 大）
+    var candidateFontScale: CandidateFontScale = .medium
 
     init() {}
 
@@ -154,6 +187,9 @@ struct IMESettings: Codable, Equatable {
         splitUnfoldedKeyboard = c.value(.splitUnfoldedKeyboard) ?? d.splitUnfoldedKeyboard
         voiceInput = c.value(.voiceInput) ?? d.voiceInput
         voicePolish = c.value(.voicePolish) ?? d.voicePolish
+        toolbarClipboard = c.value(.toolbarClipboard) ?? d.toolbarClipboard
+        toolbarPhrase = c.value(.toolbarPhrase) ?? d.toolbarPhrase
+        candidateFontScale = c.value(.candidateFontScale) ?? d.candidateFontScale
     }
 
     static func load() -> IMESettings {

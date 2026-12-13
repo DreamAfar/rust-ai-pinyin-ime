@@ -41,6 +41,26 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertFalse(decoded.voicePolish)
     }
 
+    /// 老版本写下的 settings.json 里没有这两个键：默认两颗键都显示。
+    /// 缺字段时要是读成 false，升级一次键盘上就少了两个入口，用户还得自己找回来
+    func testToolbarButtonsDefaultToVisibleWhenMissing() throws {
+        let decoded = try JSONDecoder().decode(IMESettings.self, from: Data("{}".utf8))
+        XCTAssertTrue(decoded.toolbarClipboard)
+        XCTAssertTrue(decoded.toolbarPhrase)
+    }
+
+    /// 候选字号默认「标准」= 倍率 1，三档必须严格递增（键盘按倍率乘基准字号）
+    func testCandidateFontScaleDefaultsToMediumAndIncreases() throws {
+        let decoded = try JSONDecoder().decode(IMESettings.self, from: Data("{}".utf8))
+        XCTAssertEqual(decoded.candidateFontScale, .medium)
+        XCTAssertEqual(decoded.candidateFontScale.multiplier, 1, accuracy: 0.0001)
+
+        let scales = IMESettings.CandidateFontScale.pickerOrder
+        XCTAssertEqual(scales, [.small, .medium, .large], "设置页按这个顺序排")
+        XCTAssertLessThan(scales[0].multiplier, scales[1].multiplier)
+        XCTAssertLessThan(scales[1].multiplier, scales[2].multiplier)
+    }
+
     func testMissingOrBrokenFileGivesDefaults() throws {
         XCTAssertEqual(IMESettings.load(from: fileURL), IMESettings())
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)

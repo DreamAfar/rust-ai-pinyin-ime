@@ -33,8 +33,9 @@ final class CandidateGridCell: UICollectionViewCell {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(_ candidate: IMECandidate, isFirst: Bool, landscape: Bool) {
-        label.attributedText = CandidateCell.attributedTitle(for: candidate, isFirst: isFirst, landscape: landscape)
+    func configure(_ candidate: IMECandidate, isFirst: Bool, landscape: Bool, scale: CGFloat = 1) {
+        label.attributedText = CandidateCell.attributedTitle(
+            for: candidate, isFirst: isFirst, landscape: landscape, scale: scale)
         let boosted = CandidateCell.isAIBoosted(candidate)
         marker.isHidden = !boosted
         accessibilityIdentifier = candidate.text

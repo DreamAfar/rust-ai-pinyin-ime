@@ -25,6 +25,8 @@ final class CandidateGridView: UIView, UICollectionViewDataSource, UICollectionV
     /// 上一次量出来的候选固有宽度（与可用宽度无关），以及量它们时的候选指纹
     private var neededWidths: [CGFloat] = []
     private var measuredFingerprint: Int?
+    /// 候选字号倍率（设置里的「候选栏 › 候选词大小」）
+    private var fontScale: CGFloat = 1
 
     /// 默认列数；展开内屏等宽幅画面（≥600pt）自动扩至 8 列
     static let columns: CGFloat = 6
@@ -70,6 +72,15 @@ final class CandidateGridView: UIView, UICollectionViewDataSource, UICollectionV
         if restart { collectionView.setContentOffset(.zero, animated: false) }
     }
 
+    /// 改候选字号。每格宽度是按字号量出来的，改了要连量带排一起重来
+    func setFontScale(_ scale: CGFloat) {
+        guard scale != fontScale else { return }
+        fontScale = scale
+        measuredFingerprint = nil
+        pack()
+        collectionView.reloadData()
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         let frame = bounds.insetBy(dx: horizontalInset, dy: 0)
@@ -97,7 +108,9 @@ final class CandidateGridView: UIView, UICollectionViewDataSource, UICollectionV
         // 展开网格后又可能攒到上百个候选，每次全量 `size(withAttributes:)` 一遍会明显卡一下
         let fingerprint = candidateFingerprint()
         if fingerprint != measuredFingerprint || neededWidths.count != candidates.count {
-            neededWidths = candidates.map { CandidateCell.width(for: $0, isFirst: true, landscape: landscape) }
+            neededWidths = candidates.map {
+                CandidateCell.width(for: $0, isFirst: true, landscape: landscape, scale: fontScale)
+            }
             measuredFingerprint = fingerprint
         }
         let spans = GridPacking.spans(neededWidths: neededWidths, unit: unit, columns: Int(cols))
@@ -108,6 +121,7 @@ final class CandidateGridView: UIView, UICollectionViewDataSource, UICollectionV
     private func candidateFingerprint() -> Int {
         var hasher = Hasher()
         hasher.combine(landscape)
+        hasher.combine(fontScale)
         for candidate in candidates {
             hasher.combine(candidate.text)
             hasher.combine(candidate.pronunciationHint)
@@ -126,7 +140,9 @@ final class CandidateGridView: UIView, UICollectionViewDataSource, UICollectionV
     func collectionView(_ collectionView: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
         let cell = collectionView.dequeueReusableCell(withReuseIdentifier: CandidateGridCell.reuseIdentifier, for: indexPath)
         if let gridCell = cell as? CandidateGridCell {
-            gridCell.configure(candidates[indexPath.item], isFirst: indexPath.item == 0, landscape: landscape)
+            gridCell.configure(
+                candidates[indexPath.item], isFirst: indexPath.item == 0,
+                landscape: landscape, scale: fontScale)
         }
         return cell
     }

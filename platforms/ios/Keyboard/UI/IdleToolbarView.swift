@@ -38,6 +38,9 @@ final class IdleToolbarView: UIView {
     /// 剪贴板 / 常用语面板开着时对应那颗键亮着（再点一次收起）
     private var isClipboardActive = false
     private var isPhraseActive = false
+    /// 设置里关掉之后这两颗键不再显示（默认都显示）
+    private var showsClipboardButton = true
+    private var showsPhraseButton = true
     private var normalStatus = ""
     private var panelNotice: String?
     /// 当前状态文字是不是「一次性提示」（见 `setStatus(_:transient:)`）
@@ -176,6 +179,14 @@ final class IdleToolbarView: UIView {
         applyAppearance()
     }
 
+    /// 剪贴板 / 常用语两颗键显不显示（设置里可以关掉；默认都显示）
+    func setToolButtons(visibleClipboard: Bool, visiblePhrase: Bool) {
+        guard visibleClipboard != showsClipboardButton || visiblePhrase != showsPhraseButton else { return }
+        showsClipboardButton = visibleClipboard
+        showsPhraseButton = visiblePhrase
+        applyAppearance()
+    }
+
     func setPanelOpen(_ open: Bool, notice: String? = nil) {
         guard open != isPanelOpen || notice != panelNotice else {
             // 面板状态没变：只保证文字是正常态，绝不碰淡出计时 ——
@@ -219,8 +230,8 @@ final class IdleToolbarView: UIView {
             settingsButton.setImage(KeyboardSymbolCache.image(named: "gearshape", pointSize: 16), for: .normal)
             settingsButton.accessibilityLabel = "快捷设置"
 
-            clipboardButton.isHidden = false
-            phraseButton.isHidden = false
+            clipboardButton.isHidden = !showsClipboardButton
+            phraseButton.isHidden = !showsPhraseButton
             // 面板开着的那一颗点亮，再点一次就收起
             clipboardButton.tintColor = isClipboardActive ? KeyboardTheme.pinnedText : KeyboardTheme.keyText
             phraseButton.tintColor = isPhraseActive ? KeyboardTheme.pinnedText : KeyboardTheme.keyText

@@ -216,12 +216,15 @@ final class KeyboardViewController: UIInputViewController {
         )
         rootView.onCreateBar = { [weak self] bar in
             bar.delegate = self
+            // 新建出来就是设置里的字号，免得第一帧按标准字号排一遍再跳一次
+            if let self { bar.setFontScale(CGFloat(self.settings.candidateFontScale.multiplier)) }
         }
         rootView.onCreateStrip = { [weak self] strip in
             strip.delegate = self
         }
         rootView.onCreateGrid = { [weak self] grid in
             grid.delegate = self
+            if let self { grid.setFontScale(CGFloat(self.settings.candidateFontScale.multiplier)) }
         }
         rootView.onCreateSymbolPanel = { [weak self] panel in
             panel.delegate = self
@@ -772,6 +775,11 @@ final class KeyboardViewController: UIInputViewController {
         config.memoryBadge = showsMemoryUsage ? KeyboardMemory.badgeText : nil
         rootView.keyboard.apply(config)
 
+        // 候选字号：候选栏和展开网格各存一份，两个都只在自己已经建出来时更新
+        let candidateScale = CGFloat(settings.candidateFontScale.multiplier)
+        rootView.barIfLoaded?.setFontScale(candidateScale)
+        rootView.gridIfLoaded?.setFontScale(candidateScale)
+
         rootView.isComposing = composing
         if composing {
             hadActiveComposition = true
@@ -839,6 +847,9 @@ final class KeyboardViewController: UIInputViewController {
         rootView.toolbar.setToolControl(
             clipboardActive: rootView.toolPanel == .clipboard,
             phraseActive: rootView.toolPanel == .phrase)
+        rootView.toolbar.setToolButtons(
+            visibleClipboard: settings.toolbarClipboard,
+            visiblePhrase: settings.toolbarPhrase)
         rootView.toolbar.setPanelOpen(showSettings, notice: panelNotice)
         if showSettings {
             rootView.settingsPanel.apply(makeSettingsPanelState(landscape: landscape, isUnfolded: unfolded))
