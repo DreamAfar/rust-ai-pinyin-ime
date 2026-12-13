@@ -161,7 +161,7 @@ final class ClipboardPanelView: UIView, UIScrollViewDelegate {
             x: side, y: 0, width: max(0, bounds.width - side * 2),
             height: 1 / max(1, traitCollection.displayScale))
         countLabel.frame = CGRect(x: side + 2, y: 0, width: 120, height: footerHeight)
-        let clearWidth = clearArmed ? 76 : 48
+        let clearWidth: CGFloat = clearArmed ? 76 : 48
         clearButton.frame = CGRect(
             x: bounds.width - side - clearWidth, y: 0, width: clearWidth, height: footerHeight)
         countLabel.text = "共 \(state.entries.count) 条"
