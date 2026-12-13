@@ -2526,10 +2526,21 @@ pub(crate) fn word_pair_collocation_bonus(prev_word: &str, edge: &LatticeEdge) -
     // 1b. 现代汉语高产名词性类后缀（[多字实词] + 区/饭/费/群/店/馆/站/卡/券/感/圈/风/版/户/娃/栏/框/窗/屏）构词补偿，
     //     消除单字后缀因未预组进词库而相对高频同音字或双字动词额外承受的步长与字频差；
     //     同时严格排除程度/频率副词、代词、连词、助动词与否定短语宿主（防止 `非常懒`/`特别烂`/`我们蓝` 误成名词后缀）。
+    //     例外：「卡」兼属名词类后缀（银行卡/同步卡）与口语状态谓词（特别卡/非常卡/有点卡/一直卡/超级卡），
+    //     且同音字中无竞争形容词，程度/频率副词修饰时与名词宿主保持对称标尺。
     if !edge.is_fuzzy && edge.syllable_count == 1 && prev_word.chars().count() >= 2 && !prev_word.is_ascii() {
+        let is_predicate_degree_mod =
+            prev_word.starts_with(['很', '太', '更', '最', '挺', '蛮', '超', '真'])
+                || is_prepredicate_modifier_adverb(prev_word)
+                || matches!(
+                    prev_word,
+                    "变得" | "越来越" | "实在" | "过于" | "比较" | "这么" | "那么" | "简直"
+                        | "居然" | "竟然" | "确实" | "超级" | "有点儿" | "不太" | "很不" | "真不"
+                        | "并不" | "绝不" | "从不" | "一点不" | "根本不" | "完全不"
+                );
         let non_nominal_host = prev_word.ends_with(['的', '得', '地', '了', '着', '过', '吗', '呢', '吧', '啊', '呀'])
-            || prev_word.starts_with(['不', '没', '别', '莫', '勿', '很', '太', '更', '最', '挺', '蛮', '超', '真'])
-            || is_prepredicate_modifier_adverb(prev_word)
+            || prev_word.starts_with(['不', '没', '别', '莫', '勿'])
+            || is_predicate_degree_mod
             || is_chinese_numeral_word(prev_word)
             || is_classifier_phrase(prev_word)
             || matches!(
@@ -2538,17 +2549,18 @@ pub(crate) fn word_pair_collocation_bonus(prev_word: &str, edge: &LatticeEdge) -
                     | "别人" | "有人" | "没人" | "如果" | "因为" | "所以" | "但是" | "虽然"
                     | "而且" | "或者" | "还是" | "可以" | "能够" | "应该" | "应当" | "需要"
                     | "必须" | "可能" | "愿意" | "希望" | "觉得" | "感觉" | "认为" | "以为"
-                    | "变得" | "越来越" | "实在" | "过于" | "比较" | "这么" | "那么" | "怎么"
-                    | "什么" | "为何" | "为什么" | "简直" | "居然" | "竟然" | "确实"
+                    | "怎么" | "什么" | "为何" | "为什么"
                     | "很多" | "好多" | "不少" | "多少" | "几百" | "几千" | "几万" | "各种"
                     | "各类" | "所有" | "全部"
             );
         if w == "区" && !matches!(prev_word, "夫人" | "妇人" | "本人" | "别人" | "有人" | "没人" | "个人") {
             bonus += if prev_word.ends_with('人') { 3.65 } else { 2.35 };
+        } else if w == "卡" && (!non_nominal_host || is_predicate_degree_mod) {
+            bonus += 2.35;
         } else if !non_nominal_host {
             if matches!(
                 w,
-                "饭" | "费" | "群" | "店" | "馆" | "站" | "卡" | "券" | "感" | "圈" | "风" | "版" | "户" | "娃"
+                "饭" | "费" | "群" | "店" | "馆" | "站" | "券" | "感" | "圈" | "风" | "版" | "户" | "娃"
             ) {
                 bonus += 2.35;
             } else if w == "栏" {
@@ -2967,6 +2979,23 @@ pub(crate) fn is_vo_intervening_mod(s: &str) -> bool {
             | "不少" | "几个" | "几天" | "好几" | "半小时" | "一小时" | "两小时"
     ) || crate::lattice::is_pure_numeral_char(first)
         || is_classifier_phrase(s)
+}
+
+/// 可接在数词/「半」之后的时量单位词，与前导数词共同构成离合动宾中间的 2 段时量补语
+/// （如 `游了 + 半 + 小时 + 泳`、`睡了 + 两 + 小时 + 觉`、`聊了 + 十 + 分钟 + 天`）。
+pub(crate) fn is_vo_duration_unit(s: &str) -> bool {
+    matches!(
+        s,
+        "小时" | "分钟" | "钟头" | "星期" | "礼拜" | "个月" | "天" | "年" | "周" | "秒"
+    )
+}
+
+/// 时量单位词前的数词/数量限定词（如「半/一/两/三/十/几/好几/半个/一个/两个/几个」）。
+pub(crate) fn is_vo_duration_quantifier(s: &str) -> bool {
+    matches!(
+        s,
+        "半" | "半个" | "一个" | "两个" | "几个" | "好几" | "好几个" | "几" | "整整" | "大半"
+    ) || is_chinese_numeral_word(s)
 }
 
 pub(crate) fn lookup_separable_vo_bonus(
@@ -3552,49 +3581,70 @@ fn grammar_transition_bonus(
                         }
                     }
                 }
-            } else if is_vo_intervening_mod(&last_e.text) {
-                // 允许动宾离合词中间插入 1 个数量/时量修饰语（如「请了+三天+假」「请+一个+假」「休+两天+假」「洗了+个+澡」）
-                if let Some(prev_e) = rev.next() {
-                    let b = separable_vo_bonus_from_code(lexicon, &prev_e.text, &prev_e.code_key, target);
-                    if b > 0.0 {
-                        return b * 0.85;
-                    }
-                    if matches!(prev_e.text.as_str(), "了" | "过" | "完" | "着") {
-                        if let Some(v_e) = rev.next() {
-                            if v_e.text.chars().count() == 1 {
-                                let combined_word = format!("{}{}", v_e.text, prev_e.text);
-                                let combined_code = format!("{}'{}", v_e.code_key, prev_e.code_key);
-                                let b2 = separable_vo_bonus_from_code(
+            } else {
+                let match_verb_after_mod =
+                    |rev_after: &mut dyn Iterator<Item = &LatticeEdge>, scale: f32| -> f32 {
+                        let Some(prev_e) = rev_after.next() else {
+                            return 0.0;
+                        };
+                        let b = separable_vo_bonus_from_code(
+                            lexicon,
+                            &prev_e.text,
+                            &prev_e.code_key,
+                            target,
+                        );
+                        if b > 0.0 {
+                            return b * scale;
+                        }
+                        if matches!(prev_e.text.as_str(), "了" | "过" | "完" | "着") {
+                            if let Some(v_e) = rev_after.next() {
+                                if v_e.text.chars().count() == 1 {
+                                    let combined_word = format!("{}{}", v_e.text, prev_e.text);
+                                    let combined_code =
+                                        format!("{}'{}", v_e.code_key, prev_e.code_key);
+                                    let b2 = separable_vo_bonus_from_code(
+                                        lexicon,
+                                        &combined_word,
+                                        &combined_code,
+                                        target,
+                                    );
+                                    if b2 > 0.0 {
+                                        return b2 * scale;
+                                    }
+                                }
+                            }
+                        } else if !prev_e.is_fuzzy && prev_e.text.chars().count() == 1 {
+                            if let Some(v_char) = prev_e.text.chars().next() {
+                                let b3 = lookup_separable_vo_bonus(
                                     lexicon,
-                                    &combined_word,
-                                    &combined_code,
+                                    v_char,
+                                    prev_e.code_key.trim_matches('\''),
                                     target,
                                 );
-                                if b2 > 0.0 {
-                                    return b2 * 0.85;
+                                if b3 > 0.0 {
+                                    // 裸单字动词 `V + 数量/时量 + O`（如「请+一个+假」「休+两天+假」）中，
+                                    // `V` 多背了 1.50 的孤立单字步长惩罚（相对 `请了` 整词），一并退还以对齐概率标尺。
+                                    let v_refund = if prev_e.kind == EdgeKind::ChineseChar
+                                        && !is_common_sentence_particle(&prev_e.text)
+                                    {
+                                        1.50
+                                    } else {
+                                        0.0
+                                    };
+                                    return b3 + v_refund;
                                 }
                             }
                         }
-                    } else if !prev_e.is_fuzzy && prev_e.text.chars().count() == 1 {
-                        if let Some(v_char) = prev_e.text.chars().next() {
-                            let b3 = lookup_separable_vo_bonus(
-                                lexicon,
-                                v_char,
-                                prev_e.code_key.trim_matches('\''),
-                                target,
-                            );
-                            if b3 > 0.0 {
-                                // 裸单字动词 `V + 数量/时量 + O`（如「请+一个+假」「休+两天+假」）中，
-                                // `V` 多背了 1.50 的孤立单字步长惩罚（相对 `请了` 整词），一并退还以对齐概率标尺。
-                                let v_refund = if prev_e.kind == EdgeKind::ChineseChar
-                                    && !is_common_sentence_particle(&prev_e.text)
-                                {
-                                    1.50
-                                } else {
-                                    0.0
-                                };
-                                return b3 + v_refund;
-                            }
+                        0.0
+                    };
+                if is_vo_intervening_mod(&last_e.text) {
+                    // 允许动宾离合词中间插入 1 个数量/时量修饰语（如「请了+三天+假」「请+一个+假」「休+两天+假」「洗了+个+澡」）
+                    return match_verb_after_mod(&mut rev, 0.85);
+                } else if is_vo_duration_unit(&last_e.text) {
+                    // 允许动宾离合词中间插入 2 段「数词/半 + 时量单位」（如「游了+半+小时+泳」「睡了+两+小时+觉」「聊了+十+分钟+天」）
+                    if let Some(quant_e) = rev.next() {
+                        if !quant_e.is_fuzzy && is_vo_duration_quantifier(&quant_e.text) {
+                            return match_verb_after_mod(&mut rev, 1.0);
                         }
                     }
                 }
@@ -4029,10 +4079,22 @@ fn grammar_transition_bonus(
     // 1. 句末语气助词（吧/吗/呢/啊/呀/啦/呗/嘛） vs 句末未完介词结构（把/别把/先把/再把）
     if matches!(w, "吧" | "吗" | "呢" | "啊" | "呀" | "啦" | "呗" | "嘛") {
         if is_end {
-            if prev_word.chars().count() >= 2 {
-                bonus += 1.45;
-            } else if !prev_word.is_empty() {
-                bonus += 0.95;
+            // 若前段为简拼展开且句尾仅为单字节零声母「啊」（如 `fcka -> f'c'k[妇产科] + a[啊]`、`tbka -> t'b'k[太不可] + a[啊]`），
+            // 不再额外给句末语气助词加分，避免简拼窃取尾音节声母而压过正常「简拼 + 全拼」（`非常+卡`/`特别+卡`）。
+            let abbrev_steals_to_bare_a = w == "啊"
+                && edge.end.saturating_sub(edge.start) == 1
+                && state
+                    .edges
+                    .iter()
+                    .rev()
+                    .find(|e| !e.text.is_empty())
+                    .is_some_and(|e| e.kind == EdgeKind::AbbrevPinyin);
+            if !abbrev_steals_to_bare_a {
+                if prev_word.chars().count() >= 2 {
+                    bonus += 1.45;
+                } else if !prev_word.is_empty() {
+                    bonus += 0.95;
+                }
             }
         } else if edge.start == 0
             && edge.end < n

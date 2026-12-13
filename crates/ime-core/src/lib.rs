@@ -2633,4 +2633,53 @@ mod tests {
             assert_eq!(out.candidates[0].text, expected, "{py}");
         }
     }
+
+    #[test]
+    fn test_dual_class_ka_jianpin_and_two_hop_duration_vo() {
+        let engine = build_test_engine();
+
+        // 1) 「卡」兼属名词类后缀与口语状态谓词：无上文时 `tbka -> 特别卡`、`fcka -> 非常卡`，
+        //    同时保留「同步卡」在全长候选中供上下文消歧（如「设备 + tbka」vs「电脑 + tbka」）
+        let tbka = engine.decode("tbka", AppScene::General, "");
+        assert_eq!(tbka.candidates[0].text, "特别卡");
+        assert!(
+            tbka.candidates.iter().any(|c| c.consumed_len == 4 && c.text == "同步卡"),
+            "tbka 应同时召回「同步卡」供上下文消歧"
+        );
+        let tbka_pc = engine.decode("tbka", AppScene::General, "电脑");
+        assert_eq!(tbka_pc.candidates[0].text, "特别卡");
+        let tbka_dev = engine.decode("tbka", AppScene::General, "设备");
+        assert_eq!(tbka_dev.candidates[0].text, "同步卡");
+        assert!(
+            tbka_dev.candidates.iter().any(|c| c.consumed_len == 4 && c.text == "特别卡"),
+            "设备+tbka 也应保留「特别卡」在全长候选中"
+        );
+
+        let fcka = engine.decode("fcka", AppScene::General, "");
+        assert_eq!(fcka.candidates[0].text, "非常卡");
+
+        // 2) 成对语境歧义句（窗关了吗 vs 闯关了吗）均须同时召回进入全长候选池
+        for ctx in ["出门前记得关窗，", "游戏里最后一关，你"] {
+            let out = engine.decode("chuangguanlema", AppScene::General, ctx);
+            let full: Vec<&str> = out
+                .candidates
+                .iter()
+                .filter(|c| c.consumed_len == "chuangguanlema".len())
+                .map(|c| c.text.as_str())
+                .collect();
+            assert!(full.contains(&"窗关了吗"), "ctx={ctx} full={full:?}");
+            assert!(full.contains(&"闯关了吗"), "ctx={ctx} full={full:?}");
+        }
+
+        // 3) 2 段时量补语离合动宾（`V(了) + [数词/半] + [时量单位] + O`）
+        for (py, expected) in [
+            ("youlebanxiaoshiyong", "游了半小时泳"),
+            ("shuileliangxiaoshijiao", "睡了两小时觉"),
+            ("kailebanxiaoshihui", "开了半小时会"),
+            ("liaoleshifenzhongtian", "聊了十分钟天"),
+        ] {
+            let out = engine.decode(py, AppScene::General, "");
+            assert_eq!(out.candidates[0].text, expected, "{py}");
+        }
+    }
 }
