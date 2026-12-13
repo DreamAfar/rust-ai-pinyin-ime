@@ -952,11 +952,13 @@ final class KeyboardViewController: UIInputViewController {
     ///
     /// iOS 不允许键盘后台监听剪贴板，只能在这里读一次 —— 系统会弹「允许粘贴」，
     /// 用户点了「不允许」时读到空串，面板里给一句提示，不假装是空的。
+    ///
+    /// 剪贴板自上次读取之后没变过（`changeCount` 相同）就**完全不读**：既省掉一次
+    /// 「允许粘贴」弹窗，也修掉「清空 / 删掉之后那条又回来了」—— 以前每次都重新读，
+    /// 剪贴板里的内容还在，于是又被插回列表。
     private func refreshClipboardPanel() {
         var hint: String?
-        if let text = UIPasteboard.general.string, !text.isEmpty {
-            clipboardStore.add(text)
-        } else {
+        if clipboardStore.ingestPasteboard() == .empty {
             // 这里不再探 `hasStrings` 去区分「空」还是「被拒绝」：那又是一次剪贴板访问，
             // 可能再弹一次「允许粘贴」。给一句两头都说得通的话。
             hint = "剪贴板里没有文字\n若刚才点了「不允许粘贴」，重新打开面板再允许一次"

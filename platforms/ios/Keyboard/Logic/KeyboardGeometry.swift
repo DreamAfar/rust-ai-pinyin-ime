@@ -222,6 +222,9 @@ struct KeyboardTouchTracker {
     /// 长按空格尚未激活触控板前允许的微移阈值（pt）：横向宽容拇指肚自然滚动（18pt），纵向严控跨行误滑（14pt）
     static let trackpadCancelDistanceX: CGFloat = 18
     static let trackpadCancelDistanceY: CGFloat = 14
+    /// 空格上横向划动**立即**进入光标模式的位移阈值（pt）。
+    /// 比长按的取消阈值小一点：手指一横着走就进，不用先等 0.35s 长按计时器
+    static let trackpadSlideActivateDistance: CGFloat = 10
     /// 触控板模式下横向每滑动多少 pt 移动一格光标（空闲态逐字，组合态由 KeyboardView 放宽为按音节步进）
     static let defaultTrackpadStepWidth: CGFloat = 10
 
@@ -495,8 +498,27 @@ struct KeyboardTouchTracker {
             return out
         }
         if id == pendingSpaceTrackpadID {
-            let dx = abs(point.x - state.anchorPoint.x)
-            let dy = abs(point.y - state.anchorPoint.y)
+            let rawDx = point.x - state.anchorPoint.x
+            let rawDy = point.y - state.anchorPoint.y
+            let dx = abs(rawDx)
+            let dy = abs(rawDy)
+            // 横着划就**立刻**进光标模式，不必等 0.35s 长按计时器：空格键上左右划动是最自然的
+            // 「移光标」手势，等长按才响应会让人以为没反应、手指已经划出去一截了光标才动。
+            // 要求横向明显占优（1.5 倍），纵向为主的拖动仍然按原来的逻辑取消，交给长按或翻页
+            if dx >= Self.trackpadSlideActivateDistance, dx > dy * 1.5 {
+                var activated = activateSpaceTrackpad()
+                // 长按计时器由视图层负责停：顺手报一次「取消」，否则它稍后还会再试着激活一次
+                activated.cancelSpaceTrackpad = true
+                if activated.trackpadActivated, let anchor = tracked[id]?.anchorPoint {
+                    // 把已经划出去的距离立刻折算成光标位移，否则「亮起来了但没动」
+                    trackpadLastX = anchor.x
+                    let step = max(1, trackpadStepWidth)
+                    let steps = Int((rawDx / step).rounded(.towardZero))
+                    trackpadRemainderX = rawDx - CGFloat(steps) * step
+                    activated.trackpadCursorDelta = steps
+                }
+                return activated
+            }
             if dx > Self.trackpadCancelDistanceX || dy > Self.trackpadCancelDistanceY {
                 pendingSpaceTrackpadID = nil
                 out.cancelSpaceTrackpad = true

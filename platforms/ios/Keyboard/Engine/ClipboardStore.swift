@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 /// 一条剪贴板记录
 struct ClipboardEntry: Codable, Equatable, Identifiable {
@@ -27,12 +28,62 @@ final class ClipboardStore {
     /// 单条最长：一条几万字的文本既没法在键盘里看，也会让写盘变慢，直接截断
     static let maxTextLength = 4000
 
+    /// 系统剪贴板的读取入口。抽出来是为了能测「同一个 changeCount 不重复读」这条规则。
+    struct Pasteboard {
+        var changeCount: () -> Int
+        var readText: () -> String?
+
+        static let system = Pasteboard(
+            changeCount: { UIPasteboard.general.changeCount },
+            readText: { UIPasteboard.general.string })
+    }
+
+    /// 读一次剪贴板的结果
+    enum IngestResult: Equatable {
+        /// 剪贴板自上次读取之后没变过 —— 压根没读（省掉一次「允许粘贴」弹窗）
+        case unchanged
+        /// 读到了新内容（可能因为和第一条重复而没进历史）
+        case read
+        /// 读了，但是空的（或者用户点了「不允许粘贴」）
+        case empty
+    }
+
     private let url: URL?
+    private let pasteboard: Pasteboard
+    private let defaults: UserDefaults
     private(set) var entries: [ClipboardEntry] = []
 
-    init(url: URL? = EngineFactory.clipboardURL) {
+    /// 上一次读剪贴板时的 `changeCount` 存在这里。
+    /// 它同时解决两件事：清空 / 删掉之后那条不会又被读回来；每次开面板不再弹一次「允许粘贴」
+    private static let changeCountKey = "clipboard.ingestedChangeCount"
+
+    init(
+        url: URL? = EngineFactory.clipboardURL,
+        pasteboard: Pasteboard = .system,
+        defaults: UserDefaults = .standard
+    ) {
         self.url = url
+        self.pasteboard = pasteboard
+        self.defaults = defaults
         entries = Self.load(from: url)
+    }
+
+    /// 把系统剪贴板并进历史。
+    ///
+    /// 只在 `changeCount` 变过时才真的去读：剪贴板没变的情况下，重复读既没意义
+    /// （内容早就在历史里了），又会再弹一次「允许粘贴」。用户「清空」或删掉某一条之后，
+    /// 剪贴板里的内容其实还在 —— 以前每次开面板都重新读，于是最后那一条又回来了。
+    @discardableResult
+    func ingestPasteboard() -> IngestResult {
+        let count = pasteboard.changeCount()
+        // 用 `object(forKey:)` 而不是 `integer(forKey:)`：从没读过时是 nil，而
+        // `integer` 会把「没存过」和「存过 0」混成同一个值，剪贴板 changeCount 恰好为 0 时就不读了
+        let stored = defaults.object(forKey: Self.changeCountKey) as? Int
+        guard stored != count else { return .unchanged }
+        defaults.set(count, forKey: Self.changeCountKey)
+        guard let text = pasteboard.readText(), !text.isEmpty else { return .empty }
+        add(text)
+        return .read
     }
 
     private static func load(from url: URL?) -> [ClipboardEntry] {

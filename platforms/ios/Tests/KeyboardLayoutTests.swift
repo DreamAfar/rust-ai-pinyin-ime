@@ -623,6 +623,26 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertFalse(up1.trackpadEnded)
         XCTAssertEqual(up1.triggered, [.space])
 
+        // 1b. 不等长按，直接在空格上横划 → 立即进入光标模式（用户要求「左右划动立即进入」）
+        let downSlide = tracker.begin(id: "slide", at: spaceCenter)
+        XCTAssertTrue(downSlide.startSpaceTrackpad)
+        let slid = tracker.move(id: "slide", to: CGPoint(x: spaceCenter.x + 22, y: spaceCenter.y + 2))
+        XCTAssertTrue(slid.trackpadActivated, "空格横划应立刻进入光标模式，不用等长按")
+        XCTAssertEqual(slid.trackpadCursorDelta, 2, "已经划出去的距离要立刻折算成光标位移")
+        XCTAssertTrue(tracker.isTrackpadActive)
+        // 进入之后继续划，照常按 10pt 一步吐位移
+        XCTAssertEqual(
+            tracker.move(id: "slide", to: CGPoint(x: spaceCenter.x + 32, y: spaceCenter.y)).trackpadCursorDelta, 1)
+        XCTAssertTrue(tracker.end(id: "slide").trackpadEnded)
+
+        // 1c. 纵向为主的拖动不进光标模式，仍然走「取消长按」那条路（免得翻页 / 换行误触）
+        let downVertical = tracker.begin(id: "v", at: spaceCenter)
+        XCTAssertTrue(downVertical.startSpaceTrackpad)
+        let vertical = tracker.move(id: "v", to: CGPoint(x: spaceCenter.x + 8, y: spaceCenter.y + 16))
+        XCTAssertFalse(vertical.trackpadActivated)
+        XCTAssertTrue(vertical.cancelSpaceTrackpad)
+        _ = tracker.end(id: "v")
+
         // 2. 长按空格并左右拖动：激活后不再触发空格，按 stepWidth=10pt 累积小数余量平滑吐出光标偏移，且屏蔽其他手指误触
         let down2 = tracker.begin(id: "hold", at: spaceCenter)
         XCTAssertTrue(down2.startSpaceTrackpad)
