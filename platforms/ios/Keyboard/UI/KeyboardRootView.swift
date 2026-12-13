@@ -240,8 +240,12 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     /// 再让一个开关决定它记不记，等于把证据也关掉了。开销只是一次自增。
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         let hit = super.hitTest(point, with: event)
-        // `event == nil` 是布局 / 无障碍探测，不是真手指；只认带 `.began` 触摸的事件
-        if let event, event.allTouches?.contains(where: { $0.phase == .began }) == true {
+        // `event == nil` 是布局 / 无障碍探测，不是真手指。
+        //
+        // **不能按 `touch.phase == .began` 过滤**：`hitTest` 发生在 UIKit 把这根新手指
+        // 登记进 `UIEvent` **之前**，那一刻 `allTouches` 里根本没有它，`phase` 过滤永远不成立。
+        // d3 就是这么废掉的 —— 三组读数里一个 `命` 都没有，等于埋点自己把自己关了。
+        if event != nil {
             KeyboardTapDiagnostics.shared.noteHit(hitTarget(for: hit, at: point))
         }
         return hit
