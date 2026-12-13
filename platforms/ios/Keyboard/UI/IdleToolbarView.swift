@@ -54,14 +54,16 @@ final class IdleToolbarView: UIView {
         statusLabel.minimumScaleFactor = 0.8
         addSubview(statusLabel)
 
-        voiceButton.addAction(UIAction { [weak self] _ in self?.onToggleVoice?() }, for: .touchUpInside)
+        // 工具栏这一排全部按下即触发：这里没有需要「按住不放」的操作，
+        // 多等一次抬手只会让点按变成「点了没反应」
+        voiceButton.addAction(UIAction { [weak self] _ in self?.onToggleVoice?() }, for: .touchDown)
         addSubview(voiceButton)
 
-        splitButton.addAction(UIAction { [weak self] _ in self?.onToggleSplit?() }, for: .touchUpInside)
+        splitButton.addAction(UIAction { [weak self] _ in self?.onToggleSplit?() }, for: .touchDown)
         addSubview(splitButton)
 
         // 诊断用：点一下在状态文字里显示键盘的 phys_footprint / 额度，再点一下收回去
-        memoryButton.addAction(UIAction { [weak self] _ in self?.onToggleMemory?() }, for: .touchUpInside)
+        memoryButton.addAction(UIAction { [weak self] _ in self?.onToggleMemory?() }, for: .touchDown)
         addSubview(memoryButton)
 
         dismissButton.tintColor = KeyboardTheme.keyText
