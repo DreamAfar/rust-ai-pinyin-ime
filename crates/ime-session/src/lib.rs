@@ -1473,7 +1473,7 @@ impl KeySession {
         }
     }
 
-    /// 忘掉第 `visible_index` 个可见候选对应的个人记忆（Windows 候选 Shift+Delete、iOS 长按删词）。
+    /// 忘掉第 `visible_index` 个可见候选对应的个人记忆（Windows 候选单 Delete、iOS 长按删词）。
     ///
     /// 记录时用的是候选消费的前缀编码（见 `commit_candidate_global_index`），删除也按同一段前缀
     /// + 候选文本定位；多段候选上屏时逐段记过的记忆一并清掉。删到记忆后才重算候选。
@@ -4528,7 +4528,7 @@ mod tests {
         }
     }
 
-    /// 删词（Windows Shift+Delete / iOS 长按）与清空记忆：两端 UI 最终都落到这两个方法。
+    /// 删词（Windows 单 Delete / iOS 长按）与清空记忆：两端 UI 最终都落到这两个方法。
     /// 删除按「可见候选下标」定位，删后必须立刻重排，让被记忆顶起来的词掉下去。
     #[test]
     fn forget_candidate_and_clear_memory_take_effect() {

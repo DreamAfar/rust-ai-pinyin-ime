@@ -843,7 +843,7 @@ extern "system" {
     ) -> isize;
     fn ShowWindow(h_wnd: isize, n_cmd_show: i32) -> i32;
     fn MessageBoxW(h_wnd: isize, lp_text: *const u16, lp_caption: *const u16, u_type: u32) -> i32;
-    /// 系统提示音：Shift+Delete 没删到个人记忆时响一下，让用户知道按键没被吃掉却没生效
+    /// 系统提示音：单 Delete 没删到个人记忆时响一下，让用户知道按键没被吃掉却没生效
     fn MessageBeep(u_type: u32) -> i32;
     fn SetWindowPos(
         h_wnd: isize,
@@ -2502,6 +2502,45 @@ unsafe fn resolve_caret_screen_pos(default_pos: (i32, i32)) -> (i32, i32) {
     clamp_to_work_area(default_pos.0, default_pos.1, CAND_W, CAND_H)
 }
 
+/// 单 Delete 删除候选栏高亮候选的个人记忆。
+///
+/// **为什么不用 Shift+Delete**：按下 Shift 会让 `shift_tap_armed` 置位，抬起时走「单击 Shift
+/// 切换中英 / 上屏编码」的逻辑 —— 这个组合在 Windows 上根本到不了删除分支，用户看到的是
+/// 拼音先被上屏了。而单 Delete 在「光标停在编码末尾」时原本就是空转（右侧没有字母可删，
+/// 结果只是重发一次视图），正好拿来做删词。
+///
+/// 边界：
+/// - 光标在编码中间（用户按过 ← 移光标）→ 返回 false，保持删字母的老行为
+/// - 高亮在「整句」行、或当前没有候选 → 返回 false，什么都不做（那不是可删的词）
+/// - 系统词库自带的词没有个人记忆可删 → 响一声，别让用户以为按键失灵
+///
+/// 返回 true 表示按键已被消费，调用方必须吃掉这次 Delete。
+fn try_delete_candidate_memory(
+    st: &mut GlobalImeState,
+    vk: u32,
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+) -> bool {
+    // Shift+Delete 在文本编辑里是「剪切」，不能抢
+    if vk != 0x2E || shift || ctrl || alt {
+        return false;
+    }
+    if !st.session.is_composing() || st.session.cursor_pos < st.session.input_buffer.len() {
+        return false;
+    }
+    if st.session.full_sentence_selected || st.session.current_candidates.is_empty() {
+        return false;
+    }
+    let idx = st.session.selected_candidate_index;
+    let (removed, _) = st.session.forget_visible_candidate(idx);
+    if !removed {
+        // 系统词库自带的词没有个人记忆可删：响一下，别让用户以为按键失灵
+        unsafe { MessageBeep(0x0000_0030) };
+    }
+    true
+}
+
 /// 中文标点映射（当处于中文模式且开启全角标点时生效）
 fn map_chinese_punctuation(vk: u32, shift: bool) -> Option<&'static str> {
     match (vk, shift) {
@@ -3227,15 +3266,10 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                     }
                     debug_log_caret(&format!("  -> cand_pos=({},{})", st.cand_pos.0, st.cand_pos.1));
 
-                    // Shift+Delete：忘掉当前高亮候选的个人记忆（微软拼音 / 搜狗 / QQ 都是这个习惯）。
-                    // 只删个人记忆，系统词库里的词删不掉；删到后按新词库重排，候选随响应推回宿主
-                    if vk == 0x2E && req.shift && !req.ctrl && !req.alt && st.session.is_composing() {
-                        let idx = st.session.selected_candidate_index;
-                        let (removed, _) = st.session.forget_visible_candidate(idx);
-                        if !removed {
-                            // 系统词库自带的词没有个人记忆可删：响一下，别让用户以为按键失灵
-                            MessageBeep(0x0000_0030);
-                        }
+                    // 单 Delete：忘掉当前高亮候选的个人记忆（微软拼音 / 搜狗 / QQ 都是这个习惯）。
+                    // 只删个人记忆，系统词库里的词删不掉；删到后按新词库重排，候选随响应推回宿主。
+                    // 光标在编码中间时这里返回 false，继续往下走正常的删字母逻辑。
+                    if try_delete_candidate_memory(st, vk, req.shift, req.ctrl, req.alt) {
                         resp.eaten = true;
                         need_ui_sync = true;
                     } else if req.ctrl && !req.alt && vk == 0x20 {
@@ -3697,14 +3731,9 @@ unsafe extern "system" fn low_level_keyboard_proc(
                             st.eaten_vks[vk as usize] = true;
                             eat_key = true;
                         }
-                    } else if vk == 0x2E && shift {
-                        // Shift+Delete：忘掉当前高亮候选的个人记忆（与 TSF IPC 路径一致）。
-                        // 这里必须吃掉按键，否则落到 Delete 会变成删字
-                        let idx = st.session.selected_candidate_index;
-                        let (removed, _) = st.session.forget_visible_candidate(idx);
-                        if !removed {
-                            MessageBeep(0x0000_0030);
-                        }
+                    } else if try_delete_candidate_memory(st, vk, shift, ctrl, alt) {
+                        // 单 Delete 删高亮候选的个人记忆（与 TSF IPC 路径一致）。
+                        // 必须吃掉按键，否则落到宿主会删文档里光标后的字
                         st.eaten_vks[vk as usize] = true;
                         eat_key = true;
                     } else {

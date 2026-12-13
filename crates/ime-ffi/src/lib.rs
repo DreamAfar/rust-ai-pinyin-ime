@@ -448,7 +448,7 @@ impl ImeEngine {
         self.finish(&session, action)
     }
 
-    /// 忘掉第 `visible_index` 个**当前页内**候选对应的个人记忆（桌面上 Shift+Delete、触屏上长按删词）。
+    /// 忘掉第 `visible_index` 个**当前页内**候选对应的个人记忆（桌面上单 Delete、触屏上长按删词）。
     /// 删到后按新词库重算候选并回到第 0 页；返回 `{"deleted":bool,"view":{…}}`
     pub fn forget_candidate(&self, visible_index: usize) -> String {
         let mut session = self.session();
@@ -1223,7 +1223,7 @@ pub unsafe extern "C" fn ime_engine_tap_syllable(
     unsafe { call_json(engine, pass_json, |e| e.tap_syllable(index as usize)) }
 }
 
-/// 忘掉第 `visible_index` 个当前页内候选对应的个人记忆（桌面上 Shift+Delete、触屏上长按删词），
+/// 忘掉第 `visible_index` 个当前页内候选对应的个人记忆（桌面上单 Delete、触屏上长按删词），
 /// 删到后按新词库重算候选。返回新视图 JSON（用 `ime_string_free` 释放）；不在组合中时返回当前视图。
 ///
 /// # Safety
