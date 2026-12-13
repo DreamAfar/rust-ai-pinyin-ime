@@ -10,7 +10,7 @@ import UIKit
 /// 两行分别是正文和别名，点哪一行就编哪一行。文字**右对齐**：打字是从末尾往前长的，
 /// 右对齐天然把正在写的那一头留在可见范围内，不用额外做光标跟随。
 final class PhraseEditorBar: UIView {
-    enum Field {
+    enum Field: Equatable {
         case text
         case alias
     }
