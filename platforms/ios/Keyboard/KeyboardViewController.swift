@@ -279,7 +279,11 @@ final class KeyboardViewController: UIInputViewController {
         }
 
         input.output = ProxyTextOutput(controller: self)
-        input.onChange = { [weak self] in self?.render() }
+        // 打字热路径的刷新合帧：按键 → 引擎解码 → onChange 在同一个 runloop 里同步走完，
+        // 若这里直接 `render()`（四十几个键面重比 + 候选栏重排 + 状态行重算），主线程会整段被占住，
+        // 期间到达的触摸事件（比如点「展开候选」）只能排队等，表现就是「点了没反应，要多点几次」。
+        // 改成合帧后，解码与重绘拆成两个 runloop，触摸事件在两者之间就能被派发，按钮立刻有反应。
+        input.onChange = { [weak self] in self?.scheduleRender() }
         input.onEngineCreated = { [weak self] engine in self?.ai.attach(engine) }
         input.onEngineDropped = { [weak self] in self?.aiStorage?.detachEngine() }
         let center = NotificationCenter.default
@@ -669,6 +673,20 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     // MARK: - 刷新界面
+
+    /// 打字热路径的合帧渲染闸门：`input.onChange` 高频触发，这里把它并进下一个 runloop，
+    /// 让按键解码与画面重绘之间留出给触摸事件派发的空档。已排过就不再重复排队。
+    private var renderScheduled = false
+
+    private func scheduleRender() {
+        guard !renderScheduled else { return }
+        renderScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.renderScheduled = false
+            self.render()
+        }
+    }
 
     private func render() {
         guard isViewLoaded else { return }

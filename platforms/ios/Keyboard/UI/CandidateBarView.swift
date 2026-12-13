@@ -55,6 +55,9 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
         addSubview(expandSeparator)
         expandButton.tintColor = KeyboardTheme.keyText
         expandButton.accessibilityLabel = "展开候选"
+        // 键盘是多点触控密集区：展开按钮独占触摸，防止快速点击时被其它手指/候选 cell 的触摸抢走，
+        // 造成「随机点了没反应，要多点几次」
+        expandButton.isExclusiveTouch = true
         // 按下即切换，不等抬手：候选栏很矮，等 `touchUpInside` 的这段时间里手指稍微一动，
         // 触摸就被判成滑走丢掉，用户只会觉得「点空了」
         expandButton.addAction(UIAction { [weak self] _ in

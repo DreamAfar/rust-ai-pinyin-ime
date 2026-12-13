@@ -45,6 +45,7 @@ final class IdleToolbarView: UIView {
         settingsButton.tintColor = KeyboardTheme.keyText
         // 按下即响应：等抬手（touchUpInside）期间手指一动就被判成滑走，
         // 面板的打开 / 返回全靠这一颗键，不能有这样一段真空
+        settingsButton.isExclusiveTouch = true
         settingsButton.addAction(UIAction { [weak self] _ in self?.onToggleSettings?() }, for: .touchDown)
         addSubview(settingsButton)
 
@@ -67,6 +68,7 @@ final class IdleToolbarView: UIView {
         addSubview(memoryButton)
 
         dismissButton.tintColor = KeyboardTheme.keyText
+        dismissButton.isExclusiveTouch = true
         dismissButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
             if self.isPanelOpen {
