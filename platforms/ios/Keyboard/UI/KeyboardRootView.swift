@@ -179,7 +179,11 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         }
         keyboard.preview = preview
         addHeightSpacer()
-        // 顶部条的点击计数：调试开关打开时才在空格键角标里出读数（见 KeyboardTapDiagnostics）
+        // 顶部条的点击计数：调试开关打开时才在状态行出读数（见 KeyboardTapDiagnostics）。
+        // 计数器只旁观：不取消触摸、不延迟触摸，跟候选格长按、候选栏滚动同时进行
+        stripTouchCounter.cancelsTouchesInView = false
+        stripTouchCounter.delaysTouchesBegan = false
+        stripTouchCounter.delaysTouchesEnded = false
         stripTouchCounter.delegate = self
         stripTouchCounter.onTouchDown = { [weak self] point, touchTime in
             self?.noteStripTouch(at: point, touchTime: touchTime)
@@ -428,16 +432,13 @@ final class KeyboardTapDiagnostics {
 /// 只记「哪根手指落在了哪里」的观察手势：从不识别、不取消、不延迟，纯粹给
 /// `KeyboardTapDiagnostics` 供触点计数。留在 `.possible` 不置失败，是为了让同一时刻
 /// 落下的每一根手指都还能报到（判失败后 UIKit 就不再给它后续触摸了）。
+///
+/// 不重写 `init(target:action:)`：子类一旦自定义初始化器，就要连带满足父类那几个
+/// （`init(coder:)` 之类）的继承规则，为省两行属性赋值不值得冒这个编译风险。
+/// `cancelsTouchesInView` / `delaysTouches*` 由持有方在 `KeyboardRootView` 里设。
 final class KeyboardStripTouchCounter: UIGestureRecognizer {
     /// 落指位置（手势 view 坐标系）+ 硬件落指时刻（`UITouch.timestamp`）
     var onTouchDown: ((CGPoint, CFTimeInterval) -> Void)?
-
-    override init(target: Any?, action: Selector?) {
-        super.init(target: target, action: action)
-        cancelsTouchesInView = false
-        delaysTouchesBegan = false
-        delaysTouchesEnded = false
-    }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         guard let view else { return }
