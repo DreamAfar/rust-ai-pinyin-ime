@@ -150,6 +150,11 @@ protocol IMEEngine: AnyObject {
     func candidates(from offset: Int, count: Int) -> [IMECandidate]
     /// 点击预编辑栏里的第 index 个音节，把拼音光标移过去
     func tapSyllable(at index: Int) -> IMEResult
+    /// 删掉第 index 个**当前页内**候选对应的个人记忆（长按候选删词），删后引擎自己重算候选。
+    /// 返回是否真的删到了：系统词库自带的词删不掉，deleted 为 false（候选也不会变）
+    func forgetCandidate(atVisibleIndex index: Int) -> (deleted: Bool, view: IMEView)
+    /// 清空全部个人记忆（词频、自造词、搭配、上文改选），系统词库不受影响；返回重算后的视图
+    func clearUserMemory() -> IMEView
     /// 把当前整句预览直接上屏。
     /// 引擎不处理标点：输入中途按标点时，由键盘先调用它上屏整句，再自己插入对应的中文标点
     /// （见 Tests/Fixtures/commit_with_punctuation.json：把 "," 当字符送进引擎只会并入拼音串）。
@@ -204,6 +209,10 @@ extension IMEEngine {
     var aiPending: Bool { false }
     func compositionSnapshot() -> String? { nil }
     func restoreComposition(_ snapshot: String) -> IMEResult { .passThrough }
+    func forgetCandidate(atVisibleIndex index: Int) -> (deleted: Bool, view: IMEView) {
+        (false, currentView())
+    }
+    func clearUserMemory() -> IMEView { currentView() }
     func voiceVocabulary(limit: Int) -> [String] { [] }
     func correctVoiceTranscript(_ text: String) -> String { text }
     /// 将引擎移交后台线程异步销毁前，在主线程提前摘除回调与引用

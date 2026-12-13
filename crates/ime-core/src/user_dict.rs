@@ -349,6 +349,57 @@ impl UserDict {
         self.record_commit_ex(code_key, text, prev_word, true);
     }
 
+    /// 忘掉一条个人记忆：`code_key` 下的 `text` 连同它带来的自造词、上文改选、搭配加成一起清掉。
+    ///
+    /// 「删了还排前面」通常不是一处造成的，所以这里四类都要清：
+    /// - `records`：上屏次数积累的词频；
+    /// - `custom_words`：自造词/常用词列表；
+    /// - `context_choices`：用户在相同上文下改选过它；
+    /// - `user_bigrams`：以它为一端的搭配加成（这个词已被否定，它的搭配也不该再推它）。
+    ///
+    /// 只删个人记忆，不动系统词库：词库自带的词删完仍会出现，只是不再被个人习惯提前。
+    /// 返回是否真的删到了东西（四类里至少清掉一条）。
+    pub fn forget_word(&mut self, code_key: &str, text: &str) -> bool {
+        let code = Self::normalize_key(code_key);
+        let text = text.trim();
+        if code.is_empty() || text.is_empty() {
+            return false;
+        }
+        let mut removed = false;
+
+        if self.records.remove(&format!("{code}\t{text}")).is_some() {
+            removed = true;
+        }
+        if let Some(list) = self.custom_words.get_mut(&code) {
+            let before = list.len();
+            list.retain(|w| w != text);
+            removed |= list.len() != before;
+            if list.is_empty() {
+                self.custom_words.remove(&code);
+            }
+        }
+
+        // 上文改选的键是「上文尾 3 字 \t 编码」，只清编码匹配、且选的就是这个词的项
+        let ctx_before = self.context_choices.len();
+        self.context_choices.retain(|key, choice| {
+            let Some((_, key_code)) = key.rsplit_once('\t') else {
+                return true;
+            };
+            !(key_code == code && choice.text == text)
+        });
+        removed |= self.context_choices.len() != ctx_before;
+
+        // 搭配加成：键是「前词 \t 后词」，任一端是这个被否定的词就整条丢掉
+        let bigram_before = self.user_bigrams.len();
+        self.user_bigrams.retain(|key, _| {
+            let (prev, next) = key.split_once('\t').unwrap_or(("", ""));
+            prev != text && next != text
+        });
+        removed |= self.user_bigrams.len() != bigram_before;
+
+        removed
+    }
+
     /// 记录用户选词上屏（区分主动改选 `is_explicit_override=true`——选了与输入法显示的不同的词，
     /// 见 [`UserWordRecord::explicit_count`]——与空格首选上屏、只是接受了显示的结果）
     pub fn record_commit_ex(
@@ -1031,5 +1082,55 @@ mod tests {
         let t_later = t0 + 30 * 86400;
         let boost_later = udict.user_boost_at("jishu", "级数", t_later);
         assert!(boost_later < boost_immediate * 0.15);
+    }
+
+    /// 删词必须把同一个词的**四类**记忆一起清掉（词频、自造词、上文改选、搭配），
+    /// 否则「删了还排前面」——只删 records 时，搭配和上文改选仍会把它顶回来。
+    /// 同编码的其他词不能误伤。
+    #[test]
+    fn forget_word_clears_all_memory_of_that_word_only() {
+        let mut udict = UserDict::new();
+        let t0 = 1_700_000_000;
+        udict.record_commit_at("shiyan", "实验", Some("物理"), t0);
+        udict.record_commit_at("shiyan", "誓言", Some("他发"), t0 + 1);
+        udict.record_context_choice("我的物理", "shiyan", "实验");
+        assert!(udict.user_boost_at("shiyan", "实验", t0 + 2) > 0.0);
+        assert_eq!(udict.context_choice("我的物理", "shiyan"), Some("实验"));
+        assert!(udict.user_bigrams.keys().any(|k| k.contains("实验")));
+
+        // 带分隔符的编码也要能定位（ShuangpinScheme 下 code_key 可能写成 `shi'yan`）
+        assert!(udict.forget_word("shi'yan", "实验"), "应删到记忆");
+
+        // 目标词的四类记忆全部消失
+        assert_eq!(udict.user_boost_at("shiyan", "实验", t0 + 2), 0.0);
+        assert!(
+            udict.top_user_records("shiyan")
+                .iter()
+                .all(|r| r.text != "实验"),
+            "词频记录应删掉"
+        );
+        assert!(
+            udict
+                .custom_words
+                .get("shiyan")
+                .is_none_or(|list| !list.contains(&"实验".to_string())),
+            "自造词列表应删掉"
+        );
+        assert_eq!(udict.context_choice("我的物理", "shiyan"), None, "上文改选应删掉");
+        assert!(
+            !udict.user_bigrams.keys().any(|k| k.contains("实验")),
+            "以该词为一端的搭配应删掉：{:?}",
+            udict.user_bigrams.keys().collect::<Vec<_>>()
+        );
+
+        // 同编码的另一个词不动
+        assert!(udict.user_boost_at("shiyan", "誓言", t0 + 2) > 0.0);
+        assert!(udict
+            .custom_words
+            .get("shiyan")
+            .is_some_and(|list| list.contains(&"誓言".to_string())));
+
+        // 已经删干净：再删一次返回 false
+        assert!(!udict.forget_word("shiyan", "实验"));
     }
 }

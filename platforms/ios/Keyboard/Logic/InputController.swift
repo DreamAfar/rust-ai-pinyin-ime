@@ -619,6 +619,28 @@ final class InputController {
         apply(result)
     }
 
+    /// 长按候选「删除这个词」：删掉这条个人记忆（词频、自造词、上文改选、搭配）并刷新候选。
+    /// index 是 pager.candidates 的下标；列表会过滤掉显示不出来的候选，先换算成引擎下标。
+    /// 返回是否真的删到了——系统词库自带的词删不掉，这时候候选不会变
+    @discardableResult
+    func forgetCandidate(at index: Int) -> Bool {
+        drainPendingLetters()
+        guard let engine, engine.isComposing, let global = pager.engineIndex(at: index) else { return false }
+        let (deleted, newView) = engine.forgetCandidate(atVisibleIndex: global)
+        guard deleted else { return false }
+        aiRequestedAt = nil
+        setView(newView)
+        return true
+    }
+
+    /// 清空全部个人记忆（快捷设置里用）。系统词库不受影响，正在输入的候选按清空后的词库重算
+    func clearUserMemory() {
+        drainPendingLetters()
+        guard let engine else { return }
+        aiRequestedAt = nil
+        setView(engine.clearUserMemory())
+    }
+
     /// 往后再取一批候选（一页的量），接在列表后面。不翻引擎的页。取到能显示的新候选返回 true
     @discardableResult
     func loadMoreCandidates() -> Bool {

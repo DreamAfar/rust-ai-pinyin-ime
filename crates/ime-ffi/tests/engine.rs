@@ -2416,3 +2416,53 @@ fn semicolon_scheme_accepts_the_semicolon_key_while_composing() {
     let punct = json(&engine.key(IME_KEY_CHAR, ';' as u32));
     assert_eq!(punct["action"], "pass", "空闲时的 `;` 应交给宿主：{punct}");
 }
+
+/// 删词与清空个人记忆：FFI 新接口要能把「被个人记忆顶到前面的词」删下去，
+/// 清空后词频全空但系统词库照常给候选。
+#[test]
+fn forget_candidate_and_clear_user_dict_work_through_ffi() {
+    let engine = engine();
+    // 反复输入并选「誓言」，养成个人记忆
+    for _ in 0..4 {
+        type_letters(&engine, "shiyan");
+        let view = json(&engine.view());
+        let cands = view["visible_candidates"].as_array().expect("candidates");
+        if let Some(idx) = cands.iter().position(|c| c["text"] == "誓言") {
+            let _ = json(&engine.select_candidate(idx));
+        } else {
+            let _ = json(&engine.key(IME_KEY_ESCAPE, 0));
+        }
+    }
+
+    type_letters(&engine, "shiyan");
+    let view = json(&engine.view());
+    let before = view["visible_candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|c| c["text"] == "誓言")
+        .expect("词典里应有「誓言」");
+    assert!(before < 3, "个人记忆应把「誓言」顶到前列，实际第 {before} 位");
+
+    let after = json(&engine.forget_candidate(before));
+    assert_eq!(after["deleted"], true, "应删到个人记忆：{after}");
+    let after_pos = after["view"]["visible_candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|c| c["text"] == "誓言");
+    assert!(
+        after_pos.is_none_or(|i| i > before),
+        "删记忆后「誓言」应下降或消失：删前第 {before} 位，删后 {after_pos:?}"
+    );
+
+    // 清空全部个人记忆：输入还在，候选照常
+    let cleared = json(&engine.clear_user_dict());
+    assert!(
+        !cleared["visible_candidates"]
+            .as_array()
+            .map(|a| a.is_empty())
+            .unwrap_or(true),
+        "清空记忆不应影响系统词库的候选：{cleared}"
+    );
+}

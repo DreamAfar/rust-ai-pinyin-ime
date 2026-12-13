@@ -2,6 +2,8 @@ import UIKit
 
 protocol CandidateGridDelegate: AnyObject {
     func candidateGrid(_ grid: CandidateGridView, didSelect index: Int)
+    /// 长按候选：删掉这个词的个人记忆
+    func candidateGrid(_ grid: CandidateGridView, didRequestDelete index: Int)
     func candidateGrid(_ grid: CandidateGridView, isTouching: Bool)
     /// 快滚到底了，需要下一页
     func candidateGridNeedsMore(_ grid: CandidateGridView)
@@ -45,6 +47,10 @@ final class CandidateGridView: UIView, UICollectionViewDataSource, UICollectionV
         collectionView.delaysContentTouches = false
         collectionView.hideEdgeEffects()
         collectionView.register(CandidateGridCell.self, forCellWithReuseIdentifier: CandidateGridCell.reuseIdentifier)
+        // 长按删词：网格里候选很多，长按比先点开再找更直接
+        let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+        longPress.minimumPressDuration = 0.55
+        collectionView.addGestureRecognizer(longPress)
         addSubview(collectionView)
     }
 
@@ -138,6 +144,14 @@ final class CandidateGridView: UIView, UICollectionViewDataSource, UICollectionV
 
     func collectionView(_ collectionView: UICollectionView, didHighlightItemAt indexPath: IndexPath) {
         delegate?.candidateGrid(self, isTouching: true)
+    }
+
+    @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began else { return }
+        let point = gesture.location(in: collectionView)
+        guard let indexPath = collectionView.indexPathForItem(at: point) else { return }
+        delegate?.candidateGrid(self, isTouching: false)
+        delegate?.candidateGrid(self, didRequestDelete: indexPath.item)
     }
 
     func collectionView(_ collectionView: UICollectionView, didUnhighlightItemAt indexPath: IndexPath) {

@@ -42,11 +42,19 @@ final class IdleToolbarView: UIView {
     override init(frame: CGRect) {
         super.init(frame: frame)
 
+        // 这一排不是独占触摸区：工具栏上全是「点一下就切状态」的按钮，没有拖拽语义。
+        // 之前给齿轮设了 `isExclusiveTouch`（想让它的触摸不被别的视图抢走），副作用是
+        // 手指还压着齿轮时，同一窗口里其它手指的触摸会被整片丢掉 —— 快速连点、拇指换手、
+        // 打字途中顺手点一下，都会表现成「点了像没点」。多指各自生效才是按键区一直以来的规则。
+        isMultipleTouchEnabled = true
+
         settingsButton.tintColor = KeyboardTheme.keyText
         // 按下即响应：等抬手（touchUpInside）期间手指一动就被判成滑走，
         // 面板的打开 / 返回全靠这一颗键，不能有这样一段真空
-        settingsButton.isExclusiveTouch = true
-        settingsButton.addAction(UIAction { [weak self] _ in self?.onToggleSettings?() }, for: .touchDown)
+        settingsButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            KeyboardTapDiagnostics.shared.runAction("齿轮") { self.onToggleSettings?() }
+        }, for: .touchDown)
         addSubview(settingsButton)
 
         statusLabel.font = .systemFont(ofSize: 13, weight: .regular)
@@ -56,25 +64,37 @@ final class IdleToolbarView: UIView {
         addSubview(statusLabel)
 
         // 工具栏这一排全部按下即触发：这里没有需要「按住不放」的操作，
-        // 多等一次抬手只会让点按变成「点了没反应」
-        voiceButton.addAction(UIAction { [weak self] _ in self?.onToggleVoice?() }, for: .touchDown)
+        // 多等一次抬手只会让点按变成「点了没反应」。
+        // 五颗键都过一遍点击读数，触点 / 响应才配得平（只包一部分的话，
+        // 没包的那几颗会一直算成「到了没响应」）。
+        voiceButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            KeyboardTapDiagnostics.shared.runAction("语音") { self.onToggleVoice?() }
+        }, for: .touchDown)
         addSubview(voiceButton)
 
-        splitButton.addAction(UIAction { [weak self] _ in self?.onToggleSplit?() }, for: .touchDown)
+        splitButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            KeyboardTapDiagnostics.shared.runAction("分离") { self.onToggleSplit?() }
+        }, for: .touchDown)
         addSubview(splitButton)
 
         // 诊断用：点一下在状态文字里显示键盘的 phys_footprint / 额度，再点一下收回去
-        memoryButton.addAction(UIAction { [weak self] _ in self?.onToggleMemory?() }, for: .touchDown)
+        memoryButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            KeyboardTapDiagnostics.shared.runAction("内存") { self.onToggleMemory?() }
+        }, for: .touchDown)
         addSubview(memoryButton)
 
         dismissButton.tintColor = KeyboardTheme.keyText
-        dismissButton.isExclusiveTouch = true
         dismissButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
-            if self.isPanelOpen {
-                self.onToggleSettings?()
-            } else {
-                self.onDismiss?()
+            KeyboardTapDiagnostics.shared.runAction("收起键盘") {
+                if self.isPanelOpen {
+                    self.onToggleSettings?()
+                } else {
+                    self.onDismiss?()
+                }
             }
         }, for: .touchDown)
         addSubview(dismissButton)
@@ -295,5 +315,23 @@ final class IdleToolbarView: UIView {
             width: max(0, trailingLimitX - labelX - 8),
             height: bounds.height
         )
+    }
+
+    /// 诊断用：本视图坐标系里的这个点落在哪颗按钮上（没落在按钮上返回 nil）。
+    /// 状态文字、按钮之间的空隙都不算 —— 那里的点击本来就没有对应动作，
+    /// 混进来会把「触点 / 响应」的对比搅浑。
+    func touchTargetName(at point: CGPoint) -> String? {
+        guard !isHidden, window != nil else { return nil }
+        let targets: [(String, UIButton)] = [
+            ("齿轮", settingsButton),
+            ("收起键盘", dismissButton),
+            ("语音", voiceButton),
+            ("分离", splitButton),
+            ("内存", memoryButton),
+        ]
+        for (name, button) in targets where !button.isHidden && button.frame.contains(point) {
+            return name
+        }
+        return nil
     }
 }

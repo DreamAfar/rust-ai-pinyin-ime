@@ -58,6 +58,8 @@ final class MockEngine: IMEEngine {
     private var pendingRequestID: UInt64?
     private var lastRequestID: UInt64 = 0
     private var cachedCandidates: [Ranked]?
+    /// 模拟「长按删词」删掉的候选：MockEngine 没有个人记忆，就把这些词从候选里拿掉
+    private var forgottenWords = Set<String>()
 
     init(pageSize: Int = MockEngine.defaultPageSize,
          aiDelay: TimeInterval = 0.25,
@@ -153,6 +155,22 @@ final class MockEngine: IMEEngine {
         activeSyllable = activeSyllable == index ? nil : index
         candidatesChanged()
         return .update(currentView())
+    }
+
+    func forgetCandidate(atVisibleIndex index: Int) -> (deleted: Bool, view: IMEView) {
+        guard isComposing, index >= 0 else { return (false, currentView()) }
+        let ranked = rankedCandidates()
+        let global = pageIndex * pageSize + index
+        guard ranked.indices.contains(global) else { return (false, currentView()) }
+        let inserted = forgottenWords.insert(ranked[global].candidate.text).inserted
+        if inserted { candidatesChanged() }
+        return (inserted, currentView())
+    }
+
+    func clearUserMemory() -> IMEView {
+        forgottenWords.removeAll()
+        candidatesChanged()
+        return currentView()
     }
 
     func commitFullSentence() -> IMEResult {
@@ -483,7 +501,7 @@ final class MockEngine: IMEEngine {
 
     private func rankedCandidates() -> [Ranked] {
         if let cachedCandidates { return cachedCandidates }
-        let built = buildCandidates()
+        let built = buildCandidates().filter { !forgottenWords.contains($0.candidate.text) }
         cachedCandidates = built
         return built
     }

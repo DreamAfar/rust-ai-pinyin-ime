@@ -843,6 +843,8 @@ extern "system" {
     ) -> isize;
     fn ShowWindow(h_wnd: isize, n_cmd_show: i32) -> i32;
     fn MessageBoxW(h_wnd: isize, lp_text: *const u16, lp_caption: *const u16, u_type: u32) -> i32;
+    /// 系统提示音：Shift+Delete 没删到个人记忆时响一下，让用户知道按键没被吃掉却没生效
+    fn MessageBeep(u_type: u32) -> i32;
     fn SetWindowPos(
         h_wnd: isize,
         h_wnd_insert_after: isize,
@@ -3225,7 +3227,18 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                     }
                     debug_log_caret(&format!("  -> cand_pos=({},{})", st.cand_pos.0, st.cand_pos.1));
 
-                    if req.ctrl && !req.alt && vk == 0x20 {
+                    // Shift+Delete：忘掉当前高亮候选的个人记忆（微软拼音 / 搜狗 / QQ 都是这个习惯）。
+                    // 只删个人记忆，系统词库里的词删不掉；删到后按新词库重排，候选随响应推回宿主
+                    if vk == 0x2E && req.shift && !req.ctrl && !req.alt && st.session.is_composing() {
+                        let idx = st.session.selected_candidate_index;
+                        let (removed, _) = st.session.forget_visible_candidate(idx);
+                        if !removed {
+                            // 系统词库自带的词没有个人记忆可删：响一下，别让用户以为按键失灵
+                            MessageBeep(0x0000_0030);
+                        }
+                        resp.eaten = true;
+                        need_ui_sync = true;
+                    } else if req.ctrl && !req.alt && vk == 0x20 {
                         st.session.english_passthrough_mode = !st.session.english_passthrough_mode;
                         st.session.input_buffer.clear();
                         st.session.current_candidates.clear();
@@ -3684,6 +3697,16 @@ unsafe extern "system" fn low_level_keyboard_proc(
                             st.eaten_vks[vk as usize] = true;
                             eat_key = true;
                         }
+                    } else if vk == 0x2E && shift {
+                        // Shift+Delete：忘掉当前高亮候选的个人记忆（与 TSF IPC 路径一致）。
+                        // 这里必须吃掉按键，否则落到 Delete 会变成删字
+                        let idx = st.session.selected_candidate_index;
+                        let (removed, _) = st.session.forget_visible_candidate(idx);
+                        if !removed {
+                            MessageBeep(0x0000_0030);
+                        }
+                        st.eaten_vks[vk as usize] = true;
+                        eat_key = true;
                     } else {
                         let vkey = VirtualKey::from_win32_vk_ex(vk, shift, ctrl);
                         match st.session.process_key(vkey) {
@@ -7593,12 +7616,25 @@ unsafe extern "system" fn wnd_proc_settings(
                 ID_BTN_REG_TSF => run_tsf_registration(hwnd, ctrls, true),
                 ID_BTN_UNREG_TSF => run_tsf_registration(hwnd, ctrls, false),
                 ID_BTN_CLEAR_MEM => {
+                    let text = to_wide(
+                        "确定清空全部个人输入记忆？\n\n常选词频、自造词与词语搭配习惯会被删除，且不可恢复；系统词库不受影响。",
+                    );
+                    let cap = to_wide("清空个人输入记忆");
+                    const MB_YESNO: u32 = 0x0000_0004;
+                    const MB_ICONWARNING: u32 = 0x0000_0030;
+                    const IDYES: i32 = 6;
+                    if MessageBoxW(hwnd, text.as_ptr(), cap.as_ptr(), MB_YESNO | MB_ICONWARNING)
+                        != IDYES
+                    {
+                        return 0;
+                    }
                     if let Ok(mut guard) = GLOBAL_STATE.lock() {
                         if let Some(st) = guard.as_mut() {
-                            st.session.core.user_dict = ime_core::UserDict::new();
-                            let _ = std::fs::remove_file(ime_core::UserDict::default_storage_path());
+                            // 清空后立即按空词库落盘，重启不会再读回旧记忆
+                            st.session.clear_user_memory();
                         }
                     }
+                    sync_ui_windows();
                     set_ctrl_text(ctrls.lbl_status, "已清空个人输入记忆（词频与搭配习惯）。");
                 }
                 ID_BTN_OPEN_LEX_DIR => {

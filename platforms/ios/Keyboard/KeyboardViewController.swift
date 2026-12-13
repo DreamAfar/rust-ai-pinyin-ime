@@ -284,6 +284,9 @@ final class KeyboardViewController: UIInputViewController {
         // 期间到达的触摸事件（比如点「展开候选」）只能排队等，表现就是「点了没反应，要多点几次」。
         // 改成合帧后，解码与重绘拆成两个 runloop，触摸事件在两者之间就能被派发，按钮立刻有反应。
         input.onChange = { [weak self] in self?.scheduleRender() }
+        // 顶部条按钮的点击读数（触点 / 响应 / 漏 / 延 / 卡）变了就只重刷状态行文字：
+        // 齿轮、展开这些动作不都走 `render()`，等下一次打字才刷新的话读数就看不见了
+        KeyboardTapDiagnostics.shared.onChange = { [weak self] in self?.refreshDiagnosticReadout() }
         input.onEngineCreated = { [weak self] engine in self?.ai.attach(engine) }
         input.onEngineDropped = { [weak self] in self?.aiStorage?.detachEngine() }
         let center = NotificationCenter.default
@@ -712,6 +715,8 @@ final class KeyboardViewController: UIInputViewController {
         // 空格键左下角角标：调试开关打开时显示解码/上文耗时。这里不放内存读数——
         // 内存读数仍留在工具栏状态行；解码/上文耗时才是「按钮不跟手」要看的两个数，
         // 而它们只在打字/展开候选时变，工具栏那时又被盖住，所以挂到始终可见的空格键上。
+        // 顶部条按钮的点击读数（触点 / 响应 / 漏 / 延 / 卡）放在状态行，见 KeyboardTapDiagnostics。
+        KeyboardTapDiagnostics.shared.isEnabled = showsMemoryUsage
         config.diagnosticBadge = showsMemoryUsage ? diagnosticTimingText : nil
         rootView.keyboard.apply(config)
 
@@ -796,15 +801,31 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    /// 工具栏状态行的内存读数（内存读数开着时，状态行只显示占用/额度）
+    /// 工具栏状态行的内存读数（内存读数开着时，状态行只显示占用/额度），
+    /// 后面再挂顶部条按钮的点击读数：`点触点/响应·漏N·延Xms·卡Yms`。
+    ///
+    /// 放在这里而不是空格键角标：角标宽度上限是键宽的一半（见 `KeyView` 布局），
+    /// 现有「解码 / 上文」已经占满，再塞会把字号缩到看不清。状态行有整条工具栏的宽度，
+    /// 而且空闲时（正是点齿轮、展开的时候）它一直在屏幕上。
     private var diagnosticStatusText: String {
-        KeyboardMemory.statusText
+        var text = KeyboardMemory.statusText
+        let taps = KeyboardTapDiagnostics.shared.summary
+        if !taps.isEmpty { text += " · \(taps)" }
+        return text
     }
 
     /// 空格键左下角的调试读数：只含解码 / 上文耗时（这是「按钮不跟手」要盯的两个数）。
-    /// 内存读数留在工具栏状态行，两者分开放，避免一行挤太长。
+    /// 内存读数与按钮点击读数留在工具栏状态行，两者分开放，避免一行挤太长。
     private var diagnosticTimingText: String {
         "解码\(Int(input.lastDecodeMs.rounded()))ms·上文\(Int(input.lastContextXpcMs.rounded()))ms"
+    }
+
+    /// 点击读数变化时重刷诊断行。
+    /// 只改文字、不整屏 `render()`：那几十毫秒的重排正好落在「量按钮响应延迟」的枪口上。
+    /// 面板展开期间状态行是标题，`setStatus` 内部只在非面板态才会写文字，不会把标题覆盖掉。
+    private func refreshDiagnosticReadout() {
+        guard isViewLoaded, showsMemoryUsage else { return }
+        rootView.toolbar.setStatus(diagnosticStatusText, transient: false)
     }
 
     /// 内存占用每秒都在变，而 `render()` 只在按键时才跑：开着显示时单独挂一个 1 秒的定时器，
@@ -980,6 +1001,10 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         pickCandidate(at: index)
     }
 
+    func candidateBar(_ bar: CandidateBarView, didRequestDelete index: Int) {
+        deleteLearnedCandidate(at: index)
+    }
+
     func candidateBar(_ bar: CandidateBarView, isTouching: Bool) {
         input.isTouchingCandidate = isTouching
     }
@@ -1007,6 +1032,22 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
 
     func candidateGrid(_ grid: CandidateGridView, didSelect index: Int) {
         pickCandidate(at: index)
+    }
+
+    func candidateGrid(_ grid: CandidateGridView, didRequestDelete index: Int) {
+        deleteLearnedCandidate(at: index)
+    }
+
+    /// 长按候选「删除这个词」：只删个人记忆，系统词库里的词删不掉。
+    /// 两种情况都给震动，用户才知道长按生效了；删不掉时用播报说明原因（候选不变）
+    private func deleteLearnedCandidate(at index: Int) {
+        if input.forgetCandidate(at: index) {
+            feedback.keyDown()
+            UIAccessibility.post(notification: .announcement, argument: "已删除这个词的个人记忆")
+        } else {
+            feedback.keyDown()
+            UIAccessibility.post(notification: .announcement, argument: "这个词来自系统词库，没有个人记忆可删")
+        }
     }
 
     func candidateGrid(_ grid: CandidateGridView, isTouching: Bool) {
@@ -1121,6 +1162,19 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
         // 已开启完全访问时由面板上的原生 SwiftUI Link 直接跳转 aipinyin://settings；未开启时原位提示
         panelNotice = "跳转需开启「允许完全访问」，请从主屏幕打开 AI 拼音"
         render()
+    }
+
+    func quickSettingsPanelDidTapClearMemory(_ panel: QuickSettingsPanelView) {
+        input.clearUserMemory()
+        feedback.keyDown()
+        panelNotice = "已清空个人记忆（系统词库不受影响）"
+        render()
+        // 提示是一次性的，1 秒后收起，别一直挂在面板上
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self, self.panelNotice == "已清空个人记忆（系统词库不受影响）" else { return }
+            self.panelNotice = nil
+            self.render()
+        }
     }
 
     func quickSettingsPanelDidTouchDownLink(_ panel: QuickSettingsPanelView) {

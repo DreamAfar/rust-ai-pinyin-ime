@@ -2,6 +2,8 @@ import UIKit
 
 protocol CandidateBarDelegate: AnyObject {
     func candidateBar(_ bar: CandidateBarView, didSelect index: Int)
+    /// 长按候选：删掉这个词的个人记忆（学习过的词频/自造词/上文改选/搭配）
+    func candidateBar(_ bar: CandidateBarView, didRequestDelete index: Int)
     /// 手指按在 / 离开候选上（期间到达的 AI 结果先不刷新）
     func candidateBar(_ bar: CandidateBarView, isTouching: Bool)
     /// 滑到了末尾，需要下一页
@@ -55,14 +57,18 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
         addSubview(expandSeparator)
         expandButton.tintColor = KeyboardTheme.keyText
         expandButton.accessibilityLabel = "展开候选"
-        // 键盘是多点触控密集区：展开按钮独占触摸，防止快速点击时被其它手指/候选 cell 的触摸抢走，
-        // 造成「随机点了没反应，要多点几次」
-        expandButton.isExclusiveTouch = true
+        // 展开 / 收起是打字途中最高频的「点一下就切状态」，没有拖拽语义，多指各自生效。
+        // 以前这里设了 `isExclusiveTouch`，想让展开按钮的触摸不被候选 cell 抢走；代价是
+        // 手指压着展开按钮期间（按下到抬手），同一窗口里其它手指的触摸会被整片丢掉 ——
+        // 快速连点、另一只手同时在候选栏上找词，都会表现成「点了像没点」。
+        isMultipleTouchEnabled = true
         // 按下即切换，不等抬手：候选栏很矮，等 `touchUpInside` 的这段时间里手指稍微一动，
         // 触摸就被判成滑走丢掉，用户只会觉得「点空了」
         expandButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
-            self.delegate?.candidateBarDidToggleExpand(self)
+            KeyboardTapDiagnostics.shared.runAction("展开候选") {
+                self.delegate?.candidateBarDidToggleExpand(self)
+            }
         }, for: .touchDown)
         addSubview(expandButton)
         setExpanded(false)
@@ -109,6 +115,15 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
         return super.hitTest(point, with: event)
     }
 
+    /// 诊断用：本视图坐标系里的这个点是否落在展开按钮上（按钮向上盖住拼音行，`frame` 的 y 是负的，
+    /// 传进来的点已经换算到这个坐标系，不用再补高度）。
+    /// 名字用固定的「展开候选」而不是 `accessibilityLabel`：后者会在展开 / 收起之间变，
+    /// 和动作那一侧记的名字对不上，延迟就配不起来了。
+    func touchTargetName(at point: CGPoint) -> String? {
+        guard !isHidden, window != nil, !expandButton.isHidden, expandButton.frame.contains(point) else { return nil }
+        return "展开候选"
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         let buttonX = bounds.maxX - Self.expandButtonWidth - horizontalInset
@@ -131,6 +146,11 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
             cell.addTarget(self, action: #selector(cellTouchDown(_:)), for: .touchDown)
             cell.addTarget(self, action: #selector(cellTouchUpInside(_:)), for: .touchUpInside)
             cell.addTarget(self, action: #selector(cellTouchEnded(_:)), for: [.touchUpOutside, .touchCancel])
+            // 长按删词：0.55 秒不动才算长按，正常点选（<0.3 秒）不会误触。
+            // 手势识别成功后 UIControl 的触摸被取消，不会再把这次长按当成选词
+            let longPress = UILongPressGestureRecognizer(target: self, action: #selector(cellLongPress(_:)))
+            longPress.minimumPressDuration = 0.55
+            cell.addGestureRecognizer(longPress)
             scrollView.addSubview(cell)
             cells.append(cell)
         }
@@ -186,6 +206,13 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
 
     @objc private func cellTouchEnded(_ cell: CandidateCell) {
         delegate?.candidateBar(self, isTouching: false)
+    }
+
+    @objc private func cellLongPress(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began, let cell = gesture.view as? CandidateCell else { return }
+        // 先松开「正在触摸」，让删完之后的刷新不被压着的 AI 结果挡住
+        delegate?.candidateBar(self, isTouching: false)
+        delegate?.candidateBar(self, didRequestDelete: cell.index)
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {

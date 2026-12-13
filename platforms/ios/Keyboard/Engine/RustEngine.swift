@@ -140,6 +140,24 @@ final class RustEngine: IMEEngine {
         return result(ime_engine_tap_syllable(handle, UInt32(clamping: index)))
     }
 
+    func forgetCandidate(atVisibleIndex index: Int) -> (deleted: Bool, view: IMEView) {
+        guard index >= 0,
+              let data = take(ime_engine_forget_candidate(handle, UInt32(clamping: index))) else {
+            return (false, currentView())
+        }
+        do {
+            let decoded = try IMEEngineJSON.decodeForgetResult(data)
+            return (decoded.deleted, decoded.view)
+        } catch {
+            assertionFailure("引擎返回的删词结果无法解码：\(error)")
+            return (false, currentView())
+        }
+    }
+
+    func clearUserMemory() -> IMEView {
+        view(ime_engine_clear_user_dict(handle))
+    }
+
     func commitFullSentence() -> IMEResult {
         result(ime_engine_commit_full_sentence(handle))
     }

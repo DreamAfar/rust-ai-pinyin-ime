@@ -91,6 +91,9 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     private let heightSpacer = UIView()
     private let heightConstraint: NSLayoutConstraint
 
+    /// 顶部条点击计数器（只观察，不影响任何触摸）
+    private let stripTouchCounter = KeyboardStripTouchCounter(target: nil, action: nil)
+
     var isComposing = false {
         didSet {
             guard isComposing != oldValue else { return }
@@ -176,6 +179,12 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         }
         keyboard.preview = preview
         addHeightSpacer()
+        // 顶部条的点击计数：调试开关打开时才在空格键角标里出读数（见 KeyboardTapDiagnostics）
+        stripTouchCounter.delegate = self
+        stripTouchCounter.onTouchDown = { [weak self] point, touchTime in
+            self?.noteStripTouch(at: point, touchTime: touchTime)
+        }
+        addGestureRecognizer(stripTouchCounter)
         updateVisibility()
     }
 
@@ -248,6 +257,23 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         }
     }
 
+    /// 顶部条上一根手指落下：换算到工具栏 / 候选栏的坐标系，看它落在哪颗按钮上。
+    ///
+    /// 先问候选栏：展开 / 收起按钮的热区向上盖住拼音行，`frame` 的 y 是负的，
+    /// 用根视图去判断「在不在候选栏里」会把它上半截漏掉。
+    private func noteStripTouch(at point: CGPoint, touchTime: CFTimeInterval) {
+        guard KeyboardTapDiagnostics.shared.isEnabled else { return }
+        var name: String?
+        if let bar = barIfLoaded {
+            name = bar.touchTargetName(at: convert(point, to: bar))
+        }
+        if name == nil {
+            name = toolbar.touchTargetName(at: convert(point, to: toolbar))
+        }
+        guard let name else { return }
+        KeyboardTapDiagnostics.shared.noteTouch(name, at: touchTime)
+    }
+
     private func updateVisibility() {
         let showGrid = isComposing && isGridExpanded
         let showVoice = isVoiceActive && !isComposing
@@ -308,6 +334,115 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             existing.removeLinkHost()
             existing.removeFromSuperview()
             voicePanelIfLoaded = nil
+        }
+    }
+}
+
+extension KeyboardRootView: UIGestureRecognizerDelegate {
+    /// 计数器只是旁观：和候选格长按、候选栏滚动、按键区触摸全部同时进行
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        true
+    }
+}
+
+/// 顶部条按钮的点击诊断：回答「齿轮、展开这些按钮为什么点了像没点」。
+///
+/// 几个数分开量，因为几类问题的改法完全不同：
+/// - **触点**：一根手指落在某颗按钮 `frame` 里的次数（由挂在根视图上的计数手势看，与控件无关）；
+/// - **响应**：按钮自己的 `touchDown` 动作真的跑起来的次数 —— 触点多于响应就是
+///   「触摸到了、控件没接住」（独占触摸把第二根手指丢了、命中区有洞、控件被禁用）；
+/// - **延 / 卡**：手指落下到动作开始执行的间隔（延），以及动作本身占住主线程的时长（卡）。
+///   延很大而卡很小，说明事件被排在了别人的重活后面（比如首次创建候选网格 / SwiftUI 面板）；
+///   卡很大则是这个动作自己太重，要挪出主线程。
+///
+/// 只在调试开关（工具栏内存芯片）打开时计数，关掉时热路径上只剩一次布尔判断。
+final class KeyboardTapDiagnostics {
+    static let shared = KeyboardTapDiagnostics()
+
+    private(set) var touchCount = 0
+    private(set) var actionCount = 0
+    private(set) var maxLatencyMs: Double = 0
+    private(set) var maxBlockMs: Double = 0
+
+    /// 读数变化时回调：控制器只重设空格键角标，不走整屏 `render()`
+    var onChange: (() -> Void)?
+    var isEnabled = false {
+        didSet { if isEnabled != oldValue, isEnabled { reset() } }
+    }
+
+    /// 每颗按钮最近一次手指落下的时刻（算「延」用）；同一颗键再来一次就覆盖。
+    ///
+    /// 存的是 `UITouch.timestamp`（硬件落指时刻，与 `CACurrentMediaTime()` 同一时钟），
+    /// 不是「手势回调里读到的现在」：主线程被占住时事件整段排队，两种时钟差出来的正是
+    /// 「手指落下 → 动作执行」里被吞掉的那段时间，这才是「按钮不跟手」要看的数。
+    private var touchBeganAt: [String: CFTimeInterval] = [:]
+
+    func reset() {
+        touchCount = 0
+        actionCount = 0
+        maxLatencyMs = 0
+        maxBlockMs = 0
+        touchBeganAt.removeAll()
+        onChange?()
+    }
+
+    func noteTouch(_ name: String, at touchTime: CFTimeInterval) {
+        guard isEnabled else { return }
+        touchCount += 1
+        touchBeganAt[name] = touchTime
+        onChange?()
+    }
+
+    /// 包住按钮的动作：先记「延」，跑完动作再记「卡」
+    func runAction(_ name: String, _ body: () -> Void) {
+        guard isEnabled else {
+            body()
+            return
+        }
+        let start = CACurrentMediaTime()
+        actionCount += 1
+        if let began = touchBeganAt.removeValue(forKey: name) {
+            // 计数器手势比控件先拿到触摸，正常情况下这段差值是正的；
+            // 万一是负的（顺序不如预期），说明这次配对本身不可信，不记
+            let latency = (start - began) * 1000
+            if latency >= 0 { maxLatencyMs = max(maxLatencyMs, latency) }
+        }
+        body()
+        maxBlockMs = max(maxBlockMs, (CACurrentMediaTime() - start) * 1000)
+        onChange?()
+    }
+
+    /// 空格键角标里的那一段：`点12/12·卡3ms`（触点 / 响应，漏 = 到了但没响应）
+    var summary: String {
+        guard touchCount > 0 || actionCount > 0 else { return "" }
+        var text = "点\(touchCount)/\(actionCount)"
+        let missed = touchCount - actionCount
+        if missed > 0 { text += "·漏\(missed)" }
+        if maxLatencyMs >= 1 { text += "·延\(Int(maxLatencyMs.rounded()))ms" }
+        if maxBlockMs >= 1 { text += "·卡\(Int(maxBlockMs.rounded()))ms" }
+        return text
+    }
+}
+
+/// 只记「哪根手指落在了哪里」的观察手势：从不识别、不取消、不延迟，纯粹给
+/// `KeyboardTapDiagnostics` 供触点计数。留在 `.possible` 不置失败，是为了让同一时刻
+/// 落下的每一根手指都还能报到（判失败后 UIKit 就不再给它后续触摸了）。
+final class KeyboardStripTouchCounter: UIGestureRecognizer {
+    /// 落指位置（手势 view 坐标系）+ 硬件落指时刻（`UITouch.timestamp`）
+    var onTouchDown: ((CGPoint, CFTimeInterval) -> Void)?
+
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let view else { return }
+        for touch in touches {
+            onTouchDown?(touch.location(in: view), touch.timestamp)
         }
     }
 }

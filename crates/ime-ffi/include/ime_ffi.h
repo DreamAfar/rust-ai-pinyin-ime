@@ -30,7 +30,8 @@ extern "C" {
 // 2：新增 ime_engine_candidates、ime_engine_reload_user_dict；空格和 refresh_after_ai 先回到第 0 页；
 //    正在输入时整句上屏一定上屏、光标键不再 pass；load_llm 先卸载已有模型；拼音串有长度上限
 // 3：新增 ime_engine_voice_vocabulary、ime_engine_correct_voice_text
-#define IME_FFI_ABI_VERSION 3
+// 4：新增 ime_engine_forget_candidate、ime_engine_clear_user_dict（删除个人记忆）
+#define IME_FFI_ABI_VERSION 4
 
 typedef struct ime_engine ime_engine;
 
@@ -72,6 +73,14 @@ char *ime_engine_select_candidate(ime_engine *engine, uint32_t global_index);
 // 点击预编辑栏的第 index 个音节；再点一次同一个音节回到整句。
 // 在点的音节上选字之后回到整句（选到句尾且整句都已选定时直接上屏）；点着已选定的音节按退格，撤销那里的选字
 char *ime_engine_tap_syllable(ime_engine *engine, uint32_t index);
+// 忘掉第 visible_index 个当前页内候选对应的个人记忆（桌面上 Shift+Delete、触屏上长按删词）：
+// 连同它的词频、自造词、上文改选、搭配加成一起清掉，然后按新词库重算候选。
+// 返回 {"deleted":true,"view":{…}}（用 ime_string_free 释放）；deleted 为 false 表示没有个人记忆可删
+// （系统词库自带的词删不掉，deleted 永远是 false，候选也不变）。不在组合中时返回 deleted=false + 当前视图。
+char *ime_engine_forget_candidate(ime_engine *engine, uint32_t visible_index);
+// 清空全部个人记忆（词频、自造词、搭配、上文改选）并重算候选，返回新视图 JSON（用 ime_string_free 释放）。
+// 系统词库不受影响；正在输入的拼音会按清空后的词库重算。
+char *ime_engine_clear_user_dict(ime_engine *engine);
 // 把当前整句预览上屏；没有输入时返回 pass。正在输入时一定返回 commit：解码不出整句时
 // （在已选定的片段里再次改选之后可能没有任何候选），上屏的是「已选定的词 + 剩余字母原样」，与 IME_KEY_ENTER 相同
 char *ime_engine_commit_full_sentence(ime_engine *engine);

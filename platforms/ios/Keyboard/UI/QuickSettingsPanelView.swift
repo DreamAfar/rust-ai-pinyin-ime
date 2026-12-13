@@ -1,3 +1,4 @@
+import QuartzCore
 import UIKit
 
 enum QuickSettingsToggle: CaseIterable {
@@ -13,6 +14,8 @@ protocol QuickSettingsPanelDelegate: AnyObject {
     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didToggle item: QuickSettingsToggle)
     func quickSettingsPanelDidTapScheme(_ panel: QuickSettingsPanelView)
     func quickSettingsPanelDidTapOpenApp(_ panel: QuickSettingsPanelView)
+    /// 用户点了两次「清空记忆」确认：清空全部个人记忆（系统词库不受影响）
+    func quickSettingsPanelDidTapClearMemory(_ panel: QuickSettingsPanelView)
     func quickSettingsPanelDidTouchDownLink(_ panel: QuickSettingsPanelView)
 }
 
@@ -44,6 +47,12 @@ final class QuickSettingsPanelView: UIView {
     private let typoTile = ToggleTileButton()
     private let soundTile = ToggleTileButton()
     private let hapticsTile = ToggleTileButton()
+    /// 「清空记忆」是动作按钮，不是开关；点两次才执行（键盘扩展里没法弹确认框）
+    private let clearMemoryTile = ToggleTileButton()
+    /// 第一次点「清空记忆」的时刻；3 秒内再点一次才真的清空
+    private var clearMemoryArmedAt: CFTimeInterval = 0
+    /// 刚清空的时刻：面板每次 render 都会重新 configure，靠它把「已清空」多显示几秒
+    private var clearMemoryClearedAt: CFTimeInterval = 0
 
     private let openAppButton = OpenAppRowButton()
 
@@ -102,7 +111,45 @@ final class QuickSettingsPanelView: UIView {
         }, for: .touchUpInside)
         addSubview(openAppButton)
 
+        clearMemoryTile.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.handleClearMemoryTap()
+        }, for: .touchUpInside)
+        addSubview(clearMemoryTile)
+
         apply(state)
+    }
+
+    /// 键盘扩展里弹不出 UIAlertController，用「连点两次」做确认：3 秒内第二次点击才真清空
+    private func handleClearMemoryTap() {
+        let now = CACurrentMediaTime()
+        let armed = clearMemoryArmedAt > 0 && now - clearMemoryArmedAt < 3
+        if armed {
+            clearMemoryArmedAt = 0
+            clearMemoryClearedAt = now
+            delegate?.quickSettingsPanelDidTapClearMemory(self)
+            refreshClearMemoryTile(subtitle: "已清空")
+        } else {
+            clearMemoryArmedAt = now
+            refreshClearMemoryTile(subtitle: "再点一次确认")
+        }
+    }
+
+    private func refreshClearMemoryTile(subtitle: String? = nil) {
+        let now = CACurrentMediaTime()
+        let armed = clearMemoryArmedAt > 0 && now - clearMemoryArmedAt < 3
+        let cleared = clearMemoryClearedAt > 0 && now - clearMemoryClearedAt < 3
+        // 优先显示外来的明确副标题（刚点完是「已清空」），其次按状态推
+        let resolved = subtitle
+            ?? (cleared ? "已清空" : (armed ? "再点一次确认" : "个人词频与搭配"))
+        clearMemoryTile.configure(
+            icon: "trash",
+            title: "清空记忆",
+            subtitle: resolved,
+            isOn: false,
+            dimmed: false,
+            compact: state.landscape
+        )
     }
 
     required init?(coder: NSCoder) {
@@ -271,6 +318,7 @@ final class QuickSettingsPanelView: UIView {
             hasFullAccess: newState.hasFullAccess,
             compact: compact
         )
+        refreshClearMemoryTile()
 
         syncLinkHosts()
 
@@ -380,9 +428,14 @@ final class QuickSettingsPanelView: UIView {
             tile.frame = CGRect(x: x, y: tileY, width: w, height: toggleHeight)
         }
 
-        // 第三行：打开宿主 App 入口
+        // 第三行：清空个人记忆（左）+ 打开宿主 App 入口（右）。
+        // 清空必须留在键盘进程里做：个人词库存在键盘扩展自己的容器，App 侧删不到
         let openY = tileY + toggleHeight + rowGap
-        openAppButton.frame = CGRect(x: padX, y: openY, width: contentWidth, height: openHeight)
+        let clearWidth = min(132, floor(contentWidth * 0.34))
+        clearMemoryTile.frame = CGRect(x: padX, y: openY, width: clearWidth, height: openHeight)
+        let openX = padX + clearWidth + colGap
+        let openW = max(0, padX + contentWidth - openX)
+        openAppButton.frame = CGRect(x: openX, y: openY, width: openW, height: openHeight)
         openAppLinkHost?.viewController.view.frame = openAppButton.frame
     }
 }

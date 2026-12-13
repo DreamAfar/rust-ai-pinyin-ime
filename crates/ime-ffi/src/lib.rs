@@ -53,7 +53,8 @@ use std::time::{Duration, Instant, SystemTime};
 /// `ime_engine_refresh_after_ai` 先回到第 0 页；正在输入时整句上屏 / 空格 / 光标键不再出现
 /// 「什么也没做」或 pass；`ime_engine_load_llm` 先卸载已有模型；拼音串有长度上限
 /// 3：新增 `ime_engine_voice_vocabulary`、`ime_engine_correct_voice_text`
-pub const IME_FFI_ABI_VERSION: i32 = 3;
+/// 4：新增 `ime_engine_forget_candidate`、`ime_engine_clear_user_dict`（删除个人记忆）
+pub const IME_FFI_ABI_VERSION: i32 = 4;
 
 pub const IME_KEY_CHAR: i32 = 0;
 pub const IME_KEY_SPACE: i32 = 1;
@@ -445,6 +446,28 @@ impl ImeEngine {
         let mut session = self.session();
         let action = session.select_candidate(global_index);
         self.finish(&session, action)
+    }
+
+    /// 忘掉第 `visible_index` 个**当前页内**候选对应的个人记忆（桌面上 Shift+Delete、触屏上长按删词）。
+    /// 删到后按新词库重算候选并回到第 0 页；返回 `{"deleted":bool,"view":{…}}`
+    pub fn forget_candidate(&self, visible_index: usize) -> String {
+        let mut session = self.session();
+        if !session.is_composing() {
+            return view::forget_result_json(false, &session.build_view_model());
+        }
+        let (removed, vm) = session.forget_visible_candidate(visible_index);
+        if removed {
+            self.sync_flags(&session);
+        }
+        view::forget_result_json(removed, &vm)
+    }
+
+    /// 清空全部个人记忆（词频、自造词、搭配、上文改选）并重算候选；系统词库不受影响
+    pub fn clear_user_dict(&self) -> String {
+        let mut session = self.session();
+        let vm = session.clear_user_memory();
+        self.sync_flags(&session);
+        view::view_json(&vm)
     }
 
     /// 点击预编辑栏里的音节；再点一次同一个音节回到整句
@@ -1198,6 +1221,31 @@ pub unsafe extern "C" fn ime_engine_tap_syllable(
 ) -> *mut c_char {
     // SAFETY: 调用方保证指针有效
     unsafe { call_json(engine, pass_json, |e| e.tap_syllable(index as usize)) }
+}
+
+/// 忘掉第 `visible_index` 个当前页内候选对应的个人记忆（桌面上 Shift+Delete、触屏上长按删词），
+/// 删到后按新词库重算候选。返回新视图 JSON（用 `ime_string_free` 释放）；不在组合中时返回当前视图。
+///
+/// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_forget_candidate(
+    engine: *mut ime_engine,
+    visible_index: u32,
+) -> *mut c_char {
+    // SAFETY: 调用方保证指针有效
+    unsafe { call_json(engine, pass_json, |e| e.forget_candidate(visible_index as usize)) }
+}
+
+/// 清空全部个人记忆（词频、自造词、搭配、上文改选）并重算候选，返回新视图 JSON（用 `ime_string_free` 释放）；
+/// 系统词库不受影响
+///
+/// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_clear_user_dict(engine: *mut ime_engine) -> *mut c_char {
+    // SAFETY: 调用方保证指针有效
+    unsafe { call_json(engine, pass_json, |e| e.clear_user_dict()) }
 }
 
 /// # Safety

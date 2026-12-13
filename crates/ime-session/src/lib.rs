@@ -1473,6 +1473,80 @@ impl KeySession {
         }
     }
 
+    /// 忘掉第 `visible_index` 个可见候选对应的个人记忆（Windows 候选 Shift+Delete、iOS 长按删词）。
+    ///
+    /// 记录时用的是候选消费的前缀编码（见 `commit_candidate_global_index`），删除也按同一段前缀
+    /// + 候选文本定位；多段候选上屏时逐段记过的记忆一并清掉。删到记忆后才重算候选。
+    /// 返回「是否真的删到」和删后的新视图。
+    pub fn forget_visible_candidate(
+        &mut self,
+        visible_index: usize,
+    ) -> (bool, CandidateWindowViewModel) {
+        let global_idx = self.current_page * self.page_size + visible_index;
+        let removed = match self.current_candidates.get(global_idx).cloned() {
+            Some(cand) => self.forget_candidate_memory(&cand),
+            None => false,
+        };
+        if removed {
+            self.ai.invalidate_cache_for_pinyin(&self.input_buffer);
+            self.current_page = 0;
+            self.selected_candidate_index = 0;
+            self.recompute_candidates();
+            self.core.flush_user_dict();
+        }
+        (removed, self.build_view_model())
+    }
+
+    fn forget_candidate_memory(&mut self, cand: &Candidate) -> bool {
+        // 表情只上屏、从不记入个人词库
+        if cand.tag == emoji::EMOJI_TAG {
+            return false;
+        }
+        // [联想补全] 记的是补全词自己的完整全拼，不是当前输入串
+        if cand.tag == "[联想补全]" {
+            let full_pinyin: String = cand
+                .preedit
+                .chars()
+                .filter(|c| c.is_ascii_alphabetic())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            return !full_pinyin.is_empty() && self.core.forget_user_word(&full_pinyin, &cand.text);
+        }
+        let n = self.input_buffer.len();
+        let consumed = cand.consumed_len.min(n);
+        if consumed == 0 {
+            return false;
+        }
+        let code = self.input_buffer[..consumed].to_string();
+        let mut removed = self.core.forget_user_word(&code, &cand.text);
+        // 多段候选上屏时按段记过（见 commit_candidate_global_index），逐段一并清掉
+        if cand.segment_spans.len() > 1 {
+            for span in &cand.segment_spans {
+                if span.text.is_empty() || span.start >= span.end || span.end > n {
+                    continue;
+                }
+                let seg_code = &self.input_buffer[span.start..span.end];
+                if seg_code != code {
+                    removed |= self.core.forget_user_word(seg_code, &span.text);
+                }
+            }
+        }
+        removed
+    }
+
+    /// 清空全部个人记忆（词频、自造词、搭配、上文改选）并重算候选；系统词库不受影响
+    pub fn clear_user_memory(&mut self) -> CandidateWindowViewModel {
+        self.core.clear_user_dict();
+        self.ai.invalidate_cache_for_pinyin(&self.input_buffer);
+        self.core.flush_user_dict();
+        if self.is_composing() {
+            self.current_page = 0;
+            self.selected_candidate_index = 0;
+            self.recompute_candidates();
+        }
+        self.build_view_model()
+    }
+
     pub fn recompute_candidates(&mut self) {
         self.cursor_pos = self.cursor_pos.min(self.input_buffer.len());
         let context: &str = self
@@ -2109,8 +2183,58 @@ impl KeySession {
                 .min(visible_candidates.len() - 1)
         };
         let active_syl = self.active_syllable_index();
-        let preedit = if !self.last_syllable_spans.is_empty() {
-            self.last_syllable_spans
+        // 组合栏必须显示用户输入的**完整**编码。
+        // `last_syllable_spans` 来自首选候选，而首选候选可能只覆盖能解码的前缀
+        // （如小鹤双拼下 `dbhdjd` 首选是只吃掉 `dbh` 的「都不会」），直接拿它拼会丢掉尾部。
+        // 这里以 input_buffer 为准补齐：中间的间隙与原样尾部各补一段 plain span
+        // （text 留空，只有 code_key 用于显示），保证 spans 连续覆盖 [0, n)，一个字都不丢。
+        // 补的段只用于显示与占位，点击时引擎侧 get 越界会安全忽略。
+        let view_spans = {
+            let buf = self.input_buffer.as_str();
+            let n = buf.len();
+            let mut spans: Vec<SegmentSpan> = Vec::with_capacity(self.last_syllable_spans.len() + 2);
+            let mut cursor = 0usize;
+            for s in &self.last_syllable_spans {
+                let (start, end) = (s.start.min(n), s.end.min(n));
+                // 空段、越界、与已覆盖区间重叠的脏数据一律跳过（正常解码不会产生）
+                if start < cursor || start >= end {
+                    continue;
+                }
+                if start > cursor {
+                    spans.push(SegmentSpan::plain(
+                        cursor,
+                        start,
+                        String::new(),
+                        &buf[cursor..start],
+                    ));
+                }
+                let mut span = s.clone();
+                span.start = start;
+                span.end = end;
+                spans.push(span);
+                cursor = end;
+            }
+            if cursor < n {
+                spans.push(SegmentSpan::plain(cursor, n, String::new(), &buf[cursor..]));
+            }
+            spans
+        };
+        // 只有 view_spans 恰好连续覆盖 [0, n) 时才用音节串拼接（双拼下 code_key 可能是全拼展开，
+        // 不能用字节数相等来判断）；否则退回原始按键串，保证组合栏一个字都不少。
+        let fully_covered = {
+            let mut cursor = 0usize;
+            let mut ok = true;
+            for s in &view_spans {
+                if s.start != cursor {
+                    ok = false;
+                    break;
+                }
+                cursor = s.end;
+            }
+            ok && cursor == self.input_buffer.len()
+        };
+        let preedit = if fully_covered {
+            view_spans
                 .iter()
                 .map(|s| s.code_key.as_str())
                 .collect::<Vec<_>>()
@@ -2202,7 +2326,7 @@ impl KeySession {
             ghost_text_preview: None,
             composed_full_sentence: self.last_full_sentence.clone(),
             full_sentence_parts,
-            syllable_spans: self.last_syllable_spans.clone(),
+            syllable_spans: view_spans,
             top_segments: self.last_full_segments.clone(),
             cursor_byte_pos: self.cursor_pos,
             active_syllable_index: active_syl,
@@ -4103,5 +4227,367 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    // ===================== 组合栏编码显示 / 分词匹配回归 =====================
+    //
+    // 用户可见症状（PC 与 iOS 共用同一份 view model：PC 渲染 preedit_text，iOS 渲染 syllable_spans）：
+    //   1. 输入 `dbhdjd` 编码栏只显示 `db h` —— 首选候选只覆盖了能解码的前缀
+    //      （小鹤双拼下首选是只吃掉 `dbh` 的「都不会」），尾部按键被丢掉。
+    //   2. 匹配不上时候选像被藏起来 / 半截输入被压到候选末尾，用户以为输入法失灵。
+    //   3. 双拼历史问题：单键候选栏空、奇数键 `wom` 组词被压到候选末尾、
+    //      2 键解不出音节 `hn` 时候选为空、长串把原始按键串当英文候选。
+    //
+    // 这里用不变量守，而不是逐个快照：
+    //   - preedit 去掉分隔符 `'` 必须逐键等于用户输入；
+    //   - syllable_spans 必须从 0 开始、首尾相接、无空洞地覆盖整串；
+    //   - 候选不能为空，且候选的消费长度不能超过输入的键数。
+    // 任何改动破坏其中一条，下面的测试都会立刻变红。
+
+    fn workspace_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf()
+    }
+
+    /// 整套测试共用一个编译词库（200MB+，每个测试各加载一次太慢）
+    fn test_lexicon() -> &'static CompiledLexicon {
+        static LEXICON: std::sync::OnceLock<CompiledLexicon> = std::sync::OnceLock::new();
+        LEXICON.get_or_init(|| CompiledLexicon::load_or_build_default(workspace_root()).unwrap())
+    }
+
+    fn session_with(scheme: ShuangpinScheme) -> KeySession {
+        let core = ImeCoreEngine::new(test_lexicon().clone());
+        let ai = DualModeAiOrchestrator::default();
+        let mut session = KeySession::new(core, ai);
+        session.set_shuangpin(scheme);
+        session
+    }
+
+    fn type_keys(session: &mut KeySession, input: &str) {
+        for ch in input.chars() {
+            session.process_key(VirtualKey::Char(ch));
+        }
+    }
+
+    /// 组合栏里去掉音节分隔符后的按键串
+    fn key_chars(text: &str) -> String {
+        text.chars().filter(|c| *c != '\'').collect()
+    }
+
+    /// 视图侧的核心不变量：编码栏与音节区间都必须完整覆盖用户敲下的每一个键。
+    fn assert_view_covers_every_key(vm: &CandidateWindowViewModel, input: &str, ctx: &str) {
+        assert!(vm.visible, "{ctx}：组合中视图必须可见");
+        assert_eq!(
+            key_chars(&vm.preedit_text),
+            input,
+            "{ctx}：编码栏必须完整显示输入，实际 preedit={:?}",
+            vm.preedit_text
+        );
+
+        let mut cursor = 0usize;
+        let mut rebuilt = String::new();
+        for span in &vm.syllable_spans {
+            assert_eq!(
+                span.start,
+                cursor,
+                "{ctx}：音节区间必须首尾相接（无空洞/无重叠），实际 spans={:?}",
+                vm.syllable_spans
+                    .iter()
+                    .map(|s| (s.start, s.end, s.code_key.as_str()))
+                    .collect::<Vec<_>>()
+            );
+            assert!(span.end > span.start, "{ctx}：音节区间不能为空");
+            cursor = span.end;
+            rebuilt.push_str(&span.code_key);
+        }
+        assert_eq!(cursor, input.len(), "{ctx}：音节区间必须覆盖到输入末尾");
+        assert_eq!(
+            key_chars(&rebuilt),
+            input,
+            "{ctx}：音节区间拼起来必须逐键等于输入"
+        );
+    }
+
+    /// 任何输入的编码栏都必须完整：正常词、乱码、单键、半截、超长串，
+    /// 全拼与七种双拼方案一个都不能例外。
+    #[test]
+    fn view_model_always_shows_every_typed_key() {
+        let cases = [
+            // 用户实际报的：小鹤双拼下首选只吃 `dbh`，旧版编码栏只剩 `db h`
+            "dbhdjd",
+            // 在其后继续乱敲
+            "dbhdjdjwq",
+            // 完全解不出音节的乱码
+            "bbb",
+            "zzz",
+            "qqqq",
+            "xkdjfl",
+            "oj",
+            // 半截：末音节不完整
+            "wsm",
+            "hn",
+            "xmz",
+            // 单键：双拼每个音节固定 2 键，第一键时凑不出完整音节
+            "w",
+            "h",
+            "n",
+            // 正常输入（不能被这套逻辑误伤）
+            "xnhd",
+            "wo",
+            "nihc",
+            "wom",
+            "nihcm",
+            // 长串：曾经把原始按键串当英文候选
+            "xmzduiveyhde",
+        ];
+        for scheme in std::iter::once(ShuangpinScheme::None).chain(ShuangpinScheme::ALL) {
+            let label = scheme.label();
+            for &input in &cases {
+                let mut session = session_with(scheme);
+                type_keys(&mut session, input);
+                let vm = session.build_view_model();
+                let ctx = format!("{label} 输入 {input:?}");
+                assert_view_covers_every_key(&vm, input, &ctx);
+                assert!(
+                    !vm.visible_candidates.is_empty(),
+                    "{ctx}：候选不能为空（空候选 = 输入法看起来失灵）"
+                );
+                for cand in &vm.visible_candidates {
+                    assert!(
+                        cand.consumed_len <= input.len(),
+                        "{ctx}：候选「{}」消费了 {} 键，超过输入的 {} 键",
+                        cand.text,
+                        cand.consumed_len,
+                        input.len()
+                    );
+                }
+            }
+        }
+    }
+
+    /// 首选候选只覆盖前缀时（AI / 个人记忆把部分匹配的词排到首位），
+    /// 编码栏仍然必须补全到整串输入。这里直接把 spans 截成前缀来构造该场景。
+    #[test]
+    fn view_model_pads_tail_when_top_candidate_covers_prefix_only() {
+        let mut session = session_with(ShuangpinScheme::Xiaohe);
+        type_keys(&mut session, "dbhdjd");
+        let prefix: Vec<SegmentSpan> = session
+            .last_syllable_spans
+            .iter()
+            .filter(|s| s.end <= 3)
+            .cloned()
+            .collect();
+        assert!(!prefix.is_empty(), "构造前提：应能取到覆盖 `dbh` 的前缀音节");
+        session.last_syllable_spans = prefix;
+
+        let vm = session.build_view_model();
+        assert_view_covers_every_key(&vm, "dbhdjd", "首选只覆盖前缀");
+        assert_eq!(
+            vm.preedit_text, "db'h'djd",
+            "编码栏应补成完整的三段，实际 {:?}",
+            vm.preedit_text
+        );
+    }
+
+    /// 逐键输入 / 逐键删除过程中，每一步的编码栏都必须完整。
+    /// 用户报的第二个症状就是「删掉一个编码后编码栏又不对了」——
+    /// 只测终态会漏掉中间某一步的截断。
+    #[test]
+    fn view_model_stays_complete_while_typing_and_deleting() {
+        let mut session = session_with(ShuangpinScheme::Xiaohe);
+        let mut typed = String::new();
+        for ch in "dbhdjd".chars() {
+            typed.push(ch);
+            session.process_key(VirtualKey::Char(ch));
+            let vm = session.build_view_model();
+            assert_view_covers_every_key(&vm, &typed, &format!("逐键输入到 {typed:?}"));
+        }
+        // 逐键退格：每删一个键，剩余编码仍然必须完整显示
+        while !typed.is_empty() {
+            session.process_key(VirtualKey::Backspace);
+            typed.pop();
+            let vm = session.build_view_model();
+            if typed.is_empty() {
+                assert!(
+                    vm.preedit_text.is_empty(),
+                    "删空后编码栏应为空，实际 {:?}",
+                    vm.preedit_text
+                );
+            } else {
+                assert_view_covers_every_key(&vm, &typed, &format!("退格到 {typed:?}"));
+            }
+        }
+    }
+
+    /// 双拼历史问题逐条钉死：单键不空、奇数键组词、长串不出原始按键候选。
+    /// 这些都是真机上踩过的回归，具体结果写死在断言里，防止再退化。
+    #[test]
+    fn shuangpin_history_regressions_stay_fixed() {
+        // ① 只敲一个声母：候选不能为空，首选应与全拼的声母结果一致
+        let mut quanpin = session_with(ShuangpinScheme::None);
+        type_keys(&mut quanpin, "w");
+        let quanpin_top = quanpin.build_view_model().visible_candidates[0]
+            .text
+            .clone();
+        assert_eq!(quanpin_top, "我", "全拼 `w` 的首选应是「我」");
+        for scheme in ShuangpinScheme::ALL {
+            let mut session = session_with(scheme);
+            type_keys(&mut session, "w");
+            let vm = session.build_view_model();
+            assert!(
+                !vm.visible_candidates.is_empty(),
+                "{}：只敲一个键时候选不能为空",
+                scheme.label()
+            );
+            assert_eq!(
+                vm.visible_candidates[0].text,
+                quanpin_top,
+                "{}：单键首选应与全拼一致",
+                scheme.label()
+            );
+        }
+
+        // ② 奇数键：整音节 + 下一个音节的声母，组出的词必须覆盖全部按键并排在首选
+        for (input, expected) in [
+            ("wom", "我们"),
+            ("nid", "你的"),
+            ("tam", "他们"),
+            ("nihcm", "你好吗"),
+        ] {
+            let mut session = session_with(ShuangpinScheme::Xiaohe);
+            type_keys(&mut session, input);
+            let vm = session.build_view_model();
+            let top = vm
+                .visible_candidates
+                .first()
+                .unwrap_or_else(|| panic!("小鹤 {input:?} 不该没有候选"));
+            assert_eq!(top.text, expected, "小鹤 {input:?} 首选应是「{expected}」");
+            assert_eq!(
+                top.consumed_len,
+                input.len(),
+                "小鹤 {input:?} 的「{expected}」必须消费全部按键"
+            );
+        }
+
+        // ③ 长串已经解出中文时，不能把原始按键串当英文候选塞给用户
+        let mut session = session_with(ShuangpinScheme::Xiaohe);
+        type_keys(&mut session, "xmzduiveyhde");
+        let vm = session.build_view_model();
+        assert_eq!(
+            vm.visible_candidates[0].text, "现在是这样的",
+            "长串首选应是「现在是这样的」"
+        );
+        assert!(
+            !vm.visible_candidates.iter().any(|c| c.text == "xmzduiveyhde"),
+            "候选栏不该出现原始按键串：{:?}",
+            vm.visible_candidates
+                .iter()
+                .map(|c| c.text.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// 分号键方案（微软 / 搜狗 / 紫光用 `;` 打 `ing`）：`;` 是编码的一部分，
+    /// 编码栏必须原样显示，不能被当成标点切开或丢掉。
+    #[test]
+    fn semicolon_scheme_preedit_keeps_the_semicolon_key() {
+        for scheme in [
+            ShuangpinScheme::MsPy,
+            ShuangpinScheme::Sogou,
+            ShuangpinScheme::Ziguang,
+        ] {
+            let table = scheme.scheme().expect("双拼方案键位表");
+            let input = table
+                .encode("bing")
+                .map(|code| String::from_utf8(code.to_vec()).unwrap())
+                .unwrap_or_else(|| panic!("{} 编不出「bing」", table.label));
+            assert!(
+                input.contains(';'),
+                "{} 的 bing 应落在分号键上，实际 {input:?}",
+                table.label
+            );
+
+            let mut session = session_with(scheme);
+            type_keys(&mut session, &input);
+            let vm = session.build_view_model();
+            let ctx = format!("{} 输入 {input:?}", table.label);
+            assert_view_covers_every_key(&vm, &input, &ctx);
+            assert!(
+                vm.preedit_text.contains(';'),
+                "{ctx}：编码栏必须保留分号，实际 {:?}",
+                vm.preedit_text
+            );
+            assert!(
+                !vm.visible_candidates.is_empty(),
+                "{ctx}：应有候选"
+            );
+        }
+    }
+
+    /// 删词（Windows Shift+Delete / iOS 长按）与清空记忆：两端 UI 最终都落到这两个方法。
+    /// 删除按「可见候选下标」定位，删后必须立刻重排，让被记忆顶起来的词掉下去。
+    #[test]
+    fn forget_candidate_and_clear_memory_take_effect() {
+        let mut session = session_with(ShuangpinScheme::None);
+        // 教引擎反复选「誓言」：主动改选每次 +6.5，几次就把该编码的首选顶成它
+        for _ in 0..3 {
+            session.core.user_dict.record_commit("shiyan", "誓言", None);
+        }
+        type_keys(&mut session, "shiyan");
+        let vm = session.build_view_model();
+        let before = vm
+            .visible_candidates
+            .iter()
+            .position(|c| c.text == "誓言")
+            .unwrap_or_else(|| {
+                panic!(
+                    "词典里应有「誓言」，实际前六：{:?}",
+                    vm.visible_candidates
+                        .iter()
+                        .take(6)
+                        .map(|c| c.text.as_str())
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert!(
+            before < 3,
+            "个人记忆应把「誓言」顶到前列，实际第 {before} 位"
+        );
+
+        let (removed, after) = session.forget_visible_candidate(before);
+        assert!(removed, "该候选来自个人记忆，应当删到");
+        let after_pos = after
+            .visible_candidates
+            .iter()
+            .position(|c| c.text == "誓言");
+        assert!(
+            after_pos.is_none_or(|i| i > before),
+            "删记忆后「誓言」应下降或消失：删前第 {before} 位，删后 {after_pos:?}"
+        );
+        assert!(
+            session.core.user_dict.records.is_empty(),
+            "该编码的词频记录应清空"
+        );
+
+        // 同一位置再删：个人记忆已经没有了（词库自带的词删不掉，返回 false）
+        let (removed_again, _) = session.forget_visible_candidate(before.min(after.visible_candidates.len().saturating_sub(1)));
+        assert!(!removed_again, "没有个人记忆可删时应返回 false");
+
+        // 清空全部个人记忆：词频记录清空，候选仍按系统词库正常给出
+        session.core.user_dict.record_commit("women", "我们", None);
+        assert!(!session.core.user_dict.records.is_empty());
+        let cleared = session.clear_user_memory();
+        assert!(
+            session.core.user_dict.records.is_empty(),
+            "清空后不该有任何词频记录"
+        );
+        assert!(
+            !cleared.visible_candidates.is_empty(),
+            "清空记忆不影响系统词库，候选仍应正常"
+        );
     }
 }

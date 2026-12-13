@@ -919,6 +919,22 @@ impl ImeCoreEngine {
         self.user_dict.record_bigram(prev_word, text);
         self.mark_user_dict_dirty();
     }
+
+    /// 忘掉 `input_code` 下的 `text`（用户明确不要这个词了）。返回是否真的删到了个人记忆。
+    /// 写盘由调用方在合适的时机交给 [`Self::flush_user_dict`]（`KeySession` 删完即落盘）
+    pub fn forget_user_word(&mut self, input_code: &str, text: &str) -> bool {
+        let removed = self.user_dict.forget_word(input_code, text);
+        if removed {
+            self.mark_user_dict_dirty();
+        }
+        removed
+    }
+
+    /// 清空全部个人记忆（词频、自造词、搭配、上文改选），保留系统词库
+    pub fn clear_user_dict(&mut self) {
+        self.user_dict = UserDict::new();
+        self.mark_user_dict_dirty();
+    }
 }
 
 impl Drop for ImeCoreEngine {
