@@ -105,12 +105,14 @@ enum VoiceCapturePage {
           if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
             throw { name: 'NotSupportedError', message: 'mediaDevices.getUserMedia unavailable' };
           }
+          // 关闭通话级 WebRTC DSP（echoCancellation / noiseSuppression / autoGainControl），
+          // 避免 iOS WebKit 切入 VoiceProcessingIO 窄带通话模式削弱近场口语清辅音与轻声字头。
           stream = await navigator.mediaDevices.getUserMedia({
             audio: {
               channelCount: 1,
-              echoCancellation: true,
-              noiseSuppression: true,
-              autoGainControl: true
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: false
             },
             video: false
           });

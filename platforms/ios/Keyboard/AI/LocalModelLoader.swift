@@ -12,12 +12,17 @@ import os
 /// - 新控制器请求同一个模型时，先复用进程内已加载的模型实例（零额外内存、毫秒内完成），再从旧控制器卸下引用；
 /// - 新控制器请求别的模型、关闭本地模型或收到内存警告时，先把旧控制器的模型一并卸掉，再测内存或加载。
 final class LocalModelCoordinator {
+    /// 收到非 critical 的系统内存压力或 UIKit 内存警告时，只要键盘进程自身剩余可用内存不低于此余量，
+    /// 仅做软裁剪（释放推理上下文与空闲堆页），保留已加载模型，避免被其他 App 引发的系统级压力误伤。
+    static let keepModelHeadroomBytes: UInt64 = 48 * 1024 * 1024
+
     static let shared: LocalModelCoordinator = {
         let coordinator = LocalModelCoordinator(
             queue: DispatchQueue(label: "com.zengji.aipinyin.local-model", qos: .utility),
             trimContext: { RustEngine.trimLocalModelContext() },
             releaseCaches: { RustEngine.releaseMemoryCaches() },
-            isModelCached: { RustEngine.isLocalModelCached(at: $0) }
+            isModelCached: { RustEngine.isLocalModelCached(at: $0) },
+            availableMemory: LocalModelLoader.systemAvailableMemory
         )
         coordinator.installMemoryPressureMonitor()
         return coordinator
@@ -27,6 +32,7 @@ final class LocalModelCoordinator {
     private let trimContext: () -> Void
     private let releaseCaches: () -> Void
     private let isModelCached: (URL?) -> Bool
+    private let availableMemory: () -> UInt64
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var visibleControllers: Set<ObjectIdentifier> = []
 
@@ -45,11 +51,13 @@ final class LocalModelCoordinator {
     init(queue: DispatchQueue = DispatchQueue(label: "com.zengji.aipinyin.local-model", qos: .utility),
          trimContext: @escaping () -> Void = {},
          releaseCaches: @escaping () -> Void = {},
-         isModelCached: @escaping (URL?) -> Bool = { _ in false }) {
+         isModelCached: @escaping (URL?) -> Bool = { _ in false },
+         availableMemory: @escaping () -> UInt64 = LocalModelLoader.systemAvailableMemory) {
         self.queue = queue
         self.trimContext = trimContext
         self.releaseCaches = releaseCaches
         self.isModelCached = isModelCached
+        self.availableMemory = availableMemory
     }
 
     deinit {
@@ -58,11 +66,12 @@ final class LocalModelCoordinator {
 
     private func installMemoryPressureMonitor() {
         let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        memoryPressureSource = source
         source.setEventHandler { [weak self] in
-            self?.evictAllForMemoryWarning()
+            let event = self?.memoryPressureSource?.data ?? .warning
+            self?.handleMemoryPressure(critical: event.contains(.critical))
         }
         source.resume()
-        memoryPressureSource = source
     }
 
     /// 某个键盘控制器即将出现或恢复显示
@@ -85,12 +94,63 @@ final class LocalModelCoordinator {
         }
     }
 
-    /// 内核发出内存压力信号时，无条件卸掉进程内全部本地模型并清空共享缓存
+    /// 软裁剪：释放推理 KV 上下文并归还空闲分配器页（保留已加载模型，不改变加载器状态）
+    func softTrim() {
+        let trim = trimContext
+        let release = releaseCaches
+        queue.async {
+            let start = KeyboardTrace.now
+            trim()
+            release()
+            KeyboardTrace.event("model.softTrimmed", "\(KeyboardTrace.ms(since: start))ms")
+        }
+    }
+
+    /// 系统内存压力分级处理：非 critical 且键盘进程剩余可用内存仍充裕（>= 48 MiB）时仅做软裁剪；
+    /// 仅在 critical 或键盘进程自身余量不足时才整体硬卸载。
+    func handleMemoryPressure(critical: Bool) {
+        let avail = availableMemory()
+        if !critical && avail >= Self.keepModelHeadroomBytes {
+            KeyboardTrace.event("memory.pressure.soft", "avail=\(avail >> 20)")
+            softTrim()
+            return
+        }
+        evictAllForMemoryWarning()
+    }
+
+    /// UIKit `didReceiveMemoryWarning()` 在 `AIController` 尚未创建时的入口（按非 critical 内存压力处理）
+    func handleUIKitMemoryWarning() {
+        handleMemoryPressure(critical: false)
+    }
+
+    /// 内存真正紧张或收到 critical 内存压力信号时，无条件卸掉进程内全部本地模型并清空共享缓存
     func evictAllForMemoryWarning() {
         let engines = evictPeersForMemoryWarning(excluding: nil, keepingEngine: nil)
         KeyboardTrace.event("memory.pressure", "unloading=\(engines.count)")
         let release = releaseCaches
         queue.async {
+            for engine in engines where engine.isLocalModelLoaded {
+                engine.unloadLocalModel()
+            }
+            release()
+        }
+    }
+
+    /// 为语音识别（如本地 SenseVoice 或低余量系统语音）等重内存临时任务**同步**腾出进程内全部本地模型与推理缓存：
+    /// - 各加载器回到 `.idle`（不标为 `.unloadedForMemory`，无 8 秒冷却、不扣重试配额、不显示「内存紧张」告警）；
+    /// - 在串行模型队列上同步完成卸载与 `releaseCaches()`，确保调用方紧接着读到的 `os_proc_available_memory()` 是释放后的真实余量，且两份重模型绝不重叠驻留。
+    func yieldAllForTemporaryTask(including extraEngine: IMEEngine? = nil) {
+        var engines = evictPeers(excluding: nil, keepingEngine: nil)
+        if let extraEngine,
+           extraEngine.isLocalModelLoaded,
+           !engines.contains(where: { $0 === extraEngine }) {
+            engines.append(extraEngine)
+        }
+        let hasCached = isModelCached(nil)
+        guard !engines.isEmpty || hasCached else { return }
+        KeyboardTrace.event("model.yieldForTask", "engines=\(engines.count) cached=\(hasCached)")
+        let release = releaseCaches
+        queue.sync {
             for engine in engines where engine.isLocalModelLoaded {
                 engine.unloadLocalModel()
             }
@@ -214,12 +274,19 @@ final class LocalModelCoordinator {
 /// - 只在首帧之后、后台队列里加载；
 /// - 换模型或跨控制器接力时，在串行队列上复用同一模型或先卸掉旧模型，再看 os_proc_available_memory()，低于门槛就不加载：
 ///   两份模型不会同时驻留，也不会因为旧模型还占着内存而误报「内存不足」；
-/// - 收到内存警告立即卸载，本次键盘显示期间不再重试；
-/// - 卸载和内存警告只要引擎里真有模型就会卸，不看自己记的状态（加载失败等情况下也不会把模型留在引擎里）。
+/// - 收到内存警告或系统级内存压力时按进程实际可用内存分级处理：余量充足时仅裁剪推理上下文并归还空闲页，
+///   仅在余量低于阈值或 critical 压力时才硬卸载；硬卸载后冷却 8 秒、余量重新充裕时允许在本次显示期间有限次自动恢复；
+/// - 卸载和硬内存警告只要引擎里真有模型就会卸，不看自己记的状态（加载失败等情况下也不会把模型留在引擎里）。
 /// 状态只在主线程读写；加载、卸载在同一个串行队列上排队，先后顺序有保证。
 final class LocalModelLoader {
     /// 默认剩余可用内存门槛（目录外模型或测试用；ModelCatalog 里的模型按各自的 minimumAvailableMiB 计算）
     static let minimumAvailableBytes: UInt64 = 95 * 1024 * 1024
+    /// 因内存紧张硬卸载后的最短冷却时间（秒），避免内存抖动期反复装卸
+    static let memoryRetryCooldown: TimeInterval = 8
+    /// 同一次键盘显示期间，因内存硬卸载后最多自动恢复的次数
+    static let maxMemoryRetriesPerAppearance = 2
+    /// 内存硬卸载后自动恢复所需的额外安全余量（在模型常规最低门槛之上）
+    static let memoryRetryMarginBytes: UInt64 = 16 * 1024 * 1024
 
     static func minimumAvailableBytes(for url: URL) -> UInt64 {
         if let model = ModelCatalog.all.first(where: { $0.fileName == url.lastPathComponent }) {
@@ -250,18 +317,25 @@ final class LocalModelLoader {
     private let queue: DispatchQueue
     private let availableMemory: () -> UInt64
     private let fileExists: (URL) -> Bool
+    private let now: () -> TimeInterval
     private(set) var loadedURL: URL?
     /// 每次加载 / 卸载加一，过期的加载结果据此丢弃
     private var generation = 0
+    /// 最近一次因内存紧张硬卸载的时刻（单调时钟秒）
+    private var unloadedForMemoryAt: TimeInterval?
+    /// 本次键盘显示期间已执行的内存卸载后自动恢复次数
+    private var memoryRetriesThisAppearance = 0
 
     init(coordinator: LocalModelCoordinator? = nil,
          queue: DispatchQueue? = nil,
          availableMemory: @escaping () -> UInt64 = LocalModelLoader.systemAvailableMemory,
-         fileExists: @escaping (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }) {
+         fileExists: @escaping (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) },
+         now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.coordinator = coordinator
         self.queue = queue ?? coordinator?.queue ?? DispatchQueue(label: "com.zengji.aipinyin.local-model", qos: .utility)
         self.availableMemory = availableMemory
         self.fileExists = fileExists
+        self.now = now
     }
 
     /// 进程内是否已经常驻同一个本地模型（本引擎已加载/加载中，或同进程其他控制器已加载可零耗时复用）
@@ -289,6 +363,8 @@ final class LocalModelLoader {
 
     /// 键盘重新出现：清掉上次内存警告或内存不足的记录，允许再试
     func keyboardWillAppear() {
+        memoryRetriesThisAppearance = 0
+        unloadedForMemoryAt = nil
         if state == .unloadedForMemory || state == .skippedLowMemory { state = .idle }
     }
 
@@ -305,7 +381,31 @@ final class LocalModelLoader {
     fileprivate func markUnloadedForMemory() {
         generation += 1
         loadedURL = nil
+        unloadedForMemoryAt = now()
         state = .unloadedForMemory
+    }
+
+    /// 因内存紧张硬卸载后，经过冷却期且剩余内存已重新充裕时，允许在本次显示期间有限次自动恢复
+    func canRetryAfterMemoryUnload(url: URL?) -> Bool {
+        guard state == .unloadedForMemory,
+              let url,
+              fileExists(url),
+              let unloadedAt = unloadedForMemoryAt,
+              now() - unloadedAt >= Self.memoryRetryCooldown,
+              memoryRetriesThisAppearance < Self.maxMemoryRetriesPerAppearance else {
+            return false
+        }
+        let requiredBytes = Self.minimumAvailableBytes(for: url) + Self.memoryRetryMarginBytes
+        return availableMemory() >= requiredBytes
+    }
+
+    func retryAfterMemoryUnload(_ url: URL?, into engine: IMEEngine) {
+        guard canRetryAfterMemoryUnload(url: url) else { return }
+        memoryRetriesThisAppearance += 1
+        KeyboardTrace.event("model.memoryRetry", "attempt=\(memoryRetriesThisAppearance)")
+        unloadedForMemoryAt = nil
+        state = .idle
+        load(url, into: engine)
     }
 
     private enum Outcome {
@@ -423,9 +523,32 @@ final class LocalModelLoader {
         if active { state = .idle }
     }
 
-    /// 内存警告：立刻卸载（即便本控制器 engine 尚未创建，也要卸掉同进程其他控制器和静态缓存）
+    /// 临时同步让出本地模型给语音识别等重内存任务（回到 `.idle`，任务结束后由 `restoreLocalModelIfYielded` 立即恢复，无冷却延迟）
+    func yieldForTemporaryTask(engine: IMEEngine?) {
+        if let engine {
+            coordinator?.register(loader: self, engine: engine)
+        }
+        yieldToPeer()
+        if let coordinator {
+            coordinator.yieldAllForTemporaryTask(including: engine)
+        } else if let engine, engine.isLocalModelLoaded {
+            queue.sync {
+                engine.unloadLocalModel()
+                RustEngine.releaseMemoryCaches()
+            }
+        }
+    }
+
+    /// 内存警告：若进程可用余量仍充足（>= 48 MiB），仅做软裁剪并保留已加载模型；
+    /// 余量不足时立刻卸载（即便本控制器 engine 尚未创建，也要卸掉同进程其他控制器和静态缓存）
     func didReceiveMemoryWarning(engine: IMEEngine?) {
-        KeyboardTrace.event("memory.warning", "state=\(state)")
+        let avail = availableMemory()
+        if avail >= LocalModelCoordinator.keepModelHeadroomBytes {
+            KeyboardTrace.event("memory.warning.soft", "avail=\(avail >> 20) state=\(state)")
+            coordinator?.softTrim()
+            return
+        }
+        KeyboardTrace.event("memory.warning", "avail=\(avail >> 20) state=\(state)")
         if let engine {
             coordinator?.register(loader: self, engine: engine)
         }
@@ -434,6 +557,7 @@ final class LocalModelLoader {
         if selfHasModel || !peerEngines.isEmpty {
             enqueueUnload(engine, extraEngines: peerEngines, releaseCaches: true)
             if selfHasModel {
+                unloadedForMemoryAt = now()
                 state = .unloadedForMemory
             }
         } else if let coordinator {

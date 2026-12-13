@@ -32,7 +32,12 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private var voiceStorage: VoiceInputController?
-    private lazy var voicePolisher = AppleVoicePolisher()
+    private lazy var voicePolisher: VoicePolishing = FallbackVoicePolisher(
+        apple: AppleVoicePolisher(),
+        local: LocalLLMVoicePolisher(preferredModelID: { [weak self] in
+            self?.settings.localModelID
+        })
+    )
     private var voice: VoiceInputController {
         if let existing = voiceStorage { return existing }
         let created = VoiceInputController(
@@ -42,9 +47,9 @@ final class KeyboardViewController: UIInputViewController {
             availableMemory: { Int(os_proc_available_memory()) },
             evictHeavyModels: { [weak self] in
                 if let ai = self?.aiStorage {
-                    ai.didReceiveMemoryWarning()
+                    ai.yieldForTemporaryTask()
                 } else {
-                    LocalModelCoordinator.shared.evictAllForMemoryWarning()
+                    LocalModelCoordinator.shared.yieldAllForTemporaryTask()
                 }
             },
             vocabulary: { [weak self] in
@@ -61,11 +66,25 @@ final class KeyboardViewController: UIInputViewController {
             polisher: voicePolisher,
             polishEnabled: { [weak self] in
                 self?.settings.voicePolish ?? false
+            },
+            asrMode: { [weak self] in
+                self?.settings.voiceASRMode ?? .apple
             }
         )
-        created.onChange = { [weak self] in self?.render() }
+        created.onChange = { [weak self] in
+            guard let self else { return }
+            self.render()
+            if self.voiceStorage?.isActive == false && self.isVisible {
+                self.aiStorage?.restoreLocalModelIfYielded()
+            }
+        }
         created.onLevel = { [weak self] level in self?.rootView.voicePanelIfLoaded?.setLevel(level) }
-        created.onCommit = { [weak self] text in self?.input.commitVoiceTranscript(text) }
+        created.onCommit = { [weak self] text in
+            self?.input.commitVoiceTranscript(text)
+            if self?.isVisible == true {
+                self?.aiStorage?.restoreLocalModelIfYielded()
+            }
+        }
         voiceStorage = created
         return created
     }
@@ -495,7 +514,7 @@ final class KeyboardViewController: UIInputViewController {
         if let ai = aiStorage {
             ai.didReceiveMemoryWarning()
         } else {
-            LocalModelCoordinator.shared.evictAllForMemoryWarning()
+            LocalModelCoordinator.shared.handleUIKitMemoryWarning()
         }
         if voiceStorage?.isActive != true {
             voiceStorage?.releaseSession()
@@ -693,7 +712,7 @@ final class KeyboardViewController: UIInputViewController {
         if voiceActive, let vc = voiceStorage {
             status = "语音输入中"
             let panel = rootView.voicePanel
-            panel.apply(.init(phase: vc.phase, transcript: vc.transcript, landscape: landscape))
+            panel.apply(.init(phase: vc.phase, transcript: vc.transcript, landscape: landscape, asrMode: vc.activeASRMode))
             if let cap = vc.captureView, cap.superview !== panel.captureContainer {
                 cap.removeFromSuperview()
                 cap.frame = panel.captureContainer.bounds

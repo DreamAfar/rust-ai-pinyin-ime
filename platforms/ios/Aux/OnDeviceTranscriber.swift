@@ -41,23 +41,26 @@ final class OnDeviceTranscriber {
         let target = Locale(identifier: localeIdentifier)
         var candidates: [(module: any SpeechModule, locale: Locale)] = []
 
-        // 优先使用 DictationTranscriber（实测支持 AnalysisContext.contextualStrings 个人词库偏置，
-        // 且不能传入 .shortForm 否则 final 结果为空）
-        if let locale = await DictationTranscriber.supportedLocale(equivalentTo: target) {
-            let module = DictationTranscriber(
-                locale: locale,
-                contentHints: [],
-                transcriptionOptions: [.punctuation],
-                reportingOptions: [.volatileResults],
-                attributeOptions: []
-            )
-            candidates.append((module, locale))
-        }
+        // 优先使用 SpeechTranscriber（iOS 26 新一代端到端离线模型）：
+        // 实测 60 条真人语音 MER 16.53%（0 丢句），显著优于旧版 DictationTranscriber（49.95%，12/60 丢句）；
+        // 个人词库同音专名纠错（如 王芳→王方、小彤→晓彤）已由后端 Rust 引擎 correctVoiceTranscript 承接。
         if SpeechTranscriber.isAvailable,
            let locale = await SpeechTranscriber.supportedLocale(equivalentTo: target) {
             let module = SpeechTranscriber(
                 locale: locale,
                 transcriptionOptions: [],
+                reportingOptions: [.volatileResults],
+                attributeOptions: []
+            )
+            candidates.append((module, locale))
+        }
+        // 回退到 DictationTranscriber（兼容不支持 SpeechTranscriber 或仅预装旧资产的设备；
+        // 不能传入 .shortForm 否则 final 结果为空）
+        if let locale = await DictationTranscriber.supportedLocale(equivalentTo: target) {
+            let module = DictationTranscriber(
+                locale: locale,
+                contentHints: [],
+                transcriptionOptions: [.punctuation],
                 reportingOptions: [.volatileResults],
                 attributeOptions: []
             )
@@ -87,19 +90,27 @@ final class OnDeviceTranscriber {
     }
 
     private static func isModuleInstalled(_ module: any SpeechModule, locale: Locale) async -> Bool {
+        let reportedInstalled: Bool
         if await AssetInventory.status(forModules: [module]) == .installed {
-            return true
+            reportedInstalled = true
+        } else {
+            let targetBCP47 = locale.identifier(.bcp47).lowercased()
+            if module is SpeechTranscriber {
+                let installed = await SpeechTranscriber.installedLocales
+                reportedInstalled = installed.contains { $0.identifier(.bcp47).lowercased() == targetBCP47 }
+            } else if module is DictationTranscriber {
+                let installed = await DictationTranscriber.installedLocales
+                reportedInstalled = installed.contains { $0.identifier(.bcp47).lowercased() == targetBCP47 }
+            } else {
+                reportedInstalled = false
+            }
         }
-        let targetBCP47 = locale.identifier(.bcp47).lowercased()
-        if module is SpeechTranscriber {
-            let installed = await SpeechTranscriber.installedLocales
-            return installed.contains { $0.identifier(.bcp47).lowercased() == targetBCP47 }
+        guard reportedInstalled else {
+            return false
         }
-        if module is DictationTranscriber {
-            let installed = await DictationTranscriber.installedLocales
-            return installed.contains { $0.identifier(.bcp47).lowercased() == targetBCP47 }
-        }
-        return false
+        // 部分环境（如 iOS 模拟器或残缺资产状态）会误报已安装但无法返回可用音频格式，
+        // 必须同时确认 bestAvailableAudioFormat 非空才视为可运行，否则自动回退下一候选。
+        return await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [module]) != nil
     }
 
     static func modelStatus(localeIdentifier: String) async -> AssetInventory.Status {
@@ -107,10 +118,10 @@ final class OnDeviceTranscriber {
         guard let primary = candidates.first else {
             return .unsupported
         }
-        for candidate in candidates {
-            if await isModuleInstalled(candidate.module, locale: candidate.locale) {
-                return .installed
-            }
+        // 以首选模型（SpeechTranscriber）为准展示安装状态，便于老版本用户从设置页下载升级；
+        // 键盘内实际录音（prepare）仍会按候选顺序回退到已安装的旧模型，升级前不中断使用。
+        if await isModuleInstalled(primary.module, locale: primary.locale) {
+            return .installed
         }
         return await AssetInventory.status(forModules: [primary.module])
     }
@@ -146,47 +157,56 @@ final class OnDeviceTranscriber {
         contextualStrings: [String] = [],
         onTranscript: @escaping @MainActor (String) -> Void
     ) async throws -> OnDeviceTranscriber {
-        guard await makeModuleAndLocale(localeIdentifier: localeIdentifier, requireInstalled: false) != nil else {
+        let candidates = await supportedCandidates(localeIdentifier: localeIdentifier)
+        guard !candidates.isEmpty else {
             throw Failure.unsupported
         }
-        guard let (module, _) = await makeModuleAndLocale(
-            localeIdentifier: localeIdentifier,
-            requireInstalled: true
-        ) else {
+
+        var installedCandidates: [(module: any SpeechModule, format: AVAudioFormat)] = []
+        for candidate in candidates {
+            if await isModuleInstalled(candidate.module, locale: candidate.locale),
+               let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [candidate.module]) {
+                installedCandidates.append((candidate.module, format))
+            }
+        }
+        guard !installedCandidates.isEmpty else {
             throw Failure.modelNotInstalled
         }
-        guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [module]) else {
-            throw Failure.recognition("无法获取端侧语音模型支持的音频格式")
-        }
 
-        let analyzer = SpeechAnalyzer(modules: [module])
-        if !contextualStrings.isEmpty {
-            let context = AnalysisContext()
-            context.contextualStrings[.general] = contextualStrings
-            try? await analyzer.setContext(context)
-        }
-        do {
-            try await analyzer.prepareToAnalyze(in: format)
-        } catch {
-            throw Failure.recognition(error.localizedDescription)
-        }
+        var lastErrorMessage: String?
+        for (module, format) in installedCandidates {
+            let analyzer = SpeechAnalyzer(modules: [module])
+            if !contextualStrings.isEmpty {
+                let context = AnalysisContext()
+                context.contextualStrings[.general] = contextualStrings
+                try? await analyzer.setContext(context)
+            }
+            do {
+                try await analyzer.prepareToAnalyze(in: format)
+            } catch {
+                lastErrorMessage = error.localizedDescription
+                continue
+            }
 
-        let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
-        do {
-            try await analyzer.start(inputSequence: stream)
-        } catch {
-            continuation.finish()
-            throw Failure.recognition(error.localizedDescription)
-        }
+            let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
+            do {
+                try await analyzer.start(inputSequence: stream)
+            } catch {
+                continuation.finish()
+                lastErrorMessage = error.localizedDescription
+                continue
+            }
 
-        let transcriber = OnDeviceTranscriber(
-            analyzer: analyzer,
-            targetFormat: format,
-            continuation: continuation,
-            onTranscript: onTranscript
-        )
-        transcriber.startReadingResults(from: module)
-        return transcriber
+            let transcriber = OnDeviceTranscriber(
+                analyzer: analyzer,
+                targetFormat: format,
+                continuation: continuation,
+                onTranscript: onTranscript
+            )
+            transcriber.startReadingResults(from: module)
+            return transcriber
+        }
+        throw Failure.recognition(lastErrorMessage ?? "无法启动端侧语音识别")
     }
 
     private func startReadingResults(from module: any SpeechModule) {

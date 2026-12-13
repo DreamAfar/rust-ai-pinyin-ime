@@ -5,13 +5,17 @@ import XCTest
 final class VoiceInputControllerTests: XCTestCase {
     private final class FakeVoiceSession: NSObject, AuxVoiceSession {
         let captureView = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
-        var starts: [(locale: String, contextualStrings: [String], maxDuration: TimeInterval)] = []
+        var starts: [(locale: String, contextualStrings: [String], maxDuration: TimeInterval, engineMode: Int, modelPath: String?)] = []
         var finishCount = 0
         var cancelCount = 0
         var onStart: (() -> Void)?
 
-        func start(localeIdentifier: String, contextualStrings: [String], maxDuration: TimeInterval) {
-            starts.append((localeIdentifier, contextualStrings, maxDuration))
+        func start(localeIdentifier: String,
+                   contextualStrings: [String],
+                   maxDuration: TimeInterval,
+                   engineMode: Int,
+                   modelPath: String?) {
+            starts.append((localeIdentifier, contextualStrings, maxDuration, engineMode, modelPath))
             onStart?()
         }
 
@@ -26,7 +30,9 @@ final class VoiceInputControllerTests: XCTestCase {
 
     private final class FakePolisher: VoicePolishing {
         var knownAvailability: Bool?
+        var nextRefreshAvailability: Bool?
         var prewarmCount = 0
+        var refreshCount = 0
         var calls: [String] = []
         var handler: ((String) async -> String?)?
 
@@ -39,7 +45,12 @@ final class VoiceInputControllerTests: XCTestCase {
         }
 
         func refreshAvailability() async -> Bool {
-            knownAvailability ?? false
+            refreshCount += 1
+            if let next = nextRefreshAvailability {
+                knownAvailability = next
+                return next
+            }
+            return knownAvailability ?? false
         }
 
         func polish(_ text: String) async -> String? {
@@ -288,6 +299,42 @@ final class VoiceInputControllerTests: XCTestCase {
         XCTAssertTrue(polisherShort.calls.isEmpty)
     }
 
+    func testPolishRecoversWhenAvailabilityChangesFromFalseToTrue() async {
+        let fake = FakeVoiceSession()
+        let polisher = FakePolisher(available: false)
+        polisher.nextRefreshAvailability = true
+        polisher.handler = { _ in "我后天下午三点到。" }
+
+        var committed: [String] = []
+        let done = expectation(description: "recovered polish commit")
+        let controller = VoiceInputController(
+            makeSession: { _ in fake },
+            availableMemory: { 128 * 1024 * 1024 },
+            evictHeavyModels: {},
+            polisher: polisher,
+            polishEnabled: { true }
+        )
+        controller.onCommit = {
+            committed.append($0)
+            done.fulfill()
+        }
+
+        controller.begin(hasFullAccess: true)
+        for _ in 0..<5 { await Task.yield() }
+        XCTAssertEqual(polisher.refreshCount, 1, "previously false availability must be re-probed on next begin()")
+        XCTAssertEqual(polisher.knownAvailability, true)
+        XCTAssertEqual(polisher.prewarmCount, 1, "recovered polisher should prewarm once available")
+
+        controller.voiceSessionDidBeginListening()
+        controller.finish()
+        controller.voiceSessionDidFinish(transcript: "嗯那个我明天，不对，后天下午三点到")
+
+        await fulfillment(of: [done], timeout: 2)
+        XCTAssertEqual(polisher.calls, ["嗯那个我明天，不对，后天下午三点到"])
+        XCTAssertEqual(committed, ["我后天下午三点到。"])
+        XCTAssertEqual(controller.phase, .idle)
+    }
+
     func testModelNotInstalledFailureShowsOpenAppLink() {
         let fake = FakeVoiceSession()
         let controller = VoiceInputController(
@@ -375,6 +422,77 @@ final class VoiceInputControllerTests: XCTestCase {
         unlimited.begin(hasFullAccess: true)
         XCTAssertEqual(unlimitedEvicts, 0)
         XCTAssertEqual(fake.starts.count, 1)
+        XCTAssertEqual(fake.starts.first?.engineMode, VoiceEngineKind.apple.rawValue)
+        XCTAssertNil(fake.starts.first?.modelPath)
         XCTAssertEqual(unlimited.phase, .preparing)
+    }
+
+    func testSenseVoiceModeFailsImmediatelyWhenModelMissing() {
+        var sessionCreated = false
+        var evictCount = 0
+        let controller = VoiceInputController(
+            makeSession: { _ in
+                sessionCreated = true
+                return FakeVoiceSession()
+            },
+            availableMemory: { 140 * 1024 * 1024 },
+            evictHeavyModels: { evictCount += 1 },
+            asrMode: { .senseVoice },
+            senseVoiceModelPath: { nil }
+        )
+
+        controller.begin(hasFullAccess: true)
+
+        XCTAssertFalse(sessionCreated)
+        XCTAssertEqual(evictCount, 0)
+        XCTAssertEqual(controller.activeASRMode, .senseVoice)
+        XCTAssertEqual(controller.phase, .failed(.senseVoiceModelNotInstalled))
+        XCTAssertTrue(VoiceInputController.VoiceFailure.senseVoiceModelNotInstalled.showsOpenAppLink)
+    }
+
+    func testSenseVoiceModeAlwaysEvictsHeavyModelsAndPassesModelPath() {
+        let fake = FakeVoiceSession()
+        var evictCount = 0
+        var available = 70 * 1024 * 1024
+        let controller = VoiceInputController(
+            makeSession: { _ in fake },
+            availableMemory: { available },
+            evictHeavyModels: {
+                evictCount += 1
+                available = 135 * 1024 * 1024
+            },
+            asrMode: { .senseVoice },
+            senseVoiceModelPath: { "/tmp/sense-voice-small-q4_k.gguf" }
+        )
+
+        controller.begin(hasFullAccess: true)
+
+        XCTAssertEqual(evictCount, 1, "SenseVoice 模式应主动让本地 LLM 释放内存避免叠加超限")
+        XCTAssertEqual(controller.activeASRMode, .senseVoice)
+        XCTAssertEqual(controller.phase, .preparing)
+        XCTAssertEqual(fake.starts.count, 1)
+        XCTAssertEqual(fake.starts.first?.engineMode, VoiceEngineKind.senseVoice.rawValue)
+        XCTAssertEqual(fake.starts.first?.modelPath, "/tmp/sense-voice-small-q4_k.gguf")
+    }
+
+    func testSenseVoiceModeRejectsInsufficientMemoryAfterEvict() {
+        var sessionCreated = false
+        var evictCount = 0
+        let controller = VoiceInputController(
+            makeSession: { _ in
+                sessionCreated = true
+                return FakeVoiceSession()
+            },
+            availableMemory: { 60 * 1024 * 1024 },
+            evictHeavyModels: { evictCount += 1 },
+            asrMode: { .senseVoice },
+            senseVoiceModelPath: { "/tmp/sense-voice-small-q4_k.gguf" }
+        )
+
+        controller.begin(hasFullAccess: true)
+
+        XCTAssertEqual(evictCount, 1)
+        XCTAssertFalse(sessionCreated)
+        XCTAssertEqual(controller.phase, .failed(.lowMemory))
     }
 }

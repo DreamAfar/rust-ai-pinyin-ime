@@ -102,10 +102,15 @@ final class AppWalkthroughTests: XCTestCase {
 
         // 输入设置
         tab("输入设置")
+        XCTAssertTrue(button("voiceASRMode-apple").waitForExistence(timeout: 5))
+        XCTAssertTrue(button("voiceASRMode-senseVoice").exists)
         let zh = app.switches["toggle-z / zh"].firstMatch
+        scrollTo(zh)
         XCTAssertTrue(zh.waitForExistence(timeout: 5))
         flip(zh)
-        flip(app.switches["toggle-in / ing"].firstMatch)
+        let inIng = app.switches["toggle-in / ing"].firstMatch
+        scrollTo(inIng)
+        flip(inIng)
         shot("05-input-settings")
         app.swipeUp()
         let haptics = app.switches["toggle-haptics"].firstMatch

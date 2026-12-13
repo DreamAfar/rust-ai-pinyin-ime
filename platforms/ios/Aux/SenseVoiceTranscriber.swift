@@ -1,0 +1,304 @@
+import AVFAudio
+import Foundation
+import os
+
+@_silgen_name("ime_sv_load")
+private func ime_sv_load(_ modelPath: UnsafePointer<CChar>, _ useITN: Int32) -> UnsafeMutableRawPointer?
+
+@_silgen_name("ime_sv_free")
+private func ime_sv_free(_ handle: UnsafeMutableRawPointer?)
+
+@_silgen_name("ime_sv_transcribe_pcm16")
+private func ime_sv_transcribe_pcm16(
+    _ handle: UnsafeMutableRawPointer?,
+    _ samples: UnsafePointer<Int16>,
+    _ nSamples: Int32,
+    _ lang: UnsafePointer<CChar>?,
+    _ nThreads: Int32
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("ime_sv_free_string")
+private func ime_sv_free_string(_ text: UnsafeMutablePointer<CChar>?)
+
+/// 基于 `SenseVoice.cpp`（只读 mmap + CPU 后端）的端侧离线语音识别器。
+///
+/// 特点：
+/// - 权重文件通过只读 `mmap` 映射，不计入 iOS 键盘扩展的 `phys_footprint`；
+/// - 经由 `VoiceAudioChunker` 控制每次推理窗口 ≤ 5.5 秒（停顿处提前出字，连续长句在能量谷底切分），
+///   将单次前向峰值内存稳控在 ~75 MiB 以内；
+/// - `finish()` / `cancel()` 完成后立即调用 `ime_sv_free` 释放计算图缓冲，把内存交还给后续的本地 LLM 整理或选词。
+@MainActor
+final class SenseVoiceTranscriber {
+    private static let targetSampleRate: Double = 16_000
+    private static let inferenceThreads: Int32 = 4
+
+    /// 跨线程共享的原生句柄与取消标志：所有 `ime_sv_*` 调用都在同一条串行队列上执行，确保无数据竞争。
+    private final class NativeRuntime: @unchecked Sendable {
+        let queue = DispatchQueue(label: "com.zengji.aipinyin.sensevoice", qos: .userInitiated)
+        private let cancelLock = OSAllocatedUnfairLock(initialState: false)
+        private var handle: UnsafeMutableRawPointer?
+
+        var isCancelled: Bool {
+            cancelLock.withLock { $0 }
+        }
+
+        func markCancelled() {
+            cancelLock.withLock { $0 = true }
+        }
+
+        func load(modelPath: String) async throws {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                queue.async {
+                    guard !self.isCancelled else {
+                        cont.resume(throwing: OnDeviceTranscriber.Failure.recognition("已取消加载"))
+                        return
+                    }
+                    let loaded = modelPath.withCString { ime_sv_load($0, 1) }
+                    guard let loaded else {
+                        cont.resume(throwing: OnDeviceTranscriber.Failure.recognition("本地语音模型加载失败，请尝试重新下载"))
+                        return
+                    }
+                    self.handle = loaded
+                    cont.resume(returning: ())
+                }
+            }
+        }
+
+        func decodeSegment(_ samples: [Int16], language: String = "auto") async -> String? {
+            await withCheckedContinuation { (cont: CheckedContinuation<String?, Never>) in
+                queue.async {
+                    guard !self.isCancelled, let handle = self.handle, !samples.isEmpty else {
+                        cont.resume(returning: nil)
+                        return
+                    }
+                    let result: String? = samples.withUnsafeBufferPointer { buf in
+                        guard let base = buf.baseAddress else { return nil }
+                        let raw = language.withCString { langPtr in
+                            ime_sv_transcribe_pcm16(handle, base, Int32(buf.count), langPtr, SenseVoiceTranscriber.inferenceThreads)
+                        }
+                        guard let raw else { return nil }
+                        defer { ime_sv_free_string(raw) }
+                        return String(cString: raw)
+                    }
+                    cont.resume(returning: result)
+                }
+            }
+        }
+
+        func release() async {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                queue.async {
+                    if let h = self.handle {
+                        self.handle = nil
+                        ime_sv_free(h)
+                    }
+                    cont.resume(returning: ())
+                }
+            }
+        }
+
+        deinit {
+            if let h = handle {
+                handle = nil
+                ime_sv_free(h)
+            }
+        }
+    }
+
+    private let runtime: NativeRuntime
+    private let targetFormat: AVAudioFormat
+    private let onTranscript: @MainActor (String) -> Void
+
+    private var converter: AVAudioConverter?
+    private var converterInputRate: Double = 0
+    private var chunker = VoiceAudioChunker()
+    private var committedSegments: [String] = []
+    private var decodeTailTask: Task<Void, Never>?
+    private var isFinished = false
+
+    private init(
+        runtime: NativeRuntime,
+        targetFormat: AVAudioFormat,
+        onTranscript: @escaping @MainActor (String) -> Void
+    ) {
+        self.runtime = runtime
+        self.targetFormat = targetFormat
+        self.onTranscript = onTranscript
+    }
+
+    static func prepare(
+        modelPath: String,
+        onTranscript: @escaping @MainActor (String) -> Void
+    ) async throws -> SenseVoiceTranscriber {
+        guard !modelPath.isEmpty, FileManager.default.fileExists(atPath: modelPath) else {
+            throw OnDeviceTranscriber.Failure.modelNotInstalled
+        }
+        guard let targetFormat = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: targetSampleRate,
+            channels: 1,
+            interleaved: true
+        ) else {
+            throw OnDeviceTranscriber.Failure.recognition("无法初始化 16 kHz 音频格式")
+        }
+
+        let runtime = NativeRuntime()
+        try await runtime.load(modelPath: modelPath)
+        return SenseVoiceTranscriber(
+            runtime: runtime,
+            targetFormat: targetFormat,
+            onTranscript: onTranscript
+        )
+    }
+
+    func appendPCM16(_ data: Data, sampleRate: Double) {
+        guard !isFinished, sampleRate > 0 else { return }
+        let samples16k = resampleTo16kPCM16(data, sampleRate: sampleRate)
+        guard !samples16k.isEmpty else { return }
+        let segments = chunker.append(samples16k)
+        for seg in segments {
+            enqueueSegmentDecode(seg)
+        }
+    }
+
+    func finish() async -> String {
+        guard !isFinished else {
+            return VoiceAudioChunker.joinSegments(committedSegments)
+        }
+        isFinished = true
+
+        // 冲刷重采样滤波器尾帧 + 剩余音频缓冲区
+        let drained = flushConverter()
+        if !drained.isEmpty {
+            let ready = chunker.append(drained)
+            for seg in ready {
+                enqueueSegmentDecode(seg)
+            }
+        }
+        if let tail = chunker.finish() {
+            enqueueSegmentDecode(tail)
+        }
+
+        if let pending = decodeTailTask {
+            await pending.value
+            decodeTailTask = nil
+        }
+
+        // 立即释放 SenseVoice 计算图缓冲与 mmap，把内存空间还给后续本地 LLM 语音整理与选词
+        await runtime.release()
+        return VoiceAudioChunker.joinSegments(committedSegments)
+    }
+
+    func cancel() async {
+        guard !isFinished else { return }
+        isFinished = true
+        runtime.markCancelled()
+        chunker.reset()
+        decodeTailTask?.cancel()
+        if let pending = decodeTailTask {
+            await pending.value
+            decodeTailTask = nil
+        }
+        await runtime.release()
+    }
+
+    // MARK: - 串行分段调度
+
+    private func enqueueSegmentDecode(_ samples: [Int16]) {
+        let previous = decodeTailTask
+        let runtime = self.runtime
+        decodeTailTask = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self, !Task.isCancelled, !runtime.isCancelled else { return }
+            if let text = await runtime.decodeSegment(samples, language: "auto"),
+               !Task.isCancelled,
+               !runtime.isCancelled,
+               VoiceAudioChunker.isMeaningfulTranscript(text) {
+                self.committedSegments.append(text)
+                let joined = VoiceAudioChunker.joinSegments(self.committedSegments)
+                self.onTranscript(joined)
+            }
+        }
+    }
+
+    // MARK: - 16 kHz 重采样
+
+    private func resampleTo16kPCM16(_ data: Data, sampleRate: Double) -> [Int16] {
+        let frameCount = data.count / MemoryLayout<Int16>.size
+        guard frameCount > 0 else { return [] }
+
+        if abs(sampleRate - Self.targetSampleRate) < 1.0 {
+            var samples = [Int16](repeating: 0, count: frameCount)
+            _ = samples.withUnsafeMutableBytes { dst in
+                data.copyBytes(to: dst, count: frameCount * MemoryLayout<Int16>.size)
+            }
+            return samples
+        }
+
+        guard let inFormat = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: sampleRate,
+            channels: 1,
+            interleaved: true
+        ), let inBuffer = AVAudioPCMBuffer(
+            pcmFormat: inFormat,
+            frameCapacity: AVAudioFrameCount(frameCount)
+        ) else {
+            return []
+        }
+
+        inBuffer.frameLength = AVAudioFrameCount(frameCount)
+        data.withUnsafeBytes { raw in
+            guard let src = raw.baseAddress, let dst = inBuffer.int16ChannelData?[0] else { return }
+            memcpy(dst, src, frameCount * MemoryLayout<Int16>.size)
+        }
+
+        if converter == nil || converterInputRate != sampleRate {
+            converter = AVAudioConverter(from: inFormat, to: targetFormat)
+            converterInputRate = sampleRate
+        }
+        guard let converter else { return [] }
+
+        let outCapacity = AVAudioFrameCount(Double(frameCount) * Self.targetSampleRate / sampleRate) + 16
+        guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else {
+            return []
+        }
+
+        var fed = false
+        var error: NSError?
+        let status = converter.convert(to: outBuffer, error: &error) { _, outStatus in
+            if fed {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            fed = true
+            outStatus.pointee = .haveData
+            return inBuffer
+        }
+
+        guard status != .error,
+              outBuffer.frameLength > 0,
+              let ptr = outBuffer.int16ChannelData?[0] else {
+            return []
+        }
+        return Array(UnsafeBufferPointer(start: ptr, count: Int(outBuffer.frameLength)))
+    }
+
+    private func flushConverter() -> [Int16] {
+        guard let converter,
+              let drainBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: 256) else {
+            return []
+        }
+        var error: NSError?
+        let status = converter.convert(to: drainBuffer, error: &error) { _, outStatus in
+            outStatus.pointee = .endOfStream
+            return nil
+        }
+        guard status != .error,
+              drainBuffer.frameLength > 0,
+              let ptr = drainBuffer.int16ChannelData?[0] else {
+            return []
+        }
+        return Array(UnsafeBufferPointer(start: ptr, count: Int(drainBuffer.frameLength)))
+    }
+}

@@ -8,6 +8,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         case noFullAccess
         case unsupported
         case modelNotInstalled
+        case senseVoiceModelNotInstalled
         case microphoneDenied
         case lowMemory
         case other(String)
@@ -19,7 +20,9 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
             case .unsupported:
                 return "这台设备不支持离线普通话识别"
             case .modelNotInstalled:
-                return "离线语音模型还没下载，请打开 AI 拼音 App 下载（只需一次）"
+                return "系统离线语音模型还没下载，请打开 AI 拼音 App 下载（只需一次）"
+            case .senseVoiceModelNotInstalled:
+                return "本地语音模型还没下载，请打开 AI 拼音 App 下载，或切换为系统离线语音"
             case .microphoneDenied:
                 return "麦克风权限未开启，请在 AI 拼音 App 或系统设置中允许"
             case .lowMemory:
@@ -31,7 +34,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
 
         var showsOpenAppLink: Bool {
             switch self {
-            case .modelNotInstalled, .microphoneDenied:
+            case .modelNotInstalled, .senseVoiceModelNotInstalled, .microphoneDenied:
                 return true
             default:
                 return false
@@ -50,6 +53,8 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
 
     private static let evictThresholdBytes = 48 * 1024 * 1024
     private static let minRequiredBytes = 24 * 1024 * 1024
+    /// 本地 SenseVoice（只读 mmap + ≤ 5.5 秒分段）推理峰值需约 75–85 MiB，叠加安全余量要求卸载重模型后剩余 ≥ 88 MiB
+    private static let senseVoiceMinRequiredBytes = 88 * 1024 * 1024
     private static let defaultLocaleIdentifier = "zh_CN"
     private static let defaultMaxDuration: TimeInterval = 180
     private static let polishLengthRange = 6...400
@@ -61,12 +66,16 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
     private let correct: (String) -> String
     private let polisher: VoicePolishing?
     private let polishEnabled: () -> Bool
+    private let asrMode: () -> IMESettings.VoiceASRMode
+    private let senseVoiceModelPath: () -> String?
     private var session: AuxVoiceSession?
     private var polishGeneration: UInt64 = 0
     private var polishTask: Task<Void, Never>?
+    private var availabilityRefreshTask: Task<Void, Never>?
 
     private(set) var phase: Phase = .idle
     private(set) var transcript = ""
+    private(set) var activeASRMode: IMESettings.VoiceASRMode = .apple
 
     var isActive: Bool { phase != .idle }
     var captureView: UIView? { session?.captureView }
@@ -82,7 +91,12 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         vocabulary: @escaping () -> [String] = { [] },
         correct: @escaping (String) -> String = { $0 },
         polisher: VoicePolishing? = nil,
-        polishEnabled: @escaping () -> Bool = { false }
+        polishEnabled: @escaping () -> Bool = { false },
+        asrMode: @escaping () -> IMESettings.VoiceASRMode = { .apple },
+        senseVoiceModelPath: @escaping () -> String? = {
+            let model = VoiceASRModelCatalog.defaultModel
+            return model.isDownloaded ? model.localURL?.path : nil
+        }
     ) {
         self.makeSession = makeSession
         self.availableMemory = availableMemory
@@ -91,6 +105,8 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         self.correct = correct
         self.polisher = polisher
         self.polishEnabled = polishEnabled
+        self.asrMode = asrMode
+        self.senseVoiceModelPath = senseVoiceModelPath
         super.init()
     }
 
@@ -102,11 +118,36 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
             return
         }
 
-        let initialAvailable = availableMemory()
-        if initialAvailable > 0 && initialAvailable < Self.evictThresholdBytes {
+        let mode = asrMode()
+        activeASRMode = mode
+
+        let resolvedModelPath: String?
+        switch mode {
+        case .apple:
+            resolvedModelPath = nil
+            let initialAvailable = availableMemory()
+            if initialAvailable > 0 && initialAvailable < Self.evictThresholdBytes {
+                evictHeavyModels()
+                let afterEvict = availableMemory()
+                if afterEvict > 0 && afterEvict < Self.minRequiredBytes {
+                    transcript = ""
+                    phase = .failed(.lowMemory)
+                    onChange?()
+                    return
+                }
+            }
+        case .senseVoice:
+            guard let path = senseVoiceModelPath(), !path.isEmpty else {
+                transcript = ""
+                phase = .failed(.senseVoiceModelNotInstalled)
+                onChange?()
+                return
+            }
+            resolvedModelPath = path
+            // 先让本地选词 LLM 让出内存，确保 SenseVoice 与 Qwen2.5 不会在 177 MiB 键盘进程内同时驻留
             evictHeavyModels()
             let afterEvict = availableMemory()
-            if afterEvict > 0 && afterEvict < Self.minRequiredBytes {
+            if afterEvict > 0 && afterEvict < Self.senseVoiceMinRequiredBytes {
                 transcript = ""
                 phase = .failed(.lowMemory)
                 onChange?()
@@ -128,9 +169,16 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         }
 
         if polishEnabled(), let polisher {
-            polisher.prewarm()
-            if polisher.knownAvailability == nil {
-                Task { _ = await polisher.refreshAvailability() }
+            availabilityRefreshTask?.cancel()
+            if polisher.knownAvailability == true {
+                polisher.prewarm()
+                availabilityRefreshTask = Task { _ = await polisher.refreshAvailability() }
+            } else {
+                availabilityRefreshTask = Task { @MainActor [weak self] in
+                    let available = await polisher.refreshAvailability()
+                    guard !Task.isCancelled, self != nil, available else { return }
+                    polisher.prewarm()
+                }
             }
         }
 
@@ -138,10 +186,13 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         phase = .preparing
         // 先通知界面展示语音面板并挂载 captureView，再启动隐藏 WKWebView 收音
         onChange?()
+        let engineKind: VoiceEngineKind = (mode == .senseVoice) ? .senseVoice : .apple
         activeSession.start(
             localeIdentifier: Self.defaultLocaleIdentifier,
             contextualStrings: vocabulary(),
-            maxDuration: Self.defaultMaxDuration
+            maxDuration: Self.defaultMaxDuration,
+            engineMode: engineKind.rawValue,
+            modelPath: resolvedModelPath
         )
     }
 
@@ -183,6 +234,8 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
     }
 
     func releaseSession() {
+        availabilityRefreshTask?.cancel()
+        availabilityRefreshTask = nil
         cancel()
         session = nil
     }
@@ -265,6 +318,8 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
             failure = .unsupported
         case .modelNotInstalled:
             failure = .modelNotInstalled
+        case .senseVoiceModelNotInstalled:
+            failure = .senseVoiceModelNotInstalled
         case .microphoneDenied:
             failure = .microphoneDenied
         case .captureFailed, .recognitionFailed, .webContentTerminated, .none:

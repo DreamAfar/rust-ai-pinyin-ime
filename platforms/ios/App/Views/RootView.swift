@@ -7,6 +7,7 @@ struct RootView: View {
 
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var downloads: ModelDownloadManager
+    @EnvironmentObject private var voiceASRDownloads: VoiceASRDownloadManager
     @EnvironmentObject private var apple: AppleModelMonitor
     @EnvironmentObject private var voice: VoiceModelMonitor
     @EnvironmentObject private var keyboard: KeyboardInstallMonitor
@@ -49,6 +50,7 @@ struct RootView: View {
             apple.refresh()
             voice.refresh()
             downloads.refresh()
+            voiceASRDownloads.refresh()
         }
         .alert("设置没有保存", isPresented: Binding(
             get: { settings.saveError != nil },

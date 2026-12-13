@@ -21,6 +21,7 @@ struct AIPinyinApp: App {
             }
             .environmentObject(model.settings)
             .environmentObject(model.downloads)
+            .environmentObject(model.voiceASRDownloads)
             .environmentObject(model.lexicon)
             .environmentObject(model.apple)
             .environmentObject(model.voice)

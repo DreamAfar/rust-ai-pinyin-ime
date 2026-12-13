@@ -13,6 +13,16 @@ struct IMESettings: Codable, Equatable {
         case local
     }
 
+    /// 离线语音识别用哪条路线
+    enum VoiceASRMode: String, Codable, CaseIterable {
+        /// Apple 系统离线语音（iOS 26 SpeechTranscriber 优先，DictationTranscriber 回退）：
+        /// 无需下载、几乎不占键盘内存、边说边出字
+        case apple
+        /// 本地开源语音模型（SenseVoice-Small Q4_K，在键盘内只读 mmap 运行）：
+        /// 需下载约 182 MB，普通话口语和中英混说更准，停顿或说完后出字
+        case senseVoice
+    }
+
     /// 模糊音开关，字段和默认值都与 Rust 侧 FuzzyPinyinConfig 一一对应
     /// （平翘舌、前后鼻音默认开，n/l、f/h 默认关——和 Windows 版一致，词库回归也是在这组默认值下做的）
     struct Fuzzy: Codable, Equatable {
@@ -57,7 +67,9 @@ struct IMESettings: Codable, Equatable {
     var splitUnfoldedKeyboard = true
     /// 在键盘顶部工具栏显示离线语音输入麦克风按钮
     var voiceInput = true
-    /// 使用 Apple 端侧模型最小改动整理语音结果（默认关闭：多等约 1 秒且仅支持 Apple 智能的设备生效）
+    /// 离线语音识别引擎（默认系统自带，可按需下载并切换为本地 SenseVoice 模型）
+    var voiceASRMode: VoiceASRMode = .apple
+    /// 使用端侧模型最小改动整理语音结果（支持 Apple 智能或已下载的本地千问模型）
     var voicePolish = false
 
     init() {}
@@ -75,6 +87,7 @@ struct IMESettings: Codable, Equatable {
         emojiCandidates = c.value(.emojiCandidates) ?? d.emojiCandidates
         splitUnfoldedKeyboard = c.value(.splitUnfoldedKeyboard) ?? d.splitUnfoldedKeyboard
         voiceInput = c.value(.voiceInput) ?? d.voiceInput
+        voiceASRMode = c.value(.voiceASRMode) ?? d.voiceASRMode
         voicePolish = c.value(.voicePolish) ?? d.voicePolish
     }
 

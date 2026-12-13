@@ -72,4 +72,11 @@ final class VoiceInputPanelViewTests: XCTestCase {
         XCTAssertTrue(panel.isTranscriptScrollable)
         XCTAssertEqual(panel.transcriptContentOffsetY, panel.transcriptMaxOffsetY, accuracy: 1.0)
     }
+
+    func testSenseVoiceModeShowsPauseHintPlaceholder() {
+        let panel = VoiceInputPanelView(frame: CGRect(x: 0, y: 0, width: 393, height: 216))
+        panel.apply(.init(phase: .listening, transcript: "", landscape: false, asrMode: .senseVoice))
+        panel.layoutIfNeeded()
+        XCTAssertEqual(panel.displayedTranscriptText, "请开始说话，停顿或点完成后出字")
+    }
 }

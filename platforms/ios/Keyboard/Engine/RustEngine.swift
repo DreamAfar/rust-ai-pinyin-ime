@@ -282,6 +282,60 @@ final class RustEngine: IMEEngine {
         ime_trim_local_model_context()
     }
 
+    /// 用本地 GGUF 模型执行单序列贪心文本生成（可选临时挂载 LoRA 适配器）。
+    /// 必须在后台线程调用；若进程已缓存同一模型权重则直接复用，结束后立刻释放临时生成上下文与 LoRA。
+    nonisolated static func generateWithLocalModel(
+        modelURL: URL,
+        loraURL: URL? = nil,
+        loraScale: Float = 1.0,
+        prompt: String,
+        contextSize: Int32 = 768,
+        maxTokens: Int32 = 160,
+        stop: String? = "<|im_end|>"
+    ) -> String? {
+        guard ime_llm_supported(), !prompt.isEmpty else { return nil }
+        var errorMessage: UnsafeMutablePointer<CChar>?
+        let raw: UnsafeMutablePointer<CChar>? = modelURL.path.withCString { modelC in
+            prompt.withCString { promptC in
+                let invoke: (UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? = { loraC, stopC in
+                    ime_local_llm_generate(
+                        modelC,
+                        loraC,
+                        loraScale,
+                        promptC,
+                        contextSize,
+                        maxTokens,
+                        stopC,
+                        &errorMessage
+                    )
+                }
+                if let loraPath = loraURL?.path, !loraPath.isEmpty {
+                    return loraPath.withCString { loraC in
+                        if let stop, !stop.isEmpty {
+                            return stop.withCString { stopC in invoke(loraC, stopC) }
+                        }
+                        return invoke(loraC, nil)
+                    }
+                } else if let stop, !stop.isEmpty {
+                    return stop.withCString { stopC in invoke(nil, stopC) }
+                } else {
+                    return invoke(nil, nil)
+                }
+            }
+        }
+        if let errorMessage {
+            ime_string_free(errorMessage)
+        }
+        guard let raw else { return nil }
+        defer { ime_string_free(raw) }
+        return String(cString: raw)
+    }
+
+    /// 立即取消正在进行的本地文本生成（可在任意线程调用，不阻塞）
+    nonisolated static func cancelLocalModelGeneration() {
+        ime_local_llm_cancel_generate()
+    }
+
     // MARK: - 内部
 
     private func send(_ kind: Int) -> IMEResult {

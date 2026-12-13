@@ -29,6 +29,13 @@ enum VoiceErrorCode: Int {
     case captureFailed = 4
     case recognitionFailed = 5
     case webContentTerminated = 6
+    case senseVoiceModelNotInstalled = 7
+}
+
+/// 跨模块传递的离线语音引擎标识（避免在 @objc 协议中暴露 Swift 枚举）
+enum VoiceEngineKind: Int {
+    case apple = 0
+    case senseVoice = 1
 }
 
 /// 键盘扩展侧接收 Aux 语音会话状态与实时转写的回调协议
@@ -41,12 +48,16 @@ public protocol AuxVoiceSessionDelegate: AnyObject {
     @MainActor func voiceSessionDidFail(code: Int, message: String)
 }
 
-/// 封装隐藏 WKWebView 收音 + Apple Speech 端侧识别的跨模块语音会话接口
+/// 封装隐藏 WKWebView 收音 + 端侧识别（Apple Speech 或本地 SenseVoice）的跨模块语音会话接口
 @objc(AIPinyinAuxVoiceSession)
 public protocol AuxVoiceSession: AnyObject {
     /// 1×1 容器视图，内含隐藏 WKWebView；start 之前必须已挂进可见窗口
     @MainActor var captureView: UIView { get }
-    @MainActor func start(localeIdentifier: String, contextualStrings: [String], maxDuration: TimeInterval)
+    @MainActor func start(localeIdentifier: String,
+                          contextualStrings: [String],
+                          maxDuration: TimeInterval,
+                          engineMode: Int,
+                          modelPath: String?)
     /// 停止收音 → 定稿 → 回调 voiceSessionDidFinish
     @MainActor func finish()
     /// 停止并丢弃，不回调 finish

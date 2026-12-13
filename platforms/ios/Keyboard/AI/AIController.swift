@@ -199,17 +199,30 @@ final class AIController {
         }
     }
 
-    /// 键盘一直可见时，若同进程里的另一个键盘控制器（如弹出的系统搜索层）曾借走本地模型使本控制器回到 .idle，按需重新接回
+    /// 键盘一直可见时：
+    /// - 若同进程里的另一个键盘控制器（如弹出的系统搜索层）曾借走本地模型使本控制器回到 `.idle`，按需重新接回；
+    /// - 若曾因内存紧张硬卸载进入 `.unloadedForMemory`，冷却期满且剩余内存恢复充裕时有限次自动恢复。
     func restoreLocalModelIfYielded() {
-        guard let engine, localLoader.state == .idle, deferredLocalLoadWorkItem == nil else { return }
+        guard let engine, deferredLocalLoadWorkItem == nil else { return }
+        let url: URL?
         switch settings.aiMode {
         case .local:
-            localLoader.load(localModelURL(settings), into: engine)
+            url = localModelURL(settings)
         case .apple:
-            if case .localFallback(let url) = appleRoute {
-                localLoader.load(url, into: engine)
+            if case .localFallback(let fallbackURL) = appleRoute {
+                url = fallbackURL
+            } else {
+                return
             }
         case .off:
+            return
+        }
+        switch localLoader.state {
+        case .idle:
+            localLoader.load(url, into: engine)
+        case .unloadedForMemory:
+            localLoader.retryAfterMemoryUnload(url, into: engine)
+        default:
             break
         }
     }
@@ -227,6 +240,14 @@ final class AIController {
         deferredLocalLoadWorkItem?.cancel()
         deferredLocalLoadWorkItem = nil
         localLoader.didReceiveMemoryWarning(engine: engine)
+    }
+
+    /// 临时同步让出本地模型（如进入语音输入前腾出内存）：状态回到 `.idle`，语音结束或取消后可立即经 `restoreLocalModelIfYielded()` 恢复，无冷却期。
+    func yieldForTemporaryTask() {
+        pendingDeferColdLocalLoad = false
+        deferredLocalLoadWorkItem?.cancel()
+        deferredLocalLoadWorkItem = nil
+        localLoader.yieldForTemporaryTask(engine: engine)
     }
 
     /// 给用户看的一句话状态。Apple 模式按 apply() 时定下的路线写，不实时读 Apple 端侧模型的可用性
@@ -259,7 +280,7 @@ final class AIController {
             case .missing: return "本地模型还没下载，请在 App 里下载"
             case .failed: return "本地模型加载失败"
             case .skippedLowMemory: return "内存不足，本地模型没有加载"
-            case .unloadedForMemory: return "内存紧张，本地模型已卸载"
+            case .unloadedForMemory: return "内存紧张，本地模型已暂停，稍后自动恢复"
             case .idle:
                 return deferredLocalLoadWorkItem != nil ? "正在加载本地模型…" : "本地模型未加载"
             }

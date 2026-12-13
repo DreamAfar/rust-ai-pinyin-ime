@@ -9,6 +9,7 @@ final class VoiceInputPanelView: UIView, UIScrollViewDelegate {
         var phase: VoiceInputController.Phase = .idle
         var transcript = ""
         var landscape = false
+        var asrMode: IMESettings.VoiceASRMode = .apple
     }
 
     private static let voiceSettingsURL = URL(string: "aipinyin://voice")!
@@ -188,8 +189,11 @@ final class VoiceInputPanelView: UIView, UIScrollViewDelegate {
                 finishEnabled: true
             )
         case .listening:
+            let listeningStatus = newState.asrMode == .senseVoice
+                ? "正在聆听 · 本地模型（停顿或说完出字）"
+                : "正在聆听 · 系统离线识别"
             showActiveUI(
-                status: "正在聆听 · 本机离线识别",
+                status: listeningStatus,
                 micSymbol: "mic.fill",
                 micEnabled: true,
                 finishEnabled: true
@@ -437,7 +441,9 @@ final class VoiceInputPanelView: UIView, UIScrollViewDelegate {
             transcriptLabel.font = .systemFont(ofSize: isLandscape ? 16 : 18, weight: .regular)
             transcriptLabel.textColor = KeyboardTheme.secondaryText
             transcriptLabel.textAlignment = .center
-            transcriptLabel.text = "请开始说话"
+            transcriptLabel.text = state.asrMode == .senseVoice
+                ? "请开始说话，停顿或点完成后出字"
+                : "请开始说话"
             let fitted = transcriptLabel.sizeThatFits(CGSize(width: availableTextW, height: viewportH))
             let h = ceil(min(viewportH, fitted.height))
             transcriptLabel.frame = CGRect(

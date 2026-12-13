@@ -7,6 +7,7 @@ import UIKit
 final class AppModel: ObservableObject {
     let settings: SettingsStore
     let downloads: ModelDownloadManager
+    let voiceASRDownloads: VoiceASRDownloadManager
     let lexicon: LexiconDownloadManager
     let apple: AppleModelMonitor
     let voice: VoiceModelMonitor
@@ -17,11 +18,13 @@ final class AppModel: ObservableObject {
     private var networkCancellable: AnyCancellable?
 
     init(settings: SettingsStore, downloads: ModelDownloadManager, lexicon: LexiconDownloadManager,
+         voiceASRDownloads: VoiceASRDownloadManager? = nil,
          apple: AppleModelMonitor, voice: VoiceModelMonitor? = nil,
          keyboard: KeyboardInstallMonitor, network: NetworkMonitor,
          skipsLexiconAutoDownload: Bool = false) {
         self.settings = settings
         self.downloads = downloads
+        self.voiceASRDownloads = voiceASRDownloads ?? Self.fallbackVoiceASRDownloads(network: network)
         self.lexicon = lexicon
         self.apple = apple
         self.voice = voice ?? VoiceModelMonitor()
@@ -98,6 +101,9 @@ final class AppModel: ObservableObject {
         let downloads = arguments.contains("-simulateDownloads")
             ? simulatedDownloads(network: network, freeSpace: freeSpace)
             : realDownloads(network: network, freeSpace: freeSpace)
+        let voiceASRDownloads = arguments.contains("-simulateDownloads")
+            ? simulatedVoiceASRDownloads(network: network, freeSpace: freeSpace)
+            : realVoiceASRDownloads(network: network, freeSpace: freeSpace)
         // 调试：-lexiconURL <地址> 从别处（比如本机）下载同一个压缩包；
         // 键盘包里自带完整词库时不自动下载，除非加 -forceLexiconDownload，或者以前下载过（有旧版本就照样更新）
         var release = LexiconCatalog.current
@@ -111,11 +117,13 @@ final class AppModel: ObservableObject {
         let network = NetworkMonitor()
         let freeSpace: () -> Int64 = { StorageCheck.availableBytes() }
         let downloads = realDownloads(network: network, freeSpace: freeSpace)
+        let voiceASRDownloads = realVoiceASRDownloads(network: network, freeSpace: freeSpace)
         let release = LexiconCatalog.current
         let skipsLexicon = false
         #endif
         let model = AppModel(settings: SettingsStore(), downloads: downloads,
                              lexicon: lexiconDownloads(release, network: network, freeSpace: freeSpace),
+                             voiceASRDownloads: voiceASRDownloads,
                              apple: .live(), voice: .live(), keyboard: KeyboardInstallMonitor(), network: network,
                              skipsLexiconAutoDownload: skipsLexicon)
         // 自动下载词库由 AIPinyinApp 的 .task 和回到前台时触发（ensureLexicon 会等传输层查完后台任务）
@@ -139,6 +147,29 @@ final class AppModel: ObservableObject {
                              stagingDirectory: BackgroundDownloadTransport.stagingDirectory,
                              network: network, freeSpace: freeSpace,
                              beginBackgroundActivity: BackgroundActivity.begin)
+    }
+
+    /// 本地离线语音模型（SenseVoice-Small）：独立后台会话，下到 App Group 的 Models 目录，核对 SHA-256
+    private static func realVoiceASRDownloads(network: NetworkMonitor,
+                                              freeSpace: @escaping () -> Int64) -> VoiceASRDownloadManager {
+        VoiceASRDownloadManager(catalog: VoiceASRModelCatalog.all,
+                                transport: BackgroundDownloadTransport.voiceASR,
+                                directory: AppGroup.modelsDirectory,
+                                stagingDirectory: BackgroundDownloadTransport.voiceASRStagingDirectory,
+                                network: network, freeSpace: freeSpace,
+                                beginBackgroundActivity: BackgroundActivity.begin)
+    }
+
+    /// 供单元测试缺省构造时使用的空下载管理器，避免触碰后台 URLSession 与真实 App Group
+    private static func fallbackVoiceASRDownloads(network: NetworkMonitor) -> VoiceASRDownloadManager {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VoiceASRFallback-\(UUID().uuidString)", isDirectory: true)
+        return VoiceASRDownloadManager(catalog: VoiceASRModelCatalog.all,
+                                       transport: NoopDownloadTransport(),
+                                       directory: root.appendingPathComponent("Models", isDirectory: true),
+                                       stagingDirectory: root.appendingPathComponent("Staging", isDirectory: true),
+                                       network: network,
+                                       verifiesChecksums: false)
     }
 
     /// 完整词库：另一条后台会话，下到 App Group 的 Lexicon 目录，核对压缩包和解压后的 SHA-256
@@ -168,7 +199,27 @@ final class AppModel: ObservableObject {
                                     network: network, freeSpace: freeSpace,
                                     verifiesChecksums: false)
     }
+    private static func simulatedVoiceASRDownloads(network: NetworkMonitor,
+                                                   freeSpace: @escaping () -> Int64) -> VoiceASRDownloadManager {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SimulatedVoiceASRDownloads", isDirectory: true)
+        let staging = root.appendingPathComponent("Staging", isDirectory: true)
+        return VoiceASRDownloadManager(catalog: VoiceASRModelCatalog.all,
+                                       transport: SimulatedTransport(stagingDirectory: staging),
+                                       directory: root.appendingPathComponent("Models", isDirectory: true),
+                                       stagingDirectory: staging,
+                                       network: network, freeSpace: freeSpace,
+                                       verifiesChecksums: false)
+    }
     #endif
+}
+
+private final class NoopDownloadTransport: DownloadTransport {
+    var onEvent: ((DownloadEvent) -> Void)?
+    func reconnect() { onEvent?(.reconnected) }
+    func start(id: String, url: URL, resumeData: Data?) {}
+    func pause(id: String) {}
+    func cancel(id: String) {}
 }
 
 /// 一段后台运行时间（UIApplication.beginBackgroundTask）。下完的模型核对 SHA-256 时用：

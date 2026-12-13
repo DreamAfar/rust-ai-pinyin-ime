@@ -156,7 +156,18 @@ private final class DisplayKeepAwake: @unchecked Sendable {
     }
 }
 
-/// 隐藏 WKWebView 收音 + Apple Speech 端侧流式识别会话（运行在按需加载的 `AIPinyinAux.framework` 内）。
+/// `WebVoiceSession` 内部使用的端侧语音转写器统一接口（由 `OnDeviceTranscriber` 与 `SenseVoiceTranscriber` 实现）。
+@MainActor
+private protocol VoiceStreamingTranscribing: AnyObject {
+    func appendPCM16(_ data: Data, sampleRate: Double)
+    func finish() async -> String
+    func cancel() async
+}
+
+extension OnDeviceTranscriber: VoiceStreamingTranscribing {}
+extension SenseVoiceTranscriber: VoiceStreamingTranscribing {}
+
+/// 隐藏 WKWebView 收音 + 端侧识别会话（支持 Apple Speech 与本地 SenseVoice，运行在按需加载的 `AIPinyinAux.framework` 内）。
 @objc(AIPinyinWebVoiceSession)
 @MainActor
 final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler {
@@ -176,7 +187,7 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
     private var isActive = false
     private var isFinishing = false
     private var isDrainingJS = false
-    private var transcriber: OnDeviceTranscriber?
+    private var transcriber: (any VoiceStreamingTranscribing)?
     private var prepareTask: Task<Void, Never>?
     private var maxDurationTimer: Timer?
     private var currentMaxDuration: TimeInterval = 180
@@ -205,7 +216,11 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
         }
     }
 
-    func start(localeIdentifier: String, contextualStrings: [String], maxDuration: TimeInterval) {
+    func start(localeIdentifier: String,
+               contextualStrings: [String],
+               maxDuration: TimeInterval,
+               engineMode: Int,
+               modelPath: String?) {
         stopActiveResources(notifyJS: isActive)
 
         generation &+= 1
@@ -226,15 +241,30 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
             pendingJSStart = true
         }
 
+        let engineKind = VoiceEngineKind(rawValue: engineMode) ?? .apple
         prepareTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let created = try await OnDeviceTranscriber.prepare(
-                    localeIdentifier: localeIdentifier,
-                    contextualStrings: contextualStrings
-                ) { [weak self] text in
-                    guard let self, self.generation == gen, self.isActive else { return }
-                    self.delegate?.voiceSessionDidUpdateTranscript(text)
+                let created: any VoiceStreamingTranscribing
+                switch engineKind {
+                case .apple:
+                    created = try await OnDeviceTranscriber.prepare(
+                        localeIdentifier: localeIdentifier,
+                        contextualStrings: contextualStrings
+                    ) { [weak self] text in
+                        guard let self, self.generation == gen, self.isActive else { return }
+                        self.delegate?.voiceSessionDidUpdateTranscript(text)
+                    }
+                case .senseVoice:
+                    guard let path = modelPath, !path.isEmpty else {
+                        throw OnDeviceTranscriber.Failure.modelNotInstalled
+                    }
+                    created = try await SenseVoiceTranscriber.prepare(
+                        modelPath: path
+                    ) { [weak self] text in
+                        guard let self, self.generation == gen, self.isActive else { return }
+                        self.delegate?.voiceSessionDidUpdateTranscript(text)
+                    }
                 }
 
                 guard self.generation == gen, self.isActive else {
@@ -243,6 +273,7 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
                 }
 
                 self.transcriber = created
+                self.prepareTask = nil
                 let pending = self.bufferedChunks
                 self.bufferedChunks.removeAll()
                 self.bufferedSeconds = 0
@@ -260,7 +291,11 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
                 case .unsupported:
                     self.failSession(code: .unsupported, message: "这台设备不支持离线语音识别")
                 case .modelNotInstalled:
-                    self.failSession(code: .modelNotInstalled, message: "离线语音模型尚未下载")
+                    if engineKind == .senseVoice {
+                        self.failSession(code: .senseVoiceModelNotInstalled, message: "本地语音模型尚未下载")
+                    } else {
+                        self.failSession(code: .modelNotInstalled, message: "离线语音模型尚未下载")
+                    }
                 case .recognition(let msg):
                     self.failSession(code: .recognitionFailed, message: msg)
                 }

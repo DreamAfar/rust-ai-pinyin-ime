@@ -12,7 +12,7 @@ settings:
     CODE_SIGN_STYLE: Automatic
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1"
-    MARKETING_VERSION: "1.1.2"
+    MARKETING_VERSION: "1.1.5"
     CURRENT_PROJECT_VERSION: &build_version "1"
     ENABLE_USER_SCRIPT_SANDBOXING: NO
     # ImeFFI.xcframework 只有 arm64（真机、Apple 芯片模拟器）。不排除 x86_64 的话，
@@ -73,6 +73,7 @@ targets:
     sources:
       - Aux
       - Shared/AuxBridgeProtocol.swift
+      - Shared/VoiceAudioChunker.swift
       - path: ../../crates/ime-llm/shim/ime_llm_shim.cpp
     dependencies:
       - framework: ../../third_party/llama/ImeLlama.xcframework
@@ -99,11 +100,12 @@ targets:
         HEADER_SEARCH_PATHS:
           - "$(SRCROOT)/../../crates/ime-llm/shim"
           - "$(SRCROOT)/../../third_party/llama/include"
+          - "$(SRCROOT)/Aux/SenseVoice"
         OTHER_LDFLAGS:
           - "-lc++"
           - "-framework"
           - "Accelerate"
-          - "-Wl,-u,_ime_llm_abi_version,-u,_ime_llm_load,-u,_ime_llm_resolve_limits,-u,_ime_llm_free,-u,_ime_llm_release_context,-u,_ime_llm_restore_context,-u,_ime_llm_context_released,-u,_ime_llm_n_vocab,-u,_ime_llm_n_ctx,-u,_ime_llm_n_batch,-u,_ime_llm_n_seq_max,-u,_ime_llm_n_outputs_max,-u,_ime_llm_n_threads,-u,_ime_llm_set_abort_callback,-u,_ime_llm_tokenize,-u,_ime_llm_kv_clear,-u,_ime_llm_kv_seq_rm,-u,_ime_llm_kv_seq_cp,-u,_ime_llm_decode,-u,_ime_llm_logprobs,-u,_ime_llm_phys_footprint"
+          - "-Wl,-u,_ime_llm_abi_version,-u,_ime_llm_load,-u,_ime_llm_resolve_limits,-u,_ime_llm_free,-u,_ime_llm_release_context,-u,_ime_llm_restore_context,-u,_ime_llm_context_released,-u,_ime_llm_n_vocab,-u,_ime_llm_n_ctx,-u,_ime_llm_n_batch,-u,_ime_llm_n_seq_max,-u,_ime_llm_n_outputs_max,-u,_ime_llm_n_threads,-u,_ime_llm_set_abort_callback,-u,_ime_llm_tokenize,-u,_ime_llm_kv_clear,-u,_ime_llm_kv_seq_rm,-u,_ime_llm_kv_seq_cp,-u,_ime_llm_decode,-u,_ime_llm_logprobs,-u,_ime_llm_generate,-u,_ime_llm_phys_footprint,-u,_ime_sv_load,-u,_ime_sv_free,-u,_ime_sv_transcribe_pcm16,-u,_ime_sv_free_string"
       configs:
         Release:
           DEPLOYMENT_POSTPROCESSING: YES
@@ -126,6 +128,10 @@ targets:
       # 基础词库：AOSP 拼音输入法的词库（Apache-2.0，6.5 万词）编译成的小词库，完整词库下完之前先能打中文。
       # 由 scripts/build-fallback-lexicon.sh 生成（scripts/build-rust.sh 也会生成），不进版本库
       - path: Resources/fallback_lexicon.bin
+        buildPhase: resources
+      # 语音整理 LoRA 适配器（Qwen2.5-0.5B，Apache-2.0，r=8 Q8_0，约 6.7 MB），下载 Qwen2.5 选词模型后自动启用
+      - path: Resources/qwen2.5-0.5b-voice-polish-lora.gguf
+        optional: true
         buildPhase: resources
     preBuildScripts:
       # 两样都由 scripts/build-rust.sh 生成。缺了给一句看得懂的错误，而不是链接或拷贝资源时的报错
@@ -158,6 +164,10 @@ targets:
             fi
             if [ ! -s "$resources/fallback_lexicon.bin" ]; then
               echo "error: 键盘扩展里没有基础词库 fallback_lexicon.bin：完整词库下完之前只能打英文"
+              exit 1
+            fi
+            if [ ! -s "$resources/qwen2.5-0.5b-voice-polish-lora.gguf" ]; then
+              echo "error: 键盘扩展里没有语音整理 LoRA 适配器 qwen2.5-0.5b-voice-polish-lora.gguf"
               exit 1
             fi
           fi

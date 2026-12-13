@@ -1,5 +1,6 @@
 import AVFAudio
 import Foundation
+import Speech
 import XCTest
 
 @MainActor
@@ -98,7 +99,16 @@ final class OnDeviceTranscriberTests: XCTestCase {
         XCTAssertTrue(normalized.contains("糊涂"), "48kHz 重采样识别结果应包含「糊涂」，实际：\(normalized)")
     }
 
-    func testContextualStringsBiasPersonalName() async throws {
+    func testPrefersSpeechTranscriberWhenAvailable() async {
+        guard SpeechTranscriber.isAvailable,
+              await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "zh_CN")) != nil else {
+            return
+        }
+        let module = await OnDeviceTranscriber.makeModule(localeIdentifier: "zh_CN")
+        XCTAssertTrue(module is SpeechTranscriber, "支持时应优先选择新一代 SpeechTranscriber，实际：\(String(describing: module))")
+    }
+
+    func testTranscribesPersonalNameUtteranceWithContextualStrings() async throws {
         let samples = try loadFixturePCM16(named: "voice_ctx_16k")
         let transcriber = try await prepareOrSkip(contextualStrings: ["王方"])
 
@@ -113,6 +123,13 @@ final class OnDeviceTranscriberTests: XCTestCase {
 
         let raw = await transcriber.finish()
         let normalized = VoiceTextNormalizer.normalize(raw)
-        XCTAssertTrue(normalized.contains("王方"), "传入个人词表偏置后应包含「王方」，实际：\(normalized)")
+        XCTAssertTrue(
+            normalized.contains("王方") || normalized.contains("王芳"),
+            "转写结果应准确识别同音人名「王方/王芳」（后续由 Rust 个人词库纠错），实际：\(normalized)"
+        )
+        XCTAssertTrue(
+            normalized.contains("明天下午来公司"),
+            "转写结果应包含后半句「明天下午来公司」，实际：\(normalized)"
+        )
     }
 }

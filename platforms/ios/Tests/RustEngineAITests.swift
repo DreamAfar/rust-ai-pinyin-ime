@@ -304,7 +304,8 @@ final class RustEngineAITests: XCTestCase {
 
     func testLocalModelLoadsThroughTheLoaderAndPicksByContext() async throws {
         let url = try modelURL()
-        let loader = LocalModelLoader(availableMemory: { .max })
+        var memory: UInt64 = .max
+        let loader = LocalModelLoader(availableMemory: { memory })
         let loadedState = expectation(description: "模型加载完成")
         loader.onStateChange = { state in
             if state == .loaded { loadedState.fulfill() }
@@ -340,7 +341,8 @@ final class RustEngineAITests: XCTestCase {
         // 不上屏（上屏会形成个人记忆，下面要看的是卸载后规则重排的结果）
         engine.reset()
 
-        // 内存警告：卸载，回到规则重排
+        // 低内存警告：硬卸载，回到规则重排
+        memory = 30 * 1024 * 1024
         loader.didReceiveMemoryWarning(engine: engine)
         XCTAssertEqual(loader.state, .unloadedForMemory)
         let unloaded = expectation(description: "模型已卸载")

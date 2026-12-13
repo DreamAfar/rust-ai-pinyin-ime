@@ -14,6 +14,8 @@ struct LocalModel: Identifiable, Equatable {
     let note: String
     /// 文件的 SHA-256（十六进制小写）。下载完先核对它再交给键盘；nil 表示不核对
     var sha256: String? = nil
+    /// 可选的语音整理 LoRA 适配器文件名（GGUF；存在时仅在语音整理期间临时挂载，不影响打分）
+    var voicePolishLoraFileName: String? = nil
 
     /// 加载前要求的最小剩余可用内存（MiB）：真机 Jetsam 日志实测峰值比稳态高约 20–25 MiB，
     /// 必须预留至少 25 MiB 瞬时余量（Qwen2.5 ≥ 95 MiB、Qwen3 ≥ 118 MiB），避免刚呼出键盘加载模型瞬间触碰内存红线被系统切回自带输入法
@@ -21,10 +23,27 @@ struct LocalModel: Identifiable, Equatable {
 
     var localURL: URL? { AppGroup.modelsDirectory?.appendingPathComponent(fileName) }
 
+    /// 查找本模型对应的语音整理 LoRA 适配器文件（优先 App Group Models 目录，其次应用主包）
+    var voicePolishLoraURL: URL? {
+        guard let loraName = voicePolishLoraFileName else { return nil }
+        let fm = FileManager.default
+        if let appGroupURL = AppGroup.modelsDirectory?.appendingPathComponent(loraName),
+           fm.fileExists(atPath: appGroupURL.path) {
+            return appGroupURL
+        }
+        if let bundledURL = Bundle.main.url(forResource: loraName, withExtension: nil),
+           fm.fileExists(atPath: bundledURL.path) {
+            return bundledURL
+        }
+        return nil
+    }
+
     var isDownloaded: Bool {
         guard let url = localURL,
-              let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize else { return false }
-        return Int64(size) == bytes
+              let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value else {
+            return false
+        }
+        return size == bytes
     }
 }
 
@@ -46,7 +65,8 @@ enum ModelCatalog {
             residentMiB: 67,
             note: "推荐。键盘内存占用最小",
             // Hugging Face 公布的文件哈希（x-linked-etag），与本机下载的文件一致（2026-11-11 核对）
-            sha256: "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db"
+            sha256: "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+            voicePolishLoraFileName: "qwen2.5-0.5b-voice-polish-lora.gguf"
         ),
         LocalModel(
             id: "qwen3-0.6b-q4km",
@@ -61,4 +81,14 @@ enum ModelCatalog {
     ]
 
     static func find(_ id: String?) -> LocalModel? { all.first { $0.id == id } }
+
+    /// 为本地语音整理挑选最合适的已下载模型：
+    /// 1) 优先复用用户当前选中（且已下载）的模型，避免与选词模型来回切换；
+    /// 2) 否则按目录顺序（Qwen2.5-0.5B 优先，KV 缓存最小）选择第一个已下载模型。
+    static func bestVoicePolishModel(preferredID: String?) -> LocalModel? {
+        if let preferred = find(preferredID), preferred.isDownloaded {
+            return preferred
+        }
+        return all.first { $0.isDownloaded }
+    }
 }
