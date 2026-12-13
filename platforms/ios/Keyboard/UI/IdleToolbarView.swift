@@ -1,24 +1,29 @@
 import UIKit
 
 /// 没在输入时候选栏位置上的工具条：
-/// - 默认：左边是快捷设置按钮 + 状态文字，右边是收起键盘；
+/// - 默认：左边是快捷设置 / 剪贴板 / 常用语，中间状态文字，右边是语音 / 分离 / 收起键盘；
 /// - 快捷设置面板展开时：左边变为返回 `<`，中间显示面板标题或提示，右边变为关闭 `⊗`。
 ///
 /// 所有按钮的 frame 都在本视图 bounds 之内，并且**左右两端各留 `edgeInset` 的内缩**：
 /// 屏幕边缘是系统手势区，落在那一带的触摸会被系统压住判定，轻点容易被吞掉
 /// （齿轮在离左边缘 4pt 时就是这个症状：慢慢点也丢，按住却能触发）。
+///
+/// 内存读数那颗芯片按钮挪进了快捷设置面板：工具栏要放下剪贴板 / 常用语两颗新键，
+/// 而内存读数是个调试开关（Release 默认关），不该跟高频功能抢位置。
 final class IdleToolbarView: UIView {
     private let settingsButton = UIButton(type: .system)
+    private let clipboardButton = UIButton(type: .system)
+    private let phraseButton = UIButton(type: .system)
     private let statusLabel = UILabel()
     private let voiceButton = UIButton(type: .system)
     private let splitButton = UIButton(type: .system)
-    private let memoryButton = UIButton(type: .system)
     private let dismissButton = UIButton(type: .system)
 
     var onToggleSettings: (() -> Void)?
+    var onToggleClipboard: (() -> Void)?
+    var onTogglePhrase: (() -> Void)?
     var onToggleVoice: (() -> Void)?
     var onToggleSplit: (() -> Void)?
-    var onToggleMemory: (() -> Void)?
     var onDismiss: (() -> Void)?
 
     private var isPanelOpen = false
@@ -26,8 +31,6 @@ final class IdleToolbarView: UIView {
     private var isVoiceActive = false
     private var showsSplitToggle = false
     private var isSplitActive = false
-    private var showsMemoryButton = false
-    private var isMemoryOn = false
     private var normalStatus = ""
     private var panelNotice: String?
     /// 当前状态文字是不是「一次性提示」（见 `setStatus(_:transient:)`）
@@ -61,6 +64,21 @@ final class IdleToolbarView: UIView {
         settingsButton.addAction(UIAction { [weak self] _ in self?.fire(.settings) }, for: .touchDown)
         addSubview(settingsButton)
 
+        // 剪贴板 / 常用语：一按直达（要点两下才到的地方，用户就不会用）
+        clipboardButton.tintColor = KeyboardTheme.keyText
+        clipboardButton.setImage(
+            KeyboardSymbolCache.image(named: "doc.on.clipboard", pointSize: 15.5), for: .normal)
+        clipboardButton.accessibilityLabel = "剪贴板"
+        clipboardButton.addAction(UIAction { [weak self] _ in self?.fire(.clipboard) }, for: .touchDown)
+        addSubview(clipboardButton)
+
+        phraseButton.tintColor = KeyboardTheme.keyText
+        phraseButton.setImage(
+            KeyboardSymbolCache.image(named: "text.bubble", pointSize: 15.5), for: .normal)
+        phraseButton.accessibilityLabel = "常用语"
+        phraseButton.addAction(UIAction { [weak self] _ in self?.fire(.phrase) }, for: .touchDown)
+        addSubview(phraseButton)
+
         statusLabel.font = .systemFont(ofSize: 12.5, weight: .regular)
         statusLabel.textColor = KeyboardTheme.secondaryText
         // 诊断读数（内存 + 点击统计）一行放不下，会被截成「延 20…」—— 后面「卡120ms」整段看不到。
@@ -78,10 +96,6 @@ final class IdleToolbarView: UIView {
 
         splitButton.addAction(UIAction { [weak self] _ in self?.fire(.split) }, for: .touchDown)
         addSubview(splitButton)
-
-        // 诊断用：点一下在状态文字里显示键盘的 phys_footprint / 额度，再点一下收回去
-        memoryButton.addAction(UIAction { [weak self] _ in self?.fire(.memory) }, for: .touchDown)
-        addSubview(memoryButton)
 
         dismissButton.tintColor = KeyboardTheme.keyText
         dismissButton.addAction(UIAction { [weak self] _ in self?.fire(.dismiss) }, for: .touchDown)
@@ -147,14 +161,6 @@ final class IdleToolbarView: UIView {
         applyAppearance()
     }
 
-    /// 内存按钮：`visible` 决定显不显示，`active` 决定它是不是正亮着（状态文字里已经在显示占用）
-    func setMemoryControl(visible: Bool, active: Bool) {
-        guard visible != showsMemoryButton || active != isMemoryOn else { return }
-        showsMemoryButton = visible
-        isMemoryOn = active
-        applyAppearance()
-    }
-
     func setPanelOpen(_ open: Bool, notice: String? = nil) {
         guard open != isPanelOpen || notice != panelNotice else {
             // 面板状态没变：只保证文字是正常态，绝不碰淡出计时 ——
@@ -179,7 +185,8 @@ final class IdleToolbarView: UIView {
 
             voiceButton.isHidden = true
             splitButton.isHidden = true
-            memoryButton.isHidden = true
+            clipboardButton.isHidden = true
+            phraseButton.isHidden = true
 
             dismissButton.setImage(KeyboardSymbolCache.image(named: "xmark.circle", pointSize: 17), for: .normal)
             dismissButton.accessibilityLabel = "关闭设置"
@@ -197,6 +204,9 @@ final class IdleToolbarView: UIView {
             settingsButton.setImage(KeyboardSymbolCache.image(named: "gearshape", pointSize: 16), for: .normal)
             settingsButton.accessibilityLabel = "快捷设置"
 
+            clipboardButton.isHidden = false
+            phraseButton.isHidden = false
+
             voiceButton.isHidden = !showsVoiceButton
             if showsVoiceButton {
                 let symbol = isVoiceActive ? "mic.fill" : "mic"
@@ -212,18 +222,6 @@ final class IdleToolbarView: UIView {
                 splitButton.tintColor = isSplitActive ? KeyboardTheme.pinnedText : KeyboardTheme.keyText
                 splitButton.accessibilityLabel = isSplitActive ? "合并键盘" : "分离键盘"
                 splitButton.accessibilityValue = isSplitActive ? "当前为两侧分离" : "当前为整排合并"
-            }
-
-            memoryButton.isHidden = !showsMemoryButton
-            if showsMemoryButton {
-                memoryButton.setImage(KeyboardSymbolCache.image(named: "memorychip", pointSize: 15.5), for: .normal)
-                memoryButton.tintColor = isMemoryOn ? KeyboardTheme.pinnedText : KeyboardTheme.keyText
-                memoryButton.accessibilityLabel = isMemoryOn ? "隐藏内存占用" : "显示内存占用"
-                if isMemoryOn {
-                    memoryButton.accessibilityValue = KeyboardMemory.accessibilityText
-                } else {
-                    memoryButton.accessibilityValue = nil
-                }
             }
 
             dismissButton.setImage(KeyboardSymbolCache.image(named: "keyboard.chevron.compact.down", pointSize: 16), for: .normal)
@@ -246,16 +244,26 @@ final class IdleToolbarView: UIView {
         let rightWidth: CGFloat = 48
         let splitWidth: CGFloat = 42
         let voiceWidth: CGFloat = 42
-        let memoryWidth: CGFloat = 40
+        let toolWidth: CGFloat = 40
         let leftWidth: CGFloat = 42
         // 左右两端各留 `edgeInset`：按钮不贴屏幕边缘（见类型注释）。
-        // 中间那几颗照旧从右边往回排，命中区就是它们各自的 frame。
+        // 左边一组从左往右排（齿轮 / 剪贴板 / 常用语），右边一组从右往左排
+        // （收起键盘 / 分离 / 语音），中间剩下的宽度归状态文字。
         settingsButton.frame = CGRect(
             x: horizontalInset + Self.edgeInset,
             y: 0,
             width: leftWidth,
             height: bounds.height
         )
+        var leadingLimitX = settingsButton.frame.maxX
+        for button in [clipboardButton, phraseButton] {
+            if button.isHidden {
+                button.frame = .zero
+            } else {
+                button.frame = CGRect(x: leadingLimitX, y: 0, width: toolWidth, height: bounds.height)
+                leadingLimitX = button.frame.maxX
+            }
+        }
         dismissButton.frame = CGRect(
             x: bounds.maxX - horizontalInset - Self.edgeInset - rightWidth,
             y: 0,
@@ -285,18 +293,7 @@ final class IdleToolbarView: UIView {
         } else {
             voiceButton.frame = .zero
         }
-        if !memoryButton.isHidden {
-            memoryButton.frame = CGRect(
-                x: trailingLimitX - memoryWidth,
-                y: 0,
-                width: memoryWidth,
-                height: bounds.height
-            )
-            trailingLimitX = memoryButton.frame.minX
-        } else {
-            memoryButton.frame = .zero
-        }
-        let labelX = settingsButton.frame.maxX + 4
+        let labelX = leadingLimitX + 4
         statusLabel.frame = CGRect(
             x: labelX,
             y: 0,
@@ -334,21 +331,23 @@ final class IdleToolbarView: UIView {
 
     // MARK: - 触发
 
-    /// 工具栏上的五颗键。路由和触发都走这一个枚举，避免「判定按名字、执行按按钮」两套逻辑对不上
+    /// 工具栏上的六颗键。路由和触发都走这一个枚举，避免「判定按名字、执行按按钮」两套逻辑对不上
     private enum Target {
-        case settings, voice, split, memory, dismiss
+        case settings, clipboard, phrase, voice, split, dismiss
     }
 
     private func fire(_ target: Target) {
         switch target {
         case .settings:
             onToggleSettings?()
+        case .clipboard:
+            onToggleClipboard?()
+        case .phrase:
+            onTogglePhrase?()
         case .voice:
             onToggleVoice?()
         case .split:
             onToggleSplit?()
-        case .memory:
-            onToggleMemory?()
         case .dismiss:
             // 面板展开时这一颗是「关闭设置」，回到键盘
             if isPanelOpen {
@@ -361,13 +360,14 @@ final class IdleToolbarView: UIView {
 
     /// 这个点落在哪颗键上（没落在任何一颗上返回 nil）
     private func target(at point: CGPoint) -> Target? {
-        // 顺序和视觉上的层级无关：这五颗键的 frame 互不重叠，命中哪一颗都是唯一的
+        // 顺序和视觉上的层级无关：这几颗键的 frame 互不重叠，命中哪一颗都是唯一的
         let candidates: [(Target, UIButton)] = [
             (.settings, settingsButton),
+            (.clipboard, clipboardButton),
+            (.phrase, phraseButton),
             (.dismiss, dismissButton),
             (.voice, voiceButton),
             (.split, splitButton),
-            (.memory, memoryButton),
         ]
         for (target, button) in candidates where !button.isHidden && button.frame.contains(point) {
             return target

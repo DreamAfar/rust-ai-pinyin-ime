@@ -7,6 +7,9 @@ enum QuickSettingsToggle: CaseIterable {
     case typoCorrection
     case keyClickSound
     case haptics
+    /// 内存读数（调试用）：打开后工具栏状态行显示键盘的内存占用 / 额度。
+    /// 原来它是工具栏上的一颗芯片按钮，为了给剪贴板 / 常用语腾位置挪到这里
+    case memoryReadout
 }
 
 protocol QuickSettingsPanelDelegate: AnyObject {
@@ -29,6 +32,8 @@ final class QuickSettingsPanelView: UIView {
         var hasDownloadedLocalModel = false
         var landscape = false
         var isUnfolded = false
+        /// 内存读数开着没（`showsMemoryUsage` 不在 IMESettings 里，单独带进来）
+        var showsMemoryUsage = false
     }
 
     weak var delegate: QuickSettingsPanelDelegate?
@@ -47,6 +52,8 @@ final class QuickSettingsPanelView: UIView {
     private let typoTile = ToggleTileButton()
     private let soundTile = ToggleTileButton()
     private let hapticsTile = ToggleTileButton()
+    /// 内存读数（调试用），见 `QuickSettingsToggle.memoryReadout`
+    private let memoryTile = ToggleTileButton()
     /// 「清空记忆」是动作按钮，不是开关；点两次才执行（键盘扩展里没法弹确认框）
     private let clearMemoryTile = ToggleTileButton()
     /// 第一次点「清空记忆」的时刻；3 秒内再点一次才真的清空
@@ -88,6 +95,7 @@ final class QuickSettingsPanelView: UIView {
             (typoTile, .typoCorrection),
             (soundTile, .keyClickSound),
             (hapticsTile, .haptics),
+            (memoryTile, .memoryReadout),
         ]
         for (tile, item) in togglePairs {
             tile.addAction(UIAction { [weak self] _ in
@@ -314,6 +322,15 @@ final class QuickSettingsPanelView: UIView {
             compact: compact
         )
 
+        memoryTile.configure(
+            icon: "memorychip",
+            title: "内存",
+            subtitle: newState.showsMemoryUsage ? "已开启" : "已关闭",
+            isOn: newState.showsMemoryUsage,
+            dimmed: false,
+            compact: compact
+        )
+
         openAppButton.configure(
             hasFullAccess: newState.hasFullAccess,
             compact: compact
@@ -417,8 +434,8 @@ final class QuickSettingsPanelView: UIView {
 
         // 第二行：常用开关磁贴（展开内屏时额外展示「分离键盘」）
         let tiles = state.isUnfolded
-            ? [splitTile, schemeTile, emojiTile, typoTile, soundTile, hapticsTile]
-            : [schemeTile, emojiTile, typoTile, soundTile, hapticsTile]
+            ? [splitTile, schemeTile, emojiTile, typoTile, soundTile, hapticsTile, memoryTile]
+            : [schemeTile, emojiTile, typoTile, soundTile, hapticsTile, memoryTile]
         let tileY = topPad + aiHeight + rowGap
         let tileCount = CGFloat(tiles.count)
         let tileWidth = max(0, floor((contentWidth - (tileCount - 1) * colGap) / tileCount))

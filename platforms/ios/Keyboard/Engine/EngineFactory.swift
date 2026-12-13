@@ -54,6 +54,9 @@ enum EngineFactory {
     /// 未开启「允许完全访问」时，键盘快捷面板修改的设置保存在键盘自己的容器里
     static var keyboardSettingsURL: URL? { appSupportDirectory?.appendingPathComponent("settings_override.json") }
 
+    /// 剪贴板历史：同样存在键盘自己的容器里，没开「允许完全访问」也能记
+    static var clipboardURL: URL? { appSupportDirectory?.appendingPathComponent("clipboard.json") }
+
     /// 键盘生命周期与耗时的滚动诊断记录（上限 64KB × 2，不含任何用户输入内容），可直接经 devicectl 从键盘容器拉回
     static var traceLogURL: URL? { appSupportDirectory?.appendingPathComponent("trace.log") }
 

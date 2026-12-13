@@ -378,6 +378,15 @@ final class InputController {
 
     /// 语音识别结果上屏（不触发上一句句号 `。` 的半角回溯升级）
     func commitVoiceTranscript(_ text: String) {
+        commitExternalText(text)
+    }
+
+    /// 外部来源的文字上屏：剪贴板、常用语。
+    ///
+    /// 原样插入，不做标点全半角转换，也不参与「上一句句号」的回溯升级 ——
+    /// 粘贴进来的一段话不是「正在打的这一句」，不该被智能标点改写。
+    func commitExternalText(_ text: String) {
+        guard !text.isEmpty else { return }
         drainPendingLetters()
         if let engine, engine.isComposing {
             apply(engine.commitFullSentence())

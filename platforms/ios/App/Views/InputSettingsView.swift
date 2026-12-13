@@ -10,6 +10,14 @@ struct InputSettingsView: View {
     @EnvironmentObject private var apple: AppleModelMonitor
     @Environment(\.openURL) private var openURL
 
+    /// 常用语条数：在子页面里增删之后返回时要跟着变，所以用 `@State` + `onAppear` 重读，
+    /// 不能直接在 body 里 `PhraseStore.load()`（那样返回时不会重新求值）
+    @State private var phraseCount = PhraseStore.load().count
+
+    private var phraseSummary: String {
+        phraseCount == 0 ? "未设置" : "\(phraseCount) 条"
+    }
+
     var body: some View {
         Form {
             Section {
@@ -51,6 +59,24 @@ struct InputSettingsView: View {
                 Text("语音输入")
             } footer: {
                 Text("点键盘顶部的麦克风即可直接说话，不用跳出当前 App。语音全部在这台 iPhone 上用 Apple 端侧语音模型识别，录音不会上传；需要为 AI 拼音打开「允许完全访问」。还会参考你的个人词库（常打的人名、专有名词）提高识别准确率，并纠正同音字。")
+            }
+
+            Section {
+                NavigationLink {
+                    PhraseListView()
+                } label: {
+                    HStack {
+                        Text("常用语")
+                        Spacer()
+                        Text(phraseSummary)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityIdentifier("link-phrases")
+            } header: {
+                Text("常用语")
+            } footer: {
+                Text("在键盘顶部点「常用语」就能一键输入。可以给每条设一个别名：设了之后键盘里只显示别名，正文不显示。")
             }
 
             Section {
@@ -143,6 +169,7 @@ struct InputSettingsView: View {
             }
         }
         .navigationTitle("输入设置")
+        .onAppear { phraseCount = PhraseStore.load().count }
         .task { voice.refresh() }
     }
 

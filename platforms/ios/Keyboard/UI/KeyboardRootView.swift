@@ -1,5 +1,12 @@
 import UIKit
 
+/// 顶部条之外，还占满整个键盘的「工具面板」：剪贴板、常用语。
+/// 同一时刻只会有一个，所以用单个可选值而不是两个布尔量。
+enum KeyboardToolPanel: Equatable {
+    case clipboard
+    case phrase
+}
+
 /// 键盘的根视图。用普通 UIView 而不是 UIInputView：iOS 18.4–27 上 UIInputView 有引用环，
 /// 每次显示 / 收起都会泄漏整棵视图树。
 ///
@@ -30,6 +37,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     private(set) var symbolPanelIfLoaded: SymbolPanelView?
     private(set) var settingsPanelIfLoaded: QuickSettingsPanelView?
     private(set) var voicePanelIfLoaded: VoiceInputPanelView?
+    private(set) var clipboardPanelIfLoaded: ClipboardPanelView?
+    private(set) var phrasePanelIfLoaded: PhrasePanelView?
 
     var onCreateStrip: ((CompositionStripView) -> Void)?
     var onCreateBar: ((CandidateBarView) -> Void)?
@@ -37,6 +46,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     var onCreateSymbolPanel: ((SymbolPanelView) -> Void)?
     var onCreateSettingsPanel: ((QuickSettingsPanelView) -> Void)?
     var onCreateVoicePanel: ((VoiceInputPanelView) -> Void)?
+    var onCreateClipboardPanel: ((ClipboardPanelView) -> Void)?
+    var onCreatePhrasePanel: ((PhrasePanelView) -> Void)?
 
     /// 点了展开 / 收起候选
     var onToggleExpand: (() -> Void)?
@@ -132,6 +143,26 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         return created
     }
 
+    var clipboardPanel: ClipboardPanelView {
+        if let existing = clipboardPanelIfLoaded { return existing }
+        let created = ClipboardPanelView()
+        clipboardPanelIfLoaded = created
+        insertSubview(created, belowSubview: preview)
+        onCreateClipboardPanel?(created)
+        setNeedsLayout()
+        return created
+    }
+
+    var phrasePanel: PhrasePanelView {
+        if let existing = phrasePanelIfLoaded { return existing }
+        let created = PhrasePanelView()
+        phrasePanelIfLoaded = created
+        insertSubview(created, belowSubview: preview)
+        onCreatePhrasePanel?(created)
+        setNeedsLayout()
+        return created
+    }
+
     // MARK: - 状态
 
     /// 撑出键盘高度的隐形视图
@@ -173,6 +204,15 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     var isVoiceActive = false {
         didSet {
             guard isVoiceActive != oldValue else { return }
+            updateVisibility()
+            setNeedsLayout()
+        }
+    }
+
+    /// 当前打开的工具面板（剪贴板 / 常用语）。和符号面板一样占满整个键盘，所以只能有一个
+    var toolPanel: KeyboardToolPanel? {
+        didSet {
+            guard toolPanel != oldValue else { return }
             updateVisibility()
             setNeedsLayout()
         }
@@ -295,10 +335,15 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         symbolPanelIfLoaded?.frame = isComposing ? keysFrame : bounds
         settingsPanelIfLoaded?.frame = keysFrame
         voicePanelIfLoaded?.frame = keysFrame
+        // 工具面板自带底部返回条，空闲态下和符号面板一样占满整个键盘（含顶部条那一块）
+        clipboardPanelIfLoaded?.frame = isComposing ? keysFrame : bounds
+        phrasePanelIfLoaded?.frame = isComposing ? keysFrame : bounds
         gridIfLoaded?.horizontalInset = barInset
         symbolPanelIfLoaded?.horizontalInset = barInset
         settingsPanelIfLoaded?.horizontalInset = barInset
         voicePanelIfLoaded?.horizontalInset = barInset
+        clipboardPanelIfLoaded?.horizontalInset = barInset
+        phrasePanelIfLoaded?.horizontalInset = barInset
         if unfolded && !landscape {
             keyboard.horizontalInset = 0
             keyboard.leftSafeInset = safeAreaInsets.left
@@ -341,7 +386,10 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         let showVoice = isVoiceActive && !isComposing
         let showSettings = !isComposing && isSettingsExpanded && !showVoice
         let showSymbols = isSymbolPanelVisible && !showSettings && !showGrid && !showVoice
-        toolbar.isHidden = isComposing || showSymbols
+        // 工具面板和符号面板互斥：两者都占满整个键盘，同时开只会互相盖住
+        let showClipboard = toolPanel == .clipboard && !isComposing && !showVoice && !showSettings && !showGrid && !showSymbols
+        let showPhrase = toolPanel == .phrase && !isComposing && !showVoice && !showSettings && !showGrid && !showSymbols
+        toolbar.isHidden = isComposing || showSymbols || showClipboard || showPhrase
         if isComposing {
             _ = strip
             _ = bar
@@ -356,11 +404,15 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         if showSymbols { _ = symbolPanel }
         if showSettings { _ = settingsPanel }
         if showVoice { _ = voicePanel }
+        if showClipboard { _ = clipboardPanel }
+        if showPhrase { _ = phrasePanel }
         gridIfLoaded?.isHidden = !showGrid
         symbolPanelIfLoaded?.isHidden = !showSymbols
         settingsPanelIfLoaded?.isHidden = !showSettings
         voicePanelIfLoaded?.isHidden = !showVoice
-        keyboard.isHidden = showGrid || showSettings || showSymbols || showVoice
+        clipboardPanelIfLoaded?.isHidden = !showClipboard
+        phrasePanelIfLoaded?.isHidden = !showPhrase
+        keyboard.isHidden = showGrid || showSettings || showSymbols || showVoice || showClipboard || showPhrase
         if keyboard.isHidden { preview.hide() }
     }
 
@@ -400,6 +452,14 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             existing.removeLinkHost()
             existing.removeFromSuperview()
             voicePanelIfLoaded = nil
+        }
+        if let existing = clipboardPanelIfLoaded, existing.isHidden {
+            existing.removeFromSuperview()
+            clipboardPanelIfLoaded = nil
+        }
+        if let existing = phrasePanelIfLoaded, existing.isHidden {
+            existing.removeFromSuperview()
+            phrasePanelIfLoaded = nil
         }
     }
 }

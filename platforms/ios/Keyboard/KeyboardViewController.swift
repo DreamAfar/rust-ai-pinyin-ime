@@ -153,6 +153,9 @@ final class KeyboardViewController: UIInputViewController {
     /// 内存数字每秒都在变，而 `render()` 只在按键时才跑：开着显示时单独挂一个 1 秒的定时器
     private var memoryTicker: Timer?
 
+    /// 剪贴板历史。存在键盘自己的容器里（没开「允许完全访问」也能写），面板打开时才读写
+    private let clipboardStore = ClipboardStore()
+
     private enum RestorePolicy {
         /// 冷启动首帧前：零磁盘 I/O、零宿主 XPC，留到 viewDidAppear 首帧之后恢复
         case deferAll
@@ -231,6 +234,12 @@ final class KeyboardViewController: UIInputViewController {
                 self.voiceStorage?.cancel()
             }
         }
+        rootView.onCreateClipboardPanel = { [weak self] panel in
+            panel.delegate = self
+        }
+        rootView.onCreatePhrasePanel = { [weak self] panel in
+            panel.delegate = self
+        }
         // 下面这几个工具栏回调都挂在按钮的 `.touchDown` 上（按下即响应，不等抬手）。
         //
         // 这里一律走 `scheduleRender()`：`.touchDown` 触发时这根手指的触摸序列还没走完
@@ -274,13 +283,16 @@ final class KeyboardViewController: UIInputViewController {
             self.scheduleRender()
         }
         rootView.toolbar.onDismiss = { [weak self] in self?.dismissKeyboard() }
-        rootView.toolbar.onToggleMemory = { [weak self] in
+        // 剪贴板 / 常用语：打开时把另一个关掉，两个面板都占满整个键盘
+        rootView.toolbar.onToggleClipboard = { [weak self] in
             guard let self else { return }
             self.feedback.keyDown()
-            self.showsMemoryUsage.toggle()
-            UserDefaults.standard.set(self.showsMemoryUsage, forKey: Self.showsMemoryUsageKey)
-            self.syncMemoryTicker()
-            self.scheduleRender()
+            self.toggleToolPanel(.clipboard)
+        }
+        rootView.toolbar.onTogglePhrase = { [weak self] in
+            guard let self else { return }
+            self.feedback.keyDown()
+            self.toggleToolPanel(.phrase)
         }
 
         registerForTraitChanges([UITraitHorizontalSizeClass.self, UITraitVerticalSizeClass.self]) { (self: Self, _) in
@@ -739,6 +751,10 @@ final class KeyboardViewController: UIInputViewController {
             if rootView.isSettingsExpanded {
                 setSettingsExpanded(false)
             }
+            // 剪贴板 / 常用语面板只属于空闲态：一开始打字就收起来，不然候选栏被它盖住
+            if rootView.toolPanel != nil {
+                rootView.toolPanel = nil
+            }
             let pager = input.pager
             rootView.strip.show(CompositionModel(view: input.view), landscape: landscape)
             rootView.bar.show(pager.candidates, hasMore: pager.hasMore, landscape: landscape)
@@ -784,8 +800,6 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
         let showSettings = !composing && !voiceActive && rootView.isSettingsExpanded
-        // 工具栏上的内存芯片按钮：随时能点，点开就把状态行换成「内存 已用/额度」
-        rootView.toolbar.setMemoryControl(visible: !showSettings, active: showsMemoryUsage)
         if showsMemoryUsage {
             // 内存读数开着时状态行只显示占用/额度，不再挂「中文 · AI 选词已关闭」这类一次性状态：
             // 那半句把这一行挤得很长，尤其 34/77MB 本来一眼就能读完（工具栏状态行是给内存读数让位的）。
@@ -804,6 +818,12 @@ final class KeyboardViewController: UIInputViewController {
         rootView.isSymbolPanelVisible = showSymbols
         if showSymbols {
             rootView.symbolPanel.apply(.init(category: symbolCategory, isLocked: isSymbolPanelLocked, landscape: landscape))
+        }
+        // 工具面板开着时转屏：只调行高，不重读剪贴板 / 文件
+        if rootView.toolPanel == .clipboard {
+            rootView.clipboardPanelIfLoaded?.setLandscape(landscape)
+        } else if rootView.toolPanel == .phrase {
+            rootView.phrasePanelIfLoaded?.setLandscape(landscape)
         }
     }
 
@@ -853,10 +873,58 @@ final class KeyboardViewController: UIInputViewController {
             // 面板里的「去 App 下载」等 SwiftUI 链接立即可点：以前靠 0.15s 时间锁挡余指，
             // 代价是用户真去点时前几下被吞。点得到就该立刻生效。
             rootView.settingsPanel.setLinksInteractive(true)
+            // 工具面板和设置面板互斥
+            rootView.toolPanel = nil
         } else if !expanded {
             rootView.settingsPanelIfLoaded?.setLinksInteractive(false)
         }
         rootView.isSettingsExpanded = expanded
+    }
+
+    // MARK: - 剪贴板 / 常用语
+
+    private func toggleToolPanel(_ panel: KeyboardToolPanel) {
+        setSettingsExpanded(false)
+        if rootView.toolPanel == panel {
+            rootView.toolPanel = nil
+            scheduleRender()
+            return
+        }
+        rootView.toolPanel = panel
+        switch panel {
+        case .clipboard:
+            refreshClipboardPanel()
+        case .phrase:
+            refreshPhrasePanel()
+        }
+        scheduleRender()
+    }
+
+    /// 读一次系统剪贴板并刷新面板。
+    ///
+    /// iOS 不允许键盘后台监听剪贴板，只能在这里读一次 —— 系统会弹「允许粘贴」，
+    /// 用户点了「不允许」时读到空串，面板里给一句提示，不假装是空的。
+    private func refreshClipboardPanel() {
+        var hint: String?
+        if let text = UIPasteboard.general.string, !text.isEmpty {
+            clipboardStore.add(text)
+        } else {
+            // 这里不再探 `hasStrings` 去区分「空」还是「被拒绝」：那又是一次剪贴板访问，
+            // 可能再弹一次「允许粘贴」。给一句两头都说得通的话。
+            hint = "剪贴板里没有文字\n若刚才点了「不允许粘贴」，重新打开面板再允许一次"
+        }
+        rootView.clipboardPanel.apply(.init(
+            entries: clipboardStore.entries,
+            landscape: rootView.landscape,
+            hint: hint
+        ))
+    }
+
+    private func refreshPhrasePanel() {
+        rootView.phrasePanel.apply(.init(
+            phrases: PhraseStore.load(),
+            landscape: rootView.landscape
+        ))
     }
 
     private func makeSettingsPanelState(landscape: Bool, isUnfolded: Bool) -> QuickSettingsPanelView.State {
@@ -891,7 +959,8 @@ final class KeyboardViewController: UIInputViewController {
             localModelSubtitle: subtitle,
             hasDownloadedLocalModel: active != nil,
             landscape: landscape,
-            isUnfolded: isUnfolded
+            isUnfolded: isUnfolded,
+            showsMemoryUsage: showsMemoryUsage
         )
     }
 
@@ -1125,6 +1194,13 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
             if settings.haptics && !hasFullAccess {
                 panelNotice = "触感反馈需开启「允许完全访问」后生效"
             }
+        case .memoryReadout:
+            // 内存读数不在 IMESettings 里，走本机的 UserDefaults（见 showsMemoryUsage）
+            showsMemoryUsage.toggle()
+            UserDefaults.standard.set(showsMemoryUsage, forKey: Self.showsMemoryUsageKey)
+            syncMemoryTicker()
+            render()
+            return
         }
         settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
         input.apply(settings)
@@ -1211,6 +1287,56 @@ extension KeyboardViewController: SymbolPanelDelegate {
 
     func symbolPanelDidTouchDown(_ panel: SymbolPanelView) {
         ensureSettingsLoaded()
+        feedback.keyDown()
+    }
+}
+
+// MARK: - 剪贴板
+
+extension KeyboardViewController: ClipboardPanelDelegate {
+    func clipboardPanel(_ panel: ClipboardPanelView, didSelect text: String) {
+        // 先收起面板再上屏：面板盖着按键区，不收起用户还得自己点返回
+        rootView.toolPanel = nil
+        input.commitExternalText(text)
+        render()
+    }
+
+    func clipboardPanel(_ panel: ClipboardPanelView, didDelete id: UUID) {
+        guard clipboardStore.remove(id: id) else { return }
+        refreshClipboardPanel()
+    }
+
+    func clipboardPanelDidTapClear(_ panel: ClipboardPanelView) {
+        guard clipboardStore.removeAll() else { return }
+        refreshClipboardPanel()
+    }
+
+    func clipboardPanelDidTapBack(_ panel: ClipboardPanelView) {
+        rootView.toolPanel = nil
+        render()
+    }
+
+    func clipboardPanelDidTouchDown(_ panel: ClipboardPanelView) {
+        feedback.keyDown()
+    }
+}
+
+// MARK: - 常用语
+
+extension KeyboardViewController: PhrasePanelDelegate {
+    func phrasePanel(_ panel: PhrasePanelView, didSelect phrase: Phrase) {
+        rootView.toolPanel = nil
+        // 上屏的是正文，界面上从来只显示 `displayTitle`（有别名就是别名）
+        input.commitExternalText(phrase.trimmedText)
+        render()
+    }
+
+    func phrasePanelDidTapBack(_ panel: PhrasePanelView) {
+        rootView.toolPanel = nil
+        render()
+    }
+
+    func phrasePanelDidTouchDown(_ panel: PhrasePanelView) {
         feedback.keyDown()
     }
 }
