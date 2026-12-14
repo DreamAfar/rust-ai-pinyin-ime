@@ -19,10 +19,64 @@ enum KeyAction: Equatable {
     case backspace
     case space
     case returnKey
+    /// 软换行：只写一个 `\n`，不走「回车」那套语义。
+    /// 和 `returnKey` 分开是因为有些宿主把回车当「发送」，软换行才是真能换行的那条
+    case newline
+    /// 上屏第一个候选
+    case commitFirstCandidate
+    /// 清空正在打的拼音编码（等于 Esc），不动输入框里已有的字
+    case clearComposition
+    /// 全选输入框里的文字。iOS 没有公开的设置选区接口，按宿主能力分档降级
+    case selectAll
+    /// 复制 / 剪切**输入框里已选中的内容**（键盘扩展只能读选中，不能自己选中）
+    case copy
+    case cut
+    case paste
     /// 切换输入法（地球键）
     case globe
     case toggleLanguage
     case page(KeyboardPage)
+    /// 打开语音输入
+    case voiceInput
+    /// 打开常用语面板
+    case phrases
+    /// 打开剪贴板面板
+    case clipboard
+    /// 打开快捷设置面板
+    case quickSettings
+}
+
+extension KeyAction {
+    /// 功能键的短名：键帽小字、放大气泡、读屏都用它。
+    /// 字符类动作（字母 / 数字 / 原样字符）返回 nil —— 它们的名字就是那个字符本身。
+    var shortLabel: String? {
+        switch self {
+        case .letter, .symbol, .literal: return nil
+        case .shift: return "上档"
+        case .backspace: return "退格"
+        case .space: return "空格"
+        case .returnKey: return "回车"
+        case .newline: return "换行"
+        case .commitFirstCandidate: return "首选"
+        case .clearComposition: return "清空"
+        case .selectAll: return "全选"
+        case .copy: return "复制"
+        case .cut: return "剪切"
+        case .paste: return "粘贴"
+        case .globe: return "切换输入法"
+        case .toggleLanguage: return "中英"
+        case .page(let page):
+            switch page {
+            case .letters: return "ABC"
+            case .numbers: return "123"
+            case .symbols: return "符号"
+            }
+        case .voiceInput: return "语音"
+        case .phrases: return "常用语"
+        case .clipboard: return "剪贴板"
+        case .quickSettings: return "设置"
+        }
+    }
 }
 
 /// 键宽：unit 是「一个字母键宽」的倍数；flexible 平分这一行剩下的宽度
@@ -52,6 +106,19 @@ struct KeySpec: Equatable {
     /// 有没有划动手势（上划或下划）。有的话键帽上会显示小字提示
     var hasSwipeAction: Bool { swipeUpAction != nil || swipeDownAction != nil }
 
+    /// 能不能挂「全局划动动作」（设置里选了退格 / 换行 / 剪贴板 这类）。
+    ///
+    /// 两个键要排除：
+    /// - **退格键**自己有整套竖向手势（上滑清空、下滑撤销、横向滑动删除），
+    ///   再绑一套全局动作会直接打架；
+    /// - **地球键**的滑动手势归系统管，我们抢过来切不了输入法。
+    var acceptsGlobalSwipe: Bool {
+        switch action {
+        case .backspace, .globe: return false
+        default: return true
+        }
+    }
+
     /// 字母键和字符键按下时显示放大气泡
     var showsPreview: Bool {
         switch action {
@@ -65,6 +132,35 @@ struct KeySpec: Equatable {
         switch action {
         case .letter, .symbol, .literal, .space, .toggleLanguage: return false
         default: return true
+        }
+    }
+}
+
+/// 设置里的划动动作 → 键位表里的动作。
+///
+/// 放在键盘 target 里而不是 `IMESettings` 里：`KeyAction` 只有键盘用得到，
+/// App 那边只看 `SwipeAction.title`，不该被拖进来。
+extension IMESettings.SwipeAction {
+    /// 全局动作对应的按键动作；`nil` 表示这个选项不产生动作（`none` 与按键盘位）
+    var keyAction: KeyAction? {
+        switch self {
+        case .none, .numbersAndSymbols: return nil
+        case .commitFirstCandidate: return .commitFirstCandidate
+        case .backspace: return .backspace
+        case .newline: return .newline
+        case .returnKey: return .returnKey
+        case .symbolPage: return .page(.symbols)
+        case .numberPage: return .page(.numbers)
+        case .toggleLanguage: return .toggleLanguage
+        case .voiceInput: return .voiceInput
+        case .phrases: return .phrases
+        case .clipboard: return .clipboard
+        case .clearComposition: return .clearComposition
+        case .selectAll: return .selectAll
+        case .copy: return .copy
+        case .paste: return .paste
+        case .cut: return .cut
+        case .quickSettings: return .quickSettings
         }
     }
 }
@@ -124,14 +220,27 @@ enum KeyboardLayout {
 
     /// 把表里写死的「数字与符号」映射按配置绑到上划 / 下划。
     ///
-    /// 表里没有写映射的键（空格、回车、地球……）本来就没有划动动作，这里也不会凭空给它们加。
+    /// 两种动作分开处理：
+    /// - `numbersAndSymbols` 是「跟着键走」的，取表里那一份字面量（没有映射的键就什么都不绑）；
+    /// - 其余动作是**全局**的：选了「退格」，这一页每个能划的键上划都是退格。
     static func applying(_ swipes: Swipes, to row: [KeySpec]) -> [KeySpec] {
         row.map { spec in
-            // 表里那一份字面量就是「数字与符号」的定义，只有它有映射
-            guard let mapping = spec.swipeUpAction else { return spec }
-            let up: KeyAction? = swipes.up == .numbersAndSymbols ? mapping : nil
-            let down: KeyAction? = swipes.down == .numbersAndSymbols ? mapping : nil
-            return KeySpec(spec.action, swipeUp: up, swipeDown: down, spec.width)
+            guard spec.acceptsGlobalSwipe else { return spec }
+            return KeySpec(
+                spec.action,
+                swipeUp: binding(swipes.up, for: spec),
+                swipeDown: binding(swipes.down, for: spec),
+                spec.width)
+        }
+    }
+
+    /// 一个方向上要绑什么动作；`nil` 表示这个键这个方向没有动作
+    private static func binding(_ swipe: IMESettings.SwipeAction, for spec: KeySpec) -> KeyAction? {
+        switch swipe {
+        case .none: return nil
+        // 表里那一份字面量就是「数字与符号」的定义，只有它有按键盘位
+        case .numbersAndSymbols: return spec.swipeUpAction
+        default: return swipe.keyAction
         }
     }
 

@@ -77,7 +77,11 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(decoded.swipeDownAction, .none)
 
         let actions = IMESettings.SwipeAction.pickerOrder
-        XCTAssertEqual(actions, [.numbersAndSymbols, .none], "设置页按这个顺序排")
+        XCTAssertEqual(actions.first, .none, "设置页第一项是「无」")
+        XCTAssertEqual(actions[1], .numbersAndSymbols, "第二项是沿用老映射的「数字与符号」")
+        // 新增的动作不能漏进列表：`allCases` 里每一个都得能在设置页里选到
+        XCTAssertEqual(Set(actions), Set(IMESettings.SwipeAction.allCases))
+        XCTAssertEqual(actions.count, Set(actions).count, "列表里不能有重复项")
     }
 
     func testMissingOrBrokenFileGivesDefaults() throws {

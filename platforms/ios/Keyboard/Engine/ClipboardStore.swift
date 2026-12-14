@@ -2,15 +2,34 @@ import Foundation
 import UIKit
 
 /// 一条剪贴板记录
+///
+/// `pinned`（锁定）的语义只有一条：**「清空」清不掉它**。
+/// 删除仍然可用（面板里要连点两次），所以锁定不等于永久，只是挡住批量清理。
 struct ClipboardEntry: Codable, Equatable, Identifiable {
     let id: UUID
     var text: String
     var date: Date
+    /// 锁定：不被「清空」清掉。默认 false
+    var pinned: Bool
 
-    init(id: UUID = UUID(), text: String, date: Date = Date()) {
+    init(id: UUID = UUID(), text: String, date: Date = Date(), pinned: Bool = false) {
         self.id = id
         self.text = text
         self.date = date
+        self.pinned = pinned
+    }
+
+    /// 旧版本存的 JSON 没有 `pinned` 字段：缺了就是没锁定，不能让整份历史解码失败
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        text = try c.decode(String.self, forKey: .text)
+        date = try c.decode(Date.self, forKey: .date)
+        pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, text, date, pinned
     }
 }
 
@@ -106,6 +125,8 @@ final class ClipboardStore {
     /// 把一段文字记进历史。返回是否有变化（没有变化时调用方可以跳过重画）。
     ///
     /// 相同内容只留一条：已经在历史里就提到最前面并更新时间，不再多存一份。
+    /// **重新复制同一条不会把锁定弄丢** —— 用户锁住它就是因为内容重要，
+    /// 再复制一遍反而解锁是最莫名其妙的行为。
     @discardableResult
     func add(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -114,13 +135,36 @@ final class ClipboardStore {
             ? String(trimmed.prefix(Self.maxTextLength))
             : trimmed
         if entries.first?.text == capped { return false }
+        let wasPinned = entries.first { $0.text == capped }?.pinned ?? false
         entries.removeAll { $0.text == capped }
-        entries.insert(ClipboardEntry(text: capped), at: 0)
-        if entries.count > Self.maxEntries {
-            entries.removeLast(entries.count - Self.maxEntries)
-        }
+        entries.insert(ClipboardEntry(text: capped, pinned: wasPinned), at: 0)
+        evictOverflow()
         persist()
         return true
+    }
+
+    /// 超过上限时挤掉最旧的记录，**跳过锁定项**。
+    ///
+    /// 锁定语义是「不被清空」，被条数上限挤掉本质上也是一次静默清空，所以一并保护。
+    /// 兜底：万一锁定的条目本身就超过了上限，那就退化成「谁最旧挤谁」，
+    /// 否则列表会无限增长。
+    private func evictOverflow() {
+        guard entries.count > Self.maxEntries else { return }
+        var overflow = entries.count - Self.maxEntries
+        // 从尾部（最旧）往前找可挤掉的
+        var index = entries.count - 1
+        while overflow > 0, index >= 0 {
+            if !entries[index].pinned {
+                entries.remove(at: index)
+                overflow -= 1
+            }
+            index -= 1
+        }
+        // 全是锁定项：只能按最旧硬挤
+        while overflow > 0, entries.count > Self.maxEntries {
+            entries.removeLast()
+            overflow -= 1
+        }
     }
 
     @discardableResult
@@ -132,13 +176,27 @@ final class ClipboardStore {
         return true
     }
 
+    /// 切换一条的锁定状态。返回新的状态；这条已经不在了就返回 false。
+    @discardableResult
+    func togglePin(id: UUID) -> Bool {
+        guard let index = entries.firstIndex(where: { $0.id == id }) else { return false }
+        entries[index].pinned.toggle()
+        persist()
+        return entries[index].pinned
+    }
+
+    /// 清空：**只清没锁定的**。全被锁定时什么也不做，返回 false。
     @discardableResult
     func removeAll() -> Bool {
-        guard !entries.isEmpty else { return false }
-        entries.removeAll()
+        let before = entries.count
+        entries.removeAll { !$0.pinned }
+        guard entries.count != before else { return false }
         persist()
         return true
     }
+
+    /// 这次「清空」会留下几条锁定项。面板拿它决定按钮文案
+    var pinnedCount: Int { entries.filter(\.pinned).count }
 
     var isEmpty: Bool { entries.isEmpty }
 }

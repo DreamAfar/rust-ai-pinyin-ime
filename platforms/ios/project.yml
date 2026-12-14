@@ -219,6 +219,8 @@ targets:
       - Keyboard/UI/KeyView.swift
       - Keyboard/UI/KeyPreviewView.swift
       - Keyboard/UI/KeyboardView.swift
+      # 扇形菜单绘制层：KeyboardView 引用了它，测试 target 也得编进来
+      - Keyboard/UI/SpaceArcFanMenuView.swift
       - Keyboard/UI/UIScrollView+EdgeEffects.swift
       - Keyboard/UI/VoiceInputPanelView.swift
     dependencies:

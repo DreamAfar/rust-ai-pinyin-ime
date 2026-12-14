@@ -271,6 +271,16 @@ struct KeyboardTouchTracker {
         var undoAll = false
         /// 删除手势结束（抬手），调用方据此结束撤销批次
         var deleteSessionEnded = false
+        /// 空格弧滑：本帧确认了左右手方向，调用方据此弹出扇形菜单
+        var arcFanActivatedSide: SpaceArcFanSide? = nil
+        /// 空格弧滑进行中（含刚确认那一帧）：本帧的触点，供命中与高亮
+        var arcFanPoint: CGPoint? = nil
+        /// 空格弧滑的起手点（按下空格处），横屏据此定位扇形圆心
+        var arcFanStart: CGPoint? = nil
+        /// 空格弧滑当前方向（每帧都带，调用方据此重画）
+        var arcFanActiveSide: SpaceArcFanSide? = nil
+        /// 空格弧滑抬手：调用方据此执行命中格的动作并收起菜单
+        var arcFanEndedSide: SpaceArcFanSide? = nil
     }
 
     /// 删除键按住后滑动的方向锁定：竖向一旦触发就锁住，直到抬手
@@ -303,12 +313,20 @@ struct KeyboardTouchTracker {
         var deleteLastTime: TimeInterval?
         /// 还没攒够一个字符的位移余量
         var deleteRemainder: CGFloat = 0
+        /// 空格弧滑的左右手判定状态（连续同号帧确认）
+        var arcFanResolver = SpaceArcFanResolver()
+        /// 扇形菜单已经弹出的那一侧
+        var arcFanSide: SpaceArcFanSide? = nil
     }
 
     var specs: [KeySpec] = []
     var frames: [KeyboardGeometry.KeyFrame] = []
     /// 触控板每步横向滑动阈值（pt）
     var trackpadStepWidth: CGFloat = KeyboardTouchTracker.defaultTrackpadStepWidth
+    /// 空格弧滑是否启用（设置关掉后空格上滑交还给原有手势）
+    var arcFanEnabled = false
+    /// 弧滑起手判向所需的位移（pt），由视图按键盘高度传入
+    var arcFanActivationDistance: CGFloat = 44
     private var tracked: [AnyHashable: TrackedTouch] = [:]
     private var pendingSpaceTrackpadID: AnyHashable?
     private var activeTrackpadTouchID: AnyHashable?
@@ -489,6 +507,15 @@ struct KeyboardTouchTracker {
             tracked[id] = state
             return moveBackspace(id: id, to: point, at: time)
         }
+        // 扇形菜单已弹出：这次触摸已被消费（不再输入空格 / 不进触控板），
+        // 但每一帧触点还要报给视图做命中与高亮，所以排在 consumed 判断之前。
+        if let fanSide = state.arcFanSide {
+            state.lastPoint = point
+            tracked[id] = state
+            out.arcFanActiveSide = fanSide
+            out.arcFanPoint = point
+            return out
+        }
         guard !state.consumed else { return out }
         state.lastPoint = point
         tracked[id] = state
@@ -502,6 +529,37 @@ struct KeyboardTouchTracker {
             let rawDy = point.y - state.anchorPoint.y
             let dx = abs(rawDx)
             let dy = abs(rawDy)
+            // 空格弧形上滑：按住空格往上带弧度划，弹出左右镜像的扇形菜单。
+            // 判向交给 SpaceArcFanResolver：起手滑够 0.2h、弦的横向偏离连续三帧同号才认。
+            // 方向没定之前不显示菜单，也不能被下面「纵向位移过大就取消」拦掉，
+            // 所以 pending 期间即使 dy 超过取消阈值也放它继续判。
+            if arcFanEnabled, -rawDy > 0 {
+                if let side = state.arcFanResolver.resolve(
+                    start: state.anchorPoint, current: point,
+                    activationDistance: arcFanActivationDistance) {
+                    // 方向确认：这次手势归扇形菜单，不再进触控板 / 不再输入空格。
+                    state.arcFanSide = side
+                    state.consumed = true
+                    tracked[id] = state
+                    pendingSpaceTrackpadID = nil
+                    out.cancelSpaceTrackpad = true
+                    out.hidePreview = true
+                    out.arcFanActivatedSide = side
+                    out.arcFanActiveSide = side
+                    out.arcFanPoint = point
+                    out.arcFanStart = state.anchorPoint
+                    return out
+                }
+                if state.arcFanResolver.isPending {
+                    // 还在攒方向：暂存状态，别让纵向位移取消掉这次判向。
+                    // 同时停掉 0.35s 长按计时器——慢速弧滑别中途误进触控板
+                    state.consumed = true
+                    tracked[id] = state
+                    pendingSpaceTrackpadID = nil
+                    out.cancelSpaceTrackpad = true
+                    return out
+                }
+            }
             // 横着划就**立刻**进光标模式，不必等 0.35s 长按计时器：空格键上左右划动是最自然的
             // 「移光标」手势，等长按才响应会让人以为没反应、手指已经划出去一截了光标才动。
             // 要求横向明显占优（1.5 倍），纵向为主的拖动仍然按原来的逻辑取消，交给长按或翻页
@@ -680,7 +738,13 @@ struct KeyboardTouchTracker {
             out.stopBackspaceRepeat = true
             out.deleteSessionEnded = true
         }
-        if spec.action == .globe {
+        if let fanSide = state.arcFanSide {
+            // 弧滑抬手：执行命中格动作（由视图算）并收起菜单；这次触摸不输入空格。
+            out.arcFanEndedSide = fanSide
+            out.arcFanPoint = state.lastPoint
+            out.arcFanStart = state.anchorPoint
+            out.hidePreview = true
+        } else if spec.action == .globe {
             out.forwardGlobe = true
         } else if trigger, !state.consumed {
             out.triggered.append(effectiveAction(for: state))

@@ -33,7 +33,32 @@ struct KeyAndGestureSettingsView: View {
             } header: {
                 Text("字母键划动")
             } footer: {
-                Text("「数字与符号」就是字母键上那套固定的符号映射：q 划出 1、a 划出 `、z 划出 @，一行一行对应下去（逗号划出句号、x 划出 . 也在这套里）。只有这一套，换个方向只是把它挪到上划或下划；两个方向都选「无」就整个关掉。\n\n下划默认「无」：向下划本来是「滑到下一行继续选键」，一旦绑了动作就换不了键了。上下都绑同一套也可以，只是键帽上只标一次。\n\n删除键的划动手势（左右连续删除、上滑清空、下滑撤销）不受这里影响。改完下次弹出键盘生效。")
+                Text("两种动作：\n\n**跟着键走的**只有一个 ——「数字与符号」：q 划出 1、a 划出 `、z 划出 @，一行一行对应下去（逗号划出句号、x 划出 . 也在这套里）。换个方向只是把它挪到上划或下划。\n\n**其余都是全局动作**：选了「退格」，这一页任意键划下去都是退格；选了「剪贴板」，划一下直接开剪贴板面板。\n\n「换行」和「回车」不一样：换行只往输入框写一个换行符，回车等于按回车键 —— 有些聊天软件会把回车当「发送」，想真换行就用换行。\n\n「全选」尽量选中输入框里的全文：先看宿主能不能直接设选区，不行就试宿主的「全选」编辑动作，再不行对短文本做组字高亮；都不行时把全文记下来，紧接着划「复制」「剪切」仍然有效。「复制」「剪切」默认作用于输入框里**已经选中**的文字（键盘没法自己选中一段），配合「全选」用；这两个动作和「粘贴」都需要「允许完全访问」。\n\n下划默认「无」：向下划本来是「滑到下一行继续选键」，一旦绑了动作就换不了键了。上下都绑同一个动作也可以，键帽上只标一次。\n\n删除键的划动手势（左右连续删除、上滑清空、下滑撤销）和地球键不受这里影响。改完下次弹出键盘生效。")
+            }
+
+            Section {
+                Toggle("空格弧滑扇形菜单", isOn: settings.binding(\.spaceArcFanEnabled))
+                    .accessibilityIdentifier("toggle-spaceArcFanEnabled")
+                if settings.settings.spaceArcFanEnabled {
+                    ForEach(0..<IMESettings.SwipeAction.defaultFanActions.count, id: \.self) { slot in
+                        let ring = slot < 5 ? "内圈" : "外圈"
+                        let index = slot % 5 + 1
+                        Picker("\(ring)第 \(index) 格", selection: fanBinding(slot)) {
+                            ForEach(IMESettings.SwipeAction.fanOptions, id: \.self) { action in
+                                Text(action.title).tag(action)
+                            }
+                        }
+                    }
+                    Picker("格子不透明度", selection: settings.binding(\.spaceArcFanBackgroundPercent)) {
+                        ForEach(stride(from: 30, through: 100, by: 5), id: \.self) { percent in
+                            Text("\(percent)%").tag(percent)
+                        }
+                    }
+                }
+            } header: {
+                Text("扇形菜单")
+            } footer: {
+                Text("按住空格键向上带弧度滑，弹出左右手镜像的两层五格菜单，松手落在哪一格就执行哪一格。内圈靠空格、外圈靠键盘顶部；右手向右偏、左手向左偏，纯竖直上滑不会弹。扇形菜单和上下滑共用同一套动作清单。改完下次弹出键盘生效。")
             }
 
             Section {
@@ -54,6 +79,18 @@ struct KeyAndGestureSettingsView: View {
         }
         .navigationTitle("按键与手势")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    /// 扇形菜单某一格的绑定：改一格就把整份动作表写回（保持十格）
+    private func fanBinding(_ slot: Int) -> Binding<IMESettings.SwipeAction> {
+        Binding(
+            get: { settings.settings.spaceArcFanActions[slot] },
+            set: { newValue in
+                settings.update { config in
+                    guard slot < config.spaceArcFanActions.count else { return }
+                    config.spaceArcFanActions[slot] = newValue
+                }
+            })
     }
 }
 

@@ -127,11 +127,13 @@ struct InputSettingsView: View {
         if s.keyClickSound { parts.append("按键音") }
         if s.haptics { parts.append("触感") }
         // 划动只在和默认（上划符号、下划不绑）不一样时才提，默认状态不用占这行
-        switch (s.swipeUpAction, s.swipeDownAction) {
-        case (.numbersAndSymbols, .none): break
-        case (.none, .none): parts.append("不划动")
-        case (.none, .numbersAndSymbols): parts.append("下划符号")
-        case (.numbersAndSymbols, .numbersAndSymbols): parts.append("上划下划符号")
+        if s.swipeUpAction != .numbersAndSymbols || s.swipeDownAction != .none {
+            if s.swipeUpAction == .none, s.swipeDownAction == .none {
+                parts.append("不划动")
+            } else {
+                if s.swipeUpAction != .none { parts.append("上划\(s.swipeUpAction.title)") }
+                if s.swipeDownAction != .none { parts.append("下划\(s.swipeDownAction.title)") }
+            }
         }
         return parts.isEmpty ? "全部关闭" : parts.joined(separator: "、")
     }

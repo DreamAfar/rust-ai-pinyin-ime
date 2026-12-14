@@ -403,6 +403,46 @@ final class InputController {
         send(.enter) { insert("\n") }
     }
 
+    /// 软换行：先把正在组合的拼音落地，再往输入框写一个 `\n`。
+    ///
+    /// 和 `returnKey()` 的区别：这里**不走引擎的 `.enter`**。
+    /// 有些宿主把回车键当成「发送」，用户想换行只能靠这条路径；
+    /// 而 `.enter` 在引擎里带有「确认组字」的语义，聊天框里按下去可能直接发出去。
+    func insertNewline() {
+        drainPendingLetters()
+        if let engine, engine.isComposing {
+            apply(engine.commitFullSentence())
+        }
+        pendingRetroactiveDot = false
+        insert("\n")
+    }
+
+    /// 把正在组的拼音原样上屏（用于全选 / 剪切前落地）。
+    ///
+    /// 当前实现的预编辑是自绘的、不写进宿主的组字区，所以宿主看到的正文里没有正在打的拼音。
+    /// 全选要选宿主里的正文，先落地才不会把这段字漏掉。没在组字时什么也不做。
+    @discardableResult
+    func commitCompositionIfNeeded() -> Bool {
+        drainPendingLetters()
+        guard let engine, engine.isComposing else { return false }
+        apply(engine.commitFullSentence())
+        pendingRetroactiveDot = false
+        return true
+    }
+
+    /// 清空正在打的拼音编码（等于 Esc），不动输入框里已有的字。
+    /// 没在组合时什么也不做，返回 false。
+    @discardableResult
+    func clearComposition() -> Bool {
+        drainPendingLetters()
+        guard engine?.isComposing == true else { return false }
+        send(.escape) { }
+        return true
+    }
+
+    /// 输入框里当前选中的文字。没选中时为 nil
+    var selectedText: String? { output?.selectedText }
+
     func backspace() {
         // 先等字母解码落地，再读 preeditText / 组合快照，否则撤销日志会记错（`send` 里还有一次 drain，幂等）
         drainPendingLetters()

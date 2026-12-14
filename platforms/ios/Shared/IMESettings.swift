@@ -88,21 +88,131 @@ struct IMESettings: Codable, Equatable {
         }
     }
 
-    /// 字母键上划 / 下划做什么。
+    /// 字母键上划 / 下划分别做什么。
     ///
-    /// 只有两个选项是有意的：「数字与符号」就是那套已经用了很久的固定映射
-    /// （q→1 … p→0、a→` …、z→@ …，见 `KeyboardLayout`），
-    /// 换个方向只是把它绑到上划还是下划，不另造一套需要用户去记的映射。
+    /// 只有 `numbersAndSymbols` 是「跟着键走」的（q 划出 1、a 划出 `、z 划出 @ …），
+    /// 其余都是**全局动作**：选了「退格」，任意键上划都是退格。
+    ///
+    /// 键位表里写死的那一套映射就是 `numbersAndSymbols` 的定义，
+    /// 由 `KeyboardLayout.applying(_:to:)` 按这里的配置决定绑到哪个方向。
     enum SwipeAction: String, Codable, CaseIterable {
         case none
         case numbersAndSymbols
+        /// 上屏第一个候选（候选栏为空时什么也不做）
+        case commitFirstCandidate
+        case backspace
+        /// 软换行：只往输入框写一个 `\n`，不走「回车」那套语义。
+        /// 有些聊天软件把回车当「发送」，软换行才是能真的换行的那条路
+        case newline
+        /// 回车：和点回车键完全一样，宿主想当发送就当发送
+        case returnKey
+        case symbolPage
+        case numberPage
+        case toggleLanguage
+        case voiceInput
+        case phrases
+        case clipboard
+        /// 清空正在打的拼音编码（等于 Esc），不动输入框里已有的字
+        case clearComposition
+        /// 全选输入框里的文字。iOS 没有设置选区的公开接口，按宿主能力分档降级，
+        /// 最差也要把全文记下来，让紧接的复制 / 剪切仍能上 clipboard
+        case selectAll
+        /// 复制 / 剪切只作用于**输入框里已选中的内容**。
+        /// 键盘扩展拿不到「选中」这个动作本身，只能读 `selectedText`
+        case copy
+        case paste
+        case cut
+        /// 打开快捷设置面板（和工具栏那颗齿轮同一个）
+        case quickSettings
 
-        static var pickerOrder: [Self] { [.numbersAndSymbols, .none] }
+        /// 设置页里的顺序：先「无」，再「数字与符号」，之后按使用频率排
+        static var pickerOrder: [Self] {
+            [
+                .none, .numbersAndSymbols, .commitFirstCandidate, .backspace, .newline,
+                .returnKey, .symbolPage, .numberPage, .toggleLanguage, .voiceInput,
+                .phrases, .clipboard, .clearComposition, .selectAll, .copy, .paste, .cut,
+                .quickSettings,
+            ]
+        }
+
+        /// 扇形菜单可选的十格动作：去掉「无」和「数字与符号」——扇形一格只有一个动作，
+        /// 这两样在扇形里没有落点，选了等于白占一格。
+        static var fanOptions: [Self] {
+            pickerOrder.filter { $0 != .none && $0 != .numbersAndSymbols }
+        }
+
+        /// 出厂十格（内圈五格在前）：剪切/复制/粘贴/全选/快捷设置，
+        /// 外圈 上屏首选/常用语/剪贴板/符号页/中英切换。
+        static let defaultFanActions: [Self] = [
+            .cut, .copy, .paste, .selectAll, .quickSettings,
+            .commitFirstCandidate, .phrases, .clipboard, .symbolPage, .toggleLanguage,
+        ]
+
+        /// 校验一整份扇形动作表：长度必须十格，且每格都是扇形可选动作。
+        /// 传入 rawValue 数组（settings.json 里存的是字符串），坏表返回 nil 让调用方回退出厂值。
+        static func normalizedFanActions(_ raw: [String]) -> [Self]? {
+            guard raw.count == defaultFanActions.count else { return nil }
+            var result: [Self] = []
+            for id in raw {
+                guard let action = Self(rawValue: id), fanOptions.contains(action) else { return nil }
+                result.append(action)
+            }
+            return result
+        }
 
         var title: String {
             switch self {
             case .none: return "无"
             case .numbersAndSymbols: return "数字与符号"
+            case .commitFirstCandidate: return "上屏首选"
+            case .backspace: return "退格"
+            case .newline: return "换行"
+            case .returnKey: return "回车"
+            case .symbolPage: return "切换到符号页"
+            case .numberPage: return "切换到数字页"
+            case .toggleLanguage: return "中英切换"
+            case .voiceInput: return "语音输入"
+            case .phrases: return "常用语"
+            case .clipboard: return "剪贴板"
+            case .clearComposition: return "清空编码"
+            case .selectAll: return "全选"
+            case .copy: return "复制选中内容"
+            case .paste: return "粘贴"
+            case .cut: return "剪切选中内容"
+            case .quickSettings: return "打开快捷设置"
+            }
+        }
+
+        /// 键帽上那个小字提示用的短名。键帽只有十来个点宽，放不下 `title` 里的长名字。
+        /// `numbersAndSymbols` 返回 nil：它的提示是**这个键自己的角标符号**，由键面另给。
+        var shortTitle: String? {
+            switch self {
+            case .numbersAndSymbols: return nil
+            case .none: return "无"
+            case .commitFirstCandidate: return "首选"
+            case .backspace: return "退格"
+            case .newline: return "换行"
+            case .returnKey: return "回车"
+            case .symbolPage: return "符号"
+            case .numberPage: return "123"
+            case .toggleLanguage: return "中英"
+            case .voiceInput: return "语音"
+            case .phrases: return "短语"
+            case .clipboard: return "剪贴板"
+            case .clearComposition: return "清空"
+            case .selectAll: return "全选"
+            case .copy: return "复制"
+            case .paste: return "粘贴"
+            case .cut: return "剪切"
+            case .quickSettings: return "设置"
+            }
+        }
+
+        /// 这个动作要用到剪贴板：键盘没开「允许完全访问」时读不到，得提示
+        var needsPasteboard: Bool {
+            switch self {
+            case .copy, .cut, .paste: return true
+            default: return false
             }
         }
     }
@@ -213,6 +323,13 @@ struct IMESettings: Codable, Equatable {
     var swipeDownAction: SwipeAction = .none
     /// 音节栏显示按键还是拼音（双拼下才有区别）
     var syllableDisplay: SyllableDisplay = .keys
+    /// 空格弧形上滑是否弹出扇形菜单（关掉后空格上滑交还给原有手势）
+    var spaceArcFanEnabled = true
+    /// 扇形菜单两圈十格绑定的动作（内圈五格在前）。动作 id 用 `SwipeAction.rawValue`，
+    /// 与上下滑动共用同一套可选清单，读的时候整份校验，坏表回退出厂值。
+    var spaceArcFanActions: [SwipeAction] = SwipeAction.defaultFanActions
+    /// 扇形格子底色不透明度，30–100 的百分比
+    var spaceArcFanBackgroundPercent = 80
 
     init() {}
 
@@ -237,6 +354,15 @@ struct IMESettings: Codable, Equatable {
         swipeUpAction = c.value(.swipeUpAction) ?? d.swipeUpAction
         swipeDownAction = c.value(.swipeDownAction) ?? d.swipeDownAction
         syllableDisplay = c.value(.syllableDisplay) ?? d.syllableDisplay
+        spaceArcFanEnabled = c.value(.spaceArcFanEnabled) ?? d.spaceArcFanEnabled
+        spaceArcFanBackgroundPercent = c.value(.spaceArcFanBackgroundPercent) ?? d.spaceArcFanBackgroundPercent
+        // 动作表整份校验：长度不对或有不能出现在扇形里的动作就整份回退，
+        // 不接受半张表（半张会把动作错配到别的格子）
+        if let raw: [String] = c.value(.spaceArcFanActions), let fan = SwipeAction.normalizedFanActions(raw) {
+            spaceArcFanActions = fan
+        } else {
+            spaceArcFanActions = d.spaceArcFanActions
+        }
     }
 
     static func load() -> IMESettings {

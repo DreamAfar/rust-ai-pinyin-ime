@@ -44,8 +44,9 @@ final class PhraseEditorBar: UIView {
 
     private var state = State()
 
-    /// 竖屏 46、横屏 40：两条 13pt 的行，加一点上下留白
-    static func height(landscape: Bool) -> CGFloat { landscape ? 40 : 46 }
+    /// 竖屏 92、横屏 80：两条 38/32pt 的行，加一点上下留白。
+    /// 原先 46/40 时每行只有 19/16pt，点按和阅读都太挤，整体翻倍。
+    static func height(landscape: Bool) -> CGFloat { landscape ? 80 : 92 }
 
     override init(frame: CGRect) {
         super.init(frame: frame)

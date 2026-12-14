@@ -4,6 +4,8 @@ protocol ClipboardPanelDelegate: AnyObject {
     /// 点了一条记录：把内容上屏
     func clipboardPanel(_ panel: ClipboardPanelView, didSelect text: String)
     func clipboardPanel(_ panel: ClipboardPanelView, didDelete id: UUID)
+    /// 左滑里的「锁定 / 解锁」
+    func clipboardPanel(_ panel: ClipboardPanelView, didTogglePin id: UUID)
     func clipboardPanelDidTapClear(_ panel: ClipboardPanelView)
     /// 任何点按都给一次触感（面板不知道按键音开没开，交给控制器）
     func clipboardPanelDidTouchDown(_ panel: ClipboardPanelView)
@@ -17,7 +19,8 @@ protocol ClipboardPanelDelegate: AnyObject {
 /// 布局要点：
 /// - **列表左右留边距**，行是浮在背景上的圆角卡片，不贴着屏幕边（贴边时手指一滑就出屏）；
 /// - 底部一条 30pt 的页脚放「共 N 条」和「清空」，不再像以前那样占一条整高的返回条 ——
-///   收起面板靠工具栏上那颗剪贴板键再点一次，和语音面板一样。
+///   收起面板靠工具栏上那颗剪贴板键再点一次，和语音面板一样；
+/// - 行尾**不放常驻按钮**，锁定和删除都收进左滑里（`SwipeRevealRow`），列表更干净。
 final class ClipboardPanelView: UIView, UIScrollViewDelegate {
     struct State: Equatable {
         var entries: [ClipboardEntry] = []
@@ -32,9 +35,8 @@ final class ClipboardPanelView: UIView, UIScrollViewDelegate {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
     }
 
-    /// 必须是 `TouchCancellingScrollView`：行是 `UIControl`，普通 UIScrollView 不会取消
-    /// 落在 `UIControl` 上的触摸，手指压在行上一拖，拖动就被行吃掉、列表一动不动
-    /// （候选栏也是同一个原因换成这个类的）
+    /// 必须是 `TouchCancellingScrollView`：行上有拖动识别器，普通 UIScrollView
+    /// 在行上起手时会把触摸扣住，竖向滚动会慢半拍（候选栏也是同一个原因）
     private let scrollView = TouchCancellingScrollView()
     private let emptyLabel = UILabel()
     private var rows: [ClipboardRowView] = []
@@ -104,16 +106,18 @@ final class ClipboardPanelView: UIView, UIScrollViewDelegate {
     private var clearArmed = false
     private var clearDisarmWork: DispatchWorkItem?
 
+    /// 有锁定项时按钮要说明「锁定项会留下」，否则用户以为清干净了
+    private var hasPinned: Bool { state.entries.contains(where: \.pinned) }
+
     private func armClear() {
         clearArmed = true
-        clearButton.setTitle("确认清空", for: .normal)
+        clearButton.setTitle(hasPinned ? "确认清空（保留锁定）" : "确认清空", for: .normal)
         clearButton.tintColor = .systemRed
+        clearButton.accessibilityLabel = hasPinned ? "确认清空，锁定的记录会保留" : "确认清空剪贴板历史"
         clearDisarmWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.clearArmed = false
-            self.clearButton.setTitle("清空", for: .normal)
-            self.clearButton.tintColor = KeyboardTheme.secondaryText
+            self.disarmClear()
         }
         clearDisarmWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
@@ -125,6 +129,7 @@ final class ClipboardPanelView: UIView, UIScrollViewDelegate {
         clearArmed = false
         clearButton.setTitle("清空", for: .normal)
         clearButton.tintColor = KeyboardTheme.secondaryText
+        clearButton.accessibilityLabel = hasPinned ? "清空剪贴板历史，锁定的记录会保留" : "清空剪贴板历史"
     }
 
     // MARK: - 内容
@@ -133,6 +138,8 @@ final class ClipboardPanelView: UIView, UIScrollViewDelegate {
         guard newState != state else { return }
         state = newState
         if newState.entries.isEmpty { disarmClear() }
+        clearButton.accessibilityLabel =
+            hasPinned ? "清空剪贴板历史，锁定的记录会保留" : "清空剪贴板历史"
         setNeedsLayout()
         layoutRows()
     }
@@ -163,11 +170,15 @@ final class ClipboardPanelView: UIView, UIScrollViewDelegate {
         footerTopLine.frame = CGRect(
             x: side, y: 0, width: max(0, bounds.width - side * 2),
             height: 1 / max(1, traitCollection.displayScale))
-        countLabel.frame = CGRect(x: side + 2, y: 0, width: 120, height: footerHeight)
-        let clearWidth: CGFloat = clearArmed ? 76 : 48
+        countLabel.frame = CGRect(x: side + 2, y: 0, width: 140, height: footerHeight)
+        // 「确认清空（保留锁定）」比「清空」宽不少，按状态给宽度，别把字挤掉
+        let clearWidth: CGFloat = clearArmed ? (hasPinned ? 132 : 76) : 48
         clearButton.frame = CGRect(
             x: bounds.width - side - clearWidth, y: 0, width: clearWidth, height: footerHeight)
-        countLabel.text = "共 \(state.entries.count) 条"
+        let pinnedCount = state.entries.filter(\.pinned).count
+        countLabel.text = pinnedCount > 0
+            ? "共 \(state.entries.count) 条 · \(pinnedCount) 条锁定"
+            : "共 \(state.entries.count) 条"
         clearButton.isHidden = state.entries.isEmpty
 
         layoutRows()
@@ -183,6 +194,11 @@ final class ClipboardPanelView: UIView, UIScrollViewDelegate {
 
         while rows.count < state.entries.count {
             let row = ClipboardRowView()
+            // 同时只允许一行露出按钮：开新行前把别的行收起来
+            row.onWillOpen = { [weak self] opened in
+                guard let self else { return }
+                for other in self.rows where other !== opened { other.closeIfNeeded() }
+            }
             scrollView.addSubview(row)
             rows.append(row)
         }
@@ -216,10 +232,15 @@ final class ClipboardPanelView: UIView, UIScrollViewDelegate {
         for (index, row) in rows.enumerated() where index < state.entries.count {
             guard !row.isHidden, row.frame.intersects(visible) else { continue }
             let entry = state.entries[index]
-            row.configure(entry, landscape: state.landscape) { [weak self] in
+            row.onTap = { [weak self] in
                 guard let self else { return }
                 self.delegate?.clipboardPanelDidTouchDown(self)
                 self.delegate?.clipboardPanel(self, didSelect: entry.text)
+            }
+            row.configure(entry, landscape: state.landscape) { [weak self] in
+                guard let self else { return }
+                self.delegate?.clipboardPanelDidTouchDown(self)
+                self.delegate?.clipboardPanel(self, didTogglePin: entry.id)
             } onDelete: { [weak self] in
                 guard let self else { return }
                 self.delegate?.clipboardPanelDidTouchDown(self)
@@ -231,45 +252,49 @@ final class ClipboardPanelView: UIView, UIScrollViewDelegate {
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         updateVisibleRows()
     }
+
+    /// 一开始滚就把露出的按钮收回去，免得滚动中半开的行挂在屏幕上
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        for row in rows { row.closeIfNeeded() }
+    }
 }
 
-/// 一行剪贴板记录：正文（最多两行）+ 时间 + 删除。
+/// 一行剪贴板记录：正文（最多两行）+ 时间。锁定项在左侧带一把小锁。
 ///
-/// 行本身是 `UIControl`（和候选格一样），点它上屏；删除键是它的子视图，
-/// 落在删除键上的触摸由删除键自己接住，不会再冒到行上 —— 用 `UITapGestureRecognizer`
-/// 就会有这个问题：手势识别器连子视图上的触摸一起收，点删除会既删掉又上屏。
-final class ClipboardRowView: UIControl {
+/// 锁定与删除都收在左滑里（`SwipeRevealRow`），卡片上不再放常驻按钮 ——
+/// 一屏能多放小半行字，也不会让人误点。
+final class ClipboardRowView: SwipeRevealRow {
     private let textLabel = UILabel()
     private let timeLabel = UILabel()
-    private let deleteButton = UIButton(type: .system)
+    private let lockIcon = UIImageView()
 
-    private var onSelect: (() -> Void)?
+    private var onTogglePin: (() -> Void)?
     private var onDelete: (() -> Void)?
+    /// 上一次配的是哪一条。行是按下标复用的，换了记录就得把交互状态清掉
+    private var lastID: UUID?
+
+    /// 删除按钮的下标，二次确认要用
+    private static let deleteActionIndex = 1
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = KeyboardTheme.panelCard
-        layer.cornerRadius = 8
-        layer.cornerCurve = .continuous
+
+        lockIcon.image = KeyboardSymbolCache.image(named: "lock.fill", pointSize: 10)
+        lockIcon.tintColor = KeyboardTheme.pinnedText
+        lockIcon.contentMode = .center
+        lockIcon.isHidden = true
+        card.addSubview(lockIcon)
 
         textLabel.numberOfLines = 2
         textLabel.lineBreakMode = .byTruncatingTail
         textLabel.textColor = KeyboardTheme.keyText
-        addSubview(textLabel)
+        card.addSubview(textLabel)
 
         timeLabel.font = .systemFont(ofSize: 10.5)
         timeLabel.textColor = KeyboardTheme.secondaryText
         timeLabel.textAlignment = .right
-        addSubview(timeLabel)
+        card.addSubview(timeLabel)
 
-        deleteButton.setImage(
-            KeyboardSymbolCache.image(named: "xmark.circle.fill", pointSize: 15), for: .normal)
-        deleteButton.tintColor = KeyboardTheme.secondaryText
-        deleteButton.accessibilityLabel = "删除这条记录"
-        deleteButton.addAction(UIAction { [weak self] _ in self?.onDelete?() }, for: .touchUpInside)
-        addSubview(deleteButton)
-
-        addTarget(self, action: #selector(handleTouchUpInside), for: .touchUpInside)
         isAccessibilityElement = true
         accessibilityTraits = .button
     }
@@ -278,28 +303,68 @@ final class ClipboardRowView: UIControl {
         fatalError("init(coder:) has not been implemented")
     }
 
-    @objc private func handleTouchUpInside() { onSelect?() }
-
-    override var isHighlighted: Bool {
-        didSet {
-            guard isHighlighted != oldValue else { return }
-            backgroundColor = isHighlighted ? KeyboardTheme.panelCardPressed : KeyboardTheme.panelCard
-        }
-    }
-
     func configure(
         _ entry: ClipboardEntry,
         landscape: Bool,
-        onSelect: @escaping () -> Void,
+        onTogglePin: @escaping () -> Void,
         onDelete: @escaping () -> Void
     ) {
-        self.onSelect = onSelect
+        // 行被复用成另一条记录了：确认态、展开态都要清干净
+        if lastID != entry.id {
+            lastID = entry.id
+            resetInteraction()
+        }
+        self.onTogglePin = onTogglePin
         self.onDelete = onDelete
         textLabel.text = entry.text
         textLabel.font = .systemFont(ofSize: landscape ? 12.5 : 13.5)
         timeLabel.text = Self.timeText(entry.date)
+        lockIcon.isHidden = !entry.pinned
         accessibilityLabel = entry.text
+        accessibilityHint = entry.pinned
+            ? "已锁定，「清空」不会删掉它。左滑可以解锁或删除"
+            : "左滑可以锁定或删除"
+        // 锁定的行底色稍微提亮一点，一眼能看出它不会被清掉
+        card.normalColor = entry.pinned ? KeyboardTheme.panelCardActive : KeyboardTheme.panelCard
+        // 按钮藏在卡片后面，读屏摸不到 —— 用自定义动作把它们暴露出来。
+        // 这里直接删，不再走「点两次」：VoiceOver 的自定义动作本身就要先上下选、
+        // 再双击执行，已经是两步了，再加一层只会让人删不掉
+        accessibilityCustomActions = [
+            UIAccessibilityCustomAction(name: entry.pinned ? "解锁" : "锁定") { [weak self] _ in
+                self?.onTogglePin?()
+                return true
+            },
+            UIAccessibilityCustomAction(name: "删除") { [weak self] _ in
+                self?.onDelete?()
+                return true
+            },
+        ]
+        setActions([
+            SwipeRevealRow.Action(
+                title: entry.pinned ? "解锁" : "锁定",
+                symbolName: entry.pinned ? "lock.open.fill" : "lock.fill",
+                tint: KeyboardTheme.pinnedText,
+                background: KeyboardTheme.panelAccentFill,
+                handler: { [weak self] in self?.onTogglePin?() }),
+            SwipeRevealRow.Action(
+                title: "删除",
+                symbolName: "trash",
+                tint: KeyboardTheme.secondaryText,
+                background: KeyboardTheme.panelCardPressed,
+                // 要二次确认：第一次点只把按钮变红，不收回去
+                closesOnTap: false,
+                handler: { [weak self] in self?.handleDeleteTap() }),
+        ])
         setNeedsLayout()
+    }
+
+    /// 删除要点两次：键盘里弹不出确认框，误删一条剪贴板记录没法撤销
+    private func handleDeleteTap() {
+        guard armConfirm(at: Self.deleteActionIndex, confirmTitle: "确认删除", tint: .systemRed)
+        else { return }
+        onDelete?()
+        // 删完这一行马上会被下一条复用：确认态和展开态一起收掉
+        resetInteraction()
     }
 
     /// 时间只精确到分钟，跨天换成日期：够区分「刚才复制的」和「昨天的」
@@ -318,14 +383,18 @@ final class ClipboardRowView: UIControl {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        // 注意坐标系：这些子视图都挂在 `card` 上，不是行本身
+        let width = card.bounds.width
+        let height = card.bounds.height
         let padX: CGFloat = 10
-        let deleteWidth: CGFloat = 32
         let timeWidth: CGFloat = 36
-        deleteButton.frame = CGRect(
-            x: bounds.width - padX - deleteWidth, y: 0, width: deleteWidth, height: bounds.height)
+        let lockWidth: CGFloat = lockIcon.isHidden ? 0 : 16
+        lockIcon.frame = CGRect(x: padX, y: 0, width: lockWidth, height: height)
         timeLabel.frame = CGRect(
-            x: deleteButton.frame.minX - timeWidth - 4, y: 0, width: timeWidth, height: bounds.height)
-        let textWidth = max(0, timeLabel.frame.minX - padX - 6)
-        textLabel.frame = CGRect(x: padX, y: 4, width: textWidth, height: max(0, bounds.height - 8))
+            x: width - padX - timeWidth, y: 0, width: timeWidth, height: height)
+        let textX = padX + lockWidth + (lockIcon.isHidden ? 0 : 2)
+        textLabel.frame = CGRect(
+            x: textX, y: 4, width: max(0, timeLabel.frame.minX - 6 - textX),
+            height: max(0, height - 8))
     }
 }
