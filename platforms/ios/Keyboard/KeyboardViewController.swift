@@ -1221,9 +1221,10 @@ extension KeyboardViewController: KeyboardViewDelegate {
     func keyboardView(_ keyboardView: KeyboardView, didSelectArcFanAction action: IMESettings.SwipeAction) {
         ensureSettingsLoaded()
         feedback.keyDown()
-        // 扇形十格和上下滑动共用同一套动作与执行入口，别在这里另写一份
+        // 扇形十格和上下滑动共用同一套动作与执行入口，别在这里另写一份。
+        // 用 self. 显式调用，否则参数名 keyboardView 会遮蔽同名方法。
         if let keyAction = action.keyAction {
-            keyboardView(self.rootView.keyboard, didTrigger: keyAction)
+            self.keyboardView(keyboardView, didTrigger: keyAction)
         }
     }
 

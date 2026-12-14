@@ -19,7 +19,7 @@ import UIKit
 /// - `gestureRecognizerShouldBegin` 只放行「横向位移大于纵向」的拖动，
 ///   竖向拖动仍然交给外层 `UIScrollView` 滚动，列表不会因为加了左滑就滚不动。
 /// - 关闭状态下只允许往左滑（`velocity.x < 0`），往右滑不该有任何反应。
-class SwipeRevealRow: UIView {
+class SwipeRevealRow: UIView, UIGestureRecognizerDelegate {
     /// 一个操作按钮
     struct Action {
         /// 按钮上的文字
