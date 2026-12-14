@@ -61,6 +61,15 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertLessThan(scales[1].multiplier, scales[2].multiplier)
     }
 
+    /// 音节栏默认显示按键（双拼下 `ua` 就是手指刚按下去的那个键），可切到拼音
+    func testSyllableDisplayDefaultsToKeys() throws {
+        let decoded = try JSONDecoder().decode(IMESettings.self, from: Data("{}".utf8))
+        XCTAssertEqual(decoded.syllableDisplay, .keys)
+        XCTAssertEqual(IMESettings.SyllableDisplay.pickerOrder, [.keys, .pinyin])
+        XCTAssertEqual(
+            IMESettings.SyllableDisplay.allCases.map(\.title), ["按键", "拼音"])
+    }
+
     /// 划动默认：上划「数字与符号」（沿用老键盘的固定映射）、下划「无」（向下滑是换到下一行的键）
     func testSwipeActionsDefaultToUpSymbolsAndDownNone() throws {
         let decoded = try JSONDecoder().decode(IMESettings.self, from: Data("{}".utf8))

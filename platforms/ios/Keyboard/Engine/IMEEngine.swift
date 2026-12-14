@@ -48,6 +48,9 @@ struct IMESpan: Decodable, Equatable {
     let text: String
     /// 这一段的拼音 / 英文编码
     let codeKey: String
+    /// 这一段对应的全拼（双拼下 `codeKey` 是按键 `ua`，这里是 `sha`；全拼模式下两者相同）。
+    /// 老版本录的 fixture 里没有这个字段，所以是可选的
+    var pinyin: String? = nil
 }
 
 /// 一个候选，对应 Rust 侧的 Candidate（只解码界面用得到的字段）

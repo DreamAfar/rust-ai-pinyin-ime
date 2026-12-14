@@ -7,6 +7,8 @@ enum QuickSettingsToggle: CaseIterable {
     case typoCorrection
     case keyClickSound
     case haptics
+    /// 音节栏显示拼音（关掉是显示按键）。全拼下两者一样，开了也没变化
+    case syllablePinyin
     /// 内存读数（调试用）：打开后空格键右下角显示键盘的内存占用 / 额度
     case memoryReadout
 }
@@ -225,6 +227,12 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
                   compact: compact)
         configure(.toggle(.haptics), icon: "hand.tap", title: "触感反馈",
                   isOn: s.haptics, dimmed: s.haptics && !newState.hasFullAccess, compact: compact)
+        // 全拼下按键就是拼音，这一格开着也不会有什么变化，压暗提示一下
+        configure(.toggle(.syllablePinyin),
+                  icon: s.syllableDisplay == .pinyin ? "textformat.abc" : "keyboard",
+                  title: s.syllableDisplay == .pinyin ? "拼音音节" : "按键音节",
+                  isOn: s.syllableDisplay == .pinyin,
+                  dimmed: s.shuangpin == .none, compact: compact)
         configure(.toggle(.memoryReadout), icon: "memorychip", title: "内存",
                   isOn: newState.showsMemoryUsage, dimmed: false, compact: compact)
 
@@ -348,7 +356,8 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         if state.isUnfolded { items.append(.toggle(.splitKeyboard)) }
         items.append(contentsOf: [
             .toggle(.emoji), .toggle(.typoCorrection), .toggle(.keyClickSound),
-            .toggle(.haptics), .toggle(.memoryReadout), .clearMemory, .openApp,
+            .toggle(.haptics), .toggle(.syllablePinyin), .toggle(.memoryReadout),
+            .clearMemory, .openApp,
         ])
         return items
     }

@@ -134,6 +134,25 @@ struct IMESettings: Codable, Equatable {
         }
     }
 
+    /// 候选栏上方那一条音节栏显示什么。
+    ///
+    /// 双拼下这两个是两回事：敲的是 `li ua xb qu`（按键），读的是 `li sha xin qu`（拼音）。
+    /// 默认显示按键 —— 手指刚按下去，屏幕上还是自己敲的东西最不容易错位；
+    /// 但双拼键位还没记熟时，看拼音更容易对上心里的读音。
+    enum SyllableDisplay: String, Codable, CaseIterable {
+        case keys
+        case pinyin
+
+        static var pickerOrder: [Self] { [.keys, .pinyin] }
+
+        var title: String {
+            switch self {
+            case .keys: return "按键"
+            case .pinyin: return "拼音"
+            }
+        }
+    }
+
     /// 模糊音开关，字段和默认值都与 Rust 侧 FuzzyPinyinConfig 一一对应
     /// （平翘舌、前后鼻音默认开，n/l、f/h 默认关——和 Windows 版一致，词库回归也是在这组默认值下做的）
     struct Fuzzy: Codable, Equatable {
@@ -192,6 +211,8 @@ struct IMESettings: Codable, Equatable {
     var swipeUpAction: SwipeAction = .numbersAndSymbols
     /// 字母键下划动作。默认无：向下划本来是用来「滑到下一行换键」的，绑了动作就换不了键
     var swipeDownAction: SwipeAction = .none
+    /// 音节栏显示按键还是拼音（双拼下才有区别）
+    var syllableDisplay: SyllableDisplay = .keys
 
     init() {}
 
@@ -215,6 +236,7 @@ struct IMESettings: Codable, Equatable {
         candidateFontScale = c.value(.candidateFontScale) ?? d.candidateFontScale
         swipeUpAction = c.value(.swipeUpAction) ?? d.swipeUpAction
         swipeDownAction = c.value(.swipeDownAction) ?? d.swipeDownAction
+        syllableDisplay = c.value(.syllableDisplay) ?? d.syllableDisplay
     }
 
     static func load() -> IMESettings {

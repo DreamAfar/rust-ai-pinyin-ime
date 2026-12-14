@@ -15,7 +15,7 @@ struct CompositionModel: Equatable {
     /// 滚动条应当露出的音节下标：有点选或正在改写的音节时跟随它；句中光标时跟随光标所在音节；在句尾正常输入时为 nil
     let scrollFocusIndex: Int?
 
-    init(view: IMEView) {
+    init(view: IMEView, display: IMESettings.SyllableDisplay = .keys) {
         let pinned = Self.pinnedSyllables(spans: view.syllableSpans, parts: view.fullSentenceParts)
         let activeFlags = view.syllableSpans.enumerated().map { i, span in
             if view.activeSyllableIndex == i { return true }
@@ -25,7 +25,10 @@ struct CompositionModel: Equatable {
             return false
         }
         syllables = view.syllableSpans.enumerated().map { i, span in
-            Syllable(code: span.codeKey, isActive: activeFlags[i], isPinned: pinned[i])
+            Syllable(
+                code: Self.code(for: span, display: display),
+                isActive: activeFlags[i],
+                isPinned: pinned[i])
         }
         sentence = Self.highlightedSentenceParts(
             spans: view.syllableSpans,
@@ -40,6 +43,17 @@ struct CompositionModel: Equatable {
         } else {
             scrollFocusIndex = nil
         }
+    }
+
+    /// 一个音节在音节栏里显示什么。
+    ///
+    /// 全拼下 `pinyin` 与 `codeKey` 本来就相同，选哪个都一样；双拼下两者不同
+    /// （按键 `ua` / 拼音 `sha`）。`pinyin` 缺失时退回按键，绝不显示空。
+    private static func code(for span: IMESpan, display: IMESettings.SyllableDisplay) -> String {
+        guard display == .pinyin, let pinyin = span.pinyin, !pinyin.isEmpty else {
+            return span.codeKey
+        }
+        return pinyin
     }
 
     /// 在整句原有的已选定分段之上，把当前点选或正在原处改写的音节（activeSyllables 为 true）

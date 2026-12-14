@@ -313,6 +313,33 @@ final class KeyboardLogicTests: XCTestCase {
         XCTAssertEqual(model.scrollFocusIndex, 3)
     }
 
+    /// 音节栏显示按键还是拼音：双拼下两者不同，全拼下相同
+    func testSyllableDisplaySwitchesBetweenKeysAndPinyin() {
+        var view = IMEView()
+        view.visible = true
+        view.syllableSpans = [
+            IMESpan(start: 0, end: 2, text: "丽", codeKey: "li", pinyin: "li"),
+            IMESpan(start: 2, end: 4, text: "莎", codeKey: "ua", pinyin: "sha"),
+            IMESpan(start: 4, end: 6, text: "新", codeKey: "xb", pinyin: "xin"),
+        ]
+        XCTAssertEqual(
+            CompositionModel(view: view, display: .keys).syllables.map(\.code),
+            ["li", "ua", "xb"])
+        XCTAssertEqual(
+            CompositionModel(view: view, display: .pinyin).syllables.map(\.code),
+            ["li", "sha", "xin"])
+    }
+
+    /// 引擎没给拼音（老 fixture）时退回按键，不能显示空
+    func testSyllableDisplayFallsBackToKeysWhenPinyinMissing() {
+        var view = IMEView()
+        view.visible = true
+        view.syllableSpans = [IMESpan(start: 0, end: 2, text: "实", codeKey: "shi")]
+        XCTAssertEqual(
+            CompositionModel(view: view, display: .pinyin).syllables.map(\.code),
+            ["shi"])
+    }
+
     func testPinnedSyllablesFollowSentenceParts() {
         let spans = ["我", "想", "去", "公", "园"].enumerated().map {
             IMESpan(start: $0.offset, end: $0.offset + 1, text: $0.element, codeKey: "s\($0.offset)")

@@ -90,6 +90,20 @@ struct CandidateBarSettingsView: View {
             } footer: {
                 Text("表情来自 Unicode CLDR 的中文表情注释，中文词和 ok、lol 这类英文词后面都有。选中表情只上屏表情，不记进个人词库。")
             }
+
+            Section {
+                Picker("音节栏显示", selection: settings.binding(\.syllableDisplay)) {
+                    ForEach(IMESettings.SyllableDisplay.pickerOrder, id: \.self) { display in
+                        Text(display.title).tag(display)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("picker-syllableDisplay")
+            } header: {
+                Text("音节栏")
+            } footer: {
+                Text("候选栏上面那条显示的就是它。\n\n双拼下「按键」是你敲的键（打「沙」是 ua），「拼音」是它对应的读音（sha）。全拼下两者一样。\n\n键盘里也能改：工具栏齿轮 ›「按键音节 / 拼音音节」。")
+            }
         }
         .navigationTitle("候选栏")
         .navigationBarTitleDisplayMode(.inline)

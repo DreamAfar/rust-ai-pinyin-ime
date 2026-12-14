@@ -793,7 +793,9 @@ final class KeyboardViewController: UIInputViewController {
             // 工具面板不再因为开始打字就被关掉：它只占按键区，组合态下由显隐逻辑自己藏起来，
             // 选完字回到空闲态就原样回来（以前这里直接清空，打个拼音面板就没了）
             let pager = input.pager
-            rootView.strip.show(CompositionModel(view: input.view), landscape: landscape)
+            rootView.strip.show(
+                CompositionModel(view: input.view, display: settings.syllableDisplay),
+                landscape: landscape)
             rootView.bar.show(pager.candidates, hasMore: pager.hasMore, landscape: landscape)
             // 展开按钮只在真有候选时出现；没有候选时点开也是空的
             rootView.isExpandAvailable = !pager.candidates.isEmpty
@@ -1346,6 +1348,8 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
             if settings.haptics && !hasFullAccess {
                 panelNotice = "触感反馈需开启「允许完全访问」后生效"
             }
+        case .syllablePinyin:
+            settings.syllableDisplay = settings.syllableDisplay == .pinyin ? .keys : .pinyin
         case .memoryReadout:
             // 内存读数不在 IMESettings 里，走本机的 UserDefaults（见 showsMemoryUsage）
             showsMemoryUsage.toggle()
