@@ -1169,21 +1169,40 @@ impl BilingualDecoder {
         });
 
         // 补齐首音节在词库中的全部同音单字（或简拼首字母对应的全部常用单字）
-        let first_syl_end = candidates
-            .first()
-            .and_then(|c| {
-                c.syllable_spans
-                    .iter()
-                    .find(|s| s.start == unpinned_start)
-                    .map(|s| s.end)
-            })
-            .or_else(|| {
-                prefix_edges
-                    .iter()
-                    .filter(|e| e.kind == EdgeKind::ChineseChar && !e.is_fuzzy)
-                    .map(|e| e.end)
-                    .max()
-            });
+        // 双拼下首选整句可能是「末尾半音节补全」出来的词（如 `xmu` → 显示，跨度 3 键），
+        // 但首音节的完整双拼按键只有 2 个，单字补字要用 2 才对得上 `SegmentSpan::pinyin`。
+        // 所以双拼优先从晶格里的中文单字边取最小 end（即第一个完整音节边界）。
+        let first_syl_end = if lattice.shuangpin != ShuangpinScheme::None {
+            prefix_edges
+                .iter()
+                .filter(|e| e.kind == EdgeKind::ChineseChar && !e.is_fuzzy && e.end > unpinned_start)
+                .map(|e| e.end)
+                .min()
+                .or_else(|| {
+                    candidates.first().and_then(|c| {
+                        c.syllable_spans
+                            .iter()
+                            .find(|s| s.start == unpinned_start)
+                            .map(|s| s.end)
+                    })
+                })
+        } else {
+            candidates
+                .first()
+                .and_then(|c| {
+                    c.syllable_spans
+                        .iter()
+                        .find(|s| s.start == unpinned_start)
+                        .map(|s| s.end)
+                })
+                .or_else(|| {
+                    prefix_edges
+                        .iter()
+                        .filter(|e| e.kind == EdgeKind::ChineseChar && !e.is_fuzzy)
+                        .map(|e| e.end)
+                        .max()
+                })
+        };
         let mut extra_char_edges: Vec<LatticeEdge> = Vec::new();
         let mut split_char_edges: Vec<LatticeEdge> = Vec::new();
         if let Some(syl_end) = first_syl_end {

@@ -207,6 +207,7 @@ impl BilingualLattice {
                     &spans_at,
                     lexicon,
                     &mut edges_from[start_pos],
+                    shuangpin,
                 );
                 crate::supplement::collect_supplement_edges(
                     start_pos,
@@ -241,6 +242,7 @@ impl BilingualLattice {
                             &spans_at,
                             lexicon,
                             &mut edges_from[0],
+                            shuangpin,
                         );
                     }
                 } else if abbrev_ok_at[start_pos]
@@ -263,6 +265,7 @@ impl BilingualLattice {
                             &spans_at,
                             lexicon,
                             &mut edges_from[start_pos],
+                            shuangpin,
                         );
                     }
                 }
@@ -862,7 +865,15 @@ pub(crate) fn is_strict_shuangpin_chinese_edge(
         }
         let last_key = keys[keys_len - 1];
         let last_syl = syls[syls_len - 1];
-        return last_syl.as_bytes().first() == Some(&last_key);
+        // 不能拿全拼首字母比按键：小鹤 / 自然码 / 微软里 `sh` 的键是 `u`，
+        // 而 `shi` 的首字母是 `s`，一比就永远不等，末尾半音节词边全被剔掉 ——
+        // 敲 `xmu`（xian + 半个 shi）就出不了「显示」，只剩「先 u」的中英混输。
+        // 正确做法是把末音节按当前方案编回按键，看第一个键是不是用户敲的那个。
+        return shuangpin
+            .scheme()
+            .and_then(|table| table.encode(last_syl))
+            .map(|code| code[0] == last_key)
+            .unwrap_or_else(|| last_syl.as_bytes().first() == Some(&last_key));
     }
     false
 }
@@ -885,6 +896,7 @@ fn collect_chinese_edges<'a>(
     spans_at: &[Vec<&'a SyllableSpan>],
     lexicon: &CompiledLexicon,
     out_edges: &mut Vec<LatticeEdge>,
+    shuangpin: ShuangpinScheme,
 ) {
     if depth >= 6 || curr_pos >= input.len() {
         return;
@@ -1144,6 +1156,7 @@ fn collect_chinese_edges<'a>(
                 spans_at,
                 lexicon,
                 out_edges,
+                shuangpin,
             );
         }
 
@@ -1219,6 +1232,7 @@ fn collect_chinese_edges<'a>(
                     spans_at,
                     lexicon,
                     out_edges,
+                    shuangpin,
                 );
             }
         }
@@ -1340,6 +1354,48 @@ fn collect_chinese_edges<'a>(
                     });
                 }
             }
+            // 双拼末尾只剩 1 个孤立键时（`xmu` 的 `u`），它是按键不是拼音：
+            // 小鹤 `u` → 声母 `sh`，所以 `xmu` 表示 xian + 半个 shi，该补出「显示」。
+            // 原有的 rem_tail 补全用按键去查拼音 trie，查不到 —— 这里追加一轮用声母查。
+            if shuangpin != ShuangpinScheme::None
+                && rem_tail.len() == 1
+                && (effective_pos - origin_start) >= 2
+                && (effective_pos - origin_start) % 2 == 0
+            {
+                if let Some(init) = shuangpin.scheme().and_then(|table| {
+                    let key = rem_tail.as_bytes()[0];
+                    let s = if key == table.sh {
+                        "sh"
+                    } else if key == table.zh {
+                        "zh"
+                    } else if key == table.ch {
+                        "ch"
+                    } else if key.is_ascii_lowercase() {
+                        return Some((key as char).to_string());
+                    } else {
+                        return None;
+                    };
+                    Some(s.to_string())
+                }) {
+                    for id in collect_syllable_prefix_entries(
+                        lexicon, base_node, &init, false, 20,
+                    ) {
+                        let entry = lexicon.entry(id);
+                        out_edges.push(LatticeEdge {
+                            start: origin_start,
+                            end: n,
+                            text: entry.text().to_string(),
+                            code_key: entry.syllable_key().to_string(),
+                            kind: EdgeKind::ChineseWord,
+                            base_cost: entry.cost() + 1.25,
+                            domain: entry.domain(),
+                            syllable_count: syl_count + 1,
+                            is_fuzzy: false,
+                            pronunciation_hint: None,
+                        });
+                    }
+                }
+            }
         }
     }
 }
@@ -1457,6 +1513,7 @@ fn collect_chinese_edges_from_sep<'a>(
     spans_at: &[Vec<&'a SyllableSpan>],
     lexicon: &CompiledLexicon,
     out_edges: &mut Vec<LatticeEdge>,
+    _shuangpin: ShuangpinScheme,
 ) {
     let syl_count = depth + 1;
     for &sp in &spans_at[curr_pos] {
@@ -1500,6 +1557,7 @@ fn collect_chinese_edges_from_sep<'a>(
                 spans_at,
                 lexicon,
                 out_edges,
+            _shuangpin,
             );
         }
     }

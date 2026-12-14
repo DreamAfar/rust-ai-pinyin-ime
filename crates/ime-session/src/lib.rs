@@ -3407,6 +3407,47 @@ mod tests {
         }
     }
 
+    /// 双拼末尾孤立键按声母补全（`xmu` = xian + 半截 shi）。
+    ///
+    /// 小鹤 `u` 是 `sh` 的键，不是拼音字母；以前尾部补全拿按键 `u` 去拼音 trie 查前缀，
+    /// 什么都查不到，于是 `xmu` 只剩「先 u」中英混输 + 一堆单字，出不了「显示」。
+    /// 对照全拼 `xians`（同样是 xian + 半个 shi）本来就能出「显示 / 先生 / 现实」。
+    #[test]
+    fn test_shuangpin_trailing_initial_completes_words() {
+        let mut session = new_test_session();
+        session.set_shuangpin(ime_core::ShuangpinScheme::Xiaohe);
+        type_str(&mut session, "xmu");
+        let texts: Vec<&str> = session
+            .current_candidates
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect();
+        for word in ["显示", "先生", "现实"] {
+            assert!(
+                texts.contains(&word),
+                "`xmu`（xian + 半截 shi）应补出「{word}」，实际: {texts:?}"
+            );
+        }
+        assert_eq!(texts[0], "显示");
+        assert!(
+            texts.contains(&"先") && texts.contains(&"现"),
+            "首音节 xian 的单字也要在（`xmu` 不是纯整词输入）: {texts:?}"
+        );
+        session.cancel_composition();
+
+        // 非 sh/zh/ch 的单键照样按字母本身补全：`xmv` 的 `v` 是小鹤的 zh
+        type_str(&mut session, "xmv");
+        let texts: Vec<&str> = session
+            .current_candidates
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect();
+        assert!(
+            texts.contains(&"限制"),
+            "`xmv`（xian + 半截 zhi）应补出「限制」，实际: {texts:?}"
+        );
+    }
+
     /// 在点的音节上选第一个叫 `text` 的候选
     fn pick_on_syllable(session: &mut KeySession, syllable: usize, text: &str) -> KeyAction {
         session.click_pinyin_syllable(syllable, None);
