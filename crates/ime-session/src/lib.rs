@@ -3289,6 +3289,40 @@ mod tests {
         })
     }
 
+    /// 同一个「音节序列」（全拼用 `'` 显式隔开音节），全拼与双拼的候选表必须整表相同。
+    ///
+    /// 这才是「双拼是全拼的键位映射」的准确说法：双拼每 2 键解一个音节，它编码的是
+    /// 音节序列（`xian'shi`），不是那串没有边界的全拼字母（`xianshi`）—— 后者还能切成
+    /// `xi'an'shi`，双拼想表达那个得敲 6 键（`xianui`），不是 `xmui`。
+    /// 所以比的是「同音节序列」，不是「同字母串」。
+    #[test]
+    fn test_shuangpin_matches_full_pinyin_with_syllable_boundaries() {
+        let lexicon = test_lexicon();
+        let corpus: &[&[&str]] = &[
+            &["hou", "xuan"],
+            &["zhong", "guo"],
+            &["ni", "hao"],
+            &["li", "sha", "xin", "qu"],
+            &["fan", "zhong", "li"],
+        ];
+        for scheme in ShuangpinScheme::ALL {
+            for syllables in corpus {
+                let full_input = syllables.join("'");
+                let keys = keys_for(scheme, syllables)
+                    .unwrap_or_else(|| panic!("{} 编不出 `{full_input}`", scheme.id()));
+                let full = strict_candidates(lexicon, ShuangpinScheme::None, &full_input);
+                let sp = strict_candidates(lexicon, scheme, &keys);
+                let full_texts: Vec<&str> = full.iter().map(|c| c.text.as_str()).collect();
+                let sp_texts: Vec<&str> = sp.iter().map(|c| c.text.as_str()).collect();
+                assert_eq!(
+                    sp_texts, full_texts,
+                    "{} 下 `{keys}`（音节 `{full_input}`）的候选与全拼不一致",
+                    scheme.id()
+                );
+            }
+        }
+    }
+
     /// 凡是能用双拼按键表示出来的候选，双拼里必须都在
     ///
     /// 比「整表相等」更结实：整表相等做不到，因为全拼多出一些双拼根本表示不了的候选 ——
