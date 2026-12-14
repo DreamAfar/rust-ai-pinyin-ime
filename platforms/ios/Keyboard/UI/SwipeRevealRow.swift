@@ -321,11 +321,11 @@ class SwipeRevealRow: UIView {
             if isHidden { closeIfNeeded() }
         }
     }
-}
 
-extension SwipeRevealRow: UIGestureRecognizerDelegate {
-    /// 只接管横向拖动，竖向留给外层滚动视图
-    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+    /// 只接管横向拖动，竖向留给外层滚动视图。
+    /// UIView 自身实现了 UIGestureRecognizerDelegate 的这个方法，必须是 override；
+    /// 放在 extension 里编译器会当成「未标注 override 的覆盖」而报错。
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
         guard !actions.isEmpty else { return false }
         let velocity = pan.velocity(in: self)
