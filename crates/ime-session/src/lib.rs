@@ -3078,6 +3078,99 @@ mod tests {
         );
     }
 
+    /// 双拼下首音节的同音单字必须和全拼一样全 —— 这是手动组词的前提。
+    ///
+    /// 以前「补齐首音节全部同音单字」那段在双拼下整段跳过（原始输入是按键不是拼音，
+    /// 直接切片会查错字），于是首音节只剩晶格里碰巧残留的几个：`liuaxbqu` 只出
+    /// 「里 力 理 李」，「立」不在里面，用户想自己拼「立沙新区」就断了。
+    /// 现在改从首选整句的音节切分里取真实全拼（`SegmentSpan::pinyin`）再查。
+    #[test]
+    fn test_shuangpin_first_syllable_has_full_homophone_set() {
+        let mut full = new_test_session();
+        let mut shuang = new_test_session();
+        shuang.set_shuangpin(ime_core::ShuangpinScheme::Xiaohe);
+
+        // li / sha 两个音节各取一组，覆盖单字母声母与双字母声母
+        for (full_input, sp_input, want) in [
+            ("li", "li", "立"),
+            ("sha", "ua", "沙"),
+        ] {
+            type_str(&mut full, full_input);
+            let full_chars: Vec<String> = full
+                .current_candidates
+                .iter()
+                .filter(|c| c.text.chars().count() == 1 && !c.text.is_ascii())
+                .map(|c| c.text.clone())
+                .collect();
+            full.cancel_composition();
+
+            type_str(&mut shuang, sp_input);
+            let sp_chars: Vec<String> = shuang
+                .current_candidates
+                .iter()
+                .filter(|c| c.text.chars().count() == 1 && !c.text.is_ascii())
+                .map(|c| c.text.clone())
+                .collect();
+            shuang.cancel_composition();
+
+            // 全拼会因模糊音多出几个别音字（`sha` 里混进 sa 的「撒 洒 飒」），双拼按键
+            // 严格解码不模糊，所以不比集合相等，只比「同频排序下最常用的一批」和数量级
+            assert!(
+                sp_chars.len() + 3 >= full_chars.len(),
+                "双拼 {sp_input} 只有 {} 个单字，全拼 {full_input} 有 {} 个",
+                sp_chars.len(),
+                full_chars.len()
+            );
+            assert!(
+                sp_chars.len() >= 15,
+                "双拼 {sp_input} 的单字候选只有 {} 个，太少（以前这里只剩 4 个）",
+                sp_chars.len()
+            );
+            assert_eq!(
+                &sp_chars[..3],
+                &full_chars[..3],
+                "双拼 {sp_input} 的高频单字顺序应与全拼一致"
+            );
+            assert!(
+                sp_chars.iter().any(|c| c == want),
+                "双拼 {sp_input} 的单字候选里应有「{want}」，实际: {sp_chars:?}"
+            );
+        }
+    }
+
+    /// 四音节双拼长句：首音节的单字要能选到，才能手动组词
+    #[test]
+    fn test_shuangpin_long_sentence_keeps_composable_first_syllable() {
+        let mut session = new_test_session();
+        session.set_shuangpin(ime_core::ShuangpinScheme::Xiaohe);
+        // li'ua'xb'qu = li'sha'xin'qu（小鹤：ua=沙、xb=新）
+        type_str(&mut session, "liuaxbqu");
+        let texts: Vec<&str> = session
+            .current_candidates
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect();
+        assert_eq!(texts[0], "丽莎新区");
+        let pos = texts.iter().position(|t| *t == "立").unwrap_or_else(|| {
+            panic!("「li」的单字候选里应有「立」，实际: {texts:?}");
+        });
+        assert!(
+            pos < 12,
+            "「立」在第 {pos} 位，太靠后选不到，实际: {texts:?}"
+        );
+        // 选中「立」之后能接着选下一个音节
+        session.select_candidate(pos);
+        let next: Vec<&str> = session
+            .current_candidates
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect();
+        assert!(
+            next.contains(&"沙"),
+            "选完「立」应能接着选「沙」，实际: {next:?}"
+        );
+    }
+
     /// 在点的音节上选第一个叫 `text` 的候选
     fn pick_on_syllable(session: &mut KeySession, syllable: usize, text: &str) -> KeyAction {
         session.click_pinyin_syllable(syllable, None);

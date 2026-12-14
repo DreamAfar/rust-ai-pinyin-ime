@@ -1187,17 +1187,64 @@ impl BilingualDecoder {
         let mut extra_char_edges: Vec<LatticeEdge> = Vec::new();
         let mut split_char_edges: Vec<LatticeEdge> = Vec::new();
         if let Some(syl_end) = first_syl_end {
-            // 这一段把「原始输入的前 N 个字母」当成全拼音节去词库里找同音单字。
-            // 双拼下原始输入是按键而不是拼音（紫光里 `ai` 是「安」的键、`爱` 的键是 `op`），
-            // 按全拼去查会查出读不对的字，所以双拼模式下整段跳过。
-            if syl_end > unpinned_start
-                && syl_end <= n
-                && lattice.shuangpin == ShuangpinScheme::None
-            {
-                let lower_syl = lattice.input[unpinned_start..syl_end].to_ascii_lowercase();
+            // 首音节该拿哪个拼音去词库查同音单字。
+            //
+            // 全拼：原始输入的前 N 个字母就是拼音，直接切。
+            // 双拼：原始输入是按键不是拼音（小鹤里 `ua` 是「沙」、`xb` 是「新」），切出来查会查错字。
+            //   但首选整句的音节切分里已经带着每个音节的真实全拼（`SegmentSpan::pinyin`），用它查。
+            //   以前这里在双拼下整段跳过，于是首音节只剩晶格里碰巧残留的一两个字：
+            //   `liuaxbqu` 只有「里 力 理 李」，「立」凑不齐，手动组词就断了。
+            // (查词库用的全拼)
+            let syllable_code: Option<String> = if lattice.shuangpin == ShuangpinScheme::None {
+                (syl_end > unpinned_start && syl_end <= n)
+                    .then(|| lattice.input[unpinned_start..syl_end].to_ascii_lowercase())
+            } else {
+                // 只补完整音节（2 键）：`ah` 里只敲了一键的那个 `a` 不是音节，补进来会造出
+                // 1 键音节码，破坏「双拼每个音节 2 键」这条不变量
+                (syl_end == unpinned_start + 2 && syl_end <= n)
+                    .then(|| {
+                        let keys = &lattice.input[unpinned_start..syl_end];
+                        // 首选整句里那个音节的拼音只在能编回同一组按键时才可信
+                        // （紫光里 `ai` 是「安」的键，照抄切分给出的 `ai` 会去查「爱」）
+                        candidates
+                            .first()
+                            .and_then(|c| {
+                                c.syllable_spans.iter().find(|s| s.start == unpinned_start)
+                            })
+                            .map(|s| {
+                                if s.pinyin.is_empty() {
+                                    s.code_key.clone()
+                                } else {
+                                    s.pinyin.clone()
+                                }
+                            })
+                            .filter(|pinyin| {
+                                lattice
+                                    .shuangpin
+                                    .scheme()
+                                    .and_then(|scheme| scheme.encode(pinyin))
+                                    .is_some_and(|code| &code[..] == keys.as_bytes())
+                            })
+                            .or_else(|| {
+                                lattice
+                                    .shuangpin
+                                    .decode_all(keys)
+                                    .first()
+                                    .map(|syl| syl.to_string())
+                            })
+                            .map(|pinyin| pinyin.to_ascii_lowercase())
+                    })
+                    .flatten()
+                    .filter(|pinyin| !pinyin.is_empty())
+            };
+            if let Some(lower_syl) = syllable_code {
                 let canon_syl = crate::pinyin::canonical_syllable(&lower_syl);
                 let exact = lexicon.syllable_trie().exact_lookup(canon_syl);
-                let (lookup_ids, is_abbrev_initial) = if exact.is_empty() && lower_syl.len() == 1 {
+                // 简拼首字母补字只对全拼有意义：双拼的单键不代表声母
+                let (lookup_ids, is_abbrev_initial) = if exact.is_empty()
+                    && lower_syl.len() == 1
+                    && lattice.shuangpin == ShuangpinScheme::None
+                {
                     (lexicon.abbrev_trie().exact_lookup(&lower_syl), true)
                 } else {
                     (exact, false)
@@ -1214,6 +1261,8 @@ impl BilingualDecoder {
                             start: unpinned_start,
                             end: syl_end,
                             text: entry_text.to_string(),
+                            // 双拼边的 code_key 是词库里的全拼（`xian`），原始按键由
+                            // `split_shuangpin_edge` 按 2 键一组从输入里切出来
                             code_key: if is_abbrev_initial {
                                 lower_syl.clone()
                             } else {
@@ -1231,12 +1280,14 @@ impl BilingualDecoder {
                 // 单输单个可元音拆分的音节（如 `jie`/`yue`/`xian`），或前面都已选定、只剩这一个音节（如 `sijie` 选「司」后的 `jie`），
                 // 在完整单音节全部同音字之后补齐拆短前缀音节（如 `ji`/`yu`/`xi`）的全部同音单字兜底；
                 // 长句中间的音节不补（几百个单字每次按键都要过一遍 AI 重排，且用户点该音节时由逐音节选词补齐）
+                // 双拼下不补：这里的拆法是按「原始按键」切全拼（`ua` 拆成 `u`+`a`），双拼里这种拆法不成立。
                 let gap_end = pinned_segments
                     .keys()
                     .copied()
                     .find(|&ps| ps > unpinned_start)
                     .unwrap_or(n);
-                if syl_end == gap_end
+                if lattice.shuangpin == ShuangpinScheme::None
+                    && syl_end == gap_end
                     && syl_end > unpinned_start + 1
                     && crate::pinyin::is_unapostrophed_single_syllable(
                         &lattice.input[unpinned_start..syl_end],
