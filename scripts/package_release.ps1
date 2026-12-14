@@ -38,7 +38,7 @@ $Stage = Join-Path $RootDir "release\RustAI-Pinyin-IME-v$Version-windows-x64"
 Remove-Item $Stage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path (Join-Path $Stage "data\compiled") | Out-Null
 
-Copy-Item (Join-Path $Bin "ime-global-service.exe") (Join-Path $Stage "RustAI拼音输入法_全局版.exe")
+Copy-Item (Join-Path $Bin "ime-global-service.exe") (Join-Path $Stage "RustAI拼音输入法.exe")
 Copy-Item (Join-Path $Bin "ime-installer.exe")      (Join-Path $Stage "RustAI拼音输入法_安装程序.exe")
 Copy-Item (Join-Path $Bin "ime-desktop-ui.exe")     (Join-Path $Stage "AI拼音输入法桌面体验台.exe")
 Copy-Item (Join-Path $Bin "ime_tsf_win.dll")        (Join-Path $Stage "ime_tsf_win.dll")

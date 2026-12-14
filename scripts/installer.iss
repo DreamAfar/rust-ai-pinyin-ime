@@ -14,7 +14,7 @@
 
 #define MyAppName "RustAI 拼音输入法"
 #define MyAppPublisher "Rust AI Pinyin IME Contributors"
-#define MyAppExeName "RustAI拼音输入法_全局版.exe"
+#define MyAppExeName "RustAI拼音输入法.exe"
 #define MyAppUrl "https://github.com/DreamAfar/rust-ai-pinyin-ime"
 
 ; 与 TIP 的 CLSID 无关，只用于标识「同一个产品」，升级时靠它认出旧版本
@@ -103,6 +103,18 @@ Source: "{#MySourceDir}\ime_tsf_win_x86.dll"; DestDir: "{sys}\IME\{#MyTipDir}"; 
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+
+; 清掉旧版「应用内安装器」留下的重复快捷方式（指向 %LOCALAPPDATA%\RustAiPinyinIME\ 的那一份）。
+; 新安装包只保留上面由 Inno 管理的、指向 {app} 的快捷方式。
+[InstallDelete]
+Type: files; Name: "{userdesktop}\Rust AI 拼音输入法 (全局版).lnk"
+Type: files; Name: "{userdesktop}\RustAI拼音输入法.lnk"
+Type: files; Name: "{userstartup}\Rust AI 拼音输入法.lnk"
+Type: files; Name: "{userstartup}\RustAI拼音输入法.lnk"
+Type: files; Name: "{commondesktop}\Rust AI 拼音输入法 (全局版).lnk"
+Type: files; Name: "{commonstartup}\Rust AI 拼音输入法.lnk"
+; 旧版应用内安装器留在 %LOCALAPPDATA% 的服务 exe 本体；只删 exe，保留 user_dict / ime_config。
+Type: files; Name: "{localappdata}\RustAiPinyinIME\RustAI拼音输入法_全局版.exe"
 
 [Registry]
 ; 开机自启改用 HKLM Run 键：安装到 Program Files 之后不该再往用户「启动」文件夹塞快捷方式
@@ -236,6 +248,11 @@ var
 begin
   Exec(ExpandConstant('{sys}\taskkill.exe'),
        '/F /IM "{#MyAppExeName}"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // 旧版 exe 名：升级安装时必须一起停掉，否则两个实例争抢单实例互斥量与词库文件
+  Exec(ExpandConstant('{sys}\taskkill.exe'),
+       '/F /IM "RustAI拼音输入法_全局版.exe"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'),
+       '/F /IM "ime-global-service.exe"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'),
        '/F /IM "AI拼音输入法桌面体验台.exe"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;

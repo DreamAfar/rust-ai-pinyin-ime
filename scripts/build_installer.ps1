@@ -128,7 +128,7 @@ try {
     New-Item -ItemType Directory -Force -Path (Join-Path $Stage "data\compiled") | Out-Null
 
     $required = @(
-        @{ Src = "ime-global-service.exe"; Dst = "RustAI拼音输入法_全局版.exe" },
+        @{ Src = "ime-global-service.exe"; Dst = "RustAI拼音输入法.exe" },
         @{ Src = "ime-installer.exe";      Dst = "RustAI拼音输入法_安装程序.exe" },
         @{ Src = "ime-desktop-ui.exe";     Dst = "AI拼音输入法桌面体验台.exe" },
         @{ Src = "ime_tsf_win.dll";        Dst = "ime_tsf_win.dll" }

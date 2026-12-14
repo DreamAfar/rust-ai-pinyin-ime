@@ -1,6 +1,6 @@
 //! Native Windows GUI Installer (`RustAI拼音输入法_安装程序.exe`) for the Rust AI Pinyin IME.
 //!
-//! Installs the Global System-Wide IME Service (`RustAI拼音输入法_全局版.exe`),
+//! Installs the Global System-Wide IME Service (`RustAI拼音输入法.exe`),
 //! the 571,673-entry compiled lexicon (`data/compiled/merged_lexicon.bin`),
 //! the Interactive Desktop Workbench (`AI拼音输入法桌面体验台.exe`),
 //! Desktop shortcuts, and an uninstaller script into `%LOCALAPPDATA%\RustAiPinyinIME`.
@@ -215,8 +215,8 @@ mod win32_installer {
 
     /// 结束「被改过名的旧进程」。
     ///
-    /// 安装器覆盖失败时会把旧 exe 改名成 `RustAI拼音输入法_全局版.<pid>.old` 再写新文件，
-    /// 那个进程仍在跑，但映像名已经变了 —— `taskkill /IM RustAI拼音输入法_全局版.exe`
+    /// 安装器覆盖失败时会把旧 exe 改名成 `RustAI拼音输入法.<pid>.old` 再写新文件，
+    /// 那个进程仍在跑，但映像名已经变了 —— `taskkill /IM RustAI拼音输入法.exe`
     /// 按原名匹配不到它。它又握着单实例互斥量，于是新 exe 一启动就发现「已有实例」、
     /// 立刻退出，用户升级完看到的还是旧界面、旧引擎，而且每装一次就多叠一个 `.old`。
     ///
@@ -224,7 +224,8 @@ mod win32_installer {
     /// 不碰任何正常名字的进程，避免误杀。
     fn stop_renamed_instances() {
         for image in [
-            "RustAI拼音输入法_全局版.*.old",
+            "RustAI拼音输入法.*.old",
+            "RustAI拼音输入法_全局版.*.old", // 兼容旧版本留下的改名副本
             "ime-global-service.*.old",
             "AI拼音输入法桌面体验台.*.old",
         ] {
@@ -305,7 +306,9 @@ mod win32_installer {
                 .and_then(|p| p.parent().map(|d| d.to_path_buf()))
                 .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
-            let already_installed = install_dir.join("RustAI拼音输入法_全局版.exe").exists();
+            // 旧版 exe 也算「已安装」，这样用户从老版本升级时不会丢个人词库提示。
+            let already_installed = install_dir.join("RustAI拼音输入法.exe").exists()
+                || install_dir.join("RustAI拼音输入法_全局版.exe").exists();
 
             Self {
                 install_dir,
@@ -372,15 +375,15 @@ mod win32_installer {
                 exe_name: String::new(),
                 pid: std::process::id(),
             });
-            let _ = Command::new("taskkill")
-                .args(["/F", "/IM", "RustAI拼音输入法_全局版.exe"])
-                .output();
-            let _ = Command::new("taskkill")
-                .args(["/F", "/IM", "ime-global-service.exe"])
-                .output();
-            let _ = Command::new("taskkill")
-                .args(["/F", "/IM", "llama-server.exe"])
-                .output();
+            // 新旧两个进程名都要杀：用户机器上可能还跑着旧版 exe 的实例。
+            for image in [
+                "RustAI拼音输入法.exe",
+                "RustAI拼音输入法_全局版.exe",
+                "ime-global-service.exe",
+                "llama-server.exe",
+            ] {
+                let _ = Command::new("taskkill").args(["/F", "/IM", image]).output();
+            }
             // 桌面体验台同样加载着词库：词库在进程存活期间一直保持映射，而 Windows 不允许覆盖被映射的文件
             for image in ["AI拼音输入法桌面体验台.exe", "ime-desktop-ui.exe"] {
                 let _ = Command::new("taskkill").args(["/F", "/IM", image]).output();
@@ -391,12 +394,14 @@ mod win32_installer {
             // 1. Copy global service executable
             let global_src = self
                 .find_source_file(&[
-                    "RustAI拼音输入法_全局版.exe",
+                    "RustAI拼音输入法.exe",
+                    "RustAI拼音输入法_全局版.exe", // 老版本升级时源文件名兼容
                     "ime-global-service.exe",
+                    "dist\\RustAI拼音输入法.exe",
                     "dist\\RustAI拼音输入法_全局版.exe",
                 ])
-                .ok_or_else(|| "未找到全局输入法程序 (RustAI拼音输入法_全局版.exe)".to_string())?;
-            let global_dst = target_dir.join("RustAI拼音输入法_全局版.exe");
+                .ok_or_else(|| "未找到全局输入法程序 (RustAI拼音输入法.exe)".to_string())?;
+            let global_dst = target_dir.join("RustAI拼音输入法.exe");
             let mut still_locked = false;
             if fs::copy(&global_src, &global_dst).is_err() {
                 // taskkill 到进程真正退出之间有个窗口期，杀完立刻复制常常还是失败。
@@ -410,7 +415,7 @@ mod win32_installer {
                     }
                 }
                 if !copied {
-                    let old_bak = target_dir.join(format!("RustAI拼音输入法_全局版.{}.old", std::process::id()));
+                    let old_bak = target_dir.join(format!("RustAI拼音输入法.{}.old", std::process::id()));
                     let _ = fs::remove_file(&old_bak);
                     let _ = fs::rename(&global_dst, &old_bak);
                     fs::copy(&global_src, &global_dst)
@@ -421,7 +426,7 @@ mod win32_installer {
             // 装好新文件后再扫一遍，把上一个版本留下的 .old 清掉（此时已不再被占用）
             sweep_old_copies(target_dir);
             self.status_logs
-                .push("✔ 已安装全局输入法守护服务: RustAI拼音输入法_全局版.exe".to_string());
+                .push("✔ 已安装全局输入法守护服务: RustAI拼音输入法.exe".to_string());
             if still_locked {
                 self.status_logs.push(
                     "⚠ 有进程仍占用旧程序，已把它改名为 .old 后继续安装。\
@@ -509,7 +514,7 @@ mod win32_installer {
             // 4. Write Uninstaller script
             let uninstall_cmd = target_dir.join("卸载_RustAI拼音输入法.cmd");
             let uninstall_script = format!(
-                "@echo off\r\nchcp 65001 >nul\r\necho 正在停止 Rust AI 拼音输入法服务...\r\ntaskkill /F /IM \"RustAI拼音输入法_全局版.exe\" >nul 2>nul\r\ntaskkill /F /IM \"AI拼音输入法桌面体验台.exe\" >nul 2>nul\r\ndel /F /Q \"%USERPROFILE%\\Desktop\\Rust AI 拼音输入法 (全局版).lnk\" >nul 2>nul\r\ndel /F /Q \"%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\Rust AI 拼音输入法.lnk\" >nul 2>nul\r\necho 已清理桌面快捷方式、开机自启并停止服务。\r\necho 安装目录: {}\r\npause\r\n",
+                "@echo off\r\nchcp 65001 >nul\r\necho 正在停止 Rust AI 拼音输入法服务...\r\ntaskkill /F /IM \"RustAI拼音输入法.exe\" >nul 2>nul\r\ntaskkill /F /IM \"RustAI拼音输入法_全局版.exe\" >nul 2>nul\r\ntaskkill /F /IM \"AI拼音输入法桌面体验台.exe\" >nul 2>nul\r\ndel /F /Q \"%USERPROFILE%\\Desktop\\Rust AI 拼音输入法 (全局版).lnk\" >nul 2>nul\r\ndel /F /Q \"%USERPROFILE%\\Desktop\\RustAI拼音输入法.lnk\" >nul 2>nul\r\ndel /F /Q \"%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\Rust AI 拼音输入法.lnk\" >nul 2>nul\r\ndel /F /Q \"%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\RustAI拼音输入法.lnk\" >nul 2>nul\r\necho 已清理桌面快捷方式、开机自启并停止服务。\r\necho 安装目录: {}\r\npause\r\n",
                 target_dir.display()
             );
             let _ = fs::write(&uninstall_cmd, uninstall_script);
@@ -518,7 +523,7 @@ mod win32_installer {
             if let Some(userprofile) = env::var_os("USERPROFILE") {
                 let desktop = PathBuf::from(userprofile).join("Desktop");
                 if desktop.exists() {
-                    let lnk_path = desktop.join("Rust AI 拼音输入法 (全局版).lnk");
+                    let lnk_path = desktop.join("RustAI拼音输入法.lnk");
                     let ico_path = target_dir.join("rust_ai_ime.ico");
                     let ps_cmd = format!(
                         "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut('{}'); $s.TargetPath = '{}'; $s.WorkingDirectory = '{}'; $s.IconLocation = '{},0'; $s.Description = 'Rust AI 拼音输入法全局服务'; $s.Save()",
@@ -531,7 +536,7 @@ mod win32_installer {
                         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
                         .output();
                     self.status_logs
-                        .push("✔ 已创建桌面快捷方式: Rust AI 拼音输入法 (全局版).lnk".to_string());
+                        .push("✔ 已创建桌面快捷方式: RustAI拼音输入法.lnk".to_string());
                 }
             }
 
@@ -567,7 +572,7 @@ mod win32_installer {
 
         fn launch_direct(&mut self) {
             if let Some(global_src) = self.find_source_file(&[
-                "RustAI拼音输入法_全局版.exe",
+                "RustAI拼音输入法.exe",
                 "ime-global-service.exe",
             ]) {
                 let work_dir = global_src
@@ -575,7 +580,7 @@ mod win32_installer {
                     .map(|p| p.to_path_buf())
                     .unwrap_or_else(|| self.source_dir.clone());
                 let _ = Command::new("taskkill")
-                    .args(["/F", "/IM", "RustAI拼音输入法_全局版.exe"])
+                    .args(["/F", "/IM", "RustAI拼音输入法.exe"])
                     .output();
                 if Command::new(&global_src).current_dir(&work_dir).spawn().is_ok() {
                     self.status_title =
@@ -586,15 +591,15 @@ mod win32_installer {
         }
 
         fn perform_uninstall(&mut self) {
-            let _ = Command::new("taskkill")
-                .args(["/F", "/IM", "RustAI拼音输入法_全局版.exe"])
-                .output();
-            let _ = Command::new("taskkill")
-                .args(["/F", "/IM", "ime-global-service.exe"])
-                .output();
-            let _ = Command::new("taskkill")
-                .args(["/F", "/IM", "llama-server.exe"])
-                .output();
+            // 新旧两个进程名都要杀：用户机器上可能还跑着旧版 exe 的实例。
+            for image in [
+                "RustAI拼音输入法.exe",
+                "RustAI拼音输入法_全局版.exe",
+                "ime-global-service.exe",
+                "llama-server.exe",
+            ] {
+                let _ = Command::new("taskkill").args(["/F", "/IM", image]).output();
+            }
             // 桌面体验台同样映射着词库：不先结束它，下面删除 data 目录时词库文件删不掉
             for image in ["AI拼音输入法桌面体验台.exe", "ime-desktop-ui.exe"] {
                 let _ = Command::new("taskkill").args(["/F", "/IM", image]).output();
@@ -610,7 +615,7 @@ mod win32_installer {
             }
             // 仅移除程序本体与静态词库，保留用户的 user_dict.json（个人输入记忆）与 ime_config.json（AI/模糊音配置）
             for file_name in [
-                "RustAI拼音输入法_全局版.exe",
+                "RustAI拼音输入法.exe",
                 "AI拼音输入法桌面体验台.exe",
                 "卸载_RustAI拼音输入法.cmd",
             ] {
@@ -638,7 +643,7 @@ mod win32_installer {
                 .join("Start Menu")
                 .join("Programs")
                 .join("Startup")
-                .join("Rust AI 拼音输入法.lnk")
+                .join("RustAI拼音输入法.lnk")
         })
     }
 
