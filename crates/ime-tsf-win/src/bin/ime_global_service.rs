@@ -24,8 +24,8 @@ use ime_tsf_win::{
     registered_tip_dll_path, registered_tip_dll_path_x86, send_tsf_ipc,
     CandidateAppearance, CandidateLayout, CandidateWindowViewModel, ImePersistentConfig, KeyAction,
     PreeditMode, TsfCandidateOverlay, TsfIpcRequest, TsfIpcResponse, TsfKeySession, VirtualKey,
-    TSF_IPC_PORT, OverlayPush, WM_APP_TSF_OVERLAY_ANCHOR, WM_APP_TSF_OVERLAY_REGISTER,
-    WM_APP_TSF_SHIFT_ARMED, WM_APP_TSF_TIP_STATE,
+    TSF_IPC_PORT, OverlayPush, WM_APP_TSF_CANCEL_COMPOSITION, WM_APP_TSF_OVERLAY_ANCHOR,
+    WM_APP_TSF_OVERLAY_REGISTER, WM_APP_TSF_SHIFT_ARMED, WM_APP_TSF_TIP_STATE,
 };
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
@@ -43,8 +43,52 @@ static TSF_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// 老版本 DLL 不会注册，服务继续画跨进程 topmost 浮窗，保持向后兼容。
 static INPROC_CAND_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static INPROC_CAND_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// 所有仍存活的宿主进程内候选窗注册：(PID, HWND, 最近注册时间)。
+/// 单个全局 HWND 会被后注册的旧窗覆盖；一旦那个进程退出，服务就以为
+/// 「没有 inproc 窗口」，又画一份浮窗，和别的宿主窗口双显。
+static INPROC_REGS: Mutex<Vec<(u32, isize, u64)>> = Mutex::new(Vec::new());
 /// 宿主进程内 DLL 已上报过本次组合的真实锚点；钩子路径不得再用顶部居中覆盖它。
 static INPROC_ANCHOR_VALID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 壳层宿主（开始菜单 / 搜索）等 DLL 真实锚点的起始时刻（mono_ms）。
+///
+/// 第一次按键时服务侧的 cand_pos 还是窗口兜底点（开始菜单实测 (558,8)），
+/// 直接推给 DLL 会让候选栏先飘在屏幕顶部，等真实插入符到了再跳到搜索框。
+/// 这里先等一小会儿 DLL 的 WM_APP_TSF_OVERLAY_ANCHOR；超时就照常推，
+/// 保证「等不到锚点」也不会导致候选栏彻底不显示。
+static WAIT_ANCHOR_SINCE: Mutex<Option<u64>> = Mutex::new(None);
+/// 等真实锚点的最长时间（毫秒）。
+const HOST_ANCHOR_WAIT_MS: u64 = 250;
+/// 壳层宿主里 DLL 上报过的真实锚点缓存：`(exe, 面板矩形, 锚点 x, 锚点 y)`。
+///
+/// 开始菜单的搜索框是**空文档**，第一次输入时 DLL 的 `GetTextExt` 拿不到排版，
+/// 谁都量不到真实插入符 —— 但那个搜索框的位置是固定的。只要曾经量到过一次
+/// （用户按过 Ctrl / 退格，或者已经上屏过文字），下次开菜单就该直接用这个值，
+/// 而不是退回「屏幕顶部居中」。
+///
+/// 缓存放服务里而不是 DLL 里，是为了跨 `SearchHost.exe` 进程重启也生效 ——
+/// 服务是常驻的，宿主进程每次开菜单都可能被回收重建。
+static SHELL_ANCHOR_CACHE: Mutex<Option<(String, [i32; 4], i32, i32)>> = Mutex::new(None);
+/// 壳层面板里搜索框距面板上沿的大致高度（物理像素）。
+///
+/// 只在「既量不到、也没有缓存」的第一次兜底时用。旧的兜底是「屏幕顶部居中」，
+/// 实测把候选栏甩到搜索框右上方老远；面板本身就是个输入框容器，
+/// 贴着它的上沿往下一点远比屏幕正中合理。
+const SHELL_SEARCHBOX_TOP_OFFSET: i32 = 58;
+/// 上一次 WM_COPYDATA 推送时服务是否处于 composing。
+/// 用于把「隐藏候选窗」的推送限制在 composing=true→false 的边沿上只发一次：
+/// sync_ui_windows() 每帧都会调 push_overlay_to_inproc_ui()，若非 composing 时
+/// 每帧都推 overlay=None，DLL 侧 `unwrap_or_default()` → visible=false → 每帧 hide，
+/// 会把 IPC 路径（resp.overlay）刚显示的候选窗反复关掉，表现为打字时候选栏
+/// 一闪就没/根本不显示，但空格仍能上屏。AppContainer 宿主上屏后仍需一次隐藏
+/// 指令（它走不了 TCP IPC），所以不能直接不推，只在边沿推一次即可兼顾。
+static LAST_PUSH_COMPOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 最近一次真正发给进程内候选窗的 WM_COPYDATA 内容。
+///
+/// `sync_ui_windows()` 会被钩子、鼠标消息、REGISTER、ANCHOR 等多条路径触发；
+/// 只要内容/锚点没变，就绝不重复 SendMessage 到宿主。开始菜单 SearchHost 的
+/// 主线程会在 TSF 回调、候选窗 WndProc 和低级钩子之间反复重入，重复推送会把它
+/// 拖成「输入后卡住、退格无效」。
+static LAST_OVERLAY_PUSH: Mutex<Option<(isize, u32, String)>> = Mutex::new(None);
 
 // ---------------------------------------------------------------------------
 // 「单击 Shift 切换中英文」判定（由全局低级键盘/鼠标钩子统一裁决）
@@ -538,15 +582,8 @@ unsafe fn update_status_bar_visibility(hwnd_status: isize) {
         let mut hwnd_cand = 0isize;
         if let Ok(mut guard) = GLOBAL_STATE.try_lock() {
             if let Some(st) = guard.as_mut() {
-                if !st.session.input_buffer.is_empty()
-                    || !st.session.current_candidates.is_empty()
-                    || st.session.pending_ghost_text.is_some()
-                {
-                    st.session.input_buffer.clear();
-                    st.session.current_candidates.clear();
-                    st.session.pending_ghost_text = None;
-                    st.eaten_vks = [false; 256];
-                }
+                cancel_composition_state(st);
+                reset_candidate_anchor(st);
                 hwnd_cand = st.hwnd_cand;
             }
         }
@@ -910,6 +947,15 @@ extern "system" {
     fn SetThreadDesktop(h_desktop: isize) -> i32;
     fn PostMessageW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> i32;
     fn SendMessageW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
+    fn SendMessageTimeoutW(
+        h_wnd: isize,
+        msg: u32,
+        w_param: usize,
+        l_param: isize,
+        fu_flags: u32,
+        u_timeout: u32,
+        lpdw_result: *mut usize,
+    ) -> isize;
     fn IsWindow(h_wnd: isize) -> i32;
     fn SetWindowTextW(h_wnd: isize, lp_string: *const u16) -> i32;
     fn GetWindowTextW(h_wnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
@@ -1503,11 +1549,18 @@ unsafe fn tsf_point_to_service_coords(x: i32, y: i32) -> (i32, i32) {
     )
 }
 
+/// DLL 尚未拿到有效坐标时使用的哨兵组合。
+///
+/// 必须是「组合」而不是「单个分量」：Chrome 地址栏实测报过 `(500,64)`，
+/// 旧代码把 `x == 500` 整列坐标都当无效，触发 re-resolve 后候选栏横向漂移。
+fn is_sentinel_caret_point(x: i32, y: i32) -> bool {
+    (x == 0 && y == 0) || (x == 500 && y == 500)
+}
+
 /// 校验坐标是否落在某块真实显示器的可见区域内。
 /// 越界坐标绝不能交给 [`clamp_to_work_area`]，否则候选框会被钳到工作区右下角。
 unsafe fn is_plausible_tsf_caret_point(x: i32, y: i32) -> bool {
-    // 历史遗留哨兵值：DLL 尚未拿到有效坐标时使用
-    if (x == 0 && y == 0) || x == 500 || y == 500 {
+    if is_sentinel_caret_point(x, y) {
         return false;
     }
 
@@ -1543,6 +1596,35 @@ unsafe fn clamp_to_work_area(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
     let min_y = wa.top + 2;
     let max_y = (wa.bottom - h - 2).max(min_y);
     (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+}
+
+/// 候选窗跟随光标时先尝试下方，放不下就翻到上方；只有两侧都放不下时才退回 clamp。
+/// 这条路径服务于还没切到进程内候选窗的宿主，也避免服务侧浮窗压住屏幕底部的输入框。
+unsafe fn candidate_window_pos(anchor_x: i32, anchor_y: i32, w: i32, h: i32) -> (i32, i32) {
+    let wa = get_work_area_for_point(anchor_x, anchor_y);
+    let below_y = anchor_y + 8;
+    let above_y = anchor_y - h - 8;
+    let y = if below_y + h <= wa.bottom {
+        below_y
+    } else if above_y >= wa.top {
+        above_y
+    } else {
+        below_y
+    };
+    let x = anchor_x.clamp(wa.left + 2, (wa.right - w - 2).max(wa.left + 2));
+    (x, y.clamp(wa.top + 2, (wa.bottom - h - 2).max(wa.top + 2)))
+}
+
+/// 取消组合后把候选锚点放回安全位置。开始菜单/搜索拿不到宿主锚点时，
+/// 用工作区顶部居中，绝不能变成 (0,0) → clamp 到屏幕左上角 (2,2)。
+fn reset_candidate_anchor(st: &mut GlobalImeState) {
+    let fg = unsafe { get_foreground_exe_name() };
+    if is_shell_appcontainer_host(&fg) {
+        let wa = unsafe { get_work_area() };
+        st.cand_pos = ((wa.left + wa.right - CAND_W) / 2, wa.top + 8);
+    } else {
+        st.cand_pos = (0, 0) /* ordinary host sentinel */;
+    }
 }
 
 /// 启用 Windows 11 原生硬件抗锯齿圆角与立体投影
@@ -1757,6 +1839,18 @@ struct GlobalImeState {
     dragging_cand: Option<(i32, i32)>,
     last_fg_exe: String,
     pending_tsf_commits: Vec<String>,
+}
+
+/// 真正取消当前组合。焦点丢失/进程切换/停用都必须走这里，而不是手工 clear 三个字段——
+/// 后者会留下锁定词块、翻页位置、幽灵文本，并在下一次组合里以「旧输入残留 / 候选栏漂移」的形式出现。
+fn cancel_composition_state(st: &mut GlobalImeState) {
+    if st.session.is_composing()
+        || !st.session.current_candidates.is_empty()
+        || st.session.pending_ghost_text.is_some()
+    {
+        st.session.cancel_composition();
+        st.eaten_vks = [false; 256];
+    }
 }
 
 static GLOBAL_STATE: Mutex<Option<GlobalImeState>> = Mutex::new(None);
@@ -2447,7 +2541,11 @@ fn debug_log_caret(msg: &str) {
         let path = std::path::PathBuf::from(tmp).join("ime_caret_debug.log");
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(f, "{}", msg);
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() % 100000)
+                .unwrap_or(0);
+            let _ = writeln!(f, "[{}] {}", ts, msg);
         }
     }
 }
@@ -2456,24 +2554,10 @@ fn debug_log_caret(msg: &str) {
 unsafe fn resolve_caret_screen_pos(default_pos: (i32, i32)) -> (i32, i32) {
     let hwnd_fg = GetForegroundWindow();
     let fg_exe = get_foreground_exe_name();
-    if hwnd_fg != 0 && is_shell_appcontainer_host(&fg_exe) {
-        // Win11 的开始菜单 (`StartMenuExperienceHost.exe`) 与搜索 (`SearchHost.exe`) 跑在 DWM 的
-        // Immersive 带（`ZBID_IMMERSIVE_MODE`）里，**高于所有普通 topmost 窗口**。
-        // 这意味着只要候选窗和面板区域重叠，无论 `SetWindowPos(HWND_TOPMOST)` 怎么设都一定被盖住 ——
-        // 唯一可行的办法是让窗口避开面板。
-        //
-        // 之前这里想用 `GetWindowRect(hwnd_fg)` 找出面板边界再躲到面板外侧，但 immersive 宿主的
-        // 顶层窗口本身就是**整屏**的（rect 就是 0,0,屏宽,屏高），`fg_w < screen_w - 80` 之类的判断
-        // 全部落空，最后掉到「屏幕底部正中」的兜底 —— 那正好落在面板内部，于是被整块盖住。
-        //
-        // 面板的真实可见区域拿不到（immersive 窗口不暴露，UI Automation 对搜索面板也不给几何），
-        // 但 Win11 的面板是**水平居中 + 贴着任务栏**的，屏幕顶部那一条因此稳定空出来。
-        // 放到顶部居中：一定可见，而且离开始菜单的搜索框不算远。
-        let wa = get_work_area();
-        let x = wa.left + ((wa.right - wa.left) - CAND_W) / 2;
-        return clamp_to_work_area(x, wa.top + 8, CAND_W, CAND_H);
-    }
 
+    // 先在所有宿主上试一次 Win32 插入符。壳层宿主以前被直接跳过，直接落到
+    // 下面的「顶部居中」兜底，结果候选栏永远出现在屏幕顶部（实测 (558,8)，
+    // y 恰好等于 wa.top + 8）。很多壳层宿主其实是有 hwnd_caret 的，值得先问一次。
     if hwnd_fg != 0 {
         let mut pid: u32 = 0;
         let tid = GetWindowThreadProcessId(hwnd_fg, &mut pid);
@@ -2494,6 +2578,60 @@ unsafe fn resolve_caret_screen_pos(default_pos: (i32, i32)) -> (i32, i32) {
         }
     }
 
+    if hwnd_fg != 0 && is_shell_appcontainer_host(&fg_exe) {
+        // Win11 的开始菜单 (`StartMenuExperienceHost.exe`) 与搜索 (`SearchHost.exe`) 跑在 DWM 的
+        // Immersive 带（`ZBID_IMMERSIVE_MODE`）里，**高于所有普通 topmost 窗口**。
+        // 这意味着只要候选窗和面板区域重叠，无论 `SetWindowPos(HWND_TOPMOST)` 怎么设都一定被盖住 ——
+        // 唯一可行的办法是让窗口避开面板。
+        //
+        // 旧实现在这里直接返回「屏幕顶部居中」，那是按「面板占满下半屏」的假设写的；
+        // 实际上 Win11 搜索框本身就是一个贴着屏幕上沿的小窗口，把候选栏放到屏幕顶部
+        // 等于放到搜索框上方老远，用户看到的就是「候选栏飘在屏幕顶部」。
+        // 现在优先贴住这个窗口的下沿：窗口不高（就是个输入框）时放它下面，
+        // 窗口是整屏面板时才退回顶部居中。
+        let mut wr: RECT = std::mem::zeroed();
+        let has_wr = GetWindowRect(hwnd_fg, &mut wr) != 0
+            && wr.right > wr.left
+            && wr.bottom > wr.top;
+        debug_log_caret(&format!(
+            "resolve shell rect hwnd={} rect=({},{},{},{}) has={}",
+            hwnd_fg, wr.left, wr.top, wr.right, wr.bottom, has_wr
+        ));
+        let wa = get_work_area();
+        if has_wr {
+            // 1) 有缓存且面板没挪过 → 直接用上次量到的真实锚点。
+            //    这是最准的，搜索框在面板里的相对位置不会变。
+            if let Ok(cache) = SHELL_ANCHOR_CACHE.lock() {
+                if let Some((cached_exe, cached_rect, cx, cy)) = cache.as_ref() {
+                    let same_exe = cached_exe.eq_ignore_ascii_case(&fg_exe);
+                    let same_rect = (cached_rect[0] - wr.left).abs() <= 8
+                        && (cached_rect[1] - wr.top).abs() <= 8
+                        && (cached_rect[2] - wr.right).abs() <= 8
+                        && (cached_rect[3] - wr.bottom).abs() <= 8;
+                    if same_exe && same_rect && *cx > 0 && *cy > 0 {
+                        debug_log_caret(&format!(
+                            "resolve shell cached anchor ({},{}) exe={}",
+                            cx, cy, fg_exe
+                        ));
+                        return clamp_to_work_area(*cx, *cy, CAND_W, CAND_H);
+                    }
+                }
+            }
+            // 2) 没有缓存：贴着面板上沿往下一点（搜索框大致位置）。
+            //    旧的「屏幕顶部居中」实测把候选栏甩到搜索框右上方，已废弃。
+            let x = wr.left + 24;
+            let y = wr.top + SHELL_SEARCHBOX_TOP_OFFSET;
+            debug_log_caret(&format!(
+                "resolve shell guess ({},{}) rect=({},{},{},{})",
+                x, y, wr.left, wr.top, wr.right, wr.bottom
+            ));
+            return clamp_to_work_area(x, y, CAND_W, CAND_H);
+        }
+        let x = wa.left + ((wa.right - wa.left) - CAND_W) / 2;
+        return clamp_to_work_area(x, wa.top + 8, CAND_W, CAND_H);
+    }
+
+    // Win32 插入符已在函数开头统一试过，这里直接进入鼠标位置兜底。
     let mut m_pt = POINT { x: 0, y: 0 };
     if GetCursorPos(&mut m_pt) != 0 && m_pt.x > 5 && m_pt.y > 5 {
         return clamp_to_work_area(m_pt.x - 60, m_pt.y + 28, CAND_W, CAND_H);
@@ -2993,7 +3131,50 @@ unsafe fn expand_status_from_orb(orb_pos: (i32, i32)) -> (i32, i32) {
 
 static LAST_STATUS_BOUNDS: Mutex<(i32, i32, i32, i32)> = Mutex::new((0, 0, 0, 0));
 
+/// 当前前台窗口 PID。用于在多宿主注册表里挑出「用户正在打字的那个」。
+unsafe fn foreground_pid() -> u32 {
+    let fg = GetForegroundWindow();
+    if fg == 0 {
+        return 0;
+    }
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(fg, &mut pid);
+    pid
+}
+
+/// 从注册表里选出当前应使用的进程内候选窗：
+/// 1. 前台进程自己的注册优先；
+/// 2. 否则用最近注册且 HWND 仍有效的那个；
+/// 3. 都失效则清空，让服务浮窗接管。
+unsafe fn select_inproc_registration() {
+    let fg_pid = foreground_pid();
+    let mut chosen: Option<(u32, isize)> = None;
+    if let Ok(mut regs) = INPROC_REGS.lock() {
+        regs.retain(|(_, hwnd, _)| *hwnd != 0 && IsWindow(*hwnd) != 0);
+        if let Some((pid, hwnd, _)) = regs.iter().rev().find(|(pid, _, _)| *pid == fg_pid) {
+            chosen = Some((*pid, *hwnd));
+        } else if let Some((pid, hwnd, _)) = regs.last() {
+            chosen = Some((*pid, *hwnd));
+        }
+        if regs.len() > 16 {
+            let drop_n = regs.len() - 16;
+            regs.drain(0..drop_n);
+        }
+    }
+    match chosen {
+        Some((pid, hwnd)) => {
+            INPROC_CAND_PID.store(pid, Ordering::Relaxed);
+            INPROC_CAND_HWND.store(hwnd, Ordering::Relaxed);
+        }
+        None => {
+            INPROC_CAND_PID.store(0, Ordering::Relaxed);
+            INPROC_CAND_HWND.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
 unsafe fn sync_ui_windows() {
+    select_inproc_registration();
     let mut show_cand = false;
     let mut cand_pos = (0, 0);
     let mut cand_size = cand_cur_size();
@@ -3074,7 +3255,22 @@ unsafe fn sync_ui_windows() {
             ShowWindow(hwnd_status, SW_HIDE);
         }
     }
-    let inproc_ui_active = INPROC_CAND_HWND.load(Ordering::Relaxed) != 0;
+    let inproc_hwnd = INPROC_CAND_HWND.load(Ordering::Relaxed);
+    // 注册过且窗口仍有效就抑制服务浮窗：进程内窗口创建后先隐藏、收到首个候选
+    // 才显示，若再用 IsWindowVisible 判定，第一帧会双显（服务浮窗 + 宿主窗口），
+    // 两个位置不同时用户看到的正是「候选栏偏移」。
+    let inproc_ui_active = inproc_hwnd != 0 && IsWindow(inproc_hwnd) != 0;
+    debug_log_caret(&format!(
+        "sync cand show={} inproc={} hwnd={} visible={} pos=({},{}) size=({},{})",
+        show_cand,
+        inproc_ui_active,
+        inproc_hwnd,
+        if inproc_hwnd != 0 { IsWindowVisible(inproc_hwnd) } else { 0 },
+        cand_pos.0,
+        cand_pos.1,
+        cand_size.0,
+        cand_size.1
+    ));
     if hwnd_cand != 0 {
         if show_cand && !inproc_ui_active {
             SetWindowPos(
@@ -3189,6 +3385,10 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
             if !req.exe_name.is_empty() && req.exe_name != st.last_fg_exe {
                 st.last_fg_exe = req.exe_name.clone();
                 st.session.on_foreground_process_changed(&req.exe_name);
+                // 换了宿主进程：上一份组合不能跟着进入新输入框。
+                cancel_composition_state(st);
+                reset_candidate_anchor(st);
+                INPROC_ANCHOR_VALID.store(false, Ordering::Relaxed);
                 need_ui_sync = true;
             }
 
@@ -3198,9 +3398,9 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                     need_ui_sync = true;
                 }
                 "deactivate" => {
-                    st.session.input_buffer.clear();
-                    st.session.current_candidates.clear();
-                    st.session.pending_ghost_text = None;
+                    cancel_composition_state(st);
+                    reset_candidate_anchor(st);
+                    INPROC_ANCHOR_VALID.store(false, Ordering::Relaxed);
                     resp.eaten = false;
                     need_ui_sync = true;
                 }
@@ -3251,8 +3451,7 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                     ));
                     if caret_valid {
                         let (cand_w, cand_h) = cand_cur_size();
-                        st.cand_pos =
-                            clamp_to_work_area(caret_x, caret_y + 8, cand_w, cand_h);
+                        st.cand_pos = candidate_window_pos(caret_x, caret_y, cand_w, cand_h);
                     } else {
                         // TSF 坐标越界：旧逻辑会 clamp 到右下角并一直粘住。
                         // 改为基于真实 Win32 插入符/鼠标位置重新探测；兜底放在当前工作区底部中间。
@@ -3387,6 +3586,7 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                         .collect(),
                     selected: vm.selected_candidate_index,
                     sentence: vm.composed_full_sentence,
+                    candidate_start: 0,
                 });
                 need_ui_sync = true;
             }
@@ -3534,15 +3734,8 @@ unsafe extern "system" fn low_level_keyboard_proc(
         let mut hide_wins = (0isize, 0isize);
         if let Ok(mut guard) = GLOBAL_STATE.try_lock() {
             if let Some(st) = guard.as_mut() {
-                if !st.session.input_buffer.is_empty()
-                    || !st.session.current_candidates.is_empty()
-                    || st.session.pending_ghost_text.is_some()
-                {
-                    st.session.input_buffer.clear();
-                    st.session.current_candidates.clear();
-                    st.session.pending_ghost_text = None;
-                    st.eaten_vks = [false; 256];
-                }
+                cancel_composition_state(st);
+                reset_candidate_anchor(st);
                 hide_wins = (st.hwnd_status, st.hwnd_cand);
             }
         }
@@ -3552,6 +3745,8 @@ unsafe extern "system" fn low_level_keyboard_proc(
         if hide_wins.1 != 0 && IsWindowVisible(hide_wins.1) != 0 {
             ShowWindow(hide_wins.1, SW_HIDE);
         }
+        // 宿主进程内候选窗也要收到 visible=false，并借此解锁旧锚点。
+        sync_ui_windows();
         return CallNextHookEx(0, n_code, w_param, l_param);
     }
     // TSF 模式下常规桌面程序由进程内 TSF 接管（且避免捕获 ESET ekbdflt.sys 等安全驱动在进程外混淆的按键码），
@@ -3637,6 +3832,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
 
     let mut eat_key = false;
     let mut need_activate_win_search = false;
+    let mut need_cancel_sync = false;
     let mut text_to_send: Option<String> = None;
 
     if let Ok(mut guard) = GLOBAL_STATE.lock() {
@@ -3647,7 +3843,10 @@ unsafe extern "system" fn low_level_keyboard_proc(
             if !fg_exe.is_empty() && fg_exe != st.last_fg_exe {
                 st.last_fg_exe = fg_exe.clone();
                 st.session.on_foreground_process_changed(&fg_exe);
-                // 换宿主后旧锚点失效，下次按键重新定位
+                // 换宿主后旧组合和旧锚点一起失效；否则候选内容会跨程序残留。
+                cancel_composition_state(st);
+                reset_candidate_anchor(st);
+                need_cancel_sync = true;
                 INPROC_ANCHOR_VALID.store(false, Ordering::Relaxed);
             }
 
@@ -3660,9 +3859,15 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 eat_key = true;
             } else if alt || win_key || (ctrl && !matches!(vk, 0x25 | 0x27)) {
                 // 带有 Ctrl/Alt/Win 的快捷键（除 Ctrl+Left/Right 音节跳动外）全部原样放行
+                if need_cancel_sync {
+                    sync_ui_windows();
+                }
                 return CallNextHookEx(0, n_code, w_param, l_param);
             } else if st.session.english_passthrough_mode || caps_on {
                 // 英文直通模式或大写锁定开启时，直接放行
+                if need_cancel_sync {
+                    sync_ui_windows();
+                }
                 return CallNextHookEx(0, n_code, w_param, l_param);
             } else {
                 let composing = !st.session.input_buffer.is_empty();
@@ -3674,14 +3879,24 @@ unsafe extern "system" fn low_level_keyboard_proc(
                         if fg_exe.eq_ignore_ascii_case("startmenuexperiencehost.exe") {
                             need_activate_win_search = true;
                         }
-                        if !INPROC_ANCHOR_VALID.load(Ordering::Relaxed) {
+                        // 默认锚点交给宿主进程内 TSF DLL（星语做法）：它量到真实插入符时
+                        // 会通过 WM_APP_TSF_OVERLAY_ANCHOR 回传并置 INPROC_ANCHOR_VALID。
+                        // 但壳层宿主第一次按键常常只拿到 win_fallback，那种坐标现在不会再
+                        // 回传置位；这时才允许服务侧做一次探测，避免候选栏钉在窗口左上角。
+                        if is_shell_appcontainer_host(&fg_exe)
+                            && !INPROC_ANCHOR_VALID.load(Ordering::Relaxed)
+                        {
+                            let before = st.cand_pos;
                             st.cand_pos = resolve_caret_screen_pos(st.cand_pos);
+                            debug_log_caret(&format!(
+                                "hook fallback resolve exe={} before=({},{}) after=({},{})",
+                                fg_exe, before.0, before.1, st.cand_pos.0, st.cand_pos.1
+                            ));
                         }
-                        // 开始菜单 / 搜索走的是钩子路径（TIP 对 shell 宿主放行），
-                        // 锚点由宿主进程内的 TSF DLL 上报；只有拿不到时才退回探测/顶部居中。
                         debug_log_caret(&format!(
-                            "hook key exe={} -> cand_pos=({},{})",
-                            fg_exe, st.cand_pos.0, st.cand_pos.1
+                            "hook key exe={} -> cand_pos=({},{}) host_anchor={}",
+                            fg_exe, st.cand_pos.0, st.cand_pos.1,
+                            INPROC_ANCHOR_VALID.load(Ordering::Relaxed)
                         ));
                         let ch = (b'a' + (vk as u8 - 0x41)) as char;
                         let _ = st.session.process_key(VirtualKey::Char(ch));
@@ -3756,6 +3971,14 @@ unsafe extern "system" fn low_level_keyboard_proc(
         }
     }
 
+    // 开始菜单卡住每次必现，但普通宿主不复现；只给壳层宿主记一行按键结果，
+    // 用来区分「钩子没收到退格」和「收到了但被判为 PassThrough」。
+    if is_shell_appcontainer_host(&fg_exe) {
+        debug_log_caret(&format!(
+            "hook key done exe={} vk={} eat={}",
+            fg_exe, vk, eat_key
+        ));
+    }
     if need_activate_win_search {
         activate_windows_search_box_from_start_menu();
     }
@@ -3766,8 +3989,92 @@ unsafe extern "system" fn low_level_keyboard_proc(
         sync_ui_windows();
         return 1;
     }
+    if need_cancel_sync {
+        sync_ui_windows();
+    }
 
     CallNextHookEx(0, n_code, w_param, l_param)
+}
+
+/// 当前是否应当先等 DLL 上报真实插入符，暂不推送候选窗。
+///
+/// 只对壳层 AppContainer 宿主（开始菜单 / 搜索）生效，且仅在本次组合里
+/// 尚未收到真实锚点时生效，并且最多等 `HOST_ANCHOR_WAIT_MS`。
+///
+/// **一旦有了缓存锚点就完全不等待。** 这个等待原本是为了避免候选栏先在错误位置
+/// 闪一下，但它会**丢掉快速输入中间几个键的推送** —— 日志实测一次四码双拼：
+/// ```text
+/// [40939] vk=85 → sync → push_overlay wait host anchor   ← 跳过
+/// [41204] vk=66 → sync → overlay push send bytes=220     ← 只有这次推出去
+/// [41432] vk=85 → sync → push_overlay wait host anchor   ← 又跳过
+/// ```
+/// 用户看到的就是「已经输入 4 个编码，候选栏只显示 3 个」。有了缓存锚点之后，
+/// 服务侧的猜测值本来就是上次量到的真实位置，直接推比等更准也更快。
+unsafe fn should_wait_for_host_anchor() -> bool {
+    if !is_shell_appcontainer_host(&get_foreground_exe_name()) {
+        return false;
+    }
+    if INPROC_ANCHOR_VALID.load(Ordering::Relaxed) {
+        return false;
+    }
+    if SHELL_ANCHOR_CACHE
+        .lock()
+        .map(|c| c.is_some())
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let now = mono_ms();
+    let Ok(mut guard) = WAIT_ANCHOR_SINCE.lock() else {
+        return false;
+    };
+    match *guard {
+        None => {
+            *guard = Some(now);
+            true
+        }
+        Some(since) => now.saturating_sub(since) < HOST_ANCHOR_WAIT_MS,
+    }
+}
+
+/// 给某个宿主进程内的候选窗发一次「隐藏」推送。
+unsafe fn send_hide_push(hwnd: isize, pid: u32) {
+    let push = OverlayPush {
+        overlay: None,
+        anchor_x: 0,
+        anchor_y: 0,
+        owner_hint: 0,
+        use_host_anchor: true,
+    };
+    send_overlay_push(hwnd, pid, &push);
+}
+
+/// 只允许一个进程内候选窗可见：给其余仍可见的注册窗口各发一次隐藏。
+///
+/// 用户实测：在 Pulse 搜索栏敲第一个键时出现两个候选窗，位置偏的那个在第二个键
+/// 之后也不消失。查日志发现那个窗属于**另一个后台进程**（p32268）——服务在
+/// `select_inproc_registration()` 切到前台宿主之前，一直把候选推给它，它就挂在
+/// 屏幕上不动了。这里在每次真正推出可见候选后，把其余注册窗口收掉。
+unsafe fn hide_other_inproc_windows(active_hwnd: isize) {
+    let mut stale: Vec<(u32, isize)> = Vec::new();
+    if let Ok(regs) = INPROC_REGS.lock() {
+        for (pid, hwnd, _) in regs.iter() {
+            if *hwnd == active_hwnd || *hwnd == 0 || IsWindow(*hwnd) == 0 {
+                continue;
+            }
+            if IsWindowVisible(*hwnd) == 0 {
+                continue;
+            }
+            stale.push((*pid, *hwnd));
+        }
+    }
+    for (pid, hwnd) in stale {
+        debug_log_caret(&format!(
+            "hide stale inproc hwnd={} pid={} active={}",
+            hwnd, pid, active_hwnd
+        ));
+        send_hide_push(hwnd, pid);
+    }
 }
 
 /// 把当前候选 + 锚点推给宿主进程内 TSF 候选窗。
@@ -3775,9 +4082,24 @@ unsafe extern "system" fn low_level_keyboard_proc(
 /// 普通桌面宿主走 IPC 响应就能拿到候选；Immersive/AppContainer 宿主（开始菜单、搜索）
 /// 无法连 127.0.0.1 回环，只能由桌面服务通过 WM_COPYDATA 反向推送。
 unsafe fn push_overlay_to_inproc_ui() {
+    select_inproc_registration();
     let hwnd = INPROC_CAND_HWND.load(Ordering::Relaxed);
+    debug_log_caret(&format!("push_overlay begin hwnd={} valid={}", hwnd, IsWindow(hwnd)));
     if hwnd == 0 || IsWindow(hwnd) == 0 {
+        if let Ok(mut guard) = WAIT_ANCHOR_SINCE.lock() {
+            *guard = None;
+        }
         return;
+    }
+    // 壳层宿主第一次按键常常还没有真实插入符，服务侧 cand_pos 是窗口兜底点
+    // （开始菜单实测 (558,8)）。这时先短暂等一下 DLL 的 ANCHOR 消息再推，
+    // 避免候选栏先“飘”在屏幕顶部、随后才跳到搜索框。
+    // 只等 HOST_ANCHOR_WAIT_MS：等不到就照常推兜底坐标，绝不能永久不显示。
+    let wait_host_anchor = should_wait_for_host_anchor();
+    if !wait_host_anchor {
+        if let Ok(mut guard) = WAIT_ANCHOR_SINCE.lock() {
+            *guard = None;
+        }
     }
     let pid = INPROC_CAND_PID.load(Ordering::Relaxed);
     let push = {
@@ -3787,39 +4109,108 @@ unsafe fn push_overlay_to_inproc_ui() {
         let Some(st) = guard.as_ref() else {
             return;
         };
-        let overlay = if st.session.is_composing() {
-            let vm = st.session.build_view_model();
-            Some(TsfCandidateOverlay {
-                visible: true,
-                preedit: vm.preedit_text,
-                candidates: vm.visible_candidates.iter().map(|c| c.text.clone()).collect(),
-                selected: vm.selected_candidate_index,
-                sentence: vm.composed_full_sentence,
-            })
-        } else {
-            None
-        };
-        OverlayPush {
-            overlay,
-            anchor_x: st.cand_pos.0,
-            anchor_y: st.cand_pos.1,
-            owner_hint: 0,
+        let composing = st.session.is_composing();
+        // 组合结束就复位等待起点，下次组合重新从 0 开始等。
+        if !composing {
+            if let Ok(mut g) = WAIT_ANCHOR_SINCE.lock() {
+                *g = None;
+            }
         }
+        if composing && wait_host_anchor {
+            debug_log_caret("push_overlay wait host anchor");
+            return;
+        }
+        let prev = LAST_PUSH_COMPOSING.swap(composing, Ordering::Relaxed);
+        // 这条 WM_COPYDATA 路径是给 AppContainer 宿主（不能连 TCP 回环）兜底用的，
+        // 由 sync_ui_windows() 每帧触发，是「状态快照」而非响应式消息。
+        // 非 composing 时每帧都推 overlay=None 会让 DLL 侧 `unwrap_or_default()`
+        // → visible=false → 每帧 hide，把 IPC 路径（resp.overlay）刚显示的候选窗
+        // 反复关掉（表现为打字时候选栏一闪就没/根本不显示，但空格仍能上屏）。
+        // 因此隐藏推送只在 composing=true→false 的边沿发一次：AppContainer 上屏后
+        // 仍获得一次性隐藏指令，普通宿主则不再被空快照反复误伤。
+        let push = if !composing {
+            if !prev {
+                return;
+            }
+            // true→false 边沿：推一次 None 让 AppContainer 收起候选窗。
+            OverlayPush {
+                overlay: None,
+                anchor_x: st.cand_pos.0,
+                anchor_y: st.cand_pos.1,
+                owner_hint: 0,
+                use_host_anchor: true,
+            }
+        } else {
+            let vm = st.session.build_view_model();
+            OverlayPush {
+                overlay: Some(TsfCandidateOverlay {
+                    visible: true,
+                    preedit: vm.preedit_text,
+                    candidates: vm.visible_candidates.iter().map(|c| c.text.clone()).collect(),
+                    selected: vm.selected_candidate_index,
+                    sentence: vm.composed_full_sentence,
+                    candidate_start: 0,
+                }),
+                anchor_x: st.cand_pos.0,
+                anchor_y: st.cand_pos.1,
+                owner_hint: 0,
+                use_host_anchor: true,
+            }
+        };
+        push
     };
-    let Ok(json) = serde_json::to_string(&push) else {
+    let visible = push.overlay.is_some();
+    send_overlay_push(hwnd, pid, &push);
+    if visible {
+        // 推完可见候选后，把其他注册进程里还挂着的候选窗收掉，避免双显/残影。
+        hide_other_inproc_windows(hwnd);
+    }
+}
+
+/// 把一份 OverlayPush 通过 WM_COPYDATA 发给指定进程内的候选窗。
+unsafe fn send_overlay_push(hwnd: isize, pid: u32, push: &OverlayPush) {
+    if hwnd == 0 || IsWindow(hwnd) == 0 {
+        return;
+    }
+    let Ok(json) = serde_json::to_string(push) else {
         return;
     };
+
+    // 同一候选窗 + 同一份内容不重复推送。
+    // 之前 REGISTER/ANCHOR/钩子/sync 都可能触发 push，SearchHost 里会形成
+    // "服务 SendMessage -> DLL WndProc -> REGISTER -> 服务 sync/push" 的重入风暴。
+    if let Ok(mut guard) = LAST_OVERLAY_PUSH.lock() {
+        if guard.as_ref() == Some(&(hwnd, pid, json.clone())) {
+            return;
+        }
+        *guard = Some((hwnd, pid, json.clone()));
+    }
+
     let mut cd = COPYDATASTRUCT {
         dw_data: pid as usize,
         cb_data: json.len() as u32,
         lp_data: json.as_ptr() as *mut std::ffi::c_void,
     };
-    SendMessageW(
+    // 绝不在全局低级键盘钩子里无限期等待宿主 WndProc。开始菜单卡住时，
+    // SearchHost 主线程可能正忙/重入；SendMessageW 会把服务钩子也一起拖死。
+    // SendMessageTimeoutW 仍由系统完成 WM_COPYDATA 跨进程封送，超时即放弃本帧。
+    const SMTO_ABORTIFHUNG: u32 = 0x0002;
+    let ret = SendMessageTimeoutW(
         hwnd,
         WM_COPYDATA,
         std::process::id() as usize,
         &mut cd as *mut COPYDATASTRUCT as isize,
+        SMTO_ABORTIFHUNG,
+        50,
+        std::ptr::null_mut(),
     );
+    debug_log_caret(&format!(
+        "overlay push send hwnd={} pid={} bytes={} ret={}",
+        hwnd,
+        pid,
+        json.len(),
+        ret
+    ));
 }
 
 /// 悬浮候选框窗口过程（`WS_EX_NOACTIVATE` 无焦点点击）
@@ -3858,11 +4249,45 @@ unsafe extern "system" fn wnd_proc_cand(
         }
         WM_APP_TSF_OVERLAY_REGISTER => {
             // 宿主进程内的 TSF DLL 注册自己的候选窗 HWND；
-            // 之后本服务不再画跨进程浮窗，改为 WM_COPYDATA 推送候选数据。
-            INPROC_CAND_PID.store(w_param as u32, Ordering::Relaxed);
-            INPROC_CAND_HWND.store(l_param as isize, Ordering::Relaxed);
+            // l_param=0 表示该进程的候选窗已销毁，需要注销。
+            let new_pid = w_param as u32;
+            let new_hwnd = l_param as isize;
+            if new_hwnd == 0 {
+                if let Ok(mut regs) = INPROC_REGS.lock() {
+                    regs.retain(|(pid, _, _)| *pid != new_pid);
+                }
+                select_inproc_registration();
+                sync_ui_windows();
+                return 0;
+            }
+
+            let mut old_hwnd = 0isize;
+            if let Ok(mut regs) = INPROC_REGS.lock() {
+                if let Some(slot) = regs.iter_mut().find(|(pid, _, _)| *pid == new_pid) {
+                    old_hwnd = slot.1;
+                    slot.1 = new_hwnd;
+                    slot.2 = mono_ms();
+                } else {
+                    regs.push((new_pid, new_hwnd, mono_ms()));
+                }
+            }
+            // 同一进程重建候选窗：旧窗若仍有效，主动隐藏，避免同进程双窗。
+            if old_hwnd != 0 && old_hwnd != new_hwnd && IsWindow(old_hwnd) != 0 {
+                let hide_push = OverlayPush {
+                    overlay: None,
+                    anchor_x: 0,
+                    anchor_y: 0,
+                    owner_hint: 0,
+                    use_host_anchor: true,
+                };
+                send_overlay_push(old_hwnd, new_pid, &hide_push);
+            }
+            // 从多宿主注册表里选出「前台进程优先」的窗口；服务浮窗据此让位。
+            select_inproc_registration();
+            // sync_ui_windows() 内部已经会调用 push_overlay_to_inproc_ui()；
+            // 这里不能再手动 push 一次，否则 REGISTER 会连发两份 WM_COPYDATA，
+            // SearchHost 中一份推送会再次触发 REGISTER，形成重入风暴。
             sync_ui_windows();
-            push_overlay_to_inproc_ui();
             0
         }
         WM_APP_TSF_OVERLAY_ANCHOR => {
@@ -3870,9 +4295,47 @@ unsafe extern "system" fn wnd_proc_cand(
             // 服务自己的跨进程探测拿不到这个坐标，必须信任 DLL 的上报。
             let x = w_param as i32;
             let y = l_param as i32;
+            // 记进壳层缓存：下次开菜单时第一次按键就能直接用，不必等 DLL 再量一次
+            // （搜索框是空文档时根本量不到）。
+            let fg_exe = get_foreground_exe_name();
+            if is_shell_appcontainer_host(&fg_exe) && x > 0 && y > 0 {
+                let hwnd_fg = unsafe { GetForegroundWindow() };
+                if hwnd_fg != 0 {
+                    let mut wr: RECT = unsafe { std::mem::zeroed() };
+                    if unsafe { GetWindowRect(hwnd_fg, &mut wr) } != 0
+                        && wr.right > wr.left
+                        && wr.bottom > wr.top
+                    {
+                        // 只缓存「落在面板附近」的锚点。实测 DLL 曾上报过
+                        // (114,2406) 这种屏幕外的兜底值，缓存下来之后连续两次
+                        // 开菜单都被拉到那儿，必须先过滤。
+                        const MARGIN: i32 = 128;
+                        let sane = x >= wr.left - MARGIN
+                            && x <= wr.right + MARGIN
+                            && y >= wr.top - MARGIN
+                            && y <= wr.bottom + MARGIN;
+                        if sane {
+                            if let Ok(mut cache) = SHELL_ANCHOR_CACHE.lock() {
+                                *cache = Some((
+                                    fg_exe.clone(),
+                                    [wr.left, wr.top, wr.right, wr.bottom],
+                                    x,
+                                    y,
+                                ));
+                            }
+                        } else {
+                            debug_log_caret(&format!(
+                                "skip caching insane anchor ({},{}) panel=({},{},{},{})",
+                                x, y, wr.left, wr.top, wr.right, wr.bottom
+                            ));
+                        }
+                    }
+                }
+            }
             if let Ok(mut guard) = GLOBAL_STATE.lock() {
                 if let Some(st) = guard.as_mut() {
-                    st.cand_pos = (x, y);
+                    let (w, h) = cand_cur_size();
+                    st.cand_pos = candidate_window_pos(x, y, w, h);
                 }
             }
             INPROC_ANCHOR_VALID.store(true, Ordering::Relaxed);
@@ -4412,6 +4875,18 @@ unsafe extern "system" fn wnd_proc_status(
             show_settings_window();
             0
         }
+        WM_APP_TSF_CANCEL_COMPOSITION => {
+            // 宿主进程内 TSF 焦点丢失：只取消输入，不改 Tip 激活状态。
+            if let Ok(mut guard) = GLOBAL_STATE.lock() {
+                if let Some(st) = guard.as_mut() {
+                    cancel_composition_state(st);
+                    reset_candidate_anchor(st);
+                }
+            }
+            INPROC_ANCHOR_VALID.store(false, Ordering::Relaxed);
+            sync_ui_windows();
+            0
+        }
         WM_APP_TSF_TIP_STATE => {
             let active = w_param != 0;
             let pid = l_param as u32;
@@ -4419,13 +4894,14 @@ unsafe extern "system" fn wnd_proc_status(
             if !active {
                 if let Ok(mut guard) = GLOBAL_STATE.lock() {
                     if let Some(st) = guard.as_mut() {
-                        st.session.input_buffer.clear();
-                        st.session.current_candidates.clear();
-                        st.session.pending_ghost_text = None;
+                        cancel_composition_state(st);
+                        reset_candidate_anchor(st);
                     }
                 }
+                INPROC_ANCHOR_VALID.store(false, Ordering::Relaxed);
             }
             update_status_bar_visibility(hwnd);
+            sync_ui_windows();
             0
         }
         WM_APP_TSF_SHIFT_ARMED => {
@@ -8041,6 +8517,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             1, /* MSGFLT_ALLOW */
             std::ptr::null_mut(),
         );
+        // AppContainer 宿主（开始菜单/搜索框）切换输入框时也要能通知服务取消组合。
+        let _ = ChangeWindowMessageFilterEx(
+            hwnd_status,
+            WM_APP_TSF_CANCEL_COMPOSITION,
+            1, /* MSGFLT_ALLOW */
+            std::ptr::null_mut(),
+        );
         // AppContainer 宿主（SearchHost/StartMenuExperienceHost）内的 TSF DLL
         // 是低完整性级别，注册进程内候选窗的窗口消息必须显式放行，否则被 UIPI 丢弃。
         let _ = ChangeWindowMessageFilterEx(
@@ -8140,4 +8623,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_sentinel_caret_point;
+
+    /// 回归：12:48 日志里 Chrome 地址栏上报 `(500,64)`，旧哨兵 `x == 500`
+    /// 把它判为无效，re-resolve 到 `(457,54)`，候选栏横向漂移 43px。
+    #[test]
+    fn caret_sentinel_is_a_pair_not_a_single_component() {
+        assert!(is_sentinel_caret_point(0, 0));
+        assert!(is_sentinel_caret_point(500, 500));
+
+        assert!(!is_sentinel_caret_point(500, 64)); // Chrome 地址栏
+        assert!(!is_sentinel_caret_point(64, 500)); // 对称情况
+        assert!(!is_sentinel_caret_point(500, 493)); // 底部输入框
+        assert!(!is_sentinel_caret_point(0, 500));
+        assert!(!is_sentinel_caret_point(500, 0));
+        assert!(!is_sentinel_caret_point(834, 64)); // Chrome 地址栏另一种上报
+    }
 }

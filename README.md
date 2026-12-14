@@ -48,7 +48,7 @@
 
 ## 🛠️ 从源码构建（开发者）
 
-环境要求：Windows 10/11、Rust stable（项目使用 `x86_64-pc-windows-gnu` 工具链开发）。
+环境要求：Windows 10/11、Rust stable（CI 使用 `x86_64-pc-windows-msvc`；MinGW 旧路径仍可用）。
 
 ```powershell
 # 1. 下载开源词库并编译二进制词库 data\compiled\merged_lexicon.bin
@@ -64,6 +64,39 @@ powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version 0.
 
 > [!TIP]
 > 如果仓库路径包含中文，MinGW 链接器可能因为路径编码出错。可以参考 `.cargo/config.toml.example`，把构建目录设置到纯英文路径。
+
+### 一键生成 Windows 安装包
+
+只生成正常安装版 `setup.exe`（不生成免安装 zip）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1 -Version 0.2.7 -SkipLexiconDownload -NoZip
+```
+
+产物：`release\RustAI-Pinyin-IME-v0.2.7-setup.exe`。
+
+- 需要 Inno Setup 6：`winget install JRSoftware.InnoSetup`；已安装时脚本会自动调用 `ISCC.exe` 打 exe，没装则只生成 zip 并提示。
+- `-SkipLexiconDownload` 表示使用已编译好的 `data\compiled\merged_lexicon.bin`；首次构建请先执行上面的 `sync_open_lexicons.ps1`。
+- 去掉 `-NoZip` 会同时生成免安装 zip（CI / Release 用）；本地交付只需要 exe 时保留 `-NoZip`。
+- 需要支持 WPS 等 32 位程序时，先执行 `rustup target add i686-pc-windows-msvc`，脚本会自动编入 32 位 TSF DLL。
+
+### 本机调试候选栏（不打包、不重装）
+
+改动候选栏 / 锚点时，不必每次生成 49MB 安装包再走安装向导。本机直接替换已安装组件：
+
+```powershell
+# 编译并重组 stage（复用现有词库，不打 zip / 不调 Inno Setup），然后替换服务 exe 并重启，最后跟日志
+powershell -ExecutionPolicy Bypass -File scripts\dev_reload.ps1 -Build -Tail
+
+# 只重载宿主进程内的 TSF DLL（需管理员），重启一个测试宿主（记事本）让它加载新 DLL
+powershell -ExecutionPolicy Bypass -File scripts\dev_reload.ps1 -Component Dll -Tail
+```
+
+- `-Component Service|Dll|All` 选择替换哪一部分；服务 exe 可直接热替换，DLL 必须重启宿主进程才能生效。
+- `-TargetProcess chrome` 可指定重启哪个宿主（默认重启记事本）；`tasklist /m ime_tsf_win.dll` 可看哪些进程仍持有旧 DLL。
+- `-Tail` 实时跟日志。诊断时看两个文件：
+  - `%TEMP%\ime_caret_debug.log`（服务侧）：`key_down ... raw/mapped/valid` 与 `sync cand ... inproc=... hwnd=...`；
+  - `%TEMP%\ime_inproc_debug.log`（宿主进程内）：`enter update_overlay` / `ensure_window -> hwnd` / `CreateWindowEx owner=... hwnd=... err=...`，用来判断进程内候选窗为什么没创建。此日志无需设置环境变量，写满 512KB 自动停止。
 
 ### 项目结构
 

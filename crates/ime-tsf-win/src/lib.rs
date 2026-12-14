@@ -16,7 +16,8 @@ pub use tsf_com::{
     invalidate_tsf_active_cache, is_our_tip_active_in_tsf, is_shell_appcontainer_host,
     is_tsf_com_registered, registered_tip_dll_path, registered_tip_dll_path_x86, send_tsf_ipc,
     TsfCandidateOverlay, TsfIpcRequest, TsfIpcResponse, TSF_IPC_PORT,
-    WM_APP_TSF_OVERLAY_ANCHOR, WM_APP_TSF_SHIFT_ARMED, WM_APP_TSF_TIP_STATE,
+    WM_APP_TSF_CANCEL_COMPOSITION, WM_APP_TSF_OVERLAY_ANCHOR, WM_APP_TSF_SHIFT_ARMED,
+    WM_APP_TSF_TIP_STATE,
 };
 #[cfg(target_os = "windows")]
 pub use inproc_ui::{OverlayPush, WM_APP_TSF_OVERLAY_PUSH, WM_APP_TSF_OVERLAY_REGISTER};

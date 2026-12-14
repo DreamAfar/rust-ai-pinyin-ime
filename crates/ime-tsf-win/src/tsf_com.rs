@@ -8,7 +8,7 @@
 //!      将「Rust AI 拼音输入法」正式注册到 Windows 语言栏（`Win + Space` 可见、可选，兼容桌面与 UWP/Immersive 应用）。
 //! 2. **原生光标定位 (`ITfContextView::GetTextExt`) 与原生文本上屏 (`ITfInsertAtSelection`)**：
 //!    - 每次按键通过只读/读写 `ITfEditSession` 调用 `ITfContextView::GetTextExt` 获取目标应用真实的输入插入符屏幕像素坐标；
-//!    - 通过本地回环 IPC (`127.0.0.1:18435`) 请求中央引擎服务 (`RustAI拼音输入法_全局版.exe`) 执行 57 万词库 + AI 重排并渲染候选窗；
+//!    - 通过本地回环 IPC (`127.0.0.1:18435`) 请求中央引擎服务 (`RustAI拼音输入法.exe`) 执行 57 万词库 + AI 重排并渲染候选窗；
 //!    - 选词完成时通过 `ITfInsertAtSelection::InsertTextAtSelection` 将文本直接写入目标应用文档，告别 `SendInput` 模拟按键！
 
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,7 @@ use std::ffi::c_void;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -29,6 +29,9 @@ pub const WM_APP_TSF_TIP_STATE: u32 = 0x8000 + 0x7B;
 pub const WM_APP_TSF_SHIFT_ARMED: u32 = 0x8000 + 0x7C;
 /// AppContainer 宿主内的 TSF DLL 把进程内量到的光标锚点报给桌面服务。
 pub const WM_APP_TSF_OVERLAY_ANCHOR: u32 = 0x8000 + 0x80;
+/// 宿主进程内 TSF 焦点丢失时通知中央服务：取消当前组合、收起候选窗。
+/// 与 Tip State 不同，这条消息只清输入状态，不改变「本输入法在该进程是否激活」。
+pub const WM_APP_TSF_CANCEL_COMPOSITION: u32 = 0x8000 + 0x81;
 
 /// TSF 客户端与中央守护服务之间的 IPC 请求包
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +62,9 @@ pub struct TsfCandidateOverlay {
     pub candidates: Vec<String>,
     pub selected: usize,
     pub sentence: String,
+    /// 候选窗在上下空间不足时可能只显示当前页的一段；记录段首下标以保持序号正确。
+    #[serde(default)]
+    pub candidate_start: usize,
 }
 
 /// TSF 中央守护服务返回的响应包
@@ -439,6 +445,22 @@ pub struct ITfContextView {
     pub lp_vtbl: *const ITfContextViewVtbl,
 }
 
+/// `ITfDocumentMgr` 只用 `GetTop` / `GetBase`，其余槽位保留占位。
+///
+/// 用途：桌面服务用低级键盘钩子吃掉了按键，宿主的消息队列根本收不到 WM_KEYDOWN，
+/// 于是 `ITfKeyEventSink::OnKeyDown` 不会被调用。这时只能从 `ITfThreadMgr::GetFocus`
+/// 反查当前文档管理器，再拿上下文 → 视图去量坐标。
+#[repr(C)]
+pub struct ITfDocumentMgrVtbl {
+    pub base: IUnknownVtbl,
+    pub create_context: *const c_void,
+    pub push: *const c_void,
+    pub pop: *const c_void,
+    pub get_top: unsafe extern "system" fn(*mut c_void, *mut *mut ITfContext) -> HRESULT,
+    pub get_base: unsafe extern "system" fn(*mut c_void, *mut *mut ITfContext) -> HRESULT,
+    pub enum_contexts: *const c_void,
+}
+
 #[repr(C)]
 pub struct ITfInsertAtSelectionVtbl {
     pub base: IUnknownVtbl,
@@ -721,10 +743,52 @@ static DLL_REF_COUNT: AtomicI32 = AtomicI32::new(0);
 #[export_name = "RUST_AI_IME_ACTIVE_TIP_COUNT"]
 pub static ACTIVE_TIP_COUNT: AtomicI32 = AtomicI32::new(0);
 static LAST_CARET_RECT: Mutex<(i32, i32)> = Mutex::new((0, 0));
-/// 上次同步查询遇到 TS_E_NOLAYOUT：编辑会话退出后补一次异步查询，立即纠正锚点。
+/// 最近一次光标坐标是否来自真实插入符测量，而不是窗口兜底（win_fallback）。
+/// 兜底坐标只是「窗口左+24, 底-60」，开始菜单/WorkBuddy 拿它当真实光标会让
+/// 候选栏钉死在窗口角上，并且服务侧探到的真实坐标永远被宿主锚点压住。
+static LAST_CARET_AUTHORITATIVE: AtomicBool = AtomicBool::new(false);
+/// 上次同步查询遇到 TS_E_NOLAYOUT 或只拿到兜底坐标：编辑会话退出后补一次异步查询。
 static TSF_CARET_RETRY: AtomicBool = AtomicBool::new(false);
 static LOCAL_SHIFT_TAP_ARMED: AtomicBool = AtomicBool::new(false);
 static COMMIT_POLLER_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// TIP 激活时缓存的 `ITfThreadMgr` 裸指针（已 AddRef），供
+/// `measure_anchor_from_thread_mgr()` 在**没有按键**的情况下反查焦点上下文。
+///
+/// 为什么要缓存：服务侧的低级键盘钩子把字母键吃掉了（`CallNextHookEx` 不调、返回 1），
+/// 按键不会进入宿主消息队列，`ITfKeyEventSink::OnKeyDown` 因此一次都不会被调用。
+/// 实测日志：开始菜单里只有在 `eat=false` 的键（Ctrl、非组合态的退格）之后才会冒出
+/// `host anchor (...)` —— 这也正好解释了用户说的「按一下 Ctrl 位置就对了」。
+static TIP_THREAD_MGR: AtomicUsize = AtomicUsize::new(0);
+/// TIP 对象指针（`TsfTextServiceCom`，即各 sink 的 `this`）。
+/// `measure_anchor_from_thread_mgr()` 需要它才能调 `update_caret_from_context`
+/// 复用那套多级光标查询（`RequestEditSession` 需要 `client_id`）。
+static TIP_THIS: AtomicUsize = AtomicUsize::new(0);
+/// 最近一次光标坐标来自哪一级回退。只在排查时用（写进 `ime_inproc_debug.log`），
+/// 因为「同一台机器同一位置，有时对有时错」只能靠它区分是哪条分支在作怪。
+static LAST_CARET_SOURCE: AtomicU8 = AtomicU8::new(SRC_NONE);
+const SRC_NONE: u8 = 0;
+const SRC_TEXT_EXT_CARET: u8 = 1;
+const SRC_TEXT_EXT_SELECTION: u8 = 2;
+const SRC_SYS_CARET: u8 = 3;
+const SRC_GET_CARET_POS: u8 = 4;
+const SRC_ZERO_HEIGHT: u8 = 5;
+const SRC_SCREEN_EXT: u8 = 6;
+const SRC_WIN_FALLBACK: u8 = 7;
+
+/// 最近一次光标坐标的来源标签，供进程内 UI 的日志打印。
+pub fn last_caret_source() -> &'static str {
+    match LAST_CARET_SOURCE.load(Ordering::Relaxed) {
+        SRC_TEXT_EXT_CARET => "text_ext_caret",
+        SRC_TEXT_EXT_SELECTION => "text_ext_selection",
+        SRC_SYS_CARET => "sys_caret",
+        SRC_GET_CARET_POS => "get_caret_pos",
+        SRC_ZERO_HEIGHT => "zero_height",
+        SRC_SCREEN_EXT => "screen_ext",
+        SRC_WIN_FALLBACK => "win_fallback",
+        _ => "none",
+    }
+}
 
 /// Win32 `KEYBDINPUT`（`dwExtraInfo` 为指针宽度，兼容 x64 与 x86 32 位 DLL）
 #[cfg(target_os = "windows")]
@@ -840,6 +904,19 @@ fn current_exe_basename() -> String {
         .unwrap_or_default()
 }
 
+/// 当前宿主进程本身是不是壳层 AppContainer 组件（开始菜单 / 搜索 / 锁屏）。
+///
+/// 进程内候选窗用这个判断要不要走「主动量锚点」那条路：只有壳层宿主会被服务
+/// 吃掉按键，也只有它们需要绕开 `OnKeyDown`。普通桌面程序千万别走
+/// `GetScreenExt` —— 那是整个编辑区矩形，拿它的下沿当光标会飘到窗口底部。
+///
+/// 结果按进程缓存：进程名不会变，而这条判断现在位于每次按键的热路径上
+/// （`set_host_anchor_with_owner_ex` 用它决定要不要写锚点缓存）。
+pub fn is_current_process_shell_host() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| is_shell_appcontainer_host(&current_exe_basename()))
+}
+
 /// 判断宿主进程是否为受 Windows AppContainer 沙箱网络隔离及 DWM Immersive 层级限制的系统壳层组件
 /// （如 Win11 搜索 `SearchHost.exe`、开始菜单 `StartMenuExperienceHost.exe` 等）。
 /// 在这些进程内，本 TSF DLL 保持激活以接管系统输入法焦点（防止系统回退到微软拼音/小狼毫），
@@ -858,8 +935,7 @@ pub fn is_shell_appcontainer_host(exe_name: &str) -> bool {
     )
 }
 
-/// 为输入法安装目录授予 ALL APPLICATION PACKAGES (`S-1-15-2-1`) 与 ALL RESTRICTED APPLICATION PACKAGES (`S-1-15-2-2`)
-/// 的读取与执行权限，确保 `SearchHost.exe` / `StartMenuExperienceHost.exe` 等 AppContainer 进程可正常加载 `ime_tsf_win.dll`
+/// 为输入法安装目录授予 ALL APPLICATION PACKAGES (`S-1-15-2-1`) 与 ALL RESTRICTED APPLICATION PACKAGES (`S-1-15-2-2`)/// 的读取与执行权限，确保 `SearchHost.exe` / `StartMenuExperienceHost.exe` 等 AppContainer 进程可正常加载 `ime_tsf_win.dll`
 pub fn ensure_appcontainer_dir_acl(dir: &std::path::Path) {
     #[cfg(target_os = "windows")]
     {
@@ -1038,13 +1114,72 @@ unsafe fn system_caret_screen_point() -> Option<(i32, i32)> {
     Some((pts[0], pts[3]))
 }
 
+/// 取当前文本上下文对应的宿主窗口（active view 的 GA_ROOT），用于 DPI 换算与坐标校验。
+#[cfg(target_os = "windows")]
+unsafe fn caret_ref_window(ctx: *mut ITfContext) -> isize {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> isize;
+        fn GetAncestor(h_wnd: isize, ga_flags: u32) -> isize;
+    }
+    if ctx.is_null() {
+        return GetForegroundWindow();
+    }
+    let mut view: *mut ITfContextView = null_mut();
+    let mut wnd = 0isize;
+    if ((*(*ctx).lp_vtbl).get_active_view)(ctx, &mut view) == S_OK && !view.is_null() {
+        ((*(*view).lp_vtbl).get_wnd)(view, &mut wnd);
+        ((*(*view).lp_vtbl).base.release)(view as *mut c_void);
+    }
+    if wnd == 0 {
+        return GetForegroundWindow();
+    }
+    let root = GetAncestor(wnd, 2 /* GA_ROOT */);
+    if root != 0 { root } else { wnd }
+}
+
 /// 星语式多级光标锚点查询（在宿主 GUI 线程的 edit session 内执行）。
 ///
+/// 与 `WeaselTSF::_QueryCompositionPositionSync` 对齐：
 /// 1. `ITfContextView::GetTextExt` 查折叠到起点的选区；
 /// 2. 失败 / 零高度时用未折叠的完整选区再查一次（很多宿主只给整段排版）；
-/// 3. 回退 Win32 caret（`GUITHREADINFO`）、`GetFocus+GetCaretPos`、零高度 TSF 坐标；
-/// 4. `TS_E_NOLAYOUT` 标记调用方补一次异步 edit session。
-unsafe fn query_caret_multilevel(ctx: *mut ITfContext, ec: u32) -> (Option<(i32, i32)>, bool) {
+/// 3. 回退 Win32 caret（`GUITHREADINFO`）、`GetFocus+GetCaretPos`、零高度 TSF 坐标、
+///    最后兜底前景窗口底部（星语 `win_fallback`）；
+/// 4. 剔除 `(0,0)` / 窗口角点这类假坐标（星语 `is_corner_point`）；
+/// 5. `TS_E_NOLAYOUT` 标记调用方补一次异步 edit session；
+/// 6. **LogicalToPhysicalPointForPerMonitorDPI**：DPI 未感知宿主给出的是逻辑坐标，
+///    必须按宿主窗口换算成物理像素，否则候选窗会偏移到错误位置（星语
+///    `_SetCompositionPosition` 的 OOP 分支做的正是这一步）。
+unsafe fn query_caret_multilevel(
+    ctx: *mut ITfContext,
+    ec: u32,
+) -> (Option<(i32, i32)>, bool, bool) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn LogicalToPhysicalPointForPerMonitorDPI(hwnd: isize, lp_point: *mut i32) -> i32;
+    }
+    let (raw, need_retry, authoritative) = query_caret_multilevel_raw(ctx, ec);
+    let converted = raw.map(|(x, y)| {
+        let hwnd = caret_ref_window(ctx);
+        if hwnd == 0 {
+            return (x, y);
+        }
+        let mut pt = [x, y];
+        if LogicalToPhysicalPointForPerMonitorDPI(hwnd, pt.as_mut_ptr()) != 0 {
+            (pt[0], pt[1])
+        } else {
+            (x, y)
+        }
+    });
+    (converted, need_retry, authoritative)
+}
+
+/// 实际的多级查询（返回宿主坐标系原始点；DPI 换算由外层负责）。
+/// 第三个返回值表示坐标是否来自真实插入符，而不是窗口兜底。
+unsafe fn query_caret_multilevel_raw(
+    ctx: *mut ITfContext,
+    ec: u32,
+) -> (Option<(i32, i32)>, bool, bool) {
     #[link(name = "user32")]
     extern "system" {
         fn GetForegroundWindow() -> isize;
@@ -1089,6 +1224,15 @@ unsafe fn query_caret_multilevel(ctx: *mut ITfContext, ec: u32) -> (Option<(i32,
             && rc[1] >= wr[1] - MARGIN
             && rc[1] <= wr[3] + MARGIN
     };
+    // 星语 is_corner_point：窗口左上角/右下角的 0 高度矩形是宿主「还没有排版」的哨兵值，
+    // 直接采用会把候选钉在屏幕角上。
+    let is_corner_point = |rc: &[i32; 4]| -> bool {
+        if !has_wr || rc[3] > rc[1] || rc[2] > rc[0] {
+            return false;
+        }
+        (rc[0] - wr[0]).abs() <= 2 && (rc[1] - wr[1]).abs() <= 2
+            || (rc[0] - wr[2]).abs() <= 2 && (rc[1] - wr[3]).abs() <= 2
+    };
 
     let mut sel = TF_SELECTION {
         range: null_mut(),
@@ -1115,12 +1259,13 @@ unsafe fn query_caret_multilevel(ctx: *mut ITfContext, ec: u32) -> (Option<(i32,
             rc.as_mut_ptr() as *mut RECT,
             &mut clipped,
         );
-        if hr == S_OK && in_window(&rc) {
+        if hr == S_OK && in_window(&rc) && !is_corner_point(&rc) {
             if rc[3] > rc[1] {
                 let p = (rc[0], rc[3]);
                 ((*(*sel.range).lp_vtbl).base.release)(sel.range as *mut c_void);
                 ((*(*view).lp_vtbl).base.release)(view as *mut c_void);
-                return (Some(p), false);
+                LAST_CARET_SOURCE.store(SRC_TEXT_EXT_CARET, Ordering::Relaxed);
+                return (Some(p), false, true);
             }
             zero_height_tsf = Some(rc);
         }
@@ -1150,13 +1295,14 @@ unsafe fn query_caret_multilevel(ctx: *mut ITfContext, ec: u32) -> (Option<(i32,
                     rc2.as_mut_ptr() as *mut RECT,
                     &mut clipped2,
                 );
-                if hr2 == S_OK && in_window(&rc2) && rc2[3] > rc2[1] {
+                if hr2 == S_OK && in_window(&rc2) && !is_corner_point(&rc2) && rc2[3] > rc2[1] {
                     rc = rc2;
                     let p = (rc[0], rc[3]);
                     ((*(*sel2.range).lp_vtbl).base.release)(sel2.range as *mut c_void);
                     ((*(*sel.range).lp_vtbl).base.release)(sel.range as *mut c_void);
                     ((*(*view).lp_vtbl).base.release)(view as *mut c_void);
-                    return (Some(p), false);
+                    LAST_CARET_SOURCE.store(SRC_TEXT_EXT_SELECTION, Ordering::Relaxed);
+                    return (Some(p), false, true);
                 }
                 if hr2 == TS_E_NOLAYOUT {
                     hr = hr2;
@@ -1166,12 +1312,34 @@ unsafe fn query_caret_multilevel(ctx: *mut ITfContext, ec: u32) -> (Option<(i32,
         }
         ((*(*sel.range).lp_vtbl).base.release)(sel.range as *mut c_void);
     }
+    // 记下视图自身的屏幕矩形，作为 `GetTextExt` 完全失败时的兜底。
+    //
+    // 开始菜单 / 搜索（SearchHost.exe）里 `GetTextExt` 一律返回 TS_E_NOLAYOUT，
+    // `GetWindowRect(view 窗口)` 也拿不到有效矩形，于是这里只能退到「窗口角」，
+    // 而服务侧又只有整个开始菜单面板的矩形 —— 结果就是候选栏被丢到屏幕顶部。
+    // `GetScreenExt` 正是 TSF 为「拿到这个视图在屏幕上的位置」准备的接口，
+    // 拿到的就是搜索框本身，比任何窗口猜测都准。
+    let mut screen_ext: Option<[i32; 4]> = None;
+    if !view.is_null() {
+        let mut rc_ext = [0i32; 4];
+        if ((*(*view).lp_vtbl).get_screen_ext)(view, rc_ext.as_mut_ptr() as *mut RECT) == S_OK
+            && rc_ext[2] > rc_ext[0]
+            && rc_ext[3] > rc_ext[1]
+            && rc_ext[0] > -10000
+            && rc_ext[1] > -10000
+            && rc_ext[0] < 30000
+            && rc_ext[1] < 30000
+        {
+            screen_ext = Some(rc_ext);
+        }
+    }
     ((*(*view).lp_vtbl).base.release)(view as *mut c_void);
 
     let need_retry = hr == TS_E_NOLAYOUT;
     // 回退 1：宿主自绘的 Win32 插入符（GetGUIThreadInfo）
     if let Some(p) = system_caret_screen_point() {
-        return (Some(p), need_retry);
+        LAST_CARET_SOURCE.store(SRC_SYS_CARET, Ordering::Relaxed);
+        return (Some(p), need_retry, true);
     }
     // 回退 2：GetFocus + GetCaretPos
     let focus = GetFocus();
@@ -1180,17 +1348,47 @@ unsafe fn query_caret_multilevel(ctx: *mut ITfContext, ec: u32) -> (Option<(i32,
         if GetCaretPos(pt.as_mut_ptr()) != 0 {
             ClientToScreen(focus, pt.as_mut_ptr());
             if pt[0] > 0 && pt[1] > 0 {
-                return (Some((pt[0], pt[1] + 20)), need_retry);
+                LAST_CARET_SOURCE.store(SRC_GET_CARET_POS, Ordering::Relaxed);
+                return (Some((pt[0], pt[1] + 20)), need_retry, true);
             }
         }
     }
-    // 回退 3：零高度的 TSF 矩形（至少能给水平位置）
+    // 回退 3：零高度的 TSF 矩形（至少能给水平位置）。
+    //
+    // **必须标成非权威**。这个矩形的高度是 0，说明宿主只给了「这一行的横向位置」，
+    // 纵向不可信。实测开始菜单里它比真实插入符低 100px（(318,535) → (318,555)），
+    // 一旦当成权威锚点锁定，上屏后接着打字候选栏就往下漂 120px —— 用户实测的
+    // 「打字上屏后候选栏漂移到下面的位置」就是它。
+    // 星语同样不把这种值当 `_inputRcSet`。
     if let Some(zr) = zero_height_tsf {
         if zr[0] > 0 && zr[1] > 0 {
-            return (Some((zr[0], zr[1] + 20)), need_retry);
+            LAST_CARET_SOURCE.store(SRC_ZERO_HEIGHT, Ordering::Relaxed);
+            return (Some((zr[0], zr[1] + 20)), need_retry, false);
         }
     }
-    (None, need_retry)
+    // 回退 3.5：视图自身的屏幕矩形。`GetTextExt` 拿不到插入符、但视图位置已知时，
+    // 把候选栏放到视图左下角之外——对搜索框这种单行输入框，就是紧贴它下面。
+    // 同样不是真实插入符，所以 authoritative=false。
+    if let Some(rc_ext) = screen_ext {
+        LAST_CARET_SOURCE.store(SRC_SCREEN_EXT, Ordering::Relaxed);
+        return (Some((rc_ext[0] + 24, rc_ext[3] + 8)), need_retry, false);
+    }
+    // 回退 4（星语 win_fallback）：宿主窗口底部往上 80px、左边缘内缩 24px。
+    // 这**不是真实插入符**，只是「窗口角附近」的兜底位置。必须打 authoritative=false，
+    // 否则 DLL 会把它当真实锚点锁定，服务侧更准确的坐标再也进不来。
+    //
+    // 窗口本身不足 80px 高时（开始菜单/搜索的搜索框就是一个 80px 高的小窗口），
+    // 原来取 `wr[1] + 20` 会把候选栏画进搜索框**内部上沿**——实测 SearchHost 的窗口
+    // 矩形是 (534,-12)-(?,68)，算出 (558,8)，用户看到的就是「候选栏飘在屏幕顶部」。
+    // 这种情况贴到窗口下沿之外，正好落在搜索框下方。
+    if has_wr {
+        let tall = wr[3] > wr[1] + 80;
+        let y = if tall { wr[3] - 80 + 20 } else { wr[3] + 8 };
+        LAST_CARET_SOURCE.store(SRC_WIN_FALLBACK, Ordering::Relaxed);
+        return (Some((wr[0] + 24, y)), need_retry, false);
+    }
+    LAST_CARET_SOURCE.store(SRC_NONE, Ordering::Relaxed);
+    (None, need_retry, false)
 }
 
 unsafe extern "system" fn edit_session_do(this: *mut TsfEditSessionCom, ec: u32) -> HRESULT {
@@ -1204,8 +1402,11 @@ unsafe extern "system" fn edit_session_do(this: *mut TsfEditSessionCom, ec: u32)
     //    折叠区间 GetTextExt -> 完整选区 GetTextExt -> Win32 插入符 ->
     //    GetFocus+GetCaretPos -> 零高度 TSF 坐标。
     //    TS_E_NOLAYOUT 时通知调用方挂一次异步只读 session，避免锚点等下一次按键才纠正。
-    let (caret_point, need_async_retry) = query_caret_multilevel(ctx, ec);
-    if need_async_retry {
+    let (caret_point, need_async_retry, caret_authoritative) = query_caret_multilevel(ctx, ec);
+    LAST_CARET_AUTHORITATIVE.store(caret_authoritative, Ordering::SeqCst);
+    // 取到窗口兜底坐标也补一次异步查询：首次按键时宿主常常还没排版，
+    // edit session 退出后立刻再问一次，往往就能拿到真实 GetTextExt。
+    if need_async_retry || !caret_authoritative {
         TSF_CARET_RETRY.store(true, Ordering::SeqCst);
     }
     if let Some((x, y)) = caret_point {
@@ -1533,6 +1734,38 @@ fn notify_server_tip_state_winmsg(active: bool) {
     }
 }
 
+/// 通知中央服务取消当前组合。AppContainer 宿主不能走 TCP 环回，仍用已放行的 Win32 消息。
+fn notify_server_cancel_composition() {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let cls = to_wide("RustAiGlobalImeStatusPillV1");
+        let hwnd = FindWindowW(cls.as_ptr(), std::ptr::null());
+        if hwnd != 0 {
+            let _ = PostMessageW(
+                hwnd,
+                WM_APP_TSF_CANCEL_COMPOSITION,
+                std::process::id() as usize,
+                0,
+            );
+        }
+    }
+}
+
+/// 焦点从一个输入框/宿主移到另一个输入框时调用：
+/// 1. 立刻收起当前进程内的候选窗并解锁锚点；
+/// 2. 通知服务取消同一份 composition，避免旧的拼音/候选/幽灵文本跨窗口残留。
+fn cancel_composition_on_focus_loss() {
+    #[cfg(target_os = "windows")]
+    {
+        crate::inproc_ui::hide_from("focus_loss");
+        notify_server_cancel_composition();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // 非 Windows 构建没有 TSF 候选窗，也没有中央服务。
+    }
+}
+
 /// 通知中央服务：当前宿主进程在「可用文本输入上下文」中收到了 Shift 按下，允许本次单击切换中英文
 fn notify_server_shift_armed() {
     #[cfg(target_os = "windows")]
@@ -1706,6 +1939,10 @@ unsafe extern "system" fn tip_activate_ex(
         }
         *guard = ptim;
     }
+    // 同一份引用另存一份给 `measure_anchor_from_thread_mgr()`：
+    // 它需要在「服务吃掉了按键、OnKeyDown 不会来」的情况下量坐标。
+    TIP_THREAD_MGR.store(ptim as usize, Ordering::SeqCst);
+    TIP_THIS.store(this as usize, Ordering::SeqCst);
 
     // 1. 挂载 ITfKeyEventSink（先尝试卸载同 tid 上可能残留的旧 Sink）
     let mut ks_mgr: *mut ITfKeystrokeMgr = null_mut();
@@ -1763,7 +2000,9 @@ unsafe extern "system" fn tip_activate_ex(
     let exe_name = current_exe_basename();
     if is_shell_appcontainer_host(&exe_name) {
         #[cfg(target_os = "windows")]
-        crate::inproc_ui::ensure_registered();
+        // 激活时尚无 TSF 上下文；若下一次按键已记下 active view 会复用它，
+        // 否则退回前景窗口。进程内窗口先建好，服务才能推候选过来。
+        crate::inproc_ui::ensure_registered(0);
         return S_OK;
     }
 
@@ -1843,7 +2082,7 @@ unsafe extern "system" fn tip_activate_ex(
                 CloseHandle(h_mtx);
             } else if let Ok(dll_p) = get_this_dll_path() {
                 if let Some(parent) = std::path::Path::new(&dll_p).parent() {
-                    let server_exe = parent.join("RustAI拼音输入法_全局版.exe");
+                    let server_exe = parent.join("RustAI拼音输入法.exe");
                     if server_exe.exists() {
                         use std::os::windows::process::CommandExt;
                         let _ = std::process::Command::new(server_exe)
@@ -1865,7 +2104,10 @@ unsafe extern "system" fn tip_deactivate(this: *mut c_void) -> HRESULT {
         return S_OK;
     }
     #[cfg(target_os = "windows")]
-    crate::inproc_ui::hide();
+    crate::inproc_ui::hide_from("tip_deactivate");
+    // 服务侧必须走 cancel_composition()，不能只清几个字段：
+    // 否则锁定词块/翻页/幽灵文本会留到下一个输入框。
+    notify_server_cancel_composition();
     let tid = obj.client_id.swap(0, Ordering::SeqCst);
     let focus_cookie = obj.focus_cookie.swap(u32::MAX, Ordering::SeqCst);
     let ptim = if let Ok(mut guard) = obj.thread_mgr.lock() {
@@ -1875,6 +2117,10 @@ unsafe extern "system" fn tip_deactivate(this: *mut c_void) -> HRESULT {
     } else {
         null_mut()
     };
+    // 引用只留一份：`obj.thread_mgr` 归还它，缓存里的裸指针必须同时失效，
+    // 否则 `measure_anchor_from_thread_mgr()` 会去调已释放的 COM 对象。
+    TIP_THREAD_MGR.store(0, Ordering::SeqCst);
+    TIP_THIS.store(0, Ordering::SeqCst);
 
     if !ptim.is_null() {
         let unk_vtbl = *(ptim as *mut *const IUnknownVtbl);
@@ -1964,6 +2210,9 @@ unsafe extern "system" fn focus_sink_on_set_thread_focus(this: *mut c_void) -> H
     LOCAL_SHIFT_TAP_ARMED.store(false, Ordering::SeqCst);
     let obj = &*from_focus_sink_ptr(this);
     if obj.activated.load(Ordering::SeqCst) {
+        // 线程焦点变化意味着换了输入框/宿主：上一轮未上屏组合必须取消，
+        // 否则会出现「切到别的程序后旧拼音还在、候选栏沿用旧锚点」。
+        cancel_composition_on_focus_loss();
         if ACTIVE_TIP_COUNT.load(Ordering::SeqCst) <= 0 {
             ACTIVE_TIP_COUNT.store(1, Ordering::SeqCst);
         }
@@ -1988,12 +2237,18 @@ unsafe extern "system" fn focus_sink_on_set_thread_focus(this: *mut c_void) -> H
 
 unsafe extern "system" fn focus_sink_on_kill_thread_focus(_this: *mut c_void) -> HRESULT {
     LOCAL_SHIFT_TAP_ARMED.store(false, Ordering::SeqCst);
+    cancel_composition_on_focus_loss();
     S_OK
 }
 
 unsafe extern "system" fn sink_on_set_focus(this: *mut c_void, f_foreground: i32) -> HRESULT {
     LOCAL_SHIFT_TAP_ARMED.store(false, Ordering::SeqCst);
     let obj = &*from_sink_ptr(this);
+    if obj.activated.load(Ordering::SeqCst) {
+        // OnSetFocus 无论获得还是失去焦点都意味着文档焦点改变，
+        // 旧组合不应跟着用户跳到新输入框。
+        cancel_composition_on_focus_loss();
+    }
     if f_foreground != 0 && obj.activated.load(Ordering::SeqCst) {
         if ACTIVE_TIP_COUNT.load(Ordering::SeqCst) <= 0 {
             ACTIVE_TIP_COUNT.store(1, Ordering::SeqCst);
@@ -2261,19 +2516,49 @@ unsafe extern "system" fn sink_on_key_down(
             // 按键仍由桌面服务钩子接管，但锚点必须在宿主进程内量：
             // 跨进程 GetGUIThreadInfo 拿不到 Immersive 输入框的插入符。
             let obj = &*from_sink_ptr(this);
+            let owner = context_view_hwnd(pic);
             update_caret_from_context(obj, pic);
             let (x, y) = LAST_CARET_RECT.lock().map(|g| *g).unwrap_or((0, 0));
-            if x > 0 && y > 0 {
-                let cls: Vec<u16> = "RustAiGlobalImeCandOverlayV1"
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let service = FindWindowW(cls.as_ptr(), null());
-                if service != 0 {
-                    PostMessageW(service, WM_APP_TSF_OVERLAY_ANCHOR, x as usize, y as isize);
-                }
+            let caret_authoritative = LAST_CARET_AUTHORITATIVE.load(Ordering::SeqCst);
+            // **不要在这里用 `GetScreenExt` 兜底。**
+            //
+            // 试过两次，两次都是错的：开始菜单 / 搜索里 `GetScreenExt` 返回的是
+            // **整个面板**矩形，`rc[3]+8` 会落到面板最下面。实测 DLL 因此上报过
+            // (114,2082) —— 候选栏直接跳到面板底部，用户看到的就是「退格删光会
+            // 跳到之前的位置」。
+            //
+            // 现在只认权威插入符。量不到就 `unlock_anchor()`，让服务侧用
+            // `SHELL_ANCHOR_CACHE` 里那次成功测量过的坐标，那才是对的。
+            //
+            // `query_caret_multilevel` 失败时返回的是 win_fallback（**不是 None**），
+            // 所以判断依据只能是 `caret_authoritative`，不能看 x/y 是否为 0。
+            let usable_anchor = caret_authoritative;
+            if x > 0 && y > 0 && usable_anchor {
+                // owner 必须一起传：进程内 popup 要绑定输入 view，而不是整屏面板。
+                crate::inproc_ui::set_host_anchor_with_owner_ex((x, y), owner, true);
+                // 锚点刚更新：立刻按自己的坐标重摆一次，别让服务推来的
+                // 面板猜测值先在屏幕上显示一帧。
+                crate::inproc_ui::reposition_with_host_anchor(owner);
+            } else {
+                // 只拿到窗口兜底点：解锁宿主锚点，让服务侧的缓存坐标生效。
+                crate::inproc_ui::unlock_anchor();
             }
-            crate::inproc_ui::ensure_registered();
+            // 只上报**权威**坐标。以前兜底点也上报，结果把服务侧的
+            // `INPROC_ANCHOR_VALID` 和 `cand_pos` 一起污染成 (114,2082)，
+            // 后续每次按键都从那个错位置起算。
+            let cls: Vec<u16> = "RustAiGlobalImeCandOverlayV1"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let service = FindWindowW(cls.as_ptr(), null());
+            if service != 0 && usable_anchor && x > 0 && y > 0 {
+                crate::inproc_ui::debug_log_overlay(&format!(
+                    "post anchor ({},{}) authoritative={} owner={}",
+                    x, y, caret_authoritative, owner
+                ));
+                PostMessageW(service, WM_APP_TSF_OVERLAY_ANCHOR, x as usize, y as isize);
+            }
+            crate::inproc_ui::ensure_registered(owner);
         }
         *pf_eaten = 0;
         return S_OK;
@@ -2288,6 +2573,28 @@ unsafe extern "system" fn sink_on_key_down(
 
     update_caret_from_context(obj, pic);
     let (caret_x, caret_y) = LAST_CARET_RECT.lock().map(|g| *g).unwrap_or((0, 0));
+    // 星语：真实插入符锚点必须在宿主进程内测量并锁定；窗口兜底点不算，
+    // 否则 WebView / WorkBuddy 这类宿主会把候选栏钉在窗口角上不跟光标。
+    //
+    // 这里**不要**再用 `GetScreenExt` 兜底。`query_caret_multilevel` 失败时返回的是
+    // win_fallback（**不是 None**），以前靠「x/y 是否为 0」判断有没有坐标是错的；
+    // 后来改成 `GetScreenExt` 覆盖，结果在开始菜单里拿到的是整个面板矩形，
+    // 把候选栏甩到面板底部（实测 (114,2082)）。判断依据只能是 `caret_authoritative`。
+    let usable_anchor = LAST_CARET_AUTHORITATIVE.load(Ordering::SeqCst);
+    crate::inproc_ui::set_host_anchor_with_owner_ex(
+        (caret_x, caret_y),
+        context_view_hwnd(pic),
+        usable_anchor,
+    );
+    if usable_anchor {
+        // 同壳层分支：锚点一变就按自己的坐标重摆，别让服务侧的猜测值先显示。
+        crate::inproc_ui::reposition_with_host_anchor(context_view_hwnd(pic));
+    }
+    if !usable_anchor || caret_x <= 0 || caret_y <= 0 {
+        // 搜索面板弹出但还没有光标时，绝不显示候选窗。Pulse 在这个状态下
+        // 创建/定位候选窗会与搜索下拉重叠并触发崩溃。
+        crate::inproc_ui::suppress_overlay_for_missing_caret();
+    }
     let (shift, ctrl, alt) = query_key_modifiers();
 
     if let Some(resp) = send_tsf_ipc(&TsfIpcRequest {
@@ -2307,10 +2614,20 @@ unsafe extern "system" fn sink_on_key_down(
         #[cfg(target_os = "windows")]
         {
             let owner = context_view_hwnd(pic);
+            // 普通宿主也要注册进程内候选窗 HWND。服务侧的 inproc 标志只认
+            // WM_APP_TSF_OVERLAY_REGISTER（原本仅 AppContainer 宿主使用），
+            // 不注册就会同时画一份跨进程 topmost 浮窗，和宿主进程内的候选窗
+            // 双显；两份窗口位置不同时，用户看到的就是「地址栏候选栏偏移」。
+            crate::inproc_ui::ensure_registered(owner);
             if let Some(overlay) = resp.overlay.clone() {
                 crate::inproc_ui::update_from_ipc(overlay, (caret_x, caret_y), owner);
-            } else if !resp.commit_text.is_empty() {
-                crate::inproc_ui::hide();
+            } else {
+                // 服务侧只在 `is_composing()` 时才返回 overlay。把拼音删光之后
+                // overlay 与 commit_text **同时为空**，旧代码的
+                // `if let Some(..) { } else if !commit_text.is_empty() { }`
+                // 两个分支都不进，于是什么都不做 —— 候选窗就永远留在屏幕上
+                // （用户实测：文字删光了框还在，点别处才消失）。
+                crate::inproc_ui::hide_if_visible("key_down:no_overlay");
             }
         }
         if !resp.commit_text.is_empty() {
@@ -2323,11 +2640,18 @@ unsafe extern "system" fn sink_on_key_down(
 }
 
 /// 取当前文本上下文对应的窗口句柄，用作进程内候选窗的 owner。
-/// 星语 `CCandidateList::_MakeUIWindow` 用 `_GetActiveWnd()` 做同样的事。
+///
+/// 星语 `CCandidateList::_GetActiveWnd()` 直接返回 `ITfContextView::GetWnd`，
+/// 不取 `GA_ROOT`。Immersive/AppContainer 宿主的 root 是整屏面板，拿它当 owner
+/// 会让候选窗掉到搜索结果列表下面；必须绑定真正的输入 view 窗口。
 #[cfg(target_os = "windows")]
 unsafe fn context_view_hwnd(pic: *mut ITfContext) -> isize {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetFocus() -> isize;
+    }
     if pic.is_null() {
-        return 0;
+        return GetFocus();
     }
     let mut view: *mut ITfContextView = null_mut();
     let mut hwnd = 0isize;
@@ -2335,37 +2659,95 @@ unsafe fn context_view_hwnd(pic: *mut ITfContext) -> isize {
         ((*(*view).lp_vtbl).get_wnd)(view, &mut hwnd);
         ((*(*view).lp_vtbl).base.release)(view as *mut c_void);
     }
-    if hwnd != 0 {
-        // GetWnd 返回的是 view 窗口，owner 用顶层窗口更贴近星语的 GA_ROOT 处理
-        // （GA_ROOT = 2）
-        let root = get_ancestor(hwnd, 2);
-        if root != 0 {
-            root
-        } else {
-            hwnd
-        }
-    } else {
-        0
-    }
+    if hwnd != 0 { hwnd } else { GetFocus() }
 }
 
-#[cfg(target_os = "windows")]
-unsafe fn get_ancestor(hwnd: isize, flags: u32) -> isize {
-    extern "system" {
-        fn GetAncestor(hwnd: isize, ga_flags: u32) -> isize;
+/// 在没有按键事件的情况下，从 `ITfThreadMgr` 反查当前焦点上下文，量出真实插入符。
+///
+/// **为什么必须有这条路**：桌面守护服务为了绕开 AppContainer 的环回网络限制，
+/// 用 `WH_KEYBOARD_LL` 钩子直接吃掉按键（`eat=true` → 返回 1）。被吃掉的键
+/// 根本不会进入宿主消息队列，宿主也就不会调用 TSF 的
+/// `ITfKeyEventSink::OnKeyDown` —— 我们一次都量不到插入符。
+///
+/// 日志实证（SearchHost.exe）：
+/// ```text
+/// [80346] hook key done exe=SearchHost.exe vk=75 eat=true     ← 吃了，DLL 收不到
+/// [84720] hook key done exe=SearchHost.exe vk=8  eat=false    ← 放行，DLL 收到
+/// [84723] host anchor (290,435) owner=658336 authoritative=true ← 锚点终于有了
+/// ```
+/// 用户看到的就是「第一次输入候选栏在搜索框右上方，按一下 Ctrl 就归位」。
+///
+/// **不要用 `GetScreenExt`**：在开始菜单 / 搜索里它返回的是**整个面板**
+/// `(0,162,800,912)`，拿 `rc[3]+8` 当光标会把候选栏甩到面板最下面
+/// （用户实测截图确认过）。所以这里复用 `update_caret_from_context` 的
+/// 完整多级查询：`GetTextExt` → Win32 caret → `GetFocus+GetCaretPos` …
+/// 只有拿到**权威**坐标才返回，兜底值一律返回 `None`，交给上层用缓存。
+///
+/// # Safety
+/// 必须在创建 `ITfThreadMgr` 的那个线程（宿主 UI 线程）上调用。
+pub unsafe fn measure_anchor_from_thread_mgr() -> Option<(i32, i32)> {
+    let tm = TIP_THREAD_MGR.load(Ordering::SeqCst) as *mut ITfThreadMgr;
+    let obj = TIP_THIS.load(Ordering::SeqCst) as *mut TsfTextServiceCom;
+    if tm.is_null() || obj.is_null() {
+        return None;
     }
-    GetAncestor(hwnd, flags)
+    let mut doc_mgr: *mut c_void = null_mut();
+    if ((*(*tm).lp_vtbl).get_focus)(tm, &mut doc_mgr) != S_OK || doc_mgr.is_null() {
+        return None;
+    }
+    let dm_vtbl = *(doc_mgr as *mut *const ITfDocumentMgrVtbl);
+    // 优先 GetTop（当前编辑上下文），退到 GetBase。
+    let mut ctx: *mut ITfContext = null_mut();
+    let mut hr = ((*dm_vtbl).get_top)(doc_mgr, &mut ctx);
+    if hr != S_OK || ctx.is_null() {
+        hr = ((*dm_vtbl).get_base)(doc_mgr, &mut ctx);
+    }
+    let result = if hr == S_OK && !ctx.is_null() {
+        update_caret_from_context(&*obj, ctx);
+        ((*(*ctx).lp_vtbl).base.release)(ctx as *mut c_void);
+        let authoritative = LAST_CARET_AUTHORITATIVE.load(Ordering::SeqCst);
+        let (x, y) = LAST_CARET_RECT.lock().map(|g| *g).unwrap_or((0, 0));
+        if authoritative && x > 0 && y > 0 {
+            Some((x, y))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    ((*dm_vtbl).base.release)(doc_mgr);
+    result
 }
 
 unsafe extern "system" fn sink_on_key_up(
-    _this: *mut c_void,
-    _pic: *mut ITfContext,
+    this: *mut c_void,
+    pic: *mut ITfContext,
     _w_param: usize,
     _l_param: isize,
     pf_eaten: *mut i32,
 ) -> HRESULT {
     if !pf_eaten.is_null() {
         *pf_eaten = 0;
+    }
+    // **按键抬起后重新量一次插入符。**
+    //
+    // `OnKeyDown` 里量到的坐标是「这个键生效之前」的插入符：TSF 在宿主处理按键
+    // 之前回调我们，那时文本还没变。对普通字母无所谓（只差一个字宽），但回车会让
+    // 插入符**下移一整行** —— 那时量到的还是上一行，候选栏就停在换行前的位置，
+    // 用户看到的就是「换行后候选栏位置不对」。
+    //
+    // `OnKeyUp` 触发时宿主已经把编辑应用完了，这里量到的才是真正的新位置。
+    // 只更新锚点、不显示窗口：`reposition_with_host_anchor` 自身有
+    // `IsWindowVisible` 守卫，隐藏状态下不会把候选窗重新弹出来。
+    if !pic.is_null() {
+        let obj = &*from_sink_ptr(this);
+        let owner = context_view_hwnd(pic);
+        update_caret_from_context(obj, pic);
+        let (x, y) = LAST_CARET_RECT.lock().map(|g| *g).unwrap_or((0, 0));
+        if LAST_CARET_AUTHORITATIVE.load(Ordering::SeqCst) && x > 0 && y > 0 {
+            crate::inproc_ui::set_host_anchor_with_owner_ex((x, y), owner, true);
+            crate::inproc_ui::reposition_with_host_anchor(owner);
+        }
     }
     S_OK
 }
