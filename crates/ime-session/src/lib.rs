@@ -3171,6 +3171,173 @@ mod tests {
         );
     }
 
+    // ------------------------------------------------------------------
+    // 全拼 / 双拼 候选一致性
+    //
+    // 双拼只是全拼的键位映射（`sha` 在小鹤里是 `ua`），不是另一套输入法：
+    // 同一句话敲全拼和敲双拼，候选表必须一样。不一致就是 bug —— 用户报的
+    // 「双拼打 liuaxbqu 没有『立』」就是这类：全拼有 88 个 li 单字，双拼只有 4 个。
+    // ------------------------------------------------------------------
+
+    /// 关掉模糊音与纠错，只比「同一串拼音的确定性输出」
+    ///
+    /// 模糊音是拼音层面的：全拼敲 `sha` 会带上 sa 的「撒 洒 飒」，双拼按键严格解码不会，
+    /// 那是设计差异不是 bug，会淹没真正的问题。
+    fn strict_session(lexicon: &CompiledLexicon, scheme: ShuangpinScheme) -> KeySession {
+        let mut engine = ImeCoreEngine::new(lexicon.clone());
+        engine.fuzzy_config = FuzzyPinyinConfig {
+            z_zh: false,
+            c_ch: false,
+            s_sh: false,
+            n_l: false,
+            f_h: false,
+            in_ing: false,
+            en_eng: false,
+            an_ang: false,
+            typo_correction: false,
+        };
+        engine.shuangpin = scheme;
+        KeySession::new(engine, DualModeAiOrchestrator::default())
+    }
+
+    fn strict_candidates(
+        lexicon: &CompiledLexicon,
+        scheme: ShuangpinScheme,
+        input: &str,
+    ) -> Vec<Candidate> {
+        let mut session = strict_session(lexicon, scheme);
+        type_str(&mut session, input);
+        session.current_candidates
+    }
+
+    /// 按方案把音节序列编成按键串（`["li","sha"]` → 小鹤 `liua`）
+    fn keys_for(scheme: ShuangpinScheme, syllables: &[&str]) -> Option<String> {
+        let table = scheme.scheme()?;
+        let mut keys = String::new();
+        for syl in syllables {
+            keys.push_str(&String::from_utf8_lossy(&table.encode(syl)?));
+        }
+        Some(keys)
+    }
+
+    /// 语料：切分唯一、纯中文、不含英文原样与半音节前缀的常用输入
+    const PARITY_CORPUS: &[&[&str]] = &[
+        &["li"],
+        &["hou", "xuan"],
+        &["zhong", "guo"],
+        &["zhe", "ge", "ci"],
+        &["fan", "zhong", "li"],
+        &["li", "sha", "xin", "qu"],
+        &["shu", "ru", "fa"],
+        &["ni", "hao"],
+        &["dui", "bu", "qi"],
+        &["zhong", "wen", "shu", "ru"],
+        &["an", "zhuang"],
+        &["chun", "tian"],
+    ];
+
+    /// 全拼与双拼的候选表必须逐条相同（含顺序）——七个方案全覆盖
+    #[test]
+    fn test_shuangpin_candidates_match_full_pinyin() {
+        let lexicon = test_lexicon();
+        for scheme in ShuangpinScheme::ALL {
+            for syllables in PARITY_CORPUS {
+                let full_input: String = syllables.concat();
+                let keys = keys_for(scheme, syllables).unwrap_or_else(|| {
+                    panic!("{} 编不出 `{full_input}`", scheme.id())
+                });
+                let full = strict_candidates(lexicon, ShuangpinScheme::None, &full_input);
+                let sp = strict_candidates(lexicon, scheme, &keys);
+                let full_texts: Vec<&str> = full.iter().map(|c| c.text.as_str()).collect();
+                let sp_texts: Vec<&str> = sp.iter().map(|c| c.text.as_str()).collect();
+                assert_eq!(
+                    sp_texts, full_texts,
+                    "{} 下 `{keys}`（全拼 `{full_input}`）的候选与全拼不一致",
+                    scheme.id()
+                );
+            }
+        }
+    }
+
+    /// 一个候选能否用双拼按键表示：每个音节的全拼都要能编回输入里对应的那两键
+    fn representable_in_shuangpin(
+        candidate: &Candidate,
+        keys: &str,
+        scheme: ShuangpinScheme,
+    ) -> bool {
+        let Some(table) = scheme.scheme() else {
+            return true;
+        };
+        if candidate.syllable_spans.is_empty() {
+            return false;
+        }
+        candidate.syllable_spans.iter().all(|span| {
+            let Some(slice) = keys.get(span.start..span.end) else {
+                return false;
+            };
+            let pinyin = if span.pinyin.is_empty() {
+                span.code_key.as_str()
+            } else {
+                span.pinyin.as_str()
+            };
+            if pinyin.is_empty() {
+                return false;
+            }
+            table
+                .encode(pinyin)
+                .is_some_and(|code| &code[..] == slice.as_bytes())
+        })
+    }
+
+    /// 凡是能用双拼按键表示出来的候选，双拼里必须都在
+    ///
+    /// 比「整表相等」更结实：整表相等做不到，因为全拼多出一些双拼根本表示不了的候选 ——
+    /// `xianshi` 能切出 `xi'an'shi`（西安市），双拼 `xmui` 只有 2 个音节装不下；
+    /// `beijing` 能出英文原样 `Beijing`，双拼按键不是英文；`women` 能出「我么」
+    /// （`me` 是 `men` 的半音节），双拼每音节固定 2 键也没有半音节。
+    /// 这些是表示能力的差异，不是丢词。反过来，能表示的就必须有 —— 丢一个都是 bug。
+    #[test]
+    fn test_shuangpin_keeps_every_representable_candidate() {
+        let lexicon = test_lexicon();
+        let corpus: &[&[&str]] = &[
+            &["bei", "jing", "shi"],
+            &["wo", "men", "yi", "qi"],
+            &["xian", "shi"],
+            &["zi", "ran", "ma"],
+            &["tian", "qi", "yu", "bao"],
+            &["ji", "suan", "ji"],
+            &["shou", "ji", "hao"],
+            &["xie", "xie"],
+            &["zao", "shang", "hao"],
+            &["ming", "tian", "jian"],
+            &["pin", "yin", "shu", "ru"],
+            &["li", "sha"],
+            &["bei", "jing"],
+        ];
+        for scheme in ShuangpinScheme::ALL {
+            for syllables in corpus {
+                let full_input: String = syllables.concat();
+                let Some(keys) = keys_for(scheme, syllables) else {
+                    continue;
+                };
+                let full = strict_candidates(lexicon, ShuangpinScheme::None, &full_input);
+                let sp = strict_candidates(lexicon, scheme, &keys);
+                let sp_texts: Vec<&str> = sp.iter().map(|c| c.text.as_str()).collect();
+                let lost: Vec<&str> = full
+                    .iter()
+                    .filter(|c| !sp_texts.contains(&c.text.as_str()))
+                    .filter(|c| representable_in_shuangpin(c, &keys, scheme))
+                    .map(|c| c.text.as_str())
+                    .collect();
+                assert!(
+                    lost.is_empty(),
+                    "{} 下 `{keys}`（全拼 `{full_input}`）丢了本可表示的候选: {lost:?}",
+                    scheme.id()
+                );
+            }
+        }
+    }
+
     /// 在点的音节上选第一个叫 `text` 的候选
     fn pick_on_syllable(session: &mut KeySession, syllable: usize, text: &str) -> KeyAction {
         session.click_pinyin_syllable(syllable, None);
