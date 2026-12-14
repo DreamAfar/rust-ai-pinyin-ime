@@ -3002,6 +3002,41 @@ mod tests {
         assert_eq!(session.current_candidates[0].text, "候选");
     }
 
+    /// `xmui` 在小鹤里是 `xian'shi`（2 音节），**不该**召回三音节的「西安市」；
+    /// 要打「西安市」得敲 6 键的 `xianui`（xi + an + shi）。
+    ///
+    /// 双拼每 2 键一个音节是自洽的：一旦让 4 键的 `xmui` 枚举出 3 音节的候选，
+    /// 音节栏高亮和「点音节改写」就没法把第 2、3 音节映射到各自的按键区间了。
+    #[test]
+    fn test_shuangpin_does_not_recall_more_syllables_than_keys() {
+        let mut session = new_test_session();
+        session.set_shuangpin(ime_core::ShuangpinScheme::Xiaohe);
+
+        type_str(&mut session, "xmui");
+        let short: Vec<&str> = session
+            .current_candidates
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect();
+        assert!(
+            !short.contains(&"西安市"),
+            "`xmui` 只有 xian'shi 两个音节，不该召回三音节的「西安市」: {short:?}"
+        );
+        assert_eq!(short[0], "显示");
+        session.cancel_composition();
+
+        type_str(&mut session, "xianui");
+        let long: Vec<&str> = session
+            .current_candidates
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect();
+        assert_eq!(
+            long[0], "西安市",
+            "`xianui`（xi'an'shi）才该召回「西安市」，实际: {long:?}"
+        );
+    }
+
     /// 只覆盖前几个音节的单字：必须收成连续的一块（不夹在词组中间），且第一页能选到组词入口
     #[test]
     fn test_partial_single_chars_form_one_block() {
