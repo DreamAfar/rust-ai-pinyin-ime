@@ -430,27 +430,21 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     }
 
     /// 胶囊悬浮位置：
-    /// - 空闲态：对齐工具栏状态槽位（在齿轮和右侧按钮之间居中，不压按钮）
-    /// - 组合态：固定在顶部条正中，浮在音节栏 / 候选行之上，右侧让出展开候选按钮那一列
+    /// - 空闲态、组合态都固定在键盘顶部条正中（x = 宽度一半，y 在顶部条内垂直居中），
+    ///   不随工具栏两侧按钮数量 / 齿轮显隐左右偏移，也不让右侧展开按钮那一列
+    /// - 组合态下胶囊仍浮在音节栏 / 候选行之上，不被候选文字盖住
     private func layoutArcFanStatus(editorHeight: CGFloat, width: CGFloat, barInset: CGFloat) {
         guard let content = arcFanStatusContent else { return }
         let band = Self.topHeight(landscape: landscape)
-        let centerX: CGFloat
-        let centerY: CGFloat
-        let maxWidth: CGFloat
-        if isComposing {
-            centerX = width / 2
-            centerY = editorHeight + band / 2
-            let rightReserve = Self.expandColumnWidth + Self.edgeInset + barInset
-            maxWidth = max(0, 2 * min(centerX - Self.edgeInset, width - rightReserve - centerX))
-        } else {
-            // 读工具栏布局后的槽位；根视图里刚更新过 toolbar.frame，先强制它排一次子视图
-            toolbar.layoutIfNeeded()
-            let slot = toolbar.statusSlotFrame.offsetBy(dx: toolbar.frame.minX, dy: toolbar.frame.minY)
-            centerX = slot.midX
-            centerY = slot.midY
-            maxWidth = slot.width
-        }
+        // 无论工具栏上有没有按钮、是否正在打字，一律钉在键盘顶部条正中
+        let centerX = width / 2
+        let centerY = editorHeight + band / 2
+        let rightReserve = isComposing
+            ? Self.expandColumnWidth + Self.edgeInset + barInset
+            : Self.edgeInset + barInset
+        let maxWidth = max(0, 2 * min(
+            centerX - Self.edgeInset - barInset,
+            width - rightReserve - centerX))
         let size = SpaceArcFanStatusView.size(for: content, maxWidth: maxWidth)
         arcFanStatus.bounds = CGRect(origin: .zero, size: size)
         arcFanStatus.center = CGPoint(x: centerX, y: centerY)

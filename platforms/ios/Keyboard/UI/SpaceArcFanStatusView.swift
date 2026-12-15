@@ -3,7 +3,8 @@ import UIKit
 /// 扇形菜单顶部状态胶囊：实时显示当前高亮格的名称，落在空格 / 扇环外时提示「松手取消」。
 ///
 /// 由 `KeyboardRootView` 挂在最上层，悬浮在键盘顶部中央：
-/// - 空闲态对齐工具栏的状态槽位，并暂时藏掉原状态文字（见 `IdleToolbarView.setStatusSuppressed`）；
+/// - 空闲态、组合态都固定在键盘顶部条正中，并暂时藏掉工具栏原状态文字
+///   （见 `IdleToolbarView.setStatusSuppressed`）；
 /// - 组合态浮在音节栏 / 候选行之上，不被候选文字盖住（音节栏、候选栏在根视图里排在键盘之上）。
 ///
 /// 自身不吃触摸，手势仍由 `KeyboardView` 统一处理。

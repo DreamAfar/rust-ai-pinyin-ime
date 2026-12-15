@@ -48,8 +48,6 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
     private var isTransientStatus = false
     /// 扇形菜单展开时状态位由根视图的浮层胶囊占用，原来的状态文字先藏起来，避免两层字叠在一起
     private var isStatusSuppressed = false
-    /// 状态文字槽位（根视图把扇形菜单的状态胶囊对齐到这里），随 `layoutSubviews` 更新
-    private(set) var statusSlotFrame: CGRect = .zero
     /// 提示自动淡出的待办；文字一变就换新的，旧的取消
     private var hideStatusWork: DispatchWorkItem?
     /// 工具栏空白处（状态文字区域）长按 2 秒打开快捷设置
@@ -351,7 +349,6 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
             width: max(0, trailingLimitX - labelX - 8),
             height: bounds.height
         )
-        statusSlotFrame = statusLabel.frame
     }
 
     /// 面板展开时，点工具栏的空白处（状态文字、按钮之间的缝）也返回键盘。

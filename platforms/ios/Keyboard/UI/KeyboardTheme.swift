@@ -44,4 +44,6 @@ enum KeyboardTheme {
     /// 扇形菜单顶部状态胶囊（高亮动作）的底色：浅蓝强调色。
     /// 用不透明色，组合态盖在候选文字上也不会透出来
     static let arcFanStatusFill = dynamic(light: rgb(230, 240, 255), dark: rgb(34, 56, 96))
+    /// 扇形菜单未高亮格的底色：浅色模式是带白色调的半透明底，深色模式保持功能键深灰
+    static let arcFanCell = dynamic(light: .white, dark: rgb(70, 70, 74))
 }

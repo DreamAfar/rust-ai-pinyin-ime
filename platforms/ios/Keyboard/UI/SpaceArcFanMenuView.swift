@@ -76,9 +76,10 @@ final class SpaceArcFanMenuView: UIView {
         let cell = SpaceArcFanCell(ring: ring, index: index)
         let selected = highlighted == cell
         let slot = ring * SpaceArcFanLayout.cellsPerRing + index
+        // 浅色模式：未选中格是带白色调的半透明底，高亮格是明显蓝色；深色模式维持深灰半透明
         let fill = selected
           ? KeyboardTheme.accent.withAlphaComponent(backgroundAlpha)
-          : KeyboardTheme.functionKey.withAlphaComponent(backgroundAlpha)
+          : KeyboardTheme.arcFanCell.withAlphaComponent(backgroundAlpha)
         let foreground = selected ? KeyboardTheme.accentText : KeyboardTheme.keyText
         fill.setFill()
         path.fill()
