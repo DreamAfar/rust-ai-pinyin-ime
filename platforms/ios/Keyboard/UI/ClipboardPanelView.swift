@@ -384,7 +384,7 @@ final class ClipboardCell: UITableViewCell {
     static let reuseIdentifier = "ClipboardCell"
 
     private let card = SwipeCardView()
-    private let textLabel = UILabel()
+    private let entryLabel = UILabel()
     private let timeLabel = UILabel()
     private let confirmLabel = UILabel()
     private let lockIcon = UIImageView()
@@ -415,10 +415,10 @@ final class ClipboardCell: UITableViewCell {
         lockIcon.isHidden = true
         card.addSubview(lockIcon)
 
-        textLabel.numberOfLines = 2
-        textLabel.lineBreakMode = .byTruncatingTail
-        textLabel.textColor = KeyboardTheme.keyText
-        card.addSubview(textLabel)
+        entryLabel.numberOfLines = 2
+        entryLabel.lineBreakMode = .byTruncatingTail
+        entryLabel.textColor = KeyboardTheme.keyText
+        card.addSubview(entryLabel)
 
         timeLabel.font = .systemFont(ofSize: 10.5)
         timeLabel.textColor = KeyboardTheme.secondaryText
@@ -462,8 +462,8 @@ final class ClipboardCell: UITableViewCell {
         self.onTogglePin = onTogglePin
         self.onDelete = onDelete
 
-        textLabel.text = entry.text
-        textLabel.font = .systemFont(ofSize: landscape ? 12.5 : 13.5)
+        entryLabel.text = entry.text
+        entryLabel.font = .systemFont(ofSize: landscape ? 12.5 : 13.5)
         timeLabel.text = Self.timeText(entry.date)
         lockIcon.isHidden = !entry.pinned
         accessibilityLabel = entry.text
@@ -529,7 +529,7 @@ final class ClipboardCell: UITableViewCell {
         confirmLabel.frame = CGRect(
             x: width - padX - confirmWidth, y: 0, width: confirmWidth, height: height)
         let textX = padX + lockWidth + (lockIcon.isHidden ? 0 : 2)
-        textLabel.frame = CGRect(
+        entryLabel.frame = CGRect(
             x: textX, y: 4, width: max(0, width - padX - trailingWidth - 6 - textX),
             height: max(0, height - 8))
     }
