@@ -132,6 +132,71 @@ final class SpaceArcFanTests: XCTestCase {
                                activationDistance: 44))
     }
 
+    // MARK: - 触控跟踪器：判向要跨帧累积
+
+    private func spaceTracker() -> KeyboardTouchTracker {
+        let rect = CGRect(x: 0, y: 0, width: 390, height: 216)
+        let frame = KeyboardGeometry.KeyFrame(row: 0, index: 0, frame: rect, touchFrame: rect)
+        var tracker = KeyboardTouchTracker(specs: [KeySpec(.space)], frames: [frame])
+        tracker.arcFanEnabled = true
+        tracker.arcFanActivationDistance = 44
+        return tracker
+    }
+
+    /// 弧滑判向要连续三帧同号才会确认：跟踪器必须让这三帧都进到 resolver。
+    /// 曾经在「pending」那一帧就把 pendingSpaceTrackpadID 清掉并标成 consumed，
+    /// 导致后两帧全被吞掉，菜单永远弹不出来。
+    func testTrackerArcFanActivatesAfterThreeFrames() {
+        var tracker = spaceTracker()
+        _ = tracker.begin(id: 1, at: CGPoint(x: 195, y: 190))
+        // 位移不够：还没进入判向
+        let tooShort = tracker.move(id: 1, to: CGPoint(x: 205, y: 180))
+        XCTAssertNil(tooShort.arcFanActivatedSide)
+        // 第一帧、第二帧：方向还在攒，不弹菜单
+        let first = tracker.move(id: 1, to: CGPoint(x: 225, y: 130))
+        XCTAssertNil(first.arcFanActivatedSide)
+        XCTAssertNil(first.arcFanActiveSide)
+        let second = tracker.move(id: 1, to: CGPoint(x: 235, y: 125))
+        XCTAssertNil(second.arcFanActivatedSide)
+        // 第三帧：确认右手
+        let third = tracker.move(id: 1, to: CGPoint(x: 245, y: 120))
+        XCTAssertEqual(third.arcFanActivatedSide, .right)
+        XCTAssertEqual(third.arcFanActiveSide, .right)
+        XCTAssertEqual(third.arcFanStart, CGPoint(x: 195, y: 190))
+        // 后续移动持续上报当前方向与触点
+        let follow = tracker.move(id: 1, to: CGPoint(x: 250, y: 118))
+        XCTAssertEqual(follow.arcFanActiveSide, .right)
+        XCTAssertEqual(follow.arcFanPoint, CGPoint(x: 250, y: 118))
+        // 抬手：带结束侧，且这次触摸不能再输入一个空格
+        let ended = tracker.end(id: 1)
+        XCTAssertEqual(ended.arcFanEndedSide, .right)
+        XCTAssertTrue(ended.triggered.isEmpty, "弧滑抬手不能额外输入空格")
+    }
+
+    /// 判向进行到一半就抬手：不弹菜单，也不要把这次触摸当成空格上屏
+    func testTrackerArcFanPendingLiftDoesNotTypeSpace() {
+        var tracker = spaceTracker()
+        _ = tracker.begin(id: 1, at: CGPoint(x: 195, y: 190))
+        let pending = tracker.move(id: 1, to: CGPoint(x: 225, y: 130))
+        XCTAssertNil(pending.arcFanActivatedSide)
+        let ended = tracker.end(id: 1)
+        XCTAssertNil(ended.arcFanEndedSide)
+        XCTAssertTrue(ended.triggered.isEmpty, "试弧滑中途抬手不应该输入空格")
+    }
+
+    /// 纯竖直上滑不弹菜单（横向偏离不够）
+    func testTrackerArcFanRejectsStraightUp() {
+        var tracker = spaceTracker()
+        _ = tracker.begin(id: 1, at: CGPoint(x: 195, y: 190))
+        for y in [150, 130, 110, 90, 70] {
+            let out = tracker.move(id: 1, to: CGPoint(x: 195, y: CGFloat(y)))
+            XCTAssertNil(out.arcFanActivatedSide)
+            XCTAssertNil(out.arcFanActiveSide)
+        }
+        let ended = tracker.end(id: 1)
+        XCTAssertNil(ended.arcFanEndedSide)
+    }
+
     // MARK: - 动作表校验
 
     func testDefaultFanActions() {

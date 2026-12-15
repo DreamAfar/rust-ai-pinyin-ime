@@ -552,10 +552,13 @@ struct KeyboardTouchTracker {
                 }
                 if state.arcFanResolver.isPending {
                     // 还在攒方向：暂存状态，别让纵向位移取消掉这次判向。
-                    // 同时停掉 0.35s 长按计时器——慢速弧滑别中途误进触控板
-                    state.consumed = true
+                    // 同时停掉 0.35s 长按计时器——慢速弧滑别中途误进触控板。
+                    //
+                    // 这里**不能**清掉 pendingSpaceTrackpadID、也不能标 consumed：
+                    // 判向要连续三帧同号，后两帧还得靠上面这个分支继续喂给 resolver。
+                    // 一旦提前清掉，下一帧会卡在 `guard !state.consumed` 上，永远凑不够三帧，
+                    // 菜单就永远弹不出来。
                     tracked[id] = state
-                    pendingSpaceTrackpadID = nil
                     out.cancelSpaceTrackpad = true
                     return out
                 }
@@ -746,7 +749,8 @@ struct KeyboardTouchTracker {
             out.hidePreview = true
         } else if spec.action == .globe {
             out.forwardGlobe = true
-        } else if trigger, !state.consumed {
+        } else if trigger, !state.consumed, !state.arcFanResolver.isPending {
+            // 判向进行到一半就抬手：用户是在试弧滑，不要把这次触摸当成空格上屏
             out.triggered.append(effectiveAction(for: state))
         }
         if !tracked.values.contains(where: { specs[$0.keyIndex].showsPreview && !$0.consumed }) {

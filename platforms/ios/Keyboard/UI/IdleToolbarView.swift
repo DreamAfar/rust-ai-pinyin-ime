@@ -52,8 +52,10 @@ final class IdleToolbarView: UIView {
     private static let transientStatusDuration: TimeInterval = 1.0
     private static let transientStatusFadeDuration: TimeInterval = 0.25
 
-    /// 左右两端的内缩，避开屏幕边缘的系统手势区
-    static let edgeInset: CGFloat = 14
+    /// 左右两端的内缩，避开屏幕边缘的系统手势区。
+    /// 曾经 14pt 太宽，收到 8pt；别再往 4pt 压 —— 齿轮在离边缘 4pt 时会被系统手势区
+    /// 吞掉轻点（慢慢点也丢，按住才触发）。
+    static let edgeInset: CGFloat = 8
 
     var horizontalInset: CGFloat = 0 {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
@@ -272,34 +274,33 @@ final class IdleToolbarView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let rightWidth: CGFloat = 48
-        let splitWidth: CGFloat = 42
-        let voiceWidth: CGFloat = 42
-        let toolWidth: CGFloat = 40
-        let leftWidth: CGFloat = 42
+        // 所有按钮统一 48×48 正方形热区（≥ 44pt 最小点击尺寸），垂直居中。
+        // 按钮本身透明、只有居中图标，所以热区变大不会改变外观。
+        // 横屏工具栏高 46pt，按钮上下各溢出 1pt，被父视图 bounds 裁掉，实际命中 48×46。
+        let side: CGFloat = 48
+        let buttonY = (bounds.height - side) / 2
         // 左右两端各留 `edgeInset`：按钮不贴屏幕边缘（见类型注释）。
         // 左边只有齿轮；右边从右往左依次是 收起键盘 / 分离 / 语音 / 常用语 / 剪贴板，
         // 中间剩下的宽度归状态文字。
         settingsButton.frame = CGRect(
             x: horizontalInset + Self.edgeInset,
-            y: 0,
-            width: leftWidth,
-            height: bounds.height
+            y: buttonY,
+            width: side,
+            height: side
         )
         dismissButton.frame = CGRect(
-            x: bounds.maxX - horizontalInset - Self.edgeInset - rightWidth,
-            y: 0,
-            width: rightWidth,
-            height: bounds.height
+            x: bounds.maxX - horizontalInset - Self.edgeInset - side,
+            y: buttonY,
+            width: side,
+            height: side
         )
         var trailingLimitX = dismissButton.frame.minX
-        for (button, width) in [(splitButton, splitWidth), (voiceButton, voiceWidth),
-                                (phraseButton, toolWidth), (clipboardButton, toolWidth)] {
+        for button in [splitButton, voiceButton, phraseButton, clipboardButton] {
             if button.isHidden {
                 button.frame = .zero
             } else {
                 button.frame = CGRect(
-                    x: trailingLimitX - width, y: 0, width: width, height: bounds.height)
+                    x: trailingLimitX - side, y: buttonY, width: side, height: side)
                 trailingLimitX = button.frame.minX
             }
         }

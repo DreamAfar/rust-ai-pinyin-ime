@@ -114,6 +114,9 @@ final class ClipboardPanelView: UIView, UIScrollViewDelegate {
         clearButton.setTitle(hasPinned ? "确认清空（保留锁定）" : "确认清空", for: .normal)
         clearButton.tintColor = .systemRed
         clearButton.accessibilityLabel = hasPinned ? "确认清空，锁定的记录会保留" : "确认清空剪贴板历史"
+        // 标题变长了，得让底栏按新文字重新算按钮宽度（不重排的话按钮还停在「清空」的 48pt 上，
+        // 文字会被系统按中间截断显示成「确认…保留锁定」）
+        setNeedsLayout()
         clearDisarmWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
@@ -130,6 +133,7 @@ final class ClipboardPanelView: UIView, UIScrollViewDelegate {
         clearButton.setTitle("清空", for: .normal)
         clearButton.tintColor = KeyboardTheme.secondaryText
         clearButton.accessibilityLabel = hasPinned ? "清空剪贴板历史，锁定的记录会保留" : "清空剪贴板历史"
+        setNeedsLayout()
     }
 
     // MARK: - 内容
@@ -170,11 +174,19 @@ final class ClipboardPanelView: UIView, UIScrollViewDelegate {
         footerTopLine.frame = CGRect(
             x: side, y: 0, width: max(0, bounds.width - side * 2),
             height: 1 / max(1, traitCollection.displayScale))
-        countLabel.frame = CGRect(x: side + 2, y: 0, width: 140, height: footerHeight)
-        // 「确认清空（保留锁定）」比「清空」宽不少，按状态给宽度，别把字挤掉
-        let clearWidth: CGFloat = clearArmed ? (hasPinned ? 132 : 76) : 48
+        // 按当前标题实际宽度给按钮留位：「确认清空（保留锁定）」比「清空」宽得多，
+        // 写死宽度容易把字挤掉（系统默认按中间截断）
+        let clearTitle = clearButton.title(for: .normal) ?? ""
+        let clearFont = clearButton.titleLabel?.font ?? .systemFont(ofSize: 12.5)
+        let clearTextWidth = (clearTitle as NSString)
+            .size(withAttributes: [.font: clearFont]).width
+        let clearWidth = max(48, ceil(clearTextWidth) + 14)
         clearButton.frame = CGRect(
             x: bounds.width - side - clearWidth, y: 0, width: clearWidth, height: footerHeight)
+        // 条数文字不能压到清空按钮上：按钮变宽时同步收窄左边这块
+        countLabel.frame = CGRect(
+            x: side + 2, y: 0, width: max(0, clearButton.frame.minX - 8 - (side + 2)),
+            height: footerHeight)
         let pinnedCount = state.entries.filter(\.pinned).count
         countLabel.text = pinnedCount > 0
             ? "共 \(state.entries.count) 条 · \(pinnedCount) 条锁定"

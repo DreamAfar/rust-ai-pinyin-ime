@@ -65,6 +65,12 @@ class SwipeRevealRow: UIView, UIGestureRecognizerDelegate {
     private var dragOrigin: CGFloat = 0
     /// 按钮条总宽
     private var actionsWidth: CGFloat = 0
+    /// 行上的左滑手势。保存下来是为了让它和外层滚动视图的手势排好先后
+    private lazy var panRecognizer: UIPanGestureRecognizer = {
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+        pan.delegate = self
+        return pan
+    }()
 
     /// 即将打开时通知面板，让面板把别的行收起来 —— 同时只允许一行露出按钮
     var onWillOpen: ((SwipeRevealRow) -> Void)?
@@ -85,6 +91,10 @@ class SwipeRevealRow: UIView, UIGestureRecognizerDelegate {
         actionsView.axis = .horizontal
         actionsView.distribution = .fillEqually
         actionsView.spacing = 0
+        // 收起时按钮条整条藏起来：卡片在浅色下是半透明的、四角还有圆角，
+        // 不藏的话按钮会透过卡片显出来（看起来像常驻按钮，点了却没反应），
+        // 圆角外侧也会漏出一圈按钮底色。
+        actionsView.isHidden = true
         addSubview(actionsView)
 
         addSubview(card)
@@ -97,9 +107,7 @@ class SwipeRevealRow: UIView, UIGestureRecognizerDelegate {
             }
         }
 
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
-        pan.delegate = self
-        card.addGestureRecognizer(pan)
+        card.addGestureRecognizer(panRecognizer)
     }
 
     required init?(coder: NSCoder) {
@@ -107,6 +115,26 @@ class SwipeRevealRow: UIView, UIGestureRecognizerDelegate {
     }
 
     deinit { confirmWork?.cancel() }
+
+    /// 挂进滚动视图时，让滚动视图的拖动手势等行上的左滑手势先失败：
+    /// 否则横向拖动会被外层 `UIScrollView` 的 pan 抢走（`alwaysBounceVertical` 下它
+    /// 横向也会起手），行上的 `handlePan` 收不到事件，左滑永远露不出按钮。
+    /// 竖向拖动时 `gestureRecognizerShouldBegin` 直接返回 false，行手势立刻失败，
+    /// 列表滚动照常。
+    override func didMoveToSuperview() {
+        super.didMoveToSuperview()
+        guard let scrollView = enclosingScrollView() else { return }
+        scrollView.panGestureRecognizer.require(toFail: panRecognizer)
+    }
+
+    private func enclosingScrollView() -> UIScrollView? {
+        var view = superview
+        while let current = view {
+            if let scrollView = current as? UIScrollView { return scrollView }
+            view = current.superview
+        }
+        return nil
+    }
 
     // MARK: - 配置
 
@@ -245,15 +273,23 @@ class SwipeRevealRow: UIView, UIGestureRecognizerDelegate {
         // 收起时把待确认状态一并作废：按钮已经看不见了，留着只会误伤下一次
         if !open { clearConfirm() }
         isOpen = open
+        if open { actionsView.isHidden = false }
         let target = open ? -actionsWidth : 0
         let apply = { self.card.transform = CGAffineTransform(translationX: target, y: 0) }
         guard animated else {
             apply()
+            if !open { actionsView.isHidden = true }
             return
         }
         UIView.animate(
             withDuration: 0.22, delay: 0,
-            options: [.curveEaseOut, .beginFromCurrentState], animations: apply)
+            options: [.curveEaseOut, .beginFromCurrentState],
+            animations: apply,
+            completion: { [weak self] _ in
+                guard let self else { return }
+                // 收起动画途中可能又被滑开，这时保持按钮可见
+                if !self.isOpen { self.actionsView.isHidden = true }
+            })
     }
 
     /// 面板在别处开始滚动 / 点了另一行时调用
@@ -284,8 +320,10 @@ class SwipeRevealRow: UIView, UIGestureRecognizerDelegate {
         case .changed:
             let raw = dragOrigin + translation
             // 夹在 [-actionsWidth, 0]：不能拖出按钮条之外，也不能往右拖出原位
-            card.transform = CGAffineTransform(
-                translationX: max(-actionsWidth, min(0, raw)), y: 0)
+            let offset = max(-actionsWidth, min(0, raw))
+            // 卡片一开始往左移就露出按钮条；拖回原位时再藏回去
+            actionsView.isHidden = offset == 0
+            card.transform = CGAffineTransform(translationX: offset, y: 0)
         case .ended, .cancelled, .failed:
             let velocity = pan.velocity(in: self).x
             let current = card.transform.tx
@@ -329,8 +367,16 @@ class SwipeRevealRow: UIView, UIGestureRecognizerDelegate {
         guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
         guard !actions.isEmpty else { return false }
         let velocity = pan.velocity(in: self)
+        let horizontal: Bool
+        if abs(velocity.x) > 0 || abs(velocity.y) > 0 {
+            horizontal = abs(velocity.x) > abs(velocity.y)
+        } else {
+            // 极慢的拖动偶尔拿不到速度，退回看位移方向
+            let translation = pan.translation(in: self)
+            horizontal = abs(translation.x) > abs(translation.y)
+        }
         // 竖向占优 = 用户在滚列表，别抢
-        guard abs(velocity.x) > abs(velocity.y) else { return false }
+        guard horizontal else { return false }
         // 关着的时候只能往左滑
         if !isOpen, velocity.x > 0 { return false }
         return true

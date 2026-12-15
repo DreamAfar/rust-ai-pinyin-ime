@@ -58,10 +58,10 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     // MARK: - 尺寸
 
     /// 顶部条左右两端的内缩。按钮不贴屏幕边缘：屏幕边缘是系统手势区，
-    /// 落在那一带的触摸会被系统压住判定，轻点容易被吞掉。
-    static let edgeInset: CGFloat = 14
-    /// 展开按钮那一列的宽度
-    static let expandColumnWidth: CGFloat = 44
+    /// 落在那一带的触摸会被系统压住判定，轻点容易被吞掉。与工具栏的 `edgeInset` 对齐。
+    static let edgeInset: CGFloat = 8
+    /// 展开 / 折叠候选按钮的边长：和工具栏按钮一样统一 48×48 正方形热区
+    static let expandColumnWidth: CGFloat = 48
 
     /// 顶部（空闲时的工具栏，打字时的拼音条 + 候选栏）高度固定，按键区拿剩下的全部高度。
     /// 候选行 = 顶部 − 拼音行 − 1：竖屏 56−18−1 = 37（字号 20 的行高约 24，高亮气泡上下各留约 2.5pt），
@@ -368,8 +368,11 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         barIfLoaded?.horizontalInset = barInset
 
         let expandX = width - barInset - Self.edgeInset - Self.expandColumnWidth
+        // 展开 / 折叠按钮也是 48×48 正方形，在顶部条里垂直居中
+        let expandSize = Self.expandColumnWidth
+        let expandY = editorHeight + (top - editorHeight - expandSize) / 2
         expandButton.frame = CGRect(
-            x: expandX, y: editorHeight, width: Self.expandColumnWidth, height: top - editorHeight)
+            x: expandX, y: expandY, width: expandSize, height: expandSize)
         let hairline = 1 / max(1, traitCollection.displayScale)
         expandSeparator.frame = CGRect(
             x: expandX, y: editorHeight + (top - editorHeight) * 0.25,
