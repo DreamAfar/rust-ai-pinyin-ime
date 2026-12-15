@@ -50,7 +50,7 @@ struct KeyAndGestureSettingsView: View {
                         }
                     }
                     Picker("格子不透明度", selection: settings.binding(\.spaceArcFanBackgroundPercent)) {
-                        ForEach(stride(from: 30, through: 100, by: 5), id: \.self) { percent in
+                        ForEach(Array(stride(from: 30, through: 100, by: 5)), id: \.self) { percent in
                             Text("\(percent)%").tag(percent)
                         }
                     }
