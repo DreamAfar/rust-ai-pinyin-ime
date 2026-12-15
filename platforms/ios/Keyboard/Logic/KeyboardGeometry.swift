@@ -529,10 +529,35 @@ struct KeyboardTouchTracker {
             let rawDy = point.y - state.anchorPoint.y
             let dx = abs(rawDx)
             let dy = abs(rawDy)
+            // 横着划就**立刻**进光标模式，不必等 0.35s 长按计时器：空格键上左右划动是最自然的
+            // 「移光标」手势，等长按才响应会让人以为没反应、手指已经划出去一截了光标才动。
+            // 要求横向明显占优（1.5 倍），纵向为主的拖动交给弧滑 / 取消逻辑。
+            //
+            // 必须排在弧滑判向之前：真实手指横划时几乎都会带一点向上漂移
+            // （rawDy < 0 且弦的横向偏离很大），先判向会把移光标误弹成扇形菜单。
+            if dx >= Self.trackpadSlideActivateDistance, dx > dy * 1.5 {
+                var activated = activateSpaceTrackpad()
+                // 长按计时器由视图层负责停：顺手报一次「取消」，否则它稍后还会再试着激活一次
+                activated.cancelSpaceTrackpad = true
+                if activated.trackpadActivated, let anchor = tracked[id]?.anchorPoint {
+                    // 把已经划出去的距离立刻折算成光标位移，否则「亮起来了但没动」
+                    trackpadLastX = anchor.x
+                    let step = max(1, trackpadStepWidth)
+                    let steps = Int((rawDx / step).rounded(.towardZero))
+                    trackpadRemainderX = rawDx - CGFloat(steps) * step
+                    activated.trackpadCursorDelta = steps
+                }
+                return activated
+            }
             // 空格弧形上滑：按住空格往上带弧度划，弹出左右镜像的扇形菜单。
             // 判向交给 SpaceArcFanResolver：起手滑够 0.2h、弦的横向偏离连续三帧同号才认。
-            // 方向没定之前不显示菜单，也不能被下面「纵向位移过大就取消」拦掉，
-            // 所以 pending 期间即使 dy 超过取消阈值也放它继续判。
+            // 方向没定之前不显示菜单，也不能被下面「纵向位移过大就取消」拦掉。
+            //
+            // 注意「起手段」：resolver 在位移不足 activationDistance 时会清零 pending，
+            // 真机上两帧之间只移动几个点，手指从 14pt 滑到 0.2h 这段必然经过
+            // 「还没 pending、但 dy 已超过取消阈值」的区域。只要是在向上划就保留
+            // pendingSpaceTrackpadID（只停长按计时器），否则下一帧就掉出这个分支、
+            // 后面永远进不了判向 —— 这正是扇形菜单一直弹不出来的原因。
             if arcFanEnabled, -rawDy > 0 {
                 if let side = state.arcFanResolver.resolve(
                     start: state.anchorPoint, current: point,
@@ -550,35 +575,15 @@ struct KeyboardTouchTracker {
                     out.arcFanStart = state.anchorPoint
                     return out
                 }
-                if state.arcFanResolver.isPending {
-                    // 还在攒方向：暂存状态，别让纵向位移取消掉这次判向。
-                    // 同时停掉 0.35s 长按计时器——慢速弧滑别中途误进触控板。
-                    //
-                    // 这里**不能**清掉 pendingSpaceTrackpadID、也不能标 consumed：
-                    // 判向要连续三帧同号，后两帧还得靠上面这个分支继续喂给 resolver。
-                    // 一旦提前清掉，下一帧会卡在 `guard !state.consumed` 上，永远凑不够三帧，
-                    // 菜单就永远弹不出来。
+                if state.arcFanResolver.isPending || dy > Self.trackpadCancelDistanceY {
+                    // 还在攒方向，或者已明显上划但位移还没够判向阈值：
+                    // 暂存状态、停掉 0.35s 长按计时器（慢速弧滑别中途误进触控板），
+                    // 并且**不能**清掉 pendingSpaceTrackpadID、也不能标 consumed，
+                    // 后续帧还得靠这个分支继续喂给 resolver 攒够三帧同号。
                     tracked[id] = state
                     out.cancelSpaceTrackpad = true
                     return out
                 }
-            }
-            // 横着划就**立刻**进光标模式，不必等 0.35s 长按计时器：空格键上左右划动是最自然的
-            // 「移光标」手势，等长按才响应会让人以为没反应、手指已经划出去一截了光标才动。
-            // 要求横向明显占优（1.5 倍），纵向为主的拖动仍然按原来的逻辑取消，交给长按或翻页
-            if dx >= Self.trackpadSlideActivateDistance, dx > dy * 1.5 {
-                var activated = activateSpaceTrackpad()
-                // 长按计时器由视图层负责停：顺手报一次「取消」，否则它稍后还会再试着激活一次
-                activated.cancelSpaceTrackpad = true
-                if activated.trackpadActivated, let anchor = tracked[id]?.anchorPoint {
-                    // 把已经划出去的距离立刻折算成光标位移，否则「亮起来了但没动」
-                    trackpadLastX = anchor.x
-                    let step = max(1, trackpadStepWidth)
-                    let steps = Int((rawDx / step).rounded(.towardZero))
-                    trackpadRemainderX = rawDx - CGFloat(steps) * step
-                    activated.trackpadCursorDelta = steps
-                }
-                return activated
             }
             if dx > Self.trackpadCancelDistanceX || dy > Self.trackpadCancelDistanceY {
                 pendingSpaceTrackpadID = nil

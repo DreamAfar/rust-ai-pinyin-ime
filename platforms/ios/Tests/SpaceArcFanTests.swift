@@ -197,6 +197,51 @@ final class SpaceArcFanTests: XCTestCase {
         XCTAssertNil(ended.arcFanEndedSide)
     }
 
+    /// 真实触摸是逐帧小步移动：手指从 14pt 滑到 0.2h 之间会经过
+    /// 「dy 已超过取消阈值、但位移还没够判向」的区域，这里不能把 pending 清掉，
+    /// 否则后续帧再也进不了判向分支，菜单永远弹不出来。
+    func testTrackerArcFanSurvivesGradualUpwardFrames() {
+        var tracker = spaceTracker()
+        _ = tracker.begin(id: 1, at: CGPoint(x: 195, y: 190))
+        let path: [CGPoint] = [
+            CGPoint(x: 196, y: 185), // span≈5，还不到判向位移
+            CGPoint(x: 198, y: 176), // dy=14
+            CGPoint(x: 201, y: 166), // dy=24 已超过取消阈值，仍未到判向位移
+            CGPoint(x: 205, y: 155), // span≈36
+            CGPoint(x: 210, y: 143), // span≈49，判向第 1 帧
+            CGPoint(x: 216, y: 136), // 判向第 2 帧
+            CGPoint(x: 222, y: 130), // 判向第 3 帧，确认右手
+        ]
+        var activated: SpaceArcFanSide?
+        for (i, point) in path.enumerated() {
+            let out = tracker.move(id: 1, to: point)
+            if i == 2 {
+                XCTAssertTrue(out.cancelSpaceTrackpad, "上划起手要停掉长按计时器")
+            }
+            if i == path.count - 1 {
+                activated = out.arcFanActivatedSide
+            } else {
+                XCTAssertNil(out.arcFanActivatedSide, "第 \(i) 帧不该提前弹出")
+            }
+        }
+        XCTAssertEqual(activated, .right)
+        let ended = tracker.end(id: 1)
+        XCTAssertEqual(ended.arcFanEndedSide, .right)
+        XCTAssertTrue(ended.triggered.isEmpty)
+    }
+
+    /// 空格上横向划动带一点向上漂移时，应进光标触控板而不是误弹扇形菜单。
+    func testTrackerHorizontalSlideWithUpwardDriftEntersTrackpad() {
+        var tracker = spaceTracker()
+        _ = tracker.begin(id: 1, at: CGPoint(x: 195, y: 190))
+        let out = tracker.move(id: 1, to: CGPoint(x: 215, y: 185))
+        XCTAssertTrue(out.trackpadActivated)
+        XCTAssertNil(out.arcFanActivatedSide)
+        let follow = tracker.move(id: 1, to: CGPoint(x: 255, y: 180))
+        XCTAssertNil(follow.arcFanActivatedSide)
+        XCTAssertNotEqual(follow.trackpadCursorDelta, 0)
+    }
+
     // MARK: - 动作表校验
 
     func testDefaultFanActions() {

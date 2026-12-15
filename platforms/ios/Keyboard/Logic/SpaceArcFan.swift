@@ -167,11 +167,14 @@ struct SpaceArcFanResolver {
     let dx = current.x - start.x
     let dy = current.y - start.y
     let span = hypot(dx, dy)
-    guard span >= activationDistance, dy < 0 else {
+    // 往下滑不进入判向；向上滑但还不够起手位移时只是「继续等」，
+    // 别清零已攒的帧数（对齐水杉 resolveSide：越过阈值后短暂回退不丢计数）。
+    guard dy < 0 else {
       pendingSide = nil
       pendingFrames = 0
       return nil
     }
+    guard span >= activationDistance else { return nil }
     let lean = dx / span
     guard abs(lean) > Self.leanThreshold else {
       pendingSide = nil
