@@ -163,6 +163,8 @@ struct ToolbarSettingsView: View {
     var body: some View {
         Form {
             Section {
+                Toggle("快捷设置键", isOn: settings.binding(\.toolbarQuickSettings))
+                    .accessibilityIdentifier("toggle-toolbarQuickSettings")
                 Toggle("语音键", isOn: settings.binding(\.voiceInput))
                     .accessibilityIdentifier("toggle-voiceInput")
                 Toggle("剪贴板键", isOn: settings.binding(\.toolbarClipboard))
@@ -172,7 +174,7 @@ struct ToolbarSettingsView: View {
             } header: {
                 Text("显示哪些按钮")
             } footer: {
-                Text("键盘顶部那一排：最左边是快捷设置（齿轮），最右边是收起键盘，中间的状态文字和这两颗始终都在。上面三个开关管的是排在收起键左边的那几颗。\n\n关掉之后键盘里就没有对应入口了，要用回来只能回到这一页重新打开。")
+                Text("键盘顶部那一排：最左边是快捷设置（齿轮），最右边是收起键盘，中间是状态文字；上面四个开关分别控制齿轮和排在收起键左边的三颗按钮。\n\n这些开关在键盘的快捷设置面板里也能改。关掉之后键盘里就没有对应入口了，尤其是关掉齿轮之后只能用这一页重新打开。")
             }
         }
         .navigationTitle("工具栏")

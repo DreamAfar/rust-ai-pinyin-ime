@@ -145,7 +145,7 @@ struct InputSettingsView: View {
 
     private var toolbarSummary: String {
         let s = settings.settings
-        let shown = [s.voiceInput, s.toolbarClipboard, s.toolbarPhrase].filter { $0 }.count
+        let shown = [s.toolbarQuickSettings, s.voiceInput, s.toolbarClipboard, s.toolbarPhrase].filter { $0 }.count
         return shown == 0 ? "全部隐藏" : "\(shown) 个按钮"
     }
 

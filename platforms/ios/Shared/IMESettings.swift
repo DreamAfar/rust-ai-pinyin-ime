@@ -311,6 +311,8 @@ struct IMESettings: Codable, Equatable {
     var splitLandscapeKeyboard = false
     /// 在键盘顶部工具栏显示离线语音输入麦克风按钮
     var voiceInput = true
+    /// 在键盘顶部工具栏显示快捷设置（齿轮）按钮。关掉之后键盘里就没有入口了，只能回 App 设置页改回来
+    var toolbarQuickSettings = true
     /// 使用 Apple 端侧模型最小改动整理语音结果（默认关闭：多等约 1 秒且仅支持 Apple 智能的设备生效）
     var voicePolish = false
     /// 在键盘顶部工具栏显示剪贴板按钮。关掉之后键盘里就没有入口了，只能回这里改回来
@@ -357,6 +359,7 @@ struct IMESettings: Codable, Equatable {
         splitUnfoldedKeyboard = c.value(.splitUnfoldedKeyboard) ?? d.splitUnfoldedKeyboard
         splitLandscapeKeyboard = c.value(.splitLandscapeKeyboard) ?? d.splitLandscapeKeyboard
         voiceInput = c.value(.voiceInput) ?? d.voiceInput
+        toolbarQuickSettings = c.value(.toolbarQuickSettings) ?? d.toolbarQuickSettings
         voicePolish = c.value(.voicePolish) ?? d.voicePolish
         toolbarClipboard = c.value(.toolbarClipboard) ?? d.toolbarClipboard
         toolbarPhrase = c.value(.toolbarPhrase) ?? d.toolbarPhrase

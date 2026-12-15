@@ -41,4 +41,7 @@ enum KeyboardTheme {
     static let destructiveSoft = dynamic(light: rgb(255, 59, 48, 0.13), dark: rgb(255, 69, 58, 0.24))
     /// 折叠屏展开态左右分离键盘的半区托盘底色
     static let splitBankPlate = dynamic(light: rgb(210, 213, 222, 0.78), dark: rgb(46, 46, 50, 0.88))
+    /// 扇形菜单顶部状态胶囊（高亮动作）的底色：浅蓝强调色。
+    /// 用不透明色，组合态盖在候选文字上也不会透出来
+    static let arcFanStatusFill = dynamic(light: rgb(230, 240, 255), dark: rgb(34, 56, 96))
 }

@@ -13,6 +13,14 @@ enum QuickSettingsToggle: CaseIterable {
     case spaceArcFan
     /// 内存读数（调试用）：打开后空格键右下角显示键盘的内存占用 / 额度
     case memoryReadout
+    /// 工具栏左上角快捷设置（齿轮）键是否显示
+    case toolbarQuickSettings
+    /// 工具栏剪贴板键是否显示
+    case toolbarClipboard
+    /// 工具栏常用语键是否显示
+    case toolbarPhrase
+    /// 工具栏语音输入键是否显示
+    case toolbarVoice
 }
 
 protocol QuickSettingsPanelDelegate: AnyObject {
@@ -242,6 +250,15 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
                   isOn: s.spaceArcFanEnabled, dimmed: false, compact: compact)
         configure(.toggle(.memoryReadout), icon: "memorychip", title: "内存",
                   isOn: newState.showsMemoryUsage, dimmed: false, compact: compact)
+        // 工具栏显示哪些按钮（与 App 设置页「工具栏」共用同一组设置项）
+        configure(.toggle(.toolbarQuickSettings), icon: "gearshape", title: "快捷菜单",
+                  isOn: s.toolbarQuickSettings, dimmed: false, compact: compact)
+        configure(.toggle(.toolbarClipboard), icon: "doc.on.clipboard", title: "剪贴板",
+                  isOn: s.toolbarClipboard, dimmed: false, compact: compact)
+        configure(.toggle(.toolbarPhrase), icon: "text.bubble", title: "常用语",
+                  isOn: s.toolbarPhrase, dimmed: false, compact: compact)
+        configure(.toggle(.toolbarVoice), icon: "mic", title: "语音",
+                  isOn: s.voiceInput, dimmed: false, compact: compact)
 
         configure(.clearMemory, icon: "trash", title: clearMemoryTitle(),
                   isOn: false, dimmed: false, compact: compact)
@@ -364,7 +381,10 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         items.append(contentsOf: [
             .toggle(.emoji), .toggle(.typoCorrection), .toggle(.keyClickSound),
             .toggle(.haptics), .toggle(.syllablePinyin), .toggle(.spaceArcFan),
-            .toggle(.memoryReadout), .clearMemory, .openApp,
+            .toggle(.memoryReadout),
+            .toggle(.toolbarQuickSettings), .toggle(.toolbarClipboard),
+            .toggle(.toolbarPhrase), .toggle(.toolbarVoice),
+            .clearMemory, .openApp,
         ])
         return items
     }

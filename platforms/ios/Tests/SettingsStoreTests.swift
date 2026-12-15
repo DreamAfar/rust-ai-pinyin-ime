@@ -59,10 +59,11 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertFalse(decoded.voicePolish)
     }
 
-    /// 老版本写下的 settings.json 里没有这两个键：默认两颗键都显示。
-    /// 缺字段时要是读成 false，升级一次键盘上就少了两个入口，用户还得自己找回来
+    /// 老版本写下的 settings.json 里没有这几个键：默认几个按钮都显示。
+    /// 缺字段时要是读成 false，升级一次键盘上就少了几个入口，用户还得自己找回来
     func testToolbarButtonsDefaultToVisibleWhenMissing() throws {
         let decoded = try JSONDecoder().decode(IMESettings.self, from: Data("{}".utf8))
+        XCTAssertTrue(decoded.toolbarQuickSettings)
         XCTAssertTrue(decoded.toolbarClipboard)
         XCTAssertTrue(decoded.toolbarPhrase)
     }

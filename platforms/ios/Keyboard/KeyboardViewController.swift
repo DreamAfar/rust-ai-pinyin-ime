@@ -879,6 +879,7 @@ final class KeyboardViewController: UIInputViewController {
         // 内存读数不再占工具栏：它挂到空格键右下角了（见上面的 `config.memoryBadge`）。
         // 状态行照旧显示「中文 · AI 选词」这类信息，不再被内存读数挤掉
         rootView.toolbar.setStatus(status, transient: statusIsTransient)
+        rootView.toolbar.setSettingsControl(visible: settings.toolbarQuickSettings)
         rootView.toolbar.setVoiceControl(visible: settings.voiceInput && !composing && !rootView.isEditingPhrase, active: voiceActive)
         // 展开内屏或横屏都提供分离键盘按钮：展开内屏配 Duo，直板机横屏可一键切换整排/分离
         rootView.toolbar.setSplitControl(visible: unfolded || landscape, isSplit: split)
@@ -1671,6 +1672,14 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
             settings.syllableDisplay = settings.syllableDisplay == .pinyin ? .keys : .pinyin
         case .spaceArcFan:
             settings.spaceArcFanEnabled.toggle()
+        case .toolbarQuickSettings:
+            settings.toolbarQuickSettings.toggle()
+        case .toolbarClipboard:
+            settings.toolbarClipboard.toggle()
+        case .toolbarPhrase:
+            settings.toolbarPhrase.toggle()
+        case .toolbarVoice:
+            settings.voiceInput.toggle()
         case .memoryReadout:
             // 内存读数不在 IMESettings 里，走本机的 UserDefaults（见 showsMemoryUsage）
             showsMemoryUsage.toggle()

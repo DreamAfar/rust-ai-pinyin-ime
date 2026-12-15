@@ -21,6 +21,10 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     let toolbar = IdleToolbarView()
     let keyboard = KeyboardView()
     let preview = KeyPreviewView()
+    /// 扇形菜单顶部状态胶囊：浮在根视图最上层。组合态的音节栏 / 候选栏在键盘之上，
+    /// 胶囊放这里才能像扇形菜单一样悬浮在键盘顶部中央、不被候选文字盖住
+    private let arcFanStatus = SpaceArcFanStatusView()
+    private var arcFanStatusContent: SpaceArcFanStatusView.Content?
 
     /// 组合态最右侧的「展开 / 收起候选」按钮，占顶部条整条高度（拼音行 + 候选行），
     /// 所以热区和工具栏的按钮一样大，不需要额外的命中区技巧。
@@ -281,6 +285,12 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             addSubview(view)
         }
         keyboard.preview = preview
+        // 状态胶囊加在 preview 之后，保证压在所有按键 / 候选层之上；自身不吃触摸
+        arcFanStatus.isHidden = true
+        addSubview(arcFanStatus)
+        keyboard.onArcFanStatusChange = { [weak self] content in
+            self?.setArcFanStatus(content)
+        }
         addHeightSpacer()
 
         expandButton.tintColor = KeyboardTheme.keyText
@@ -405,6 +415,45 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             keyboard.leftSafeInset = safeAreaInsets.left
             keyboard.rightSafeInset = safeAreaInsets.right
         }
+        layoutArcFanStatus(editorHeight: editorHeight, width: width, barInset: barInset)
+    }
+
+    // MARK: - 扇形菜单状态胶囊
+
+    /// 同步胶囊内容：nil 隐藏。空闲态顺便藏 / 恢复工具栏原本的状态文字，避免两层字叠在一起。
+    private func setArcFanStatus(_ content: SpaceArcFanStatusView.Content?) {
+        guard content != arcFanStatusContent else { return }
+        arcFanStatusContent = content
+        arcFanStatus.setContent(content)
+        toolbar.setStatusSuppressed(content != nil)
+        setNeedsLayout()
+    }
+
+    /// 胶囊悬浮位置：
+    /// - 空闲态：对齐工具栏状态槽位（在齿轮和右侧按钮之间居中，不压按钮）
+    /// - 组合态：固定在顶部条正中，浮在音节栏 / 候选行之上，右侧让出展开候选按钮那一列
+    private func layoutArcFanStatus(editorHeight: CGFloat, width: CGFloat, barInset: CGFloat) {
+        guard let content = arcFanStatusContent else { return }
+        let band = Self.topHeight(landscape: landscape)
+        let centerX: CGFloat
+        let centerY: CGFloat
+        let maxWidth: CGFloat
+        if isComposing {
+            centerX = width / 2
+            centerY = editorHeight + band / 2
+            let rightReserve = Self.expandColumnWidth + Self.edgeInset + barInset
+            maxWidth = max(0, 2 * min(centerX - Self.edgeInset, width - rightReserve - centerX))
+        } else {
+            // 读工具栏布局后的槽位；根视图里刚更新过 toolbar.frame，先强制它排一次子视图
+            toolbar.layoutIfNeeded()
+            let slot = toolbar.statusSlotFrame.offsetBy(dx: toolbar.frame.minX, dy: toolbar.frame.minY)
+            centerX = slot.midX
+            centerY = slot.midY
+            maxWidth = slot.width
+        }
+        let size = SpaceArcFanStatusView.size(for: content, maxWidth: maxWidth)
+        arcFanStatus.bounds = CGRect(origin: .zero, size: size)
+        arcFanStatus.center = CGPoint(x: centerX, y: centerY)
     }
 
     private func updateExpandButton() {
@@ -485,7 +534,11 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         phraseEditorIfLoaded?.isHidden = !showEditor
         keyboard.isHidden = showGrid || showSettings || showSymbols || showVoice
             || showClipboard || showPhrase
-        if keyboard.isHidden { preview.hide() }
+        if keyboard.isHidden {
+            preview.hide()
+            // 键盘被面板盖住时别让扇形状态胶囊悬在面板上面
+            setArcFanStatus(nil)
+        }
     }
 
     /// 预热重型面板（候选网格的 UICollectionView、快捷设置面板及其 SwiftUI 链接宿主）。

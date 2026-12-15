@@ -14,7 +14,7 @@ import UIKit
 ///
 /// 内存读数不再占工具栏：它挂到空格键右下角去了（打字时工具栏会被候选栏顶掉，空格键始终在）。
 /// 开关留在快捷设置面板里。
-final class IdleToolbarView: UIView {
+final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
     private let settingsButton = UIButton(type: .system)
     private let clipboardButton = UIButton(type: .system)
     private let phraseButton = UIButton(type: .system)
@@ -39,14 +39,23 @@ final class IdleToolbarView: UIView {
     private var isClipboardActive = false
     private var isPhraseActive = false
     /// 设置里关掉之后这两颗键不再显示（默认都显示）
+    private var showsSettingsButton = true
     private var showsClipboardButton = true
     private var showsPhraseButton = true
     private var normalStatus = ""
     private var panelNotice: String?
     /// 当前状态文字是不是「一次性提示」（见 `setStatus(_:transient:)`）
     private var isTransientStatus = false
+    /// 扇形菜单展开时状态位由根视图的浮层胶囊占用，原来的状态文字先藏起来，避免两层字叠在一起
+    private var isStatusSuppressed = false
+    /// 状态文字槽位（根视图把扇形菜单的状态胶囊对齐到这里），随 `layoutSubviews` 更新
+    private(set) var statusSlotFrame: CGRect = .zero
     /// 提示自动淡出的待办；文字一变就换新的，旧的取消
     private var hideStatusWork: DispatchWorkItem?
+    /// 工具栏空白处（状态文字区域）长按 2 秒打开快捷设置
+    private let longPressSettings = UILongPressGestureRecognizer()
+    /// 本次长按已经触发过打开面板：抬手时别再被 `touchesEnded` 当成「点空白」关回去
+    private var longPressOpened = false
 
     /// 一次性提示停留多久后淡出
     private static let transientStatusDuration: TimeInterval = 1.0
@@ -112,6 +121,14 @@ final class IdleToolbarView: UIView {
         dismissButton.tintColor = KeyboardTheme.keyText
         dismissButton.addAction(UIAction { [weak self] _ in self?.fire(.dismiss) }, for: .touchDown)
         addSubview(dismissButton)
+
+        // 工具栏空白处（状态文字那一带，不压在任何按钮上）按住 2 秒也能打开快捷设置：
+        // 齿轮被设置藏掉之后，这里就是唯一的入口。按钮仍是按下即触发，长按不改变它们。
+        longPressSettings.minimumPressDuration = 2.0
+        longPressSettings.numberOfTouchesRequired = 1
+        longPressSettings.delegate = self
+        longPressSettings.addTarget(self, action: #selector(handleLongPressSettings(_:)))
+        addGestureRecognizer(longPressSettings)
 
         applyAppearance()
     }
@@ -189,6 +206,13 @@ final class IdleToolbarView: UIView {
         applyAppearance()
     }
 
+    /// 左上角快捷设置（齿轮）键显不显示（设置里可以关掉；面板展开时的返回箭头不受影响）
+    func setSettingsControl(visible: Bool) {
+        guard visible != showsSettingsButton else { return }
+        showsSettingsButton = visible
+        applyAppearance()
+    }
+
     func setPanelOpen(_ open: Bool, notice: String? = nil) {
         guard open != isPanelOpen || notice != panelNotice else {
             // 面板状态没变：只保证文字是正常态，绝不碰淡出计时 ——
@@ -201,6 +225,13 @@ final class IdleToolbarView: UIView {
         applyAppearance()
     }
 
+    /// 扇形菜单的状态胶囊浮在状态槽位上时，暂时藏掉工具栏自己的状态文字，收起后恢复
+    func setStatusSuppressed(_ suppressed: Bool) {
+        guard suppressed != isStatusSuppressed else { return }
+        isStatusSuppressed = suppressed
+        statusLabel.isHidden = suppressed
+    }
+
     private func applyAppearance() {
         if isPanelOpen {
             // 面板展开时这行字是面板标题 / 操作提示，要一直看得见
@@ -208,6 +239,7 @@ final class IdleToolbarView: UIView {
             hideStatusWork = nil
             statusLabel.alpha = 1
 
+            settingsButton.isHidden = false
             settingsButton.setImage(KeyboardSymbolCache.image(named: "chevron.left", pointSize: 16), for: .normal)
             settingsButton.accessibilityLabel = "返回键盘"
 
@@ -229,6 +261,7 @@ final class IdleToolbarView: UIView {
                 statusLabel.textColor = KeyboardTheme.keyText
             }
         } else {
+            settingsButton.isHidden = !showsSettingsButton
             settingsButton.setImage(KeyboardSymbolCache.image(named: "gearshape", pointSize: 16), for: .normal)
             settingsButton.accessibilityLabel = "快捷设置"
 
@@ -269,6 +302,7 @@ final class IdleToolbarView: UIView {
                 scheduleStatusHide()
             }
         }
+        statusLabel.isHidden = isStatusSuppressed
         setNeedsLayout()
     }
 
@@ -280,14 +314,18 @@ final class IdleToolbarView: UIView {
         let side: CGFloat = 48
         let buttonY = (bounds.height - side) / 2
         // 左右两端各留 `edgeInset`：按钮不贴屏幕边缘（见类型注释）。
-        // 左边只有齿轮；右边从右往左依次是 收起键盘 / 分离 / 语音 / 常用语 / 剪贴板，
+        // 左边只有齿轮（设置里关掉后整颗隐藏）；右边从右往左依次是 收起键盘 / 分离 / 语音 / 常用语 / 剪贴板，
         // 中间剩下的宽度归状态文字。
-        settingsButton.frame = CGRect(
-            x: horizontalInset + Self.edgeInset,
-            y: buttonY,
-            width: side,
-            height: side
-        )
+        if settingsButton.isHidden {
+            settingsButton.frame = .zero
+        } else {
+            settingsButton.frame = CGRect(
+                x: horizontalInset + Self.edgeInset,
+                y: buttonY,
+                width: side,
+                height: side
+            )
+        }
         dismissButton.frame = CGRect(
             x: bounds.maxX - horizontalInset - Self.edgeInset - side,
             y: buttonY,
@@ -304,13 +342,16 @@ final class IdleToolbarView: UIView {
                 trailingLimitX = button.frame.minX
             }
         }
-        let labelX = settingsButton.frame.maxX + 4
+        let labelX = settingsButton.isHidden
+            ? horizontalInset + Self.edgeInset
+            : settingsButton.frame.maxX + 4
         statusLabel.frame = CGRect(
             x: labelX,
             y: 0,
             width: max(0, trailingLimitX - labelX - 8),
             height: bounds.height
         )
+        statusSlotFrame = statusLabel.frame
     }
 
     /// 面板展开时，点工具栏的空白处（状态文字、按钮之间的缝）也返回键盘。
@@ -322,6 +363,10 @@ final class IdleToolbarView: UIView {
     /// 写成非可选会报 "cannot override instance method parameter of type 'UIEvent?'"。
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesEnded(touches, with: event)
+        if longPressOpened {
+            longPressOpened = false
+            return
+        }
         guard isPanelOpen, let touch = touches.first else { return }
         // 再判一次：万一某颗按钮没接住自己的触摸，冒泡上来也不该被当成「点空白」
         guard target(at: touch.location(in: self)) == nil else { return }
@@ -335,9 +380,28 @@ final class IdleToolbarView: UIView {
     /// 那样就会「按下 + 兜底」各触发一次，开关面板瞬间一开一关，看起来还是「点了没反应」。
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesBegan(touches, with: event)
+        if touches.first?.view === self {
+            longPressOpened = false
+        }
         guard let touch = touches.first, touch.view === self else { return }
         guard let hit = target(at: touch.location(in: self)) else { return }
         fire(hit)
+    }
+
+    // MARK: - 长按打开快捷设置
+
+    /// 长按只在工具栏空白处、且面板没展开时生效；按在按钮上不触发（按钮自己按下即响应）
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === longPressSettings else { return true }
+        guard !isPanelOpen else { return false }
+        return target(at: gestureRecognizer.location(in: self)) == nil
+    }
+
+    @objc private func handleLongPressSettings(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began else { return }
+        guard !isPanelOpen, target(at: gesture.location(in: self)) == nil else { return }
+        longPressOpened = true
+        onToggleSettings?()
     }
 
     // MARK: - 触发
