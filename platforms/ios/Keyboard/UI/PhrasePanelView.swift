@@ -14,15 +14,16 @@ protocol PhrasePanelDelegate: AnyObject {
 
 /// 常用语面板：只占按键区（工具栏留在上面），一条条上下滚动浏览。
 ///
-/// 行上**不放常驻按钮**：修改和删除都收进左滑（`SwipeRevealRow`），
-/// 列表只剩「一句话」，一屏能多放两条，也不会误点。删除仍然要点两次。
+/// 行上**不放常驻按钮**：修改和删除都收进系统左滑操作（`UITableView` 的
+/// trailing swipe actions），列表只剩「一句话」，一屏能多放两条，也不会误点。
+/// 删除仍然要点两次（第一次进入待确认，卡片变浅红、删除按钮变「确认删除」）。
 ///
 /// **隐私**：设了别名的常用语，这个面板里只显示别名 —— 正文不上屏、不进无障碍标签。
 /// 所以列表文案一律走 `Phrase.displayTitle`，任何地方都不要直接读 `phrase.text`。
 ///
 /// 落盘走 `PhraseStore.saveFromKeyboard`：开了「允许完全访问」就写 App Group（App 也能看到），
 /// 没开就写键盘自己的容器（App 看不到，但键盘里改完立刻生效）。
-final class PhrasePanelView: UIView, UIScrollViewDelegate {
+final class PhrasePanelView: UIView, UITableViewDataSource, UITableViewDelegate {
     struct State: Equatable {
         var phrases: [Phrase] = []
         var landscape = false
@@ -31,14 +32,14 @@ final class PhrasePanelView: UIView, UIScrollViewDelegate {
     weak var delegate: PhrasePanelDelegate?
 
     var horizontalInset: CGFloat = 0 {
-        didSet { if horizontalInset != oldValue { setNeedsLayout() } }
+        didSet {
+            guard horizontalInset != oldValue else { return }
+            setNeedsLayout()
+        }
     }
 
-    /// 必须是 `TouchCancellingScrollView`：行上有拖动识别器，普通 UIScrollView
-    /// 在行上起手时会把触摸扣住，竖向滚动会慢半拍（候选栏也是同一个原因）
-    private let scrollView = TouchCancellingScrollView()
+    private let tableView = UITableView(frame: .zero, style: .plain)
     private let emptyLabel = UILabel()
-    private var rows: [PhraseRowView] = []
 
     private let footer = UIView()
     private let footerTopLine = UIView()
@@ -46,6 +47,10 @@ final class PhrasePanelView: UIView, UIScrollViewDelegate {
     private let addButton = UIButton(type: .system)
 
     private var state = State()
+
+    /// 点了第一次「删除」的常用语：3 秒内再点一次「确认删除」才真删
+    private var pendingDeleteID: UUID?
+    private var pendingDeleteWork: DispatchWorkItem?
 
     private static let portraitRowHeight: CGFloat = 46
     private static let landscapeRowHeight: CGFloat = 40
@@ -57,12 +62,23 @@ final class PhrasePanelView: UIView, UIScrollViewDelegate {
         super.init(frame: frame)
         backgroundColor = KeyboardTheme.background
 
-        scrollView.showsVerticalScrollIndicator = true
-        scrollView.alwaysBounceVertical = true
-        scrollView.delaysContentTouches = false
-        scrollView.hideEdgeEffects()
-        scrollView.delegate = self
-        addSubview(scrollView)
+        tableView.dataSource = self
+        tableView.delegate = self
+        tableView.backgroundColor = .clear
+        tableView.separatorStyle = .none
+        tableView.rowHeight = Self.portraitRowHeight
+        tableView.estimatedRowHeight = 0
+        tableView.sectionHeaderHeight = 0
+        tableView.sectionFooterHeight = 0
+        tableView.sectionHeaderTopPadding = 0
+        tableView.contentInset = .zero
+        tableView.contentInsetAdjustmentBehavior = .never
+        tableView.showsVerticalScrollIndicator = true
+        tableView.alwaysBounceVertical = true
+        tableView.delaysContentTouches = false
+        tableView.hideEdgeEffects()
+        tableView.register(PhraseCell.self, forCellReuseIdentifier: PhraseCell.reuseIdentifier)
+        addSubview(tableView)
 
         emptyLabel.text = "还没有常用语\n点右下角「新增」加一条"
         emptyLabel.textAlignment = .center
@@ -87,6 +103,7 @@ final class PhrasePanelView: UIView, UIScrollViewDelegate {
         addButton.accessibilityLabel = "新增常用语"
         addButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
+            self.clearPendingDelete(refresh: true)
             self.delegate?.phrasePanelDidTouchDown(self)
             self.delegate?.phrasePanelDidTapAdd(self)
         }, for: .touchUpInside)
@@ -97,13 +114,21 @@ final class PhrasePanelView: UIView, UIScrollViewDelegate {
         fatalError("init(coder:) has not been implemented")
     }
 
+    deinit { pendingDeleteWork?.cancel() }
+
     // MARK: - 内容
 
     func apply(_ newState: State) {
         guard newState != state else { return }
         state = newState
+        // 待确认的记录被删掉 / 清空了：确认状态作废
+        if let pending = pendingDeleteID,
+            !newState.phrases.contains(where: { $0.id == pending })
+        {
+            clearPendingDelete(refresh: false)
+        }
         setNeedsLayout()
-        layoutRows()
+        tableView.reloadData()
     }
 
     private var rowHeight: CGFloat {
@@ -115,17 +140,23 @@ final class PhrasePanelView: UIView, UIScrollViewDelegate {
         guard state.landscape != landscape else { return }
         state.landscape = landscape
         setNeedsLayout()
-        layoutRows()
+        tableView.reloadData()
     }
+
+    private var sideInset: CGFloat { Self.sideMargin + horizontalInset }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         let footerHeight = Self.footerHeight
         let listFrame = CGRect(
             x: 0, y: 0, width: bounds.width, height: max(0, bounds.height - footerHeight))
-        if scrollView.frame != listFrame { scrollView.frame = listFrame }
-        let side = Self.sideMargin + horizontalInset
+        if tableView.frame != listFrame { tableView.frame = listFrame }
+        let side = sideInset
+        for indexPath in tableView.indexPathsForVisibleRows ?? [] {
+            (tableView.cellForRow(at: indexPath) as? PhraseCell)?.sideInset = side
+        }
         emptyLabel.frame = listFrame.insetBy(dx: max(side, 24), dy: 0)
+        emptyLabel.isHidden = !state.phrases.isEmpty
 
         footer.frame = CGRect(
             x: 0, y: bounds.height - footerHeight, width: bounds.width, height: footerHeight)
@@ -136,92 +167,170 @@ final class PhrasePanelView: UIView, UIScrollViewDelegate {
         addButton.frame = CGRect(
             x: bounds.width - side - 64, y: 0, width: 64, height: footerHeight)
         countLabel.text = "共 \(state.phrases.count) 条"
-
-        layoutRows()
     }
 
-    private func layoutRows() {
-        let width = scrollView.bounds.width
-        guard width > 0 else { return }
-        let height = rowHeight
-        let side = Self.sideMargin + horizontalInset
-        let rowWidth = max(0, width - side * 2)
+    // MARK: - 删除二次确认
 
-        while rows.count < state.phrases.count {
-            let row = PhraseRowView()
-            // 同时只允许一行露出按钮
-            row.onWillOpen = { [weak self] opened in
-                guard let self else { return }
-                for other in self.rows where other !== opened { other.closeIfNeeded() }
-            }
-            scrollView.addSubview(row)
-            rows.append(row)
+    /// 第一次点「删除」只记下待确认（不删），返回 true 表示这是第二次点、该动手了。
+    /// 系统会在第一次点击后把这一行收回去，所以卡片上会显示红字「再左滑确认删除」，
+    /// 再次左滑时删除按钮也变成「确认删除」；3 秒内没再点就自动作废。
+    private func confirmDelete(_ id: UUID) -> Bool {
+        if pendingDeleteID == id {
+            clearPendingDelete(refresh: true)
+            return true
         }
-        var y: CGFloat = 0
-        for (index, row) in rows.enumerated() {
-            guard index < state.phrases.count else {
-                row.isHidden = true
-                continue
-            }
-            row.isHidden = false
-            row.frame = CGRect(x: side, y: y, width: rowWidth, height: height - 6)
-            y += height
+        pendingDeleteID = id
+        pendingDeleteWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingDeleteID = nil
+            self.pendingDeleteWork = nil
+            self.refreshConfirmationUI()
         }
-        scrollView.contentSize = CGSize(width: width, height: y)
-        emptyLabel.isHidden = !state.phrases.isEmpty
-        updateVisibleRows()
+        pendingDeleteWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+        refreshConfirmationUI()
+        return false
     }
 
-    private func updateVisibleRows() {
-        guard !rows.isEmpty else { return }
-        let visible = scrollView.bounds.insetBy(dx: 0, dy: -rowHeight)
-        for (index, row) in rows.enumerated() where index < state.phrases.count {
-            guard !row.isHidden, row.frame.intersects(visible) else { continue }
-            let phrase = state.phrases[index]
-            row.onTap = { [weak self] in
+    private func clearPendingDelete(refresh: Bool) {
+        pendingDeleteWork?.cancel()
+        pendingDeleteWork = nil
+        let hadPending = pendingDeleteID != nil
+        pendingDeleteID = nil
+        if refresh, hadPending { refreshConfirmationUI() }
+    }
+
+    private func refreshConfirmationUI() {
+        for indexPath in tableView.indexPathsForVisibleRows ?? [] {
+            guard let cell = tableView.cellForRow(at: indexPath) as? PhraseCell,
+                state.phrases.indices.contains(indexPath.row) else { continue }
+            let phrase = state.phrases[indexPath.row]
+            cell.setConfirmingDelete(pendingDeleteID == phrase.id)
+        }
+    }
+
+    // MARK: - UITableViewDataSource
+
+    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        state.phrases.count
+    }
+
+    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let cell =
+            tableView.dequeueReusableCell(withIdentifier: PhraseCell.reuseIdentifier, for: indexPath)
+            as! PhraseCell
+        guard state.phrases.indices.contains(indexPath.row) else { return cell }
+        let phrase = state.phrases[indexPath.row]
+        cell.configure(
+            phrase,
+            landscape: state.landscape,
+            sideInset: sideInset,
+            confirmingDelete: pendingDeleteID == phrase.id,
+            onTap: { [weak self] in
                 guard let self else { return }
+                self.clearPendingDelete(refresh: true)
                 self.delegate?.phrasePanelDidTouchDown(self)
                 self.delegate?.phrasePanel(self, didSelect: phrase)
-            }
-            row.configure(phrase, landscape: state.landscape) { [weak self] in
+            },
+            onEdit: { [weak self] in
                 guard let self else { return }
+                self.clearPendingDelete(refresh: true)
                 self.delegate?.phrasePanelDidTouchDown(self)
                 self.delegate?.phrasePanel(self, didTapEdit: phrase)
-            } onDelete: { [weak self] in
+            },
+            onDelete: { [weak self] in
                 guard let self else { return }
+                self.clearPendingDelete(refresh: true)
                 self.delegate?.phrasePanelDidTouchDown(self)
                 self.delegate?.phrasePanel(self, didDelete: phrase)
+            })
+        return cell
+    }
+
+    // MARK: - UITableViewDelegate
+
+    func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat {
+        rowHeight
+    }
+
+    func tableView(
+        _ tableView: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath
+    ) -> UISwipeActionsConfiguration? {
+        guard state.phrases.indices.contains(indexPath.row) else { return nil }
+        let phrase = state.phrases[indexPath.row]
+
+        let editAction = UIContextualAction(style: .normal, title: "修改") { [weak self] _, _, completion in
+            guard let self else {
+                completion(false)
+                return
+            }
+            self.clearPendingDelete(refresh: true)
+            self.delegate?.phrasePanelDidTouchDown(self)
+            self.delegate?.phrasePanel(self, didTapEdit: phrase)
+            completion(true)
+        }
+        editAction.image = KeyboardSymbolCache.image(
+            named: "square.and.pencil", pointSize: 17, weight: .medium)
+        editAction.backgroundColor = KeyboardTheme.accent
+
+        let deleteAction = UIContextualAction(
+            style: .destructive, title: pendingDeleteID == phrase.id ? "确认删除" : "删除"
+        ) { [weak self] _, _, completion in
+            guard let self else {
+                completion(false)
+                return
+            }
+            self.delegate?.phrasePanelDidTouchDown(self)
+            if self.confirmDelete(phrase.id) {
+                self.delegate?.phrasePanel(self, didDelete: phrase)
+                completion(true)
+            } else {
+                // 第一次点只进入待确认状态：收回去，3 秒内再左滑点「确认删除」才真删
+                completion(false)
             }
         }
-    }
+        deleteAction.image = KeyboardSymbolCache.image(named: "trash", pointSize: 17, weight: .medium)
+        deleteAction.backgroundColor = .systemRed
 
-    func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        updateVisibleRows()
-    }
-
-    /// 一开始滚就把露出的按钮收回去
-    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-        for row in rows { row.closeIfNeeded() }
+        // trailing 配置里数组第一个在最靠右；旧的自绘按钮条顺序是「修改在内、删除在最右」
+        let configuration = UISwipeActionsConfiguration(actions: [deleteAction, editAction])
+        // 全滑直接触发第一个（删除）太容易误删，必须关掉
+        configuration.performsFirstActionWithFullSwipe = false
+        return configuration
     }
 }
 
 /// 一行常用语：有别名就只显示别名（带一把小锁，提示这是别名），没有别名显示正文本身。
 ///
-/// 修改和删除都在左滑里；删除点两次才真删（键盘里弹不出确认框，误删没法撤销）。
-final class PhraseRowView: SwipeRevealRow {
+/// 修改和删除都在系统左滑操作里；删除点两次才真删（键盘里弹不出确认框，误删没法撤销）。
+/// 待确认时卡片变浅红、右侧显示红字「再左滑确认删除」。
+final class PhraseCell: UITableViewCell {
+    static let reuseIdentifier = "PhraseCell"
+
+    private let card = SwipeCardView()
     private let titleLabel = UILabel()
     private let aliasIcon = UIImageView()
+    private let confirmLabel = UILabel()
 
+    private var onTap: (() -> Void)?
     private var onEdit: (() -> Void)?
     private var onDelete: (() -> Void)?
-    /// 上一次配的是哪一条。行是按下标复用的，换了记录就得把交互状态清掉
-    private var lastID: UUID?
+    private var isConfirming = false
 
-    /// 删除按钮的下标，二次确认要用
-    private static let deleteActionIndex = 1
+    /// 列表左右边距（含分屏 / 横屏安全区），由面板在布局时同步
+    var sideInset: CGFloat = 0 {
+        didSet { if sideInset != oldValue { setNeedsLayout() } }
+    }
 
-    override init(frame: CGRect) {
-        super.init(frame: frame)
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        selectionStyle = .none
+        backgroundColor = .clear
+        contentView.backgroundColor = .clear
+
+        card.onTap = { [weak self] in self?.onTap?() }
+        contentView.addSubview(card)
 
         aliasIcon.image = KeyboardSymbolCache.image(named: "lock.fill", pointSize: 10)
         aliasIcon.tintColor = KeyboardTheme.secondaryText
@@ -234,6 +343,13 @@ final class PhraseRowView: SwipeRevealRow {
         titleLabel.textColor = KeyboardTheme.keyText
         card.addSubview(titleLabel)
 
+        confirmLabel.text = "再左滑确认删除"
+        confirmLabel.font = .systemFont(ofSize: 10.5, weight: .medium)
+        confirmLabel.textColor = .systemRed
+        confirmLabel.textAlignment = .right
+        confirmLabel.isHidden = true
+        card.addSubview(confirmLabel)
+
         isAccessibilityElement = true
         accessibilityTraits = .button
     }
@@ -242,19 +358,27 @@ final class PhraseRowView: SwipeRevealRow {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        onTap = nil
+        onEdit = nil
+        onDelete = nil
+    }
+
     func configure(
         _ phrase: Phrase,
         landscape: Bool,
+        sideInset: CGFloat,
+        confirmingDelete: Bool,
+        onTap: @escaping () -> Void,
         onEdit: @escaping () -> Void,
         onDelete: @escaping () -> Void
     ) {
-        // 行被复用成另一条常用语了：确认态、展开态都要清干净
-        if lastID != phrase.id {
-            lastID = phrase.id
-            resetInteraction()
-        }
+        self.sideInset = sideInset
+        self.onTap = onTap
         self.onEdit = onEdit
         self.onDelete = onDelete
+
         // 只读 displayTitle：设了别名时正文一个字节都不能出现在这里
         titleLabel.text = phrase.displayTitle
         titleLabel.font = .systemFont(ofSize: landscape ? 13 : 14)
@@ -263,7 +387,7 @@ final class PhraseRowView: SwipeRevealRow {
         accessibilityHint = phrase.hasAlias
             ? "别名，点按插入对应文字。左滑可以修改或删除"
             : "左滑可以修改或删除"
-        // 按钮藏在卡片后面，读屏摸不到 —— 用自定义动作把它们暴露出来。
+        // 按钮在系统的左滑操作里，读屏摸不到 —— 用自定义动作把它们暴露出来。
         // 这里直接删，不再走「点两次」：VoiceOver 的自定义动作本身就要先上下选、
         // 再双击执行，已经是两步了，再加一层只会让人删不掉
         accessibilityCustomActions = [
@@ -276,45 +400,45 @@ final class PhraseRowView: SwipeRevealRow {
                 return true
             },
         ]
-        setActions([
-            SwipeRevealRow.Action(
-                title: "修改",
-                symbolName: "square.and.pencil",
-                tint: KeyboardTheme.pinnedText,
-                background: KeyboardTheme.panelAccentFill,
-                handler: { [weak self] in self?.onEdit?() }),
-            SwipeRevealRow.Action(
-                title: "删除",
-                symbolName: "trash",
-                tint: KeyboardTheme.secondaryText,
-                background: KeyboardTheme.panelCardPressed,
-                // 要二次确认：第一次点只把按钮变红，不收回去
-                closesOnTap: false,
-                handler: { [weak self] in self?.handleDeleteTap() }),
-        ])
+        isConfirming = confirmingDelete
+        applyColors()
         setNeedsLayout()
     }
 
-    /// 删除要点两次：键盘里弹不出确认框，误删一条常用语没法撤销
-    private func handleDeleteTap() {
-        let armed = armConfirm(
-            at: Self.deleteActionIndex, confirmTitle: "确认删除", tint: .systemRed)
-        guard armed else { return }
-        onDelete?()
-        // 删完这一行马上会被下一条复用：确认态和展开态一起收掉
-        resetInteraction()
+    /// 删除待确认态：卡片换浅红底、右侧换成红字提示
+    func setConfirmingDelete(_ confirming: Bool) {
+        guard isConfirming != confirming else { return }
+        isConfirming = confirming
+        applyColors()
+        setNeedsLayout()
+    }
+
+    private func applyColors() {
+        card.normalColor = isConfirming ? KeyboardTheme.destructiveSoft : KeyboardTheme.panelCard
+        confirmLabel.isHidden = !isConfirming
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        let side = sideInset
+        let box = contentView.bounds
+        card.frame = CGRect(
+            x: side, y: 0,
+            width: max(0, box.width - side * 2), height: max(0, box.height - 6))
+
         // 这些子视图挂在 `card` 上
         let width = card.bounds.width
         let height = card.bounds.height
         let padX: CGFloat = 12
         let iconWidth: CGFloat = aliasIcon.isHidden ? 0 : 18
+        let confirmWidth: CGFloat = isConfirming ? 84 : 0
         aliasIcon.frame = CGRect(x: padX, y: 0, width: iconWidth, height: height)
+        confirmLabel.frame = CGRect(
+            x: width - padX - confirmWidth, y: 0, width: confirmWidth, height: height)
         let titleX = padX + iconWidth + (aliasIcon.isHidden ? 0 : 4)
+        let trailingGap: CGFloat = isConfirming ? 6 : 0
         titleLabel.frame = CGRect(
-            x: titleX, y: 0, width: max(0, width - padX - titleX), height: height)
+            x: titleX, y: 0,
+            width: max(0, width - padX - trailingGap - confirmWidth - titleX), height: height)
     }
 }
