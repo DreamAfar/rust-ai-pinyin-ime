@@ -314,7 +314,12 @@ final class KeyboardViewController: UIInputViewController {
             self.ensureSettingsLoaded()
             self.feedback.keyDown()
             self.settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
-            self.settings.splitUnfoldedKeyboard.toggle()
+            // 展开内屏切的是折叠屏专用开关；直板机横屏切的是横屏专用开关
+            if self.isUnfoldedDisplay {
+                self.settings.splitUnfoldedKeyboard.toggle()
+            } else {
+                self.settings.splitLandscapeKeyboard.toggle()
+            }
             self.settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
             self.scheduleRender()
         }
@@ -579,7 +584,7 @@ final class KeyboardViewController: UIInputViewController {
         if unfolded && !hasLoadedSettings {
             ensureSettingsLoaded()
         }
-        let split = unfolded && settings.splitUnfoldedKeyboard
+        let split = settings.splitKeyboardActive(unfolded: unfolded, landscape: landscape)
         rootView.landscape = landscape
         rootView.unfolded = unfolded
         rootView.updateHeight(landscape: landscape, unfolded: unfolded, width: view.bounds.width)
@@ -775,7 +780,7 @@ final class KeyboardViewController: UIInputViewController {
         let chinese = input.isChineseMode
         let landscape = rootView.landscape
         let unfolded = rootView.unfolded
-        let split = unfolded && settings.splitUnfoldedKeyboard
+        let split = settings.splitKeyboardActive(unfolded: unfolded, landscape: landscape)
 
         var config = KeyboardView.Config()
         config.page = page
@@ -875,7 +880,8 @@ final class KeyboardViewController: UIInputViewController {
         // 状态行照旧显示「中文 · AI 选词」这类信息，不再被内存读数挤掉
         rootView.toolbar.setStatus(status, transient: statusIsTransient)
         rootView.toolbar.setVoiceControl(visible: settings.voiceInput && !composing && !rootView.isEditingPhrase, active: voiceActive)
-        rootView.toolbar.setSplitControl(visible: unfolded, isSplit: split)
+        // 展开内屏或横屏都提供分离键盘按钮：展开内屏配 Duo，直板机横屏可一键切换整排/分离
+        rootView.toolbar.setSplitControl(visible: unfolded || landscape, isSplit: split)
         rootView.toolbar.setToolControl(
             clipboardActive: rootView.toolPanel == .clipboard,
             phraseActive: rootView.toolPanel == .phrase)
@@ -1642,7 +1648,11 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
         settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
         switch item {
         case .splitKeyboard:
-            settings.splitUnfoldedKeyboard.toggle()
+            if isUnfoldedDisplay {
+                settings.splitUnfoldedKeyboard.toggle()
+            } else {
+                settings.splitLandscapeKeyboard.toggle()
+            }
         case .emoji:
             settings.emojiCandidates.toggle()
         case .typoCorrection:
@@ -1659,6 +1669,8 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
             }
         case .syllablePinyin:
             settings.syllableDisplay = settings.syllableDisplay == .pinyin ? .keys : .pinyin
+        case .spaceArcFan:
+            settings.spaceArcFanEnabled.toggle()
         case .memoryReadout:
             // 内存读数不在 IMESettings 里，走本机的 UserDefaults（见 showsMemoryUsage）
             showsMemoryUsage.toggle()

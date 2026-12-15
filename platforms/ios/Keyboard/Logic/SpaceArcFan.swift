@@ -55,11 +55,16 @@ struct SpaceArcFanGeometry: Equatable {
     (innerRadius, (innerRadius + outerRadius) / 2, outerRadius)
   }
 
-  /// 按按键区宽高和起手点构造几何；键盘太矮或比宽还高时不弹（扇面摆不开）。
-  static func make(viewWidth w: CGFloat, viewHeight h: CGFloat, start: CGPoint) -> SpaceArcFanGeometry? {
+  /// 按按键区宽高、顶部条高度和起手点构造几何；键盘太矮或比宽还高时不弹（扇面摆不开）。
+  ///
+  /// 圆心钉在按键区底角，外半径 = 按键区高度 + 顶部工具栏高度（`topInset`，不含常用语编辑栏），
+  /// 扇面一直扫到工具栏的顶边；圈宽固定 60pt，内半径随之外移。
+  static func make(viewWidth w: CGFloat, viewHeight h: CGFloat,
+                   topInset: CGFloat = 0, start: CGPoint) -> SpaceArcFanGeometry? {
     let ringWidth = Self.ringWidth
     guard w > 0, h > 2 * ringWidth, w >= h else { return nil }
-    let divider = h - ringWidth
+    let outer = h + max(0, topInset)
+    let divider = outer - ringWidth
     // 中弧与底行上沿交点：从圆心看，水平向左偏下的角度。
     let bottomRow = h * Self.bottomRowRatio
     let inset = asin(min(1, bottomRow / divider)) * 180 / CGFloat.pi
@@ -71,8 +76,8 @@ struct SpaceArcFanGeometry: Equatable {
     return SpaceArcFanGeometry(
       leftCenter: CGPoint(x: leftX, y: h),
       rightCenter: CGPoint(x: rightX, y: h),
-      innerRadius: h - 2 * ringWidth,
-      outerRadius: h,
+      innerRadius: outer - 2 * ringWidth,
+      outerRadius: outer,
       rightStart: 180 + inset,
       leftStart: 360 - inset)
   }

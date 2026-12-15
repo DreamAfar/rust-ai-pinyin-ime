@@ -9,6 +9,8 @@ enum QuickSettingsToggle: CaseIterable {
     case haptics
     /// 音节栏显示拼音（关掉是显示按键）。全拼下两者一样，开了也没变化
     case syllablePinyin
+    /// 空格弧形上滑扇形菜单
+    case spaceArcFan
     /// 内存读数（调试用）：打开后空格键右下角显示键盘的内存占用 / 额度
     case memoryReadout
 }
@@ -209,12 +211,13 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         configure(.scheme, icon: "keyboard", title: s.shuangpin.title,
                   isOn: s.shuangpin != .none, dimmed: false, compact: compact)
 
-        if newState.isUnfolded {
-            configure(.toggle(.splitKeyboard),
-                      icon: s.splitUnfoldedKeyboard ? "rectangle.split.2x1.fill" : "rectangle.split.2x1",
-                      title: "分离键盘",
-                      isOn: s.splitUnfoldedKeyboard, dimmed: false, compact: compact)
-        }
+        // 分离键盘：展开内屏控制 Duo 的分离开关；直板机始终提供，横屏切当前布局、竖屏用于预设横屏默认状态
+        let splitOn = newState.isUnfolded ? s.splitUnfoldedKeyboard : s.splitLandscapeKeyboard
+        let splitTitle = (!newState.isUnfolded && !newState.landscape) ? "横屏分离键盘" : "分离键盘"
+        configure(.toggle(.splitKeyboard),
+                  icon: splitOn ? "rectangle.split.2x1.fill" : "rectangle.split.2x1",
+                  title: splitTitle,
+                  isOn: splitOn, dimmed: false, compact: compact)
         configure(.toggle(.emoji), icon: "face.smiling", title: "候选表情",
                   isOn: s.emojiCandidates, dimmed: false, compact: compact)
         configure(.toggle(.typoCorrection), icon: "character.textbox", title: "拼写纠错",
@@ -233,6 +236,10 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
                   title: s.syllableDisplay == .pinyin ? "拼音音节" : "按键音节",
                   isOn: s.syllableDisplay == .pinyin,
                   dimmed: s.shuangpin == .none, compact: compact)
+        configure(.toggle(.spaceArcFan),
+                  icon: s.spaceArcFanEnabled ? "circle.hexagongrid.fill" : "circle.hexagongrid",
+                  title: "扇形菜单",
+                  isOn: s.spaceArcFanEnabled, dimmed: false, compact: compact)
         configure(.toggle(.memoryReadout), icon: "memorychip", title: "内存",
                   isOn: newState.showsMemoryUsage, dimmed: false, compact: compact)
 
@@ -245,7 +252,7 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
 
         syncLinkHost()
         if layoutChanged { setNeedsLayout() }
-        // 项的显隐（分离键盘只在展开内屏出现）会改页数
+        // 项的显隐变化会改页数
         setNeedsLayout()
     }
 
@@ -350,14 +357,14 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         )
     }
 
-    /// 当前要显示的项（顺序就是平铺顺序）。分离键盘只在展开内屏出现
+    /// 当前要显示的项（顺序就是平铺顺序）。分离键盘开关始终显示：
+    /// 展开内屏与横屏直接切换当前键盘布局，竖屏用来预设横屏默认是整排还是分离
     private func currentItems() -> [Item] {
-        var items: [Item] = [.mode(.apple), .mode(.local), .mode(.off), .scheme]
-        if state.isUnfolded { items.append(.toggle(.splitKeyboard)) }
+        var items: [Item] = [.mode(.apple), .mode(.local), .mode(.off), .scheme, .toggle(.splitKeyboard)]
         items.append(contentsOf: [
             .toggle(.emoji), .toggle(.typoCorrection), .toggle(.keyClickSound),
-            .toggle(.haptics), .toggle(.syllablePinyin), .toggle(.memoryReadout),
-            .clearMemory, .openApp,
+            .toggle(.haptics), .toggle(.syllablePinyin), .toggle(.spaceArcFan),
+            .toggle(.memoryReadout), .clearMemory, .openApp,
         ])
         return items
     }

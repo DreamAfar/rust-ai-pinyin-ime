@@ -538,6 +538,33 @@ final class KeyboardLayoutTests: XCTestCase {
         }
     }
 
+    func testSplitGeometryOnLandscapePhone() {
+        // 直板机横屏（844×160 / 874×160 / SE 667×160）：键盘高 4×40=160，两侧安全区可能不为 0
+        let cases: [(width: CGFloat, left: CGFloat, right: CGFloat)] = [
+            (844, 47, 47), (874, 62, 62), (667, 0, 0),
+        ]
+        for (width, leftSafe, rightSafe) in cases {
+            var metrics = KeyboardGeometry.SplitMetrics()
+            // 与 KeyboardRootView 一致：横屏时 horizontalInset = 两侧安全区较大值，
+            // SplitMetrics 取 max(horizontalInset, 对应侧安全区) 避免重复扣
+            let horizontalInset = max(leftSafe, rightSafe)
+            metrics.leftSafeInset = max(horizontalInset, leftSafe)
+            metrics.rightSafeInset = max(horizontalInset, rightSafe)
+            let bounds = CGRect(x: 0, y: 0, width: width, height: 160)
+            let rows = KeyboardLayout.splitRows(for: .letters, chineseMode: true, showsGlobe: true)
+            let result = KeyboardGeometry.layoutSplit(rows: rows, in: bounds, metrics: metrics)
+            let valley = result.rightBankFrame.minX - result.leftBankFrame.maxX
+            XCTAssertGreaterThanOrEqual(valley, 72, "横屏中缝太窄：\(valley)")
+            XCTAssertEqual(result.frames.count, rows.reduce(0) { $0 + $1.left.count + $1.right.count })
+            for frame in result.frames {
+                XCTAssertGreaterThan(frame.frame.width, 32)
+                XCTAssertGreaterThan(frame.frame.height, 20)
+                XCTAssertTrue(bounds.contains(frame.frame))
+                XCTAssertTrue(frame.touchFrame.contains(frame.frame))
+            }
+        }
+    }
+
     func testSplitTouchTrackerIgnoresCenterValleyAndSupportsDualSpacebars() {
         let bounds = CGRect(x: 0, y: 0, width: 951, height: 208)
         let rows = KeyboardLayout.splitRows(for: .letters, chineseMode: true, showsGlobe: false)

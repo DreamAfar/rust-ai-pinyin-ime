@@ -307,6 +307,8 @@ struct IMESettings: Codable, Equatable {
     var emojiCandidates = true
     /// 折叠屏展开内屏（如 iPhone Duo）时自动采用左右两侧分离式键盘，方便双手拇指输入
     var splitUnfoldedKeyboard = true
+    /// 直板机（及折叠屏合盖外屏）横屏时采用左右两侧分离式键盘；默认关闭，横屏工具栏的分离按钮可一键切换
+    var splitLandscapeKeyboard = false
     /// 在键盘顶部工具栏显示离线语音输入麦克风按钮
     var voiceInput = true
     /// 使用 Apple 端侧模型最小改动整理语音结果（默认关闭：多等约 1 秒且仅支持 Apple 智能的设备生效）
@@ -333,6 +335,13 @@ struct IMESettings: Codable, Equatable {
 
     init() {}
 
+    /// 当前姿态是否使用两侧分离键盘：展开内屏跟随 `splitUnfoldedKeyboard`；
+    /// 直板机 / 合盖外屏横屏跟随 `splitLandscapeKeyboard`。竖屏始终用整排键盘。
+    func splitKeyboardActive(unfolded: Bool, landscape: Bool) -> Bool {
+        if unfolded { return splitUnfoldedKeyboard }
+        return landscape && splitLandscapeKeyboard
+    }
+
     /// 逐个字段解码：缺了的键、读不懂的值（比如新版本才有的 aiMode）只让那一个字段回到默认值，
     /// 不会把整份设置连同用户选过的模型、模糊音一起丢掉（App 随后保存时就再也找不回来了）
     init(from decoder: Decoder) throws {
@@ -346,6 +355,7 @@ struct IMESettings: Codable, Equatable {
         haptics = c.value(.haptics) ?? d.haptics
         emojiCandidates = c.value(.emojiCandidates) ?? d.emojiCandidates
         splitUnfoldedKeyboard = c.value(.splitUnfoldedKeyboard) ?? d.splitUnfoldedKeyboard
+        splitLandscapeKeyboard = c.value(.splitLandscapeKeyboard) ?? d.splitLandscapeKeyboard
         voiceInput = c.value(.voiceInput) ?? d.voiceInput
         voicePolish = c.value(.voicePolish) ?? d.voicePolish
         toolbarClipboard = c.value(.toolbarClipboard) ?? d.toolbarClipboard

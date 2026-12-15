@@ -379,6 +379,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             width: hairline, height: (top - editorHeight) * 0.5)
 
         let keysFrame = CGRect(x: 0, y: top, width: width, height: max(0, bounds.height - top))
+        // 扇形菜单的外半径 = 按键区 + 顶部工具栏总高度（不含常用语编辑栏）
+        keyboard.overlayTopInset = Self.topHeight(landscape: landscape)
         keyboard.frame = keysFrame
         gridIfLoaded?.frame = keysFrame
         symbolPanelIfLoaded?.frame = isComposing ? keysFrame : bounds

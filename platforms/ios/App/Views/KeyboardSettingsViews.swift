@@ -71,10 +71,19 @@ struct KeyAndGestureSettingsView: View {
                     }
                 }
                 .accessibilityIdentifier("toggle-splitUnfoldedKeyboard")
+                Toggle(isOn: settings.binding(\.splitLandscapeKeyboard)) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("横屏使用分离键盘")
+                        Text("直板机横屏时按键分列左右两侧，底排配双空格；也可在横屏工具栏一键切换")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityIdentifier("toggle-splitLandscapeKeyboard")
             } header: {
                 Text("屏幕")
             } footer: {
-                Text("合盖使用外屏时保持常规单块键盘；展开内屏后也可直接在键盘顶部工具栏一键切换分离或合并。")
+                Text("合盖使用外屏竖屏时保持常规单块键盘；展开内屏与横屏都可在键盘顶部工具栏一键切换分离或合并。")
             }
         }
         .navigationTitle("按键与手势")

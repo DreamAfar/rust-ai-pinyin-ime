@@ -29,6 +29,25 @@ final class SpaceArcFanTests: XCTestCase {
         XCTAssertEqual(r.divider, 156)      // (96 + 216) / 2
     }
 
+    /// 外半径 = 按键区高度 + 顶部条高度：扇面扫到整个键盘（含工具栏）的顶边
+    func testGeometryOuterRadiusIncludesTopBar() {
+        let g = SpaceArcFanGeometry.make(
+            viewWidth: 390, viewHeight: 216, topInset: 56,
+            start: CGPoint(x: 195, y: 216))!
+        XCTAssertEqual(g.rightCenter, CGPoint(x: 390, y: 216))   // 圆心仍在按键区底角
+        XCTAssertEqual(g.outerRadius, 272)                       // 216 + 56
+        XCTAssertEqual(g.innerRadius, 152)                       // 272 − 2×60
+        XCTAssertEqual(g.radii().divider, 212)                   // (152 + 272) / 2
+        XCTAssertEqual(g.clipY, 216 * (1 - SpaceArcFanGeometry.bottomRowRatio), accuracy: 0.001)
+        // 外圈最顶到 y = 216 − 272 = −56：正好是顶部条上沿
+        XCTAssertEqual(g.rightCenter.y - g.outerRadius, -56, accuracy: 0.001)
+        // 外圈靠顶那格（index 4）的格心已经落在按键区上方（工具栏区域），命中仍有效
+        let cell = SpaceArcFanCell(ring: 1, index: 4)
+        let p = SpaceArcFanLayout.centerPoint(of: cell, side: .right, geometry: g)
+        XCTAssertLessThan(p.y, 0)
+        XCTAssertEqual(SpaceArcFanLayout.cell(at: p, side: .right, geometry: g), cell)
+    }
+
     /// 横屏圆心随起点偏移，且 clamp 在「扇面完整落在键盘内」的范围
     func testLandscapeCentersFollowStartAndClamp() {
         let g = SpaceArcFanGeometry.make(viewWidth: 844, viewHeight: 180,

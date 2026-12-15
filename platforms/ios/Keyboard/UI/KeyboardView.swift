@@ -81,6 +81,11 @@ final class KeyboardView: UIView {
     var rightSafeInset: CGFloat = 0 {
         didSet { if rightSafeInset != oldValue { setNeedsLayout() } }
     }
+    /// 按键区上方的顶部工具栏高度（空闲时工具栏 / 打字时拼音条 + 候选行），不含常用语编辑栏。
+    /// 由根视图同步；扇形菜单的外半径 = 按键区高度 + 这一截，遮罩与扇环也要铺到工具栏顶边。
+    var overlayTopInset: CGFloat = 0 {
+        didSet { if overlayTopInset != oldValue { setNeedsLayout() } }
+    }
 
     private(set) var config = Config()
     private(set) var isConfigured = false
@@ -109,7 +114,8 @@ final class KeyboardView: UIView {
     private var spaceTrackpadTimer: Timer?
     private(set) var isTrackpadActive = false
 
-    /// 空格弧滑扇形菜单：遮罩与扇环都不吃触摸（手势由 touches* 统一处理），铺满按键区。
+    /// 空格弧滑扇形菜单：遮罩与扇环都不吃触摸（手势由 touches* 统一处理），
+    /// 铺到整个键盘（按键区 + 顶部工具栏），外半径才能扫到键盘顶边。
     private let arcFanDim = SpaceArcFanMenuView.makeDimView()
     private lazy var arcFanMenu = SpaceArcFanMenuView()
     /// 本次弧滑的几何（起手时算一次，横屏圆心按起手点定），命中与绘制共用
@@ -139,14 +145,7 @@ final class KeyboardView: UIView {
                               for: [.touchUpInside, .touchUpOutside, .touchCancel, .touchDragExit])
         addSubview(globeButton)
         for view in [arcFanDim, arcFanMenu] {
-            view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
-            NSLayoutConstraint.activate([
-                view.leadingAnchor.constraint(equalTo: leadingAnchor),
-                view.trailingAnchor.constraint(equalTo: trailingAnchor),
-                view.topAnchor.constraint(equalTo: topAnchor),
-                view.bottomAnchor.constraint(equalTo: bottomAnchor),
-            ])
         }
     }
 
@@ -238,6 +237,15 @@ final class KeyboardView: UIView {
         super.layoutSubviews()
         // 键盘高度变了（转屏 / 展开）就同步弧滑判向位移
         touchTracker.arcFanActivationDistance = max(20, bounds.height * 0.2)
+        // 扇形遮罩 / 扇环向上铺到整个键盘（含顶部工具栏）：坐标沿用按键区坐标系，
+        // bounds 顶部扩到 -overlayTopInset，圆心仍在按键区底角，外半径随之覆盖到键盘顶边。
+        let overlayTop = max(0, overlayTopInset)
+        let overlayWidth = bounds.width
+        let overlayHeight = bounds.height + overlayTop
+        for view in [arcFanDim, arcFanMenu] {
+            view.bounds = CGRect(x: 0, y: -overlayTop, width: overlayWidth, height: overlayHeight)
+            view.center = CGPoint(x: overlayWidth / 2, y: (bounds.height - overlayTop) / 2)
+        }
         if config.split {
             let rowCount = max(1, splitRows.count)
             var metrics = KeyboardGeometry.SplitMetrics()
@@ -524,7 +532,8 @@ final class KeyboardView: UIView {
         if let side = outcome.arcFanActivatedSide,
            let start = outcome.arcFanStart,
            let geometry = SpaceArcFanGeometry.make(
-            viewWidth: bounds.width, viewHeight: bounds.height, start: start) {
+            viewWidth: bounds.width, viewHeight: bounds.height,
+            topInset: overlayTopInset, start: start) {
             arcFanGeometry = geometry
             arcFanSide = side
             arcFanHighlight = nil
