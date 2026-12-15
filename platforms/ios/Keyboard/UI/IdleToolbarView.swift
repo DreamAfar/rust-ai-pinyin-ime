@@ -391,7 +391,8 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
     // MARK: - 长按打开快捷设置
 
     /// 长按只在工具栏空白处、且面板没展开时生效；按在按钮上不触发（按钮自己按下即响应）
-    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+    /// 注意：`UIView` 本身就有同名方法 `gestureRecognizerShouldBegin(_:)`，必须带 `override`
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         guard gestureRecognizer === longPressSettings else { return true }
         guard !isPanelOpen else { return false }
         return target(at: gestureRecognizer.location(in: self)) == nil
