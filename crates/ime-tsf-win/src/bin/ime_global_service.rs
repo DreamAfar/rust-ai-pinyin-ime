@@ -4803,8 +4803,55 @@ unsafe extern "system" fn wnd_proc_cand(
                             }
                         }
                         // 星语整句面板：点备选格原地替换该词块。
+                        // 总览块（没有点过词块）直接点备选也能替换：按与面板一致的规则定位块。
                         CandHitZone::NovaChoice(idx) => {
-                            if let Some(menu) = st.nova_alt_menu.take() {
+                            let menu = st.nova_alt_menu.take().or_else(|| {
+                                let vm = st.session.build_view_model();
+                                let ci = vm
+                                    .candidate_blocks
+                                    .get(vm.selected_candidate_index)
+                                    .filter(|b| !b.is_empty())
+                                    .map(|_| vm.selected_candidate_index)
+                                    .or_else(|| {
+                                        vm.candidate_blocks
+                                            .first()
+                                            .filter(|b| !b.is_empty())
+                                            .map(|_| 0)
+                                    })?;
+                                let blocks = vm.candidate_blocks.get(ci)?;
+                                let bi = blocks
+                                    .iter()
+                                    .position(|b| b.focused)
+                                    .or_else(|| {
+                                        if blocks.len() == 1 {
+                                            (!blocks[0].pinned
+                                                && !blocks[0].alternatives.is_empty())
+                                                .then_some(0)
+                                        } else {
+                                            blocks.iter().position(|b| {
+                                                !b.pinned
+                                                    && (b.uncertain || b.corrected)
+                                                    && !b.alternatives.is_empty()
+                                            })
+                                        }
+                                    })?;
+                                let block = blocks.get(bi)?;
+                                if block.alternatives.is_empty() {
+                                    return None;
+                                }
+                                Some(NovaAltMenu {
+                                    visible_idx: ci,
+                                    start: block.start,
+                                    end: block.end,
+                                    title: block.text.clone(),
+                                    alts: block
+                                        .alternatives
+                                        .iter()
+                                        .map(|a| (a.text.clone(), a.confidence))
+                                        .collect(),
+                                })
+                            });
+                            if let Some(menu) = menu {
                                 if let Some((text, _)) = menu.alts.get(idx).cloned() {
                                     st.session.replace_nova_block(
                                         menu.visible_idx,
