@@ -569,6 +569,12 @@ fn build_nova_candidate_spans(
     (segment_spans, syllable_spans)
 }
 
+/// 从候选表里移除文本命中 `texts` 的项，用于把词库候选让位给 Nova 的同文本版本。
+/// 保留第一个命中项之后的所有项原顺序，去重不改其它候选的相对次序。
+fn dedup_candidates_against_texts(candidates: &mut Vec<Candidate>, texts: &std::collections::HashSet<String>) {
+    candidates.retain(|c| !texts.contains(&c.text));
+}
+
 /// 把 Nova 生成器算出的词块转成与平台无关、可 IPC 序列化的视图数据。
 /// pinned / focused 是会话层才知道的状态，在这里补上；颜色仍由平台按语义 flag 决定。
 fn to_candidate_block_views(
@@ -1850,10 +1856,21 @@ impl KeySession {
         let mut l1_candidates = l1.candidates;
         let mut nova_promoted: Option<String> = None;
         if let (Some(hits), Some(spans)) = (nova_hit, nova_spans.as_ref()) {
+            // base_cost 取去重前的 L1 首选，保持 Nova 提权幅度与旧逻辑一致。
             let base_cost = l1_candidates
                 .first()
                 .map(|c| c.l1_cost)
                 .unwrap_or(0.0);
+            // 去重：Nova 生成的整句很可能与词库候选同文本（如「你在干嘛」）。
+            // 先把这些文本从 L1 池移除，再用 Nova 版本插入，避免「输入法一份 + 模型一份」
+            // 的重复候选；Nova 版本携带字级词块与提权后的 l1_cost，是更该展示的那一份。
+            let nova_texts: std::collections::HashSet<String> = hits
+                .iter()
+                .take(4)
+                .filter(|g| g.text.chars().count() == spans.len() && g.score.is_finite())
+                .map(|g| g.text.clone())
+                .collect();
+            dedup_candidates_against_texts(&mut l1_candidates, &nova_texts);
             let nova_gpt2_mode = self.local_model_mode == LocalModelMode::NovaGpt2;
             // 词块视图要的 pinned/focused 是字符下标；这里先把输入的字节区间换算成音节序号。
             let active_syllable = self.active_syllable_index();
@@ -1895,8 +1912,9 @@ impl KeySession {
                     .chars()
                     .map(|ch| ch.to_string())
                     .collect::<Vec<_>>();
+                let insert_at = rank.min(l1_candidates.len());
                 l1_candidates.insert(
-                    rank,
+                    insert_at,
                     Candidate {
                         text: generated.text,
                         preedit: code.to_string(),
@@ -2783,6 +2801,55 @@ mod tests {
     use super::*;
     use ime_lexicon::CompiledLexicon;
     use std::path::PathBuf;
+
+    fn cand(text: &str, tag: &str) -> Candidate {
+        Candidate {
+            text: text.to_string(),
+            preedit: String::new(),
+            consumed_len: 0,
+            l1_cost: 0.0,
+            final_score: 0.0,
+            ai_boosted: false,
+            tag: tag.to_string(),
+            pronunciation_hint: None,
+            segments: Vec::new(),
+            segment_spans: Vec::new(),
+            syllable_spans: Vec::new(),
+        }
+    }
+
+    /// 回归「候选重复：输入法一份 + 大模型一份」：词库候选与 Nova 同文本时，
+    /// 必须从 L1 池移除词库版本，只留 Nova 携带词块/提权的那一份。
+    #[test]
+    fn nova_dedup_removes_lexicon_duplicate_of_same_text() {
+        let mut cands = vec![
+            cand("你在干嘛", "[词库]"),
+            cand("你在干吗", "[词库]"),
+            cand("你再干嘛", "[词库]"),
+            cand("你怎么样", "[词库]"),
+        ];
+        let nova_texts: std::collections::HashSet<String> = ["你在干嘛", "你在干吗", "你再干嘛"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        dedup_candidates_against_texts(&mut cands, &nova_texts);
+        // 三条与 Nova 同文本的都被移除，只剩词库独有的「你怎么样」。
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].text, "你怎么样");
+    }
+
+    /// 去重只按文本，且保留其它候选的相对次序。
+    #[test]
+    fn nova_dedup_keeps_non_matching_order() {
+        let mut cands = vec![
+            cand("甲", "[词库]"),
+            cand("乙", "[词库]"),
+            cand("丙", "[词库]"),
+        ];
+        let nova_texts: std::collections::HashSet<String> = ["乙"].iter().map(|s| s.to_string()).collect();
+        dedup_candidates_against_texts(&mut cands, &nova_texts);
+        assert_eq!(cands.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), vec!["甲", "丙"]);
+    }
 
     /// 回归「编码显示对不上 / 时长时短」：Nova 候选的 syllable_spans 必须用
     /// 输入按键坐标（每音节 2 键），而不是生成汉字的 3 字节坐标。
