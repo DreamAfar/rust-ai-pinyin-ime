@@ -28,8 +28,9 @@ pub use inproc_ui::{OverlayPush, WM_APP_TSF_OVERLAY_PUSH, WM_APP_TSF_OVERLAY_REG
 pub use cand_theme::CandTheme;
 
 pub use ime_session::{
-    detect_scene_from_process, CandidateAppearance, CandidateLayout, CandidateWindowViewModel,
-    ImePersistentConfig, KeyAction, KeySession, LocalModelMode, PreeditMode, VirtualKey,
+    detect_scene_from_process, CandidateAppearance, CandidateLayout, CandidateMode,
+    CandidateWindowViewModel, ImePersistentConfig, KeyAction, KeySession, LocalModelMode,
+    PreeditMode, VirtualKey,
 };
 
 /// 历史名称：Windows 侧沿用 `TsfKeySession`，与 `ime_session::KeySession` 完全相同

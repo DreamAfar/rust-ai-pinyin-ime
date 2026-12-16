@@ -23,7 +23,7 @@ use ime_tsf_win::{
     activate_tsf_profile_for_current_user, cand_ui, ensure_appcontainer_dir_acl,
     invalidate_tsf_active_cache, is_shell_appcontainer_host, is_tsf_com_registered,
     registered_tip_dll_path, registered_tip_dll_path_x86, send_tsf_ipc,
-    CandTheme, CandidateAppearance, CandidateLayout, CandidateWindowViewModel, ImePersistentConfig,
+    CandTheme, CandidateAppearance, CandidateLayout, CandidateMode, CandidateWindowViewModel, ImePersistentConfig,
     KeyAction, LocalModelMode, OverlayAppearance, PreeditMode, TsfCandidateOverlay, TsfIpcRequest,
     TsfIpcResponse, TsfNovaAlternative, TsfNovaBlock,
     TsfKeySession, VirtualKey, TSF_IPC_PORT, OverlayPush, WM_APP_TSF_CANCEL_COMPOSITION,
@@ -1238,7 +1238,11 @@ fn cand_app() -> CandidateAppearance {
 
 /// 把用户设置的候选栏外观转给宿主进程内的候选窗，让它和服务浮窗字号/行高一致。
 /// `vertical` 来自「候选排列」设置，决定横排/竖列两种绘制与布局。
-fn overlay_appearance_from(app: &CandidateAppearance, vertical: bool) -> OverlayAppearance {
+fn overlay_appearance_from(
+    app: &CandidateAppearance,
+    vertical: bool,
+    candidate_mode: CandidateMode,
+) -> OverlayAppearance {
     OverlayAppearance {
         font_size: app.font_size,
         preedit_font_size: app.preedit_font_size,
@@ -1249,6 +1253,7 @@ fn overlay_appearance_from(app: &CandidateAppearance, vertical: bool) -> Overlay
         font_family: app.font_family.clone(),
         row_spacing: app.row_spacing,
         theme: cand_theme(),
+        candidate_mode,
     }
 }
 
@@ -1832,7 +1837,7 @@ const CAND_TAB_FONT: usize = 1;
 const CAND_TAB_WINDOW: usize = 2;
 const CAND_TAB_PREEDIT: usize = 3;
 const CAND_TAB_ACCESS: usize = 4;
-const CAND_TAB_NAMES: [&str; CAND_TAB_COUNT] = ["排列方式", "字体与大小", "窗口样式", "预编辑", "接入方式"];
+const CAND_TAB_NAMES: [&str; CAND_TAB_COUNT] = ["模式与排列", "字体与大小", "窗口样式", "预编辑", "接入方式"];
 /// 候选词可选字体（显示名, 字体族名）
 const CAND_FONT_FAMILIES: [(&str, &str); 4] = [
     ("微软雅黑", "Microsoft YaHei UI"),
@@ -1871,6 +1876,9 @@ const ID_STATIC_PREEDIT_SIZE: isize = 1192;
 const ID_CHK_SHOW_PREEDIT: isize = 1193;
 const ID_BTN_PREEDIT_RAW: isize = 1194;
 const ID_BTN_PREEDIT_PINYIN: isize = 1195;
+/// 候选与界面：候选栏显示模式（传统模式 / 整句输入模式）
+const ID_BTN_MODE_TRAD: isize = 1196;
+const ID_BTN_MODE_SENT: isize = 1197;
 const ID_LBL_STATUS: isize = 1030;
 const ID_BTN_CLEAR_MEM: isize = 1040;
 const ID_BTN_SAVE: isize = 1041;
@@ -1931,6 +1939,8 @@ struct SettingsControls {
     /// 7 个双拼方案按钮，顺序同 `ShuangpinScheme::ALL`
     btn_schemes: [isize; 7],
     cand: CandCtrls,
+    btn_mode_trad: isize,
+    btn_mode_sent: isize,
     lbl_status: isize,
     btn_reg_tsf: isize,
     btn_unreg_tsf: isize,
@@ -3019,7 +3029,11 @@ fn build_cand_view(
     vertical: bool,
 ) -> CandView {
     let app_cfg = &st.persistent_cfg.candidate_appearance;
-    let appearance = overlay_appearance_from(app_cfg, vertical);
+    let appearance = overlay_appearance_from(
+        app_cfg,
+        vertical,
+        st.persistent_cfg.candidate_mode,
+    );
     let show_pinyin = app_cfg.preedit_mode == PreeditMode::Pinyin;
 
     let mut syllables = Vec::new();
@@ -3065,12 +3079,17 @@ fn build_cand_view(
         })
         .collect();
 
-    // 星语整句面板只在有 Nova 词块时接管候选栏；无词块时保持普通候选列表。
+    // 星语整句面板是独立的候选栏模式：只有设置里选了「整句输入模式」才接管候选窗；
+    // 传统模式下整句面板永远不出现，原有候选列表保持原样。
     let focus_range = st
         .nova_alt_menu
         .as_ref()
         .map(|m| (m.start, m.end));
-    let nova_panel = build_nova_panel_from_vm(vm, focus_range);
+    let nova_panel = if st.persistent_cfg.candidate_mode == CandidateMode::Sentence {
+        build_nova_panel_from_vm(vm, focus_range)
+    } else {
+        None
+    };
 
     let alt = st.nova_alt_menu.as_ref().map(|menu| CandAltView {
         title: menu.title.clone(),
@@ -3748,7 +3767,11 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                 let vm = st.session.build_view_model();
                 let app = &st.persistent_cfg.candidate_appearance;
                 let vertical = st.persistent_cfg.candidate_layout == CandidateLayout::Vertical;
-                let appearance = overlay_appearance_from(app, vertical);
+                let appearance = overlay_appearance_from(
+                    app,
+                    vertical,
+                    st.persistent_cfg.candidate_mode,
+                );
                 let preedit_spans = overlay_preedit_spans(&vm, app);
                 let sentence_parts = overlay_sentence_parts(&vm);
                 let sentence_selected = vm.full_sentence_selected;
@@ -4345,7 +4368,11 @@ unsafe fn push_overlay_to_inproc_ui() {
             let vm = st.session.build_view_model();
             let app = &st.persistent_cfg.candidate_appearance;
             let vertical = st.persistent_cfg.candidate_layout == CandidateLayout::Vertical;
-            let appearance = overlay_appearance_from(app, vertical);
+            let appearance = overlay_appearance_from(
+                app,
+                vertical,
+                st.persistent_cfg.candidate_mode,
+            );
             let preedit_spans = overlay_preedit_spans(&vm, app);
             let sentence_parts = overlay_sentence_parts(&vm);
             let sentence_selected = vm.full_sentence_selected;
@@ -6365,17 +6392,19 @@ unsafe fn paint_page_cand(hdc: isize, r: &SettingsRes, reg: bool) {
     match tab {
         CAND_TAB_LAYOUT => {
             s_card(hdc, 126, 214);
-            s_text(hdc, r.f_heading, C_TEXT, IN_L, 134, IN_R, 154, "候选词排列方式", T_LINE);
-            s_card(hdc, 224, 330);
+            s_text(hdc, r.f_heading, C_TEXT, IN_L, 134, IN_R, 154, "候选栏模式", T_LINE);
+            s_card(hdc, 224, 312);
+            s_text(hdc, r.f_heading, C_TEXT, IN_L, 232, IN_R, 252, "候选词排列方式", T_LINE);
+            s_card(hdc, 322, 430);
             s_text(
                 hdc,
                 r.f_small,
                 C_MUTED,
                 IN_L,
-                292,
+                388,
                 IN_R,
-                314,
-                "横向排布时按窗口宽度自动收窄，纵向排布时按此数量分行",
+                412,
+                "传统模式为原有候选列表；整句输入模式显示星语式字母行 + 词块 + 备选分支",
                 T_LINE,
             );
         }
@@ -6909,10 +6938,12 @@ unsafe fn settings_draw_item_inner(dis: &DRAWITEMSTRUCT, rc: &RECT) {
         return;
     }
 
-    // 候选与界面：横排/纵向、字体、预编辑显示方式（统一的可选卡片，支持两行说明）
+    // 候选与界面：候选栏模式 / 横排纵向、字体、预编辑显示方式（统一的可选卡片，支持两行说明）
     if matches!(
         id,
-        ID_BTN_LAYOUT_H
+        ID_BTN_MODE_TRAD
+            | ID_BTN_MODE_SENT
+            | ID_BTN_LAYOUT_H
             | ID_BTN_LAYOUT_V
             | ID_BTN_PREEDIT_RAW
             | ID_BTN_PREEDIT_PINYIN
@@ -7140,6 +7171,14 @@ unsafe fn populate_settings_controls(ctrls: &SettingsControls, cfg: &ImePersiste
         ctrls.cand.layout_v,
         cfg.candidate_layout == CandidateLayout::Vertical,
     );
+    set_toggle(
+        ctrls.btn_mode_trad,
+        cfg.candidate_mode == CandidateMode::Traditional,
+    );
+    set_toggle(
+        ctrls.btn_mode_sent,
+        cfg.candidate_mode == CandidateMode::Sentence,
+    );
     let tab = CAND_TAB.load(Ordering::Relaxed).min(CAND_TAB_COUNT - 1);
     for (i, &h) in ctrls.cand.tabs.iter().enumerate() {
         set_toggle(h, i == tab);
@@ -7178,6 +7217,11 @@ unsafe fn read_settings_controls_into_cfg(ctrls: &SettingsControls, cfg: &mut Im
         CandidateLayout::Vertical
     } else {
         CandidateLayout::Horizontal
+    };
+    cfg.candidate_mode = if get_toggle(ctrls.btn_mode_sent) {
+        CandidateMode::Sentence
+    } else {
+        CandidateMode::Traditional
     };
 
     // 候选外观：数值在步进器里直接改 `PENDING_APP`，这里只补上「按钮式」的开关项
@@ -7861,13 +7905,33 @@ unsafe extern "system" fn wnd_proc_settings(
                 let _ = val_id;
             };
 
-            // 页签 0：排列方式
-            let mut layout_h = btn("横向", IN_L, 162, (IN_R - IN_L - 8) / 2, 36, ID_BTN_LAYOUT_H, PAGE_CAND);
+            // 页签 0：候选栏模式 + 排列方式
+            let mut btn_mode_trad = btn(
+                "传统模式",
+                IN_L,
+                162,
+                (IN_R - IN_L - 8) / 2,
+                36,
+                ID_BTN_MODE_TRAD,
+                PAGE_CAND,
+            );
+            tag_tab(btn_mode_trad, CAND_TAB_LAYOUT as u8);
+            let mut btn_mode_sent = btn(
+                "整句输入模式",
+                IN_L + (IN_R - IN_L - 8) / 2 + 8,
+                162,
+                (IN_R - IN_L - 8) / 2,
+                36,
+                ID_BTN_MODE_SENT,
+                PAGE_CAND,
+            );
+            tag_tab(btn_mode_sent, CAND_TAB_LAYOUT as u8);
+            let mut layout_h = btn("横向", IN_L, 250, (IN_R - IN_L - 8) / 2, 36, ID_BTN_LAYOUT_H, PAGE_CAND);
             tag_tab(layout_h, CAND_TAB_LAYOUT as u8);
             let mut layout_v = btn(
                 "纵向",
                 IN_L + (IN_R - IN_L - 8) / 2 + 8,
-                162,
+                250,
                 (IN_R - IN_L - 8) / 2,
                 36,
                 ID_BTN_LAYOUT_V,
@@ -7877,7 +7941,7 @@ unsafe extern "system" fn wnd_proc_settings(
             let mut ps = (0isize, 0isize, 0isize);
             stepper(
                 "每页候选词数量",
-                240,
+                328,
                 CAND_TAB_LAYOUT as u8,
                 true,
                 ID_BTN_PAGE_SIZE_DEC,
@@ -8095,6 +8159,8 @@ unsafe extern "system" fn wnd_proc_settings(
                 btn_scheme_sp,
                 btn_schemes,
                 cand,
+                btn_mode_trad,
+                btn_mode_sent,
                 lbl_status,
                 btn_reg_tsf,
                 btn_unreg_tsf,
@@ -8288,6 +8354,21 @@ unsafe extern "system" fn wnd_proc_settings(
                         set_toggle(h, i == idx);
                     }
                     set_settings_page(hwnd, PAGE_CAND as usize);
+                }
+                // ---- 候选与界面：候选栏模式 ----
+                ID_BTN_MODE_TRAD | ID_BTN_MODE_SENT => {
+                    let sentence = id == ID_BTN_MODE_SENT;
+                    set_toggle(ctrls.btn_mode_trad, !sentence);
+                    set_toggle(ctrls.btn_mode_sent, sentence);
+                    InvalidateRect(ctrls.btn_mode_trad, null(), 0);
+                    InvalidateRect(ctrls.btn_mode_sent, null(), 0);
+                    set_ctrl_text(
+                        ctrls.lbl_status,
+                        &format!(
+                            "候选栏模式已改为{}，点击「保存设置」后生效。",
+                            if sentence { "整句输入模式" } else { "传统模式" }
+                        ),
+                    );
                 }
                 // ---- 候选与界面：排列方式 ----
                 ID_BTN_LAYOUT_H | ID_BTN_LAYOUT_V => {

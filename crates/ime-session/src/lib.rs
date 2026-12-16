@@ -21,6 +21,26 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// 候选栏显示模式：传统候选列表 / 星语整句输入模式（独立面板）。
+///
+/// 两套界面完全独立：传统模式保持原来的候选列表样式，不受任何星语词块影响；
+/// 整句模式只在检测到 Nova 词块时用星语面板接管候选窗（字母行 + 词块 + 备选分支）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CandidateMode {
+    #[default]
+    Traditional,
+    Sentence,
+}
+
+impl CandidateMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Traditional => "传统模式",
+            Self::Sentence => "整句输入模式",
+        }
+    }
+}
+
 /// 候选栏排列样式（默认横排；旧配置文件缺少该字段时自动按横排处理）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum CandidateLayout {
@@ -181,6 +201,9 @@ pub struct ImePersistentConfig {
     /// 候选栏排列样式（默认横排；旧配置文件兼容）
     #[serde(default)]
     pub candidate_layout: CandidateLayout,
+    /// 候选栏显示模式：传统模式（默认）/ 整句输入模式（星语独立面板）
+    #[serde(default)]
+    pub candidate_mode: CandidateMode,
     /// 候选栏外观与预编辑显示
     #[serde(default)]
     pub candidate_appearance: CandidateAppearance,

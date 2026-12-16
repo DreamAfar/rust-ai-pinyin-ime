@@ -170,6 +170,9 @@ pub struct OverlayAppearance {
     /// 候选窗主题 token（服务解析一次推给 DLL，两边用同一套配色绘制）。
     #[serde(default)]
     pub theme: crate::cand_theme::CandTheme,
+    /// 候选栏显示模式（传统模式 / 整句输入模式）。旧服务不传时默认传统模式。
+    #[serde(default)]
+    pub candidate_mode: ime_session::CandidateMode,
 }
 
 impl Default for OverlayAppearance {
@@ -184,6 +187,7 @@ impl Default for OverlayAppearance {
             font_family: "Microsoft YaHei UI".to_string(),
             row_spacing: 4,
             theme: crate::cand_theme::CandTheme::default(),
+            candidate_mode: ime_session::CandidateMode::Traditional,
         }
     }
 }

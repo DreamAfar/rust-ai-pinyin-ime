@@ -318,8 +318,10 @@ fn build_view(o: &TsfCandidateOverlay) -> CandView {
         })
         .collect();
 
-    // 星语整句面板：服务已算好字母行/光标/按键区间；有词块时接管候选栏。
-    let nova_panel = if !o.nova_letters.is_empty() {
+    // 星语整句面板：仅当设置为「整句输入模式」且服务已算好字母行/词块时接管候选栏。
+    let nova_panel = if o.appearance.candidate_mode == ime_session::CandidateMode::Sentence
+        && !o.nova_letters.is_empty()
+    {
         let ci = o
             .candidate_blocks
             .get(o.selected)
