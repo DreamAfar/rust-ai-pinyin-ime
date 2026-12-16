@@ -55,11 +55,11 @@ impl NovaLlmScorer {
         cfg!(any(feature = "llama", feature = "llama-dlopen"))
     }
 
-    /// 按 Nova 逐字 beam 的需要加载：自动放大并行序列 / logits 行数 / 上下文，
-    /// 保证 `beam_width` 条前缀分支各占一条 KV 序列、每层一次能读 `beam_width` 行 logits。
+    /// 按 Nova 逐字 beam 的需要放大并行序列 / logits 行数，保证 `beam_width` 条前缀分支各有 KV 序列，
+    /// 且每层一次能读 `beam_width` 行 logits。
     ///
-    /// `beam_width` 传 `NovaConfig::beam_width`（星语默认 20）。前缀树在每层扩展后释放父序列，
-    /// 因此序列数取 `beam_width + 4` 留一点复用余量。
+    /// `beam_width` 传 `NovaConfig::beam_width`（星语默认 20）。前缀树每层同时活跃的是上一层的 beam 与
+    /// 本层新 append 的 beam（父节点在下一层开始前才释放），最多 `2 * beam_width` 条序列。
     pub fn load_for_nova(model_path: impl AsRef<Path>, beam_width: usize) -> Result<Self, LlmError> {
         // iOS 键盘扩展内存上限很低（实测 ~177MB），beam=20/48 条序列时 logits 输出缓冲
         // （n_outputs_max × n_vocab × 4）与 KV 都会放大加载峰值，切模型瞬间容易被 Jetsam 杀掉
@@ -68,13 +68,19 @@ impl NovaLlmScorer {
         let width = beam_width.clamp(1, 12);
         #[cfg(not(target_os = "ios"))]
         let width = beam_width.clamp(1, 32);
-        // 前缀树每层同时活跃：旧的 beam 条 + 新 append 的 beam 条（父节点在下一层才释放），
-        // 再加 root。因此 seq 池至少要 2*beam+2；桌面与 PC 原型（n_seq_max=64）一致取不小 32。
-        // iOS 保持 2*beam+4 的紧凑值（beam=8 → 20 条），够用且显著低于桌面的 48 条。
+        // iOS 按每层实际同时活跃的序列数取 2*beam（beam=8 → 16 条，旧值 20 条）：少 4 条序列就少
+        // 4 行 logits 输出缓冲与对应序列状态。桌面与 PC 原型（n_seq_max=64）一致取不小于 32。
         #[cfg(target_os = "ios")]
-        let slots = (width.saturating_mul(2) + 4).max(16);
+        let slots = width.saturating_mul(2).max(16);
         #[cfg(not(target_os = "ios"))]
         let slots = (width.saturating_mul(2) + 8).max(32);
+        // 逐字 beam 的最长上下文：[CLS] 1 + 上文最多 30 字 + 整句最多 24 音节 ≈ 55 token。
+        // iOS 上把 n_ctx 从 256 收到 128（KV 缓存与计算缓冲随 n_ctx 线性增长），12 层 v1 的加载峰值
+        // 和运行期内存占用都明显下降；128 仍留了一倍以上余量。桌面保持 256 不变。
+        #[cfg(target_os = "ios")]
+        let context_size = 128;
+        #[cfg(not(target_os = "ios"))]
+        let context_size = 256;
         // iOS 上自动线程数会取性能核（iPhone 13 为 2 核），逐字 beam 的整句推理会占满它们，
         // 与键盘主线程抢 CPU 造成打字卡顿。固定单线程：单次推理略慢，但推理在后台调度器上、
         // 击键只保留最后一帧，用户感知的是稳定跟手而非偶发掉帧。桌面保持自动多线程。
@@ -83,7 +89,7 @@ impl NovaLlmScorer {
         #[cfg(not(target_os = "ios"))]
         let threads = 0;
         let opts = crate::LlmOptions {
-            context_size: 256,
+            context_size,
             threads,
             gpu_layers: 0,
             max_parallel: slots as u32,

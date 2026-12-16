@@ -38,7 +38,7 @@ struct AIChoiceView: View {
                 } header: {
                     Text("Nova 模型")
                 } footer: {
-                    Text("Lite 随键盘内置，66 MB。GPT-2 v1 是星语 v1 原始 12 层模型（构建时裁掉分词/实体附加头），约 112 MB，内存占用和生成耗时都明显更高，仅用于真机对比测试；没打包 v1 时自动回退 Lite。切换模型后重新呼出键盘生效。")
+                    Text("Lite 随键盘内置，66 MB。GPT-2 v1 是星语 v1 原始 12 层模型（构建时裁掉分词/实体附加头），约 112 MB，内存占用和生成耗时都明显更高，仅用于真机对比测试；没打包 v1 或可用内存不足时自动回退 Lite，Lite 也用不了时才关闭模型。切换模型后重新呼出键盘生效。")
                 }
                 Section {
                     Text("\(selectedNovaModel.title)：\(selectedNovaModel.note)。与「本地模型」互斥，同一时刻只运行一个。")

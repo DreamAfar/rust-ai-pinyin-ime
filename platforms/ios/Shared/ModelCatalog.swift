@@ -80,6 +80,8 @@ struct NovaModel {
     /// 加载前要求的最小剩余可用内存（MiB）。真正一次性分配的是 llama 上下文（KV / logits / 计算缓冲）
     /// 与词表 HashMap：Lite（6 层，beam=8）实测约 15–25 MiB，先按 20 MiB 留最后防线；
     /// v1（12 层）的 KV 与计算缓冲约翻倍，先按 40 MiB 拦一次，真机再用 trace 里的实测值校准。
+    /// 已把 iOS 的 Nova 上下文从 256 收到 128、并行序列按 2*beam 收紧，v1 的额外分配明显下降，
+    /// 门槛相应从 40 调到 32 MiB；真机仍以 trace 里的实测值为准。
     let minimumAvailableMiB: Int
     let note: String
 
@@ -135,7 +137,7 @@ struct NovaModel {
         modelFileName: "nova-1-gpt2.gguf",
         charmapFileName: "nova-gpt2-v1-charmap.tsv",
         residentMiB: 112,
-        minimumAvailableMiB: 40,
+        minimumAvailableMiB: 32,
         note: "12 层 GPT-2（v1 裁剪版），更占内存、更慢，仅用于真机对比测试；需构建时内置 nova-1-gpt2.gguf"
     )
 
@@ -150,5 +152,13 @@ struct NovaModel {
     static func resolved(preferenceID: String?) -> NovaModel {
         guard let preferred = find(preferenceID), preferred.isReady else { return lite }
         return preferred
+    }
+
+    /// Nova 模式按顺序尝试加载的模型链：选中的模型（不可用时 `resolved` 已换成 Lite）→ 回退用的 Lite。
+    /// 内存不够或加载失败时由 AIController 沿这条链逐个降级，全部不可用才关闭模型。
+    static func loadChain(preferenceID: String?) -> [NovaModel] {
+        let preferred = resolved(preferenceID: preferenceID)
+        guard preferred.id != lite.id else { return [lite] }
+        return lite.isReady ? [preferred, lite] : [preferred]
     }
 }

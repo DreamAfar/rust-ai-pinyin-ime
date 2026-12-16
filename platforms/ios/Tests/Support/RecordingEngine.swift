@@ -210,6 +210,42 @@ final class RecordingEngine: IMEEngine {
         modelLock.withLock { _loadedModel = url }
     }
 
+    // MARK: - 星语 Nova
+
+    enum NovaEvent: Equatable {
+        case load(model: URL, charmap: URL)
+        case unload
+    }
+
+    private let novaLock = NSLock()
+    private var _loadedNova: (model: URL, charmap: URL)?
+    private var _novaEvents: [NovaEvent] = []
+    private var _failingNovaModels: Set<URL> = []
+
+    var loadedNovaModel: URL? { novaLock.withLock { _loadedNova?.model } }
+    var isNovaLoaded: Bool { loadedNovaModel != nil }
+    var novaEvents: [NovaEvent] { novaLock.withLock { _novaEvents } }
+    var failingNovaModels: Set<URL> {
+        get { novaLock.withLock { _failingNovaModels } }
+        set { novaLock.withLock { _failingNovaModels = newValue } }
+    }
+
+    func loadNovaModel(model modelURL: URL, charmap charmapURL: URL, beamWidth: Int32) throws {
+        try novaLock.withLock {
+            _novaEvents.append(.load(model: modelURL, charmap: charmapURL))
+            _loadedNova = nil
+            if _failingNovaModels.contains(modelURL) { throw CocoaError(.fileReadCorruptFile) }
+            _loadedNova = (modelURL, charmapURL)
+        }
+    }
+
+    func unloadNovaModel() {
+        novaLock.withLock {
+            _novaEvents.append(.unload)
+            _loadedNova = nil
+        }
+    }
+
     /// 模拟 AI 结果到达
     func fireAsyncUpdate() {
         onAsyncUpdate?()

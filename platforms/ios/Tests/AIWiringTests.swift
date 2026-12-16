@@ -915,4 +915,164 @@ final class AIWiringTests: XCTestCase {
         // 模拟 iOS 连续触发两次 viewWillDisappear：第二次应返回 nil，避免重复记录
         XCTAssertNil(controller.takeLatencySummary())
     }
+
+    // MARK: - 星语 Nova 分级回退
+
+    private func makeNovaTestFiles() -> (gpt2: URL, lite: URL, charmap: URL) {
+        let tag = UUID().uuidString
+        return (
+            URL(fileURLWithPath: "/tmp/nova-\(tag)-gpt2.gguf"),
+            URL(fileURLWithPath: "/tmp/nova-\(tag)-lite.gguf"),
+            URL(fileURLWithPath: "/tmp/nova-\(tag)-charmap.tsv")
+        )
+    }
+
+    private func makeNovaSettings() -> IMESettings {
+        var settings = IMESettings()
+        settings.aiMode = .nova
+        settings.novaModelID = NovaModel.gpt2V1.id
+        return settings
+    }
+
+    /// 选中的 GPT-2 v1 可用内存不足时，自动回退到补充的 Lite；回退后击键不会反复卸载重试 v1
+    func testNovaFallsBackToLiteWhenSelectedModelNeedsMoreMemory() async {
+        let files = makeNovaTestFiles()
+        let engine = RecordingEngine()
+        let ai = AIController(
+            chooser: AppleModelChooser(model: FakeChoiceModel()),
+            coldLocalLoadDelay: 0,
+            availableMemory: { 24 * 1024 * 1024 },
+            novaChain: { _ in [NovaModel.gpt2V1, NovaModel.lite] },
+            novaFiles: { model in
+                model.id == NovaModel.gpt2V1.id ? (files.gpt2, files.charmap) : (files.lite, files.charmap)
+            },
+            cachedNovaModel: { _ in false }
+        )
+        ai.attach(engine)
+        ai.apply(makeNovaSettings())
+        XCTAssertEqual(ai.statusText, "正在加载 星语 Nova-1（12 层）…")
+
+        let deadline = Date().addingTimeInterval(6)
+        while Date() < deadline, engine.loadedNovaModel == nil {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(engine.loadedNovaModel, files.lite, "v1 内存不足应自动回退 Lite")
+        XCTAssertEqual(ai.statusText, "AI 选词 · 星语 Nova Lite（已从 Nova-1 12层 回退）")
+        XCTAssertFalse(engine.novaEvents.contains(.load(model: files.gpt2, charmap: files.charmap)),
+                       "被内存门槛拦住时不应真的加载 v1")
+        XCTAssertTrue(engine.novaEvents.contains(.load(model: files.lite, charmap: files.charmap)))
+
+        // 键盘显示期间的「恢复模型」调用不能把已回退的 Lite 卸掉重试必然失败的 v1
+        ai.restoreLocalModelIfYielded()
+        try? await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(engine.loadedNovaModel, files.lite)
+        XCTAssertEqual(ai.statusText, "AI 选词 · 星语 Nova Lite（已从 Nova-1 12层 回退）")
+    }
+
+    /// 大模型加载失败（损坏等非内存原因）也回退 Lite
+    func testNovaFallsBackToLiteWhenSelectedModelFailsToLoad() async {
+        let files = makeNovaTestFiles()
+        let engine = RecordingEngine()
+        engine.failingNovaModels = [files.gpt2]
+        let ai = AIController(
+            chooser: AppleModelChooser(model: FakeChoiceModel()),
+            coldLocalLoadDelay: 0,
+            availableMemory: { .max },
+            novaChain: { _ in [NovaModel.gpt2V1, NovaModel.lite] },
+            novaFiles: { model in
+                model.id == NovaModel.gpt2V1.id ? (files.gpt2, files.charmap) : (files.lite, files.charmap)
+            },
+            cachedNovaModel: { _ in false }
+        )
+        ai.attach(engine)
+        ai.apply(makeNovaSettings())
+
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline, engine.loadedNovaModel == nil {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(engine.loadedNovaModel, files.lite)
+        XCTAssertEqual(ai.statusText, "AI 选词 · 星语 Nova Lite（已从 Nova-1 12层 回退）")
+        XCTAssertTrue(engine.novaEvents.contains(.load(model: files.gpt2, charmap: files.charmap)))
+        XCTAssertTrue(engine.novaEvents.contains(.load(model: files.lite, charmap: files.charmap)))
+    }
+
+    /// 选中的大模型和 Lite 都内存不够：才回退到关闭模型，引擎里不留 Nova
+    func testNovaFallsBackToOffWhenAllModelsNeedMoreMemory() async {
+        let files = makeNovaTestFiles()
+        let engine = RecordingEngine()
+        let ai = AIController(
+            chooser: AppleModelChooser(model: FakeChoiceModel()),
+            coldLocalLoadDelay: 0,
+            availableMemory: { 10 * 1024 * 1024 },
+            novaChain: { _ in [NovaModel.gpt2V1, NovaModel.lite] },
+            novaFiles: { model in
+                model.id == NovaModel.gpt2V1.id ? (files.gpt2, files.charmap) : (files.lite, files.charmap)
+            },
+            cachedNovaModel: { _ in false }
+        )
+        ai.attach(engine)
+        ai.apply(makeNovaSettings())
+
+        let deadline = Date().addingTimeInterval(8)
+        while Date() < deadline, ai.statusText != "内存不足，AI 选词已关闭" {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(ai.statusText, "内存不足，AI 选词已关闭")
+        XCTAssertNil(engine.loadedNovaModel)
+        XCTAssertFalse(engine.isNovaLoaded)
+        XCTAssertTrue(engine.novaEvents.isEmpty, "内存门槛拦住时两个模型都不应尝试加载")
+    }
+
+    /// Rust 进程级缓存已驻留该模型时跳过内存门槛（复用 Arc，不再分配）
+    func testNovaSkipsMemoryGateWhenModelAlreadyCachedInProcess() async {
+        let files = makeNovaTestFiles()
+        let engine = RecordingEngine()
+        let ai = AIController(
+            chooser: AppleModelChooser(model: FakeChoiceModel()),
+            coldLocalLoadDelay: 0,
+            availableMemory: { 5 * 1024 * 1024 },
+            novaChain: { _ in [NovaModel.gpt2V1, NovaModel.lite] },
+            novaFiles: { model in
+                model.id == NovaModel.gpt2V1.id ? (files.gpt2, files.charmap) : (files.lite, files.charmap)
+            },
+            cachedNovaModel: { $0 == files.gpt2 }
+        )
+        ai.attach(engine)
+        ai.apply(makeNovaSettings())
+
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline, engine.loadedNovaModel == nil {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(engine.loadedNovaModel, files.gpt2)
+        XCTAssertEqual(ai.statusText, "AI 选词 · 星语 Nova-1（12 层）（进程内）")
+    }
+
+    /// 内存警告取消在途的 Nova 加载，本次显示期回到关闭模型状态，下次呼出再按分级链重试
+    func testNovaMemoryWarningCancelsLoadAndClosesModelForThisAppearance() async {
+        let files = makeNovaTestFiles()
+        let engine = RecordingEngine()
+        let ai = AIController(
+            chooser: AppleModelChooser(model: FakeChoiceModel()),
+            coldLocalLoadDelay: 0.2,
+            availableMemory: { .max },
+            novaChain: { _ in [NovaModel.gpt2V1, NovaModel.lite] },
+            novaFiles: { model in
+                model.id == NovaModel.gpt2V1.id ? (files.gpt2, files.charmap) : (files.lite, files.charmap)
+            },
+            cachedNovaModel: { _ in false }
+        )
+        var settings = makeNovaSettings()
+        settings.aiMode = .nova
+        ai.attach(engine)
+        ai.apply(settings, deferColdLocalLoad: true)
+        XCTAssertEqual(ai.statusText, "正在加载 星语 Nova-1（12 层）…")
+        ai.didReceiveMemoryWarning()
+        XCTAssertEqual(ai.statusText, "内存不足，AI 选词已关闭")
+        // 等过冷加载延迟，确认被取消的加载不会把模型装上
+        try? await Task.sleep(for: .milliseconds(350))
+        XCTAssertNil(engine.loadedNovaModel)
+        XCTAssertTrue(engine.novaEvents.isEmpty)
+    }
 }
