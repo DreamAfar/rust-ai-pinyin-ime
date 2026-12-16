@@ -41,11 +41,16 @@ final class AIController {
     /// Nova 加载状态（.nova 模式）：与实际引擎是否驻留模型同步。
     private enum NovaLoadState { case idle, loading, loaded, failed, missing, skippedLowMemory }
     private var novaState: NovaLoadState = .idle
-    /// Nova 切模型瞬间需要额外匿名内存（读词表 + llama 上下文 / KV / logits）。
-    /// .local 模式实测峰值比稳态高 20–25MiB， Nova 词表这次改成 mmap 后不再吃匿名堆，
-    /// 但 llama 上下文仍要在加载瞬间分配，这里沿用同样的 25MiB 余量。
-    private static let novaMinimumAvailableBytes: UInt64 =
-        UInt64(NovaModel.lite.residentMiB + 25) * 1024 * 1024
+    /// Nova 加载瞬间真正计入 phys_footprint 的匿名内存门槛。
+    ///
+    /// 不能沿用「residentMiB + 25」：Nova Lite 的 66MB 权重与词表都是只读 mmap，不计入
+    /// phys_footprint（这正是从 std::fs::read 改 mmap 的意义）。真正要一次性分配的是
+    /// llama 上下文（KV 共享前缀 / logits / 计算缓冲）与词表 HashMap，beam=8 / slots=20
+    /// 下实测约 15–25MiB。键盘扩展上限因机型而异（iPhone 13 约 77MiB），已用 27–31MiB
+    /// 时可用往往只有 40–50MiB——因此门槛只作「系统已接近 OOM」的最后防线，取 20MiB，
+    /// 不再用它预测 Nova 自身开销，否则会把本来能加载的情况误判成内存不足而拒绝加载。
+    /// 每次判定都会把实测可用内存写进 trace.log，便于真机继续校准。
+    private static let novaMinimumAvailableBytes: UInt64 = 20 * 1024 * 1024
     /// `apply(..., deferColdLocalLoad: true)` 在引擎尚未创建前调用时暂存，等紧随其后的 `attach(_:)` 生效
     private var pendingDeferColdLocalLoad = false
     /// 冷启动或从后台重载本地模型时，等待键盘滑入动画与 InputUI 握手完成后再启动加载（秒）
@@ -223,6 +228,7 @@ final class AIController {
         // 宁可提示「内存不足」也不让键盘崩溃。
         novaState = .loading
         statusChanged()
+        KeyboardTrace.event("nova.loadQueued", "need=\(Self.novaMinimumAvailableBytes >> 20)MiB")
         let generation = applyGeneration
         // 加载可能耗时数百毫秒：延迟一拍再做，避免刚呼出键盘就抢占主线程 / 内存余量，
         // 同时给 .local 的异步卸载留出释放时间（切走 Nova 时 apply 的 .nova 分支已调 unload）。
@@ -235,7 +241,10 @@ final class AIController {
                 [weak self, weak engine] in
                 guard let self, let engine else { return }
                 guard self.applyGeneration == generation, self.settings.aiMode == .nova else { return }
-                if LocalModelLoader.systemAvailableMemory() < Self.novaMinimumAvailableBytes {
+                let available = LocalModelLoader.systemAvailableMemory()
+                if available < Self.novaMinimumAvailableBytes {
+                    KeyboardTrace.event("nova.lowMemory",
+                                        "attempt=\(attempt) avail=\(available >> 20)MiB need=\(Self.novaMinimumAvailableBytes >> 20)MiB")
                     if attempt < 3 {
                         checkMemoryAndLoad(attempt + 1)
                     } else {
@@ -247,10 +256,14 @@ final class AIController {
                     }
                     return
                 }
+                KeyboardTrace.event("nova.loadStart", "attempt=\(attempt) avail=\(available >> 20)MiB")
                 do {
                     // beamWidth 传 0：由 Rust 按平台取默认（iOS 8 / 桌面 20）。
+                    let start = KeyboardTrace.now
                     try engine.loadNovaModel(model: model, charmap: charmap, beamWidth: 0)
                     let ok = engine.isNovaLoaded
+                    KeyboardTrace.event("nova.loadFinished",
+                                        "loaded=\(ok) \(KeyboardTrace.ms(since: start))ms")
                     DispatchQueue.main.async {
                         guard self.applyGeneration == generation, self.settings.aiMode == .nova else {
                             // 期间用户切了模式：不要留下多余 backend
@@ -261,6 +274,7 @@ final class AIController {
                         self.statusChanged()
                     }
                 } catch {
+                    KeyboardTrace.event("nova.loadFailed", "\(error.localizedDescription)")
                     DispatchQueue.main.async {
                         guard self.applyGeneration == generation else { return }
                         self.novaState = .failed
