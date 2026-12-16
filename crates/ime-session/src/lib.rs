@@ -1833,17 +1833,24 @@ impl KeySession {
         );
         // Nova 整句生成需要的逐音节信息直接取自规则首选：双拼下 `code_key` 是按键、`pinyin` 是全拼。
         // 只在整句刚好覆盖全部输入、且每个音节都有全拼信息时才生成，避免半音节/英文混输被误约束。
-        let nova_spans = self.nova.as_ref().and_then(|_| {
-            l1.candidates.first().and_then(|c| {
-                if c.consumed_len != self.input_buffer.len()
-                    || c.syllable_spans.is_empty()
-                    || c.syllable_spans.iter().any(|s| s.pinyin.is_empty())
-                {
-                    return None;
-                }
-                Some(c.syllable_spans.clone())
+        // 用户手动锁定词块后不再走整句生成：Nova 按整条拼音缓存/生成整句，并不知道 pinned_segments，
+        // 会把用户改选的字覆盖回模型整句（打 nashiyongqilai 手动选「那 / 使用 / 起来」，
+        // 最后上屏成「那是用起来」）。锁词后由 decode_with_pins + 局部候选逐段选完再拼整句。
+        let nova_spans = if self.pinned_segments.is_empty() {
+            self.nova.as_ref().and_then(|_| {
+                l1.candidates.first().and_then(|c| {
+                    if c.consumed_len != self.input_buffer.len()
+                        || c.syllable_spans.is_empty()
+                        || c.syllable_spans.iter().any(|s| s.pinyin.is_empty())
+                    {
+                        return None;
+                    }
+                    Some(c.syllable_spans.clone())
+                })
             })
-        });
+        } else {
+            None
+        };
         // 缓存命中时把 Nova 候选并入 L1 池，让后续 Qwen 重排一起裁决；未命中时只提交后台请求。
         let nova_hit = self.nova.as_ref().and_then(|nova| {
             nova_spans.as_ref().and_then(|spans| {
@@ -5730,6 +5737,191 @@ mod tests {
             !cleared.visible_candidates.is_empty(),
             "清空记忆不影响系统词库，候选仍应正常"
         );
+    }
+
+    /// 固定输出「那是用起来」的假 Nova 打分后端：不依赖真实 GGUF / llama.cpp。
+    struct FixedNovaScorer;
+
+    struct FixedNovaSession {
+        next_node: usize,
+        /// 节点句柄 -> 已生成字数（根节点为 0）
+        depths: HashMap<usize, usize>,
+    }
+
+    impl ime_ai::NovaScoreSession for FixedNovaSession {
+        fn append(&mut self, items: &[(usize, i64)]) -> Result<Vec<usize>, ime_ai::ScoreError> {
+            let mut out = Vec::with_capacity(items.len());
+            for (parent, _token) in items {
+                let depth = self.depths.get(parent).copied().unwrap_or(0) + 1;
+                let node = self.next_node;
+                self.next_node += 1;
+                self.depths.insert(node, depth);
+                out.push(node);
+            }
+            Ok(out)
+        }
+
+        fn logprob(&mut self, node: usize, targets: &[i64]) -> Result<Vec<f64>, ime_ai::ScoreError> {
+            // token id 与测试词表一致：0=[CLS]，1..=5=那/是/用/起/来。
+            // depth 为已生成字数，下一个字固定取 preferred。
+            let depth = self.depths.get(&node).copied().unwrap_or(0);
+            let preferred = (depth + 1).min(5) as i64;
+            Ok(targets
+                .iter()
+                .map(|&t| if t == preferred { 0.0 } else { -10.0 })
+                .collect())
+        }
+
+        fn release(&mut self, _node: usize) {}
+    }
+
+    impl ime_ai::NovaScorer for FixedNovaScorer {
+        fn model_id(&self) -> String {
+            "fixed-nova".to_string()
+        }
+
+        fn short_tag(&self) -> String {
+            "Nova test".to_string()
+        }
+
+        fn begin(
+            &self,
+            _base_tokens: &[i64],
+        ) -> Result<Box<dyn ime_ai::NovaScoreSession>, ime_ai::ScoreError> {
+            let mut depths = HashMap::new();
+            depths.insert(0, 0);
+            Ok(Box::new(FixedNovaSession { next_node: 1, depths }))
+        }
+    }
+
+    fn ziranma_code(syllable: &str) -> String {
+        let scheme = ime_core::ShuangpinScheme::Ziranma
+            .scheme()
+            .expect("自然码方案应存在");
+        let [a, b] = scheme.encode(syllable).expect("应是有效音节");
+        String::from_utf8_lossy(&[a, b]).to_string()
+    }
+
+    /// 只在测试临时目录里写一份最小 GGUF（仅 `tokenizer.ggml.tokens`）和 charmap。
+    fn write_fixed_nova_model(tag: &str, pairs: &[(&str, char)]) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "ime_session_nova_{}_{}",
+            tag,
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut tokens: Vec<String> = vec!["[CLS]".to_string()];
+        for (_, ch) in pairs {
+            tokens.push(ch.to_string());
+        }
+        let mut gguf = Vec::new();
+        gguf.extend_from_slice(b"GGUF");
+        gguf.extend_from_slice(&3u32.to_le_bytes());
+        gguf.extend_from_slice(&0u64.to_le_bytes()); // tensor_count
+        gguf.extend_from_slice(&1u64.to_le_bytes()); // kv_count
+        let key = b"tokenizer.ggml.tokens";
+        gguf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        gguf.extend_from_slice(key);
+        gguf.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+        gguf.extend_from_slice(&8u32.to_le_bytes()); // STRING
+        gguf.extend_from_slice(&(tokens.len() as u64).to_le_bytes());
+        for tok in &tokens {
+            gguf.extend_from_slice(&(tok.len() as u64).to_le_bytes());
+            gguf.extend_from_slice(tok.as_bytes());
+        }
+        let model_path = dir.join("fixed-nova.gguf");
+        std::fs::write(&model_path, &gguf).unwrap();
+
+        let mut charmap = String::new();
+        for (syllable, ch) in pairs {
+            charmap.push_str(&format!("{}\t{}\n", ziranma_code(syllable), ch));
+        }
+        let charmap_path = dir.join("charmap.tsv");
+        std::fs::write(&charmap_path, &charmap).unwrap();
+        (model_path, charmap_path)
+    }
+
+    /// 回归：Nova 模式下用「那 / 使用 / 起来」逐段手动选词，不能被模型整句「那是用起来」覆盖。
+    /// 曾经的 bug：锁词后 `recompute_candidates` 仍用整条拼音请求 Nova，缓存命中后把整句
+    /// 插回首位（并提权），最后上屏成了「那是用起来」。
+    #[test]
+    fn test_pinned_manual_choice_is_not_overwritten_by_nova_sentence() {
+        use ime_ai::{NovaConfig, NovaEngine, NovaGenerator};
+        use std::time::{Duration, Instant};
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(root).unwrap();
+        let pairs = [("na", '那'), ("shi", '是'), ("yong", '用'), ("qi", '起'), ("lai", '来')];
+        let (model_path, charmap_path) = write_fixed_nova_model("pin", &pairs);
+        let cfg = NovaConfig {
+            enabled: true,
+            engine: NovaEngine::Gpt2Charmap,
+            model_path: model_path.to_string_lossy().to_string(),
+            charmap_path: charmap_path.to_string_lossy().to_string(),
+            prompt_prefix: String::new(),
+            ..NovaConfig::default()
+        };
+        let generator = NovaGenerator::new(cfg, &lexicon)
+            .unwrap()
+            .with_scorer(Arc::new(FixedNovaScorer));
+        let _ = std::fs::remove_file(&model_path);
+        let _ = std::fs::remove_file(&charmap_path);
+
+        let mut session = KeySession::new(
+            ImeCoreEngine::new(lexicon.clone()),
+            DualModeAiOrchestrator::default(),
+        );
+        session.local_model_mode = LocalModelMode::NovaGpt2;
+        session.set_nova_generator(Some(generator));
+
+        type_str(&mut session, "nashiyongqilai");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while session.nova_result_pending() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!session.nova_result_pending(), "Nova 后台计算超时");
+        session.refresh_candidates_after_ai();
+        let shown: Vec<&str> = session.current_candidates.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(shown.first().copied(), Some("那是用起来"), "Nova 整句应为首选：{shown:?}");
+        assert!(session.current_candidates[0].tag.contains("Nova"), "{shown:?}");
+
+        // 手动选「那」：锁定词块后不应再走 Nova 整句生成
+        assert!(
+            matches!(pick(&mut session, "那", 2), KeyAction::EatAndUpdateUi(_)),
+            "应能选中「那」"
+        );
+        assert!(!session.pinned_segments.is_empty(), "「那」应锁定");
+        let after_na: Vec<String> = session
+            .current_candidates
+            .iter()
+            .map(|c| format!("{}[{}]", c.text, c.tag))
+            .collect();
+        assert!(
+            !session.current_candidates.iter().any(|c| c.tag.contains("Nova")),
+            "锁词后不应再混入 Nova 整句候选：{after_na:?}"
+        );
+        assert!(!session.nova_result_pending(), "锁词后不应再提交 Nova 整句请求");
+
+        // 继续手动选「使用」→「起来」，上屏应为用户选的「那使用起来」
+        match pick(&mut session, "使用", 9) {
+            KeyAction::EatAndUpdateUi(_) => {}
+            other => panic!("选「使用」应只更新候选，实际 {other:?}"),
+        }
+        match pick(&mut session, "起来", 14) {
+            KeyAction::EatAndCommit { committed_text, .. } => {
+                assert_eq!(committed_text, "那使用起来");
+            }
+            other => panic!("选「起来」应上屏「那使用起来」，实际 {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!(
+            "ime_session_nova_pin_{}",
+            std::process::id()
+        )));
     }
 
     /// 端到端：星语 Nova 模型模式下，输入小鹤双拼「本机已有模型是应该会直接写出」，

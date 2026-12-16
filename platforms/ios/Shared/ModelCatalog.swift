@@ -75,8 +75,12 @@ struct NovaModel {
     let title: String
     let modelFileName: String
     let charmapFileName: String
-    /// GPT-2 Lite 66 MB，跑分见 eval1：官方 76.66%，本引擎进程内路径 78.68%。
-    let residentMiB: Int = 66
+    /// 权重只读 mmap 不计入 phys_footprint，这里只作界面说明：Lite 66 MB，12 层 v1 约 112 MB。
+    let residentMiB: Int
+    /// 加载前要求的最小剩余可用内存（MiB）。真正一次性分配的是 llama 上下文（KV / logits / 计算缓冲）
+    /// 与词表 HashMap：Lite（6 层，beam=8）实测约 15–25 MiB，先按 20 MiB 留最后防线；
+    /// v1（12 层）的 KV 与计算缓冲约翻倍，先按 40 MiB 拦一次，真机再用 trace 里的实测值校准。
+    let minimumAvailableMiB: Int
     let note: String
 
     /// 内置资源在键盘 bundle 中的 URL（自签场景唯一可靠来源）。
@@ -107,6 +111,44 @@ struct NovaModel {
         title: "星语 · Nova Lite",
         modelFileName: "nova-1-lite.gguf",
         charmapFileName: "nova-gpt2-v1-charmap.tsv",
-        note: "逐字 beam，整句准确率高于 Qwen，66 MB，可内置进键盘 bundle"
+        residentMiB: 66,
+        minimumAvailableMiB: 20,
+        note: "6 层 GPT-2，逐字 beam，整句准确率高于 Qwen，66 MB，可内置进键盘 bundle"
     )
+
+    /// 键盘状态栏等窄位置用的短名
+    var shortTitle: String {
+        self.id == NovaModel.gpt2V1.id ? "星语 Nova-1（12 层）" : "星语 Nova Lite"
+    }
+
+    /// 快捷设置磁贴（一行字）用的更短名字
+    var tileTitle: String {
+        self.id == NovaModel.gpt2V1.id ? "Nova-1 12层" : "Nova Lite"
+    }
+
+    /// 星语 v1 原始 `gpt2.gguf`：12 层 GPT-2（Q8_0），比 Lite 大 45 MB，内存和耗时都更高。
+    /// 原文件带 `ent.*`/`seg.*` 附加头，必须先裁掉才能被 llama.cpp 主线加载
+    /// （CI 用 `nova-strip-gpt2` 现场裁剪，产物 111,465,824 字节）。
+    static let gpt2V1 = NovaModel(
+        id: "nova-1-gpt2",
+        title: "星语 · Nova-1 GPT-2（12 层）",
+        modelFileName: "nova-1-gpt2.gguf",
+        charmapFileName: "nova-gpt2-v1-charmap.tsv",
+        residentMiB: 112,
+        minimumAvailableMiB: 40,
+        note: "12 层 GPT-2（v1 裁剪版），更占内存、更慢，仅用于真机对比测试；需构建时内置 nova-1-gpt2.gguf"
+    )
+
+    static let all: [NovaModel] = [lite, gpt2V1]
+
+    static func find(_ id: String?) -> NovaModel? {
+        all.first { $0.id == id }
+    }
+
+    /// 设置里选中的模型。没选、或选中的模型文件没随包内置时回退 Lite：
+    /// 避免切到没打包的模型后键盘直接没模型可用。
+    static func resolved(preferenceID: String?) -> NovaModel {
+        guard let preferred = find(preferenceID), preferred.isReady else { return lite }
+        return preferred
+    }
 }

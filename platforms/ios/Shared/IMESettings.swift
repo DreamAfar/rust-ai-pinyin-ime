@@ -300,6 +300,8 @@ struct IMESettings: Codable, Equatable {
     var aiMode: AIMode = .apple
     /// 选用的本地模型（ModelCatalog 里的 id）；nil 表示还没选
     var localModelID: String?
+    /// 选用的星语 Nova 模型（NovaModel.all 里的 id）；nil 表示默认 Lite
+    var novaModelID: String?
     var fuzzy = Fuzzy()
     /// 输入方案：全拼或双拼
     var shuangpin: ShuangpinScheme = .none
@@ -354,6 +356,7 @@ struct IMESettings: Codable, Equatable {
         let d = IMESettings()
         aiMode = c.value(.aiMode) ?? d.aiMode
         localModelID = c.value(.localModelID)
+        novaModelID = c.value(.novaModelID)
         fuzzy = c.value(.fuzzy) ?? d.fuzzy
         shuangpin = c.value(.shuangpin) ?? d.shuangpin
         keyClickSound = c.value(.keyClickSound) ?? d.keyClickSound

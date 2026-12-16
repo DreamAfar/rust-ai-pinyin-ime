@@ -1090,7 +1090,7 @@ fn gguf_skip_value(data: &[u8], pos: &mut usize, ty: u32) -> Result<(), String> 
 /// 星语 v1 `gpt2.gguf` 带有人名地名/分词附加头（`ent.*` / `seg.*` 张量）。llama.cpp 主线按标准
 /// GPT-2 架构加载时只认 12 层主干的 148 个张量，会因张量数不符拒绝加载。这里保留全部元数据与
 /// 主干张量，只裁掉这些附加头并重写张量偏移（32 字节对齐）。已经裁剪过的文件原样保留。
-fn strip_nova_gpt2_extra_tensors(src: &Path, dest: &Path) -> Result<bool, String> {
+pub fn strip_nova_gpt2_extra_tensors(src: &Path, dest: &Path) -> Result<bool, String> {
     let data = fs::read(src).map_err(|e| format!("读取 GGUF 失败: {e}"))?;
     if data.len() < 24 || &data[0..4] != b"GGUF" {
         return Err("不是有效的 GGUF 模型文件".to_string());

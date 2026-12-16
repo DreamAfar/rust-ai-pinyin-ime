@@ -32,20 +32,63 @@ struct AIChoiceView: View {
                 LocalModelSection()
             case .nova:
                 Section {
-                    Text("星语 Nova Lite 的模型与读音表随键盘内置，无需下载、无需联网，也不需要「允许完全访问」。约 66 MB，整句准确率高于本地 Qwen 模型；与「本地模型」互斥，同一时刻只运行一个。")
+                    ForEach(NovaModel.all, id: \.id) { model in
+                        novaModelRow(model)
+                    }
+                } header: {
+                    Text("Nova 模型")
+                } footer: {
+                    Text("Lite 随键盘内置，66 MB。GPT-2 v1 是星语 v1 原始 12 层模型（构建时裁掉分词/实体附加头），约 112 MB，内存占用和生成耗时都明显更高，仅用于真机对比测试；没打包 v1 时自动回退 Lite。切换模型后重新呼出键盘生效。")
+                }
+                Section {
+                    Text("\(selectedNovaModel.title)：\(selectedNovaModel.note)。与「本地模型」互斥，同一时刻只运行一个。")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    if !NovaModel.lite.isReady {
-                        Label("当前构建没有内置 Nova 模型文件。需要用 NOVA_LITE_MODEL 指定模型重新构建键盘。", systemImage: "exclamationmark.triangle")
+                    if !selectedNovaModel.isReady {
+                        Label("当前构建没有内置 \(selectedNovaModel.modelFileName)。需要用 \(selectedNovaModel.id == NovaModel.gpt2V1.id ? "NOVA_GPT2_MODEL" : "NOVA_LITE_MODEL") 指定模型重新构建键盘。", systemImage: "exclamationmark.triangle")
                             .font(.footnote)
                             .foregroundStyle(.orange)
                     }
                 } header: {
-                    Text("星语 Nova Lite")
+                    Text("星语 Nova")
                 }
             }
         }
         .navigationTitle("AI 选词")
+    }
+
+    private var selectedNovaModel: NovaModel {
+        NovaModel.find(settings.settings.novaModelID) ?? NovaModel.lite
+    }
+
+    private func novaModelRow(_ model: NovaModel) -> some View {
+        let selectedID = settings.settings.novaModelID ?? NovaModel.lite.id
+        let selected = selectedID == model.id
+        let ready = model.isReady
+        return Button {
+            settings.update { $0.novaModelID = model.id }
+        } label: {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                    .font(.title3)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(model.title).font(.headline).foregroundStyle(.primary)
+                    Text(model.note).font(.footnote).foregroundStyle(.secondary)
+                    if !ready {
+                        Text("当前构建未内置 \(model.modelFileName)")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!ready)
+        .accessibilityIdentifier("nova-model-\(model.id)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func modeRow(_ mode: IMESettings.AIMode) -> some View {

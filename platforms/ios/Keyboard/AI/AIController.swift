@@ -41,16 +41,16 @@ final class AIController {
     /// Nova 加载状态（.nova 模式）：与实际引擎是否驻留模型同步。
     private enum NovaLoadState { case idle, loading, loaded, failed, missing, skippedLowMemory }
     private var novaState: NovaLoadState = .idle
-    /// Nova 加载瞬间真正计入 phys_footprint 的匿名内存门槛。
-    ///
-    /// 不能沿用「residentMiB + 25」：Nova Lite 的 66MB 权重与词表都是只读 mmap，不计入
-    /// phys_footprint（这正是从 std::fs::read 改 mmap 的意义）。真正要一次性分配的是
-    /// llama 上下文（KV 共享前缀 / logits / 计算缓冲）与词表 HashMap，beam=8 / slots=20
-    /// 下实测约 15–25MiB。键盘扩展上限因机型而异（iPhone 13 约 77MiB），已用 27–31MiB
-    /// 时可用往往只有 40–50MiB——因此门槛只作「系统已接近 OOM」的最后防线，取 20MiB，
-    /// 不再用它预测 Nova 自身开销，否则会把本来能加载的情况误判成内存不足而拒绝加载。
+    /// 当前引擎里驻留的 Nova 模型 id（设置里从 Lite 切到 GPT-2 v1 时据此判断要卸载重载）
+    private var loadedNovaModelID: String?
+    /// Nova 加载瞬间真正计入 phys_footprint 的匿名内存门槛按模型取（见 NovaModel.minimumAvailableMiB）。
+    /// 不能沿用「residentMiB + 25」：权重与词表都是只读 mmap，不计入 phys_footprint
+    /// （这正是从 std::fs::read 改 mmap 的意义）。真正要一次性分配的是 llama 上下文
+    /// （KV 共享前缀 / logits / 计算缓冲）与词表 HashMap，Lite 在 beam=8 / slots=20 下
+    /// 实测约 15–25MiB；键盘扩展上限因机型而异（iPhone 13 约 77MiB），已用 27–31MiB
+    /// 时可用往往只有 40–50MiB——因此门槛只作「系统已接近 OOM」的最后防线，不再用它预测
+    /// Nova 自身开销，否则会把本来能加载的情况误判成内存不足而拒绝加载。
     /// 每次判定都会把实测可用内存写进 trace.log，便于真机继续校准。
-    private static let novaMinimumAvailableBytes: UInt64 = 20 * 1024 * 1024
     /// `apply(..., deferColdLocalLoad: true)` 在引擎尚未创建前调用时暂存，等紧随其后的 `attach(_:)` 生效
     private var pendingDeferColdLocalLoad = false
     /// 冷启动或从后台重载本地模型时，等待键盘滑入动画与 InputUI 握手完成后再启动加载（秒）
@@ -112,6 +112,7 @@ final class AIController {
         if let engine, engine.isNovaLoaded {
             engine.unloadNovaModel()
         }
+        loadedNovaModelID = nil
         novaState = .idle
         localLoader.engineReplaced(old: engine)
         engine = nil
@@ -209,18 +210,26 @@ final class AIController {
     // MARK: - 星语 Nova Lite（进程内逐字 beam）
 
     private func scheduleNovaLoad(into engine: IMEEngine, deferIfCold: Bool) {
-        guard let model = NovaModel.lite.resolvedModelURL(),
-              let charmap = NovaModel.lite.resolvedCharmapURL(),
-              FileManager.default.fileExists(atPath: model.path),
+        let model = NovaModel.resolved(preferenceID: settings.novaModelID)
+        guard let modelURL = model.resolvedModelURL(),
+              let charmap = model.resolvedCharmapURL(),
+              FileManager.default.fileExists(atPath: modelURL.path),
               FileManager.default.fileExists(atPath: charmap.path) else {
             novaState = .missing
             statusChanged()
             return
         }
-        if engine.isNovaLoaded {
+        if engine.isNovaLoaded, loadedNovaModelID == model.id {
             novaState = .loaded
             statusChanged()
             return
+        }
+        if engine.isNovaLoaded {
+            // 设置里换了模型（Lite ↔ GPT-2 v1）：先卸掉旧的，再按新文件加载
+            engine.unloadNovaModel()
+            loadedNovaModelID = nil
+            novaState = .idle
+            KeyboardTrace.event("nova.modelSwitch", "-> \(model.id)")
         }
         // 历史上这里直接 load：66MB 词表读进匿名堆 + 48 条序列的 KV / logits，在切换瞬间
         // 顶破 Jetsam 上限，键盘扩展被系统杀掉，表现为「一切换就被切到别的输入法」。
@@ -228,7 +237,9 @@ final class AIController {
         // 宁可提示「内存不足」也不让键盘崩溃。
         novaState = .loading
         statusChanged()
-        KeyboardTrace.event("nova.loadQueued", "need=\(Self.novaMinimumAvailableBytes >> 20)MiB")
+        let needBytes = UInt64(model.minimumAvailableMiB) * 1024 * 1024
+        KeyboardTrace.event("nova.loadQueued",
+                            "model=\(model.id) need=\(model.minimumAvailableMiB)MiB")
         let generation = applyGeneration
         // 加载可能耗时数百毫秒：延迟一拍再做，避免刚呼出键盘就抢占主线程 / 内存余量，
         // 同时给 .local 的异步卸载留出释放时间（切走 Nova 时 apply 的 .nova 分支已调 unload）。
@@ -241,10 +252,12 @@ final class AIController {
                 [weak self, weak engine] in
                 guard let self, let engine else { return }
                 guard self.applyGeneration == generation, self.settings.aiMode == .nova else { return }
+                // 等待期间设置里换了模型：这次加载作废，新的 apply 会按新选择重新调度
+                guard NovaModel.resolved(preferenceID: self.settings.novaModelID).id == model.id else { return }
                 let available = LocalModelLoader.systemAvailableMemory()
-                if available < Self.novaMinimumAvailableBytes {
+                if available < needBytes {
                     KeyboardTrace.event("nova.lowMemory",
-                                        "attempt=\(attempt) avail=\(available >> 20)MiB need=\(Self.novaMinimumAvailableBytes >> 20)MiB")
+                                        "model=\(model.id) attempt=\(attempt) avail=\(available >> 20)MiB need=\(model.minimumAvailableMiB)MiB")
                     if attempt < 3 {
                         checkMemoryAndLoad(attempt + 1)
                     } else {
@@ -256,25 +269,28 @@ final class AIController {
                     }
                     return
                 }
-                KeyboardTrace.event("nova.loadStart", "attempt=\(attempt) avail=\(available >> 20)MiB")
+                KeyboardTrace.event("nova.loadStart",
+                                    "model=\(model.id) attempt=\(attempt) avail=\(available >> 20)MiB")
                 do {
                     // beamWidth 传 0：由 Rust 按平台取默认（iOS 8 / 桌面 20）。
                     let start = KeyboardTrace.now
-                    try engine.loadNovaModel(model: model, charmap: charmap, beamWidth: 0)
+                    try engine.loadNovaModel(model: modelURL, charmap: charmap, beamWidth: 0)
                     let ok = engine.isNovaLoaded
                     KeyboardTrace.event("nova.loadFinished",
-                                        "loaded=\(ok) \(KeyboardTrace.ms(since: start))ms")
+                                        "model=\(model.id) loaded=\(ok) \(KeyboardTrace.ms(since: start))ms")
                     DispatchQueue.main.async {
-                        guard self.applyGeneration == generation, self.settings.aiMode == .nova else {
-                            // 期间用户切了模式：不要留下多余 backend
+                        guard self.applyGeneration == generation, self.settings.aiMode == .nova,
+                              NovaModel.resolved(preferenceID: self.settings.novaModelID).id == model.id else {
+                            // 期间用户切了模式或换了模型：不要留下多余 backend
                             if ok { engine.unloadNovaModel() }
                             return
                         }
+                        if ok { self.loadedNovaModelID = model.id }
                         self.novaState = ok ? .loaded : .failed
                         self.statusChanged()
                     }
                 } catch {
-                    KeyboardTrace.event("nova.loadFailed", "\(error.localizedDescription)")
+                    KeyboardTrace.event("nova.loadFailed", "model=\(model.id) \(error.localizedDescription)")
                     DispatchQueue.main.async {
                         guard self.applyGeneration == generation else { return }
                         self.novaState = .failed
@@ -289,6 +305,7 @@ final class AIController {
     private func unloadNova(into engine: IMEEngine) {
         if novaState != .idle || engine.isNovaLoaded {
             engine.unloadNovaModel()
+            loadedNovaModelID = nil
             novaState = .idle
         }
     }
@@ -339,6 +356,7 @@ final class AIController {
             // 键盘收起时释放 Nova 的 KV / 计算缓冲（模型权重仍 mmap 保留，进程级缓存复用）。
             engine.unloadNovaModel()
         }
+        loadedNovaModelID = nil
         // loading / skippedLowMemory / failed 等状态在收起时一并归零，下次呼出按当前内存重新判定。
         novaState = .idle
     }
@@ -350,6 +368,7 @@ final class AIController {
         localLoader.didReceiveMemoryWarning(engine: engine)
         if let engine, engine.isNovaLoaded {
             engine.unloadNovaModel()
+            loadedNovaModelID = nil
             novaState = .idle
             statusChanged()
         }
@@ -390,13 +409,14 @@ final class AIController {
                 return deferredLocalLoadWorkItem != nil ? "正在加载本地模型…" : "本地模型未加载"
             }
         case .nova:
+            let model = NovaModel.resolved(preferenceID: settings.novaModelID)
             switch novaState {
-            case .loaded: return "AI 选词 · 星语 Nova（进程内）"
-            case .loading: return "正在加载星语 Nova…"
-            case .missing: return "星语 Nova 模型未内置"
-            case .failed: return "星语 Nova 加载失败"
-            case .skippedLowMemory: return "内存不足，暂不加载星语 Nova"
-            case .idle: return "星语 Nova 未加载"
+            case .loaded: return "AI 选词 · \(model.shortTitle)（进程内）"
+            case .loading: return "正在加载 \(model.shortTitle)…"
+            case .missing: return "\(model.shortTitle) 模型未内置"
+            case .failed: return "\(model.shortTitle) 加载失败"
+            case .skippedLowMemory: return "内存不足，暂不加载 \(model.shortTitle)"
+            case .idle: return "\(model.shortTitle) 未加载"
             }
         }
     }

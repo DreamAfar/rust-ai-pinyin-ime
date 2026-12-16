@@ -66,6 +66,13 @@ jobs:
       NOVA_LITE_PLUGIN_URL: 'https://github.com/nova-ime/nova-model/releases/download/nova-1/nova-1-lite.novaplugin'
       NOVA_LITE_PLUGIN_SHA256: 'a40a601db4da9eb63765c602923c8cc4dd00fbb4171413890bc9de6859d95206'
       NOVA_LITE_GGUF_SHA256: '77e88db3a790baac8aad4b89c949b97cc134a18f65c6fe2198f769a9eed59bd6'
+      # 星语 v1 原始 gpt2.gguf（12 层，116MB）带 ent/seg 附加头，llama.cpp 主线拒载：
+      # 先下这个文件校验原始哈希，再用 nova-strip-gpt2 裁成可加载的 111MB 版本并校验产物哈希。
+      # 和 Nova Lite 一样随每次构建内置进键盘 bundle（自签无 App Group 也能用），
+      # 在键盘的快捷设置面板里切换模型。
+      NOVA_GPT2_URL: 'https://github.com/nova-ime/nova-model/releases/download/v1/gpt2.gguf'
+      NOVA_GPT2_RAW_SHA256: 'b72e0c8728e05454677373c700aba7860c8595c589d73b39683e3de2671708e3'
+      NOVA_GPT2_STRIPPED_SHA256: '5f76983e19ce70d680a08cd899013aad79938ef756ba8e20f8b7b0eab6ad00e8'
       # 手动触发用弹窗里选的；打 tag 出包用 Release；分支推送用 Debug（不做 LTO / 剥离，编得快，
       # 产物里还带完整词库，可以直接装机验证）
       CONFIGURATION: ${{ inputs.configuration || (startsWith(github.ref, 'refs/tags/') && 'Release' || 'Debug') }}
@@ -188,6 +195,37 @@ jobs:
           PY
           echo "NOVA_LITE_MODEL=$RUNNER_TEMP/nova-1-lite.gguf" >> "$GITHUB_ENV"
           du -h "$RUNNER_TEMP/nova-1-lite.gguf"
+
+      # 星语 v1 原始 gpt2.gguf（12 层）→ 裁掉 ent/seg 附加头 → 内置进键盘 bundle（与 Lite 一样）。
+      # 独立步骤放在 build-rust.sh 之前：用宿主 cargo 跑 ime-ai 的 nova-strip-gpt2，
+      # 裁剪逻辑与桌面端导入星语 v1 模型完全同一份代码。
+      - name: 取并裁剪星语 Nova-1 GPT-2 模型（v1 gpt2.gguf → 内置键盘）
+        run: |
+          set -euo pipefail
+          set +e
+          curl -fL --retry 3 --connect-timeout 20 \
+            -o "$RUNNER_TEMP/gpt2.raw.gguf" \
+            "https://ghfast.top/https://github.com/nova-ime/nova-model/releases/download/v1/gpt2.gguf"
+          mirrored=$?
+          set -e
+          if [ "$mirrored" -ne 0 ]; then
+            curl -fL --retry 3 -o "$RUNNER_TEMP/gpt2.raw.gguf" "$NOVA_GPT2_URL"
+          fi
+          actual_raw="$(shasum -a 256 "$RUNNER_TEMP/gpt2.raw.gguf" | cut -d' ' -f1)"
+          if [ "$actual_raw" != "$NOVA_GPT2_RAW_SHA256" ]; then
+            echo "error: 原始 gpt2.gguf SHA-256 不符（$actual_raw）" >&2
+            exit 1
+          fi
+          cargo run --release -q -p ime-ai --features managed-llm --bin nova-strip-gpt2 -- \
+            "$RUNNER_TEMP/gpt2.raw.gguf" "$RUNNER_TEMP/nova-1-gpt2.gguf"
+          rm -f "$RUNNER_TEMP/gpt2.raw.gguf"
+          actual_stripped="$(shasum -a 256 "$RUNNER_TEMP/nova-1-gpt2.gguf" | cut -d' ' -f1)"
+          if [ "$actual_stripped" != "$NOVA_GPT2_STRIPPED_SHA256" ]; then
+            echo "error: 裁剪后的 nova-1-gpt2.gguf SHA-256 不符（$actual_stripped）" >&2
+            exit 1
+          fi
+          echo "NOVA_GPT2_MODEL=$RUNNER_TEMP/nova-1-gpt2.gguf" >> "$GITHUB_ENV"
+          du -h "$RUNNER_TEMP/nova-1-gpt2.gguf"
 
       - name: 编译 Rust 引擎并打包 ImeFFI.xcframework
         run: zsh platforms/ios/scripts/build-rust.sh

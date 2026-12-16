@@ -1633,8 +1633,8 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
             }
 
         case .nova:
-            guard NovaModel.lite.isReady else {
-                panelNotice = "当前构建未内置星语 Nova 模型"
+            guard NovaModel.resolved(preferenceID: settings.novaModelID).isReady else {
+                panelNotice = "当前构建未内置可用的星语 Nova 模型"
                 render()
                 return
             }
@@ -1699,6 +1699,29 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
         settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
         input.apply(settings)
         feedback.configure(settings: settings, hasFullAccess: hasFullAccess)
+        render()
+    }
+
+    /// 快捷面板里在已内置的星语 Nova 模型间轮换（Lite ↔ GPT-2 12 层）。
+    /// 模型文件都在键盘 bundle 里，不依赖 App Group；切换后写键盘自己的设置并让引擎按新模型重载。
+    func quickSettingsPanelDidTapNovaModel(_ panel: QuickSettingsPanelView) {
+        feedback.keyDown()
+        panelNotice = nil
+        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        let available = NovaModel.all.filter(\.isReady)
+        guard available.count > 1 else {
+            panelNotice = "当前构建只内置了 \(available.first?.shortTitle ?? "一个 Nova 模型")"
+            render()
+            return
+        }
+        let current = NovaModel.resolved(preferenceID: settings.novaModelID)
+        let idx = available.firstIndex(where: { $0.id == current.id }) ?? 0
+        let next = available[(idx + 1) % available.count]
+        settings.novaModelID = next.id
+        settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        input.apply(settings)
+        ai.apply(settings)
+        panelNotice = "Nova 模型：\(next.shortTitle)"
         render()
     }
 

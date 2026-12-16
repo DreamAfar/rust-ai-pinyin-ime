@@ -136,6 +136,11 @@ targets:
       - path: Resources/nova-1-lite.gguf
         optional: true
         buildPhase: resources
+      # 星语 v1 原始 gpt2.gguf 的裁剪版（12 层，约 106MB）：仅测试用，
+      # build-rust.sh 在设置 NOVA_GPT2_MODEL 时才拷入；不内置时 App 里该模型置灰，键盘回退 Lite。
+      - path: Resources/nova-1-gpt2.gguf
+        optional: true
+        buildPhase: resources
     preBuildScripts:
       # 两样都由 scripts/build-rust.sh 生成。缺了给一句看得懂的错误，而不是链接或拷贝资源时的报错
       - name: 检查 Rust 引擎和词库
