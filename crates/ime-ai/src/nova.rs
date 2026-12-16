@@ -1102,6 +1102,11 @@ impl NovaGenerator {
 /// 与 HTTP 重排一样，迟到的旧结果会被丢弃；`result_pending()` 供宿主决定是否等待刷新。
 pub struct NovaScheduler {
     inner: Arc<NovaInner>,
+    /// Sender 必须由调度器（而非 inner）持有：worker 持有 Arc<NovaInner> 并阻塞在 rx.recv()。
+    /// 若 tx 放在 inner 里，worker 自己就攥着 Sender，channel 永不关闭，worker 永不退出，
+    /// 于是 generator → scorer → llama 上下文永远不释放（卸载 Nova 后内存卡在高位、线程泄漏）。
+    /// 调度器 drop 时 tx 随之 drop → rx.recv() 返回 Err → worker 退出 → 释放 generator。
+    tx: mpsc::Sender<NovaMessage>,
 }
 
 struct NovaJob {
@@ -1122,7 +1127,6 @@ struct NovaInner {
     pending: Mutex<Option<u64>>,
     cache: Mutex<HashMap<String, Vec<NovaCandidate>>>,
     notify: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    tx: mpsc::Sender<NovaMessage>,
 }
 
 impl NovaScheduler {
@@ -1134,7 +1138,6 @@ impl NovaScheduler {
             pending: Mutex::new(None),
             cache: Mutex::new(HashMap::new()),
             notify: Mutex::new(None),
-            tx,
         });
         let worker_inner = Arc::clone(&inner);
         std::thread::spawn(move || {
@@ -1187,7 +1190,7 @@ impl NovaScheduler {
                 }
             }
         });
-        Self { inner }
+        Self { inner, tx }
     }
 
     pub fn config(&self) -> &NovaConfig {
@@ -1214,7 +1217,7 @@ impl NovaScheduler {
         if let Ok(mut pending) = self.inner.pending.lock() {
             pending.take();
         }
-        let _ = self.inner.tx.send(NovaMessage::Cancel);
+        let _ = self.tx.send(NovaMessage::Cancel);
     }
 
     pub fn clear_cache(&self) {
@@ -1225,7 +1228,7 @@ impl NovaScheduler {
         if let Ok(mut pending) = self.inner.pending.lock() {
             pending.take();
         }
-        let _ = self.inner.tx.send(NovaMessage::Cancel);
+        let _ = self.tx.send(NovaMessage::Cancel);
     }
 
     /// 提交一次整句生成；命中缓存时直接返回结果，否则返回 `None` 并在后台计算。
@@ -1247,7 +1250,7 @@ impl NovaScheduler {
         if let Ok(mut pending) = self.inner.pending.lock() {
             *pending = Some(gen_id);
         }
-        let _ = self.inner.tx.send(NovaMessage::Job(NovaJob {
+        let _ = self.tx.send(NovaMessage::Job(NovaJob {
             gen_id,
             cache_key,
             context: context.to_string(),
@@ -1260,6 +1263,33 @@ impl NovaScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 回归「卸载 Nova 后内存 / 线程不释放」：调度器 drop 必须让后台 worker 退出，
+    /// 进而释放 inner → generator → scorer → llama 上下文。
+    /// 曾经的 bug：`NovaInner` 自己持有 Sender，worker 又持有 Arc<NovaInner> 并阻塞在
+    /// rx.recv()，channel 永不关闭 → worker 永不退出 → scorer 永远驻留。
+    #[test]
+    fn scheduler_drop_stops_worker_and_releases_inner() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent().unwrap().parent().unwrap().to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(&root).unwrap();
+        let config = NovaConfig {
+            enabled: true,
+            engine: NovaEngine::PinyinGeneration, // 不读 GGUF 词表，构造最轻
+            ..NovaConfig::default()
+        };
+        let generator = NovaGenerator::new(config, &lexicon).unwrap();
+        let scheduler = NovaScheduler::new(generator);
+        let weak = Arc::downgrade(&scheduler.inner);
+        assert!(weak.upgrade().is_some(), "调度器存活时 inner 应可达");
+        drop(scheduler);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while weak.upgrade().is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(weak.upgrade().is_none(),
+                "调度器 drop 后 worker 仍持有 inner——引用循环回归，scorer / llama 上下文不会释放");
+    }
 
     /// mmap 读词表必须与整份读入得到同一份 token（回归「切 Nova 被系统切走输入法」的修复：
     /// 词表从 66MB 匿名堆改成只读 mmap）。设 IME_LLM_NOVA_MODEL=<gguf> 时验证真实模型，

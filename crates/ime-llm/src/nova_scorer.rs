@@ -75,9 +75,16 @@ impl NovaLlmScorer {
         let slots = (width.saturating_mul(2) + 4).max(16);
         #[cfg(not(target_os = "ios"))]
         let slots = (width.saturating_mul(2) + 8).max(32);
+        // iOS 上自动线程数会取性能核（iPhone 13 为 2 核），逐字 beam 的整句推理会占满它们，
+        // 与键盘主线程抢 CPU 造成打字卡顿。固定单线程：单次推理略慢，但推理在后台调度器上、
+        // 击键只保留最后一帧，用户感知的是稳定跟手而非偶发掉帧。桌面保持自动多线程。
+        #[cfg(target_os = "ios")]
+        let threads = 1;
+        #[cfg(not(target_os = "ios"))]
+        let threads = 0;
         let opts = crate::LlmOptions {
             context_size: 256,
-            threads: 0,
+            threads,
             gpu_layers: 0,
             max_parallel: slots as u32,
             max_outputs: slots as u32,
