@@ -137,9 +137,11 @@ final class CandidateCell: UIControl {
         return parts.joined(separator: "，")
     }
 
-    /// AI 提上来的候选：aiBoosted 为真，或标签里写着 AI
+    /// 模型生成/重排的候选：aiBoosted 为真，或标签里写着 AI / Nova。
+    /// 星语 Nova 候选的 tag 形如 `[Nova nova-1-lite]`，不含 "AI"，
+    /// 旧判定让 Nova 模式完全没有可视标识，用户无法判断模型是否生效。
     static func isAIBoosted(_ candidate: IMECandidate) -> Bool {
-        candidate.aiBoosted || candidate.tag.contains("AI")
+        candidate.aiBoosted || candidate.tag.contains("AI") || candidate.tag.contains("Nova")
     }
 
     override var isHighlighted: Bool {

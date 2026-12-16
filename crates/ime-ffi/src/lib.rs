@@ -321,6 +321,12 @@ impl ImeEngine {
         let chooser_handle = ai.chooser_handle();
 
         let mut session = KeySession::new(core, ai);
+        // Nova 整句生成同样异步完成，必须复用 AI 通知通道唤醒宿主刷新候选。
+        // 之前只给 Qwen 装了回调，Nova 结果算完无人通知，候选栏停在重排前的旧首选，
+        // 表现就是「打了跟没开模型一样」。回调持久保存在 session 里，后续
+        // load_nova 重建调度器时会自动重装（见 KeySession::reinstall_nova_notify）。
+        let for_nova = Arc::clone(&callbacks);
+        session.set_nova_notify_callback(Arc::new(move || for_nova.fire_notify()));
         session.set_page_size(DEFAULT_PAGE_SIZE);
         // 触屏键盘没有 Tab 键，续写建议目前也没有界面
         session.ghost_text_enabled = false;
@@ -980,6 +986,10 @@ impl ImeEngine {
         config.model_path = model_path.to_string_lossy().into_owned();
         config.charmap_path = charmap_path.to_string_lossy().into_owned();
         config.beam_width = width;
+        // 与 nova-eval 的 GPT-2 charmap 评测口径一致：前缀留空。
+        // NovaConfig::default() 的「下面是一句通顺的中文：」是 Qwen 整句重排用的引导串，
+        // 套到 GPT-2 逐字 beam 上会把概率分布带偏，候选变差。
+        config.prompt_prefix.clear();
 
         let generator = NovaGenerator::new(config, &self.lexicon_snapshot()?)
             .map_err(|e| format!("创建 Nova 生成器失败: {e}"))?
