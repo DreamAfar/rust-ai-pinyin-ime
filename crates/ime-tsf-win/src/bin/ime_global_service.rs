@@ -2979,7 +2979,7 @@ fn build_nova_panel_from_vm(
 ) -> Option<ime_tsf_win::cand_ui::NovaPanelView> {
     let ci = nova_panel_cand_idx(vm)?;
     let blocks = vm.candidate_blocks.get(ci)?;
-    let (letters, cursor_char, _key_lens, key_ranges) = nova_panel_geometry(vm);
+    let (letters, cursor_char, key_lens, key_ranges) = nova_panel_geometry(vm);
     let inputs: Vec<NovaChipInput> = blocks
         .iter()
         .enumerate()
@@ -3006,7 +3006,7 @@ fn build_nova_panel_from_vm(
             }
         })
         .collect();
-    Some(build_nova_panel(&letters, cursor_char, &inputs))
+    Some(build_nova_panel(&letters, cursor_char, &inputs, &key_lens))
 }
 
 /// 把服务侧视图模型 + 会话状态填成共享渲染器的 `CandView`。
@@ -3758,7 +3758,7 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                 let (has_prev_page, has_next_page) = overlay_page_flags(&vm);
                 let preedit_caret_chars = overlay_preedit_caret_chars(&vm);
                 let preedit_pinned = overlay_preedit_pinned(st, &vm);
-                let (nova_letters, nova_cursor, _, nova_key_ranges) = nova_panel_geometry(&vm);
+                let (nova_letters, nova_cursor, nova_syllable_lens, nova_key_ranges) = nova_panel_geometry(&vm);
                 let nova_focus_range = st.nova_alt_menu.as_ref().map(|m| (m.start, m.end));
                 resp.overlay = Some(TsfCandidateOverlay {
                     visible: true,
@@ -3786,6 +3786,7 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                     nova_letters,
                     nova_cursor,
                     nova_key_ranges,
+                    nova_syllable_lens,
                     nova_focus_range,
                 });
                 need_ui_sync = true;
@@ -4354,7 +4355,7 @@ unsafe fn push_overlay_to_inproc_ui() {
             let (has_prev_page, has_next_page) = overlay_page_flags(&vm);
             let preedit_caret_chars = overlay_preedit_caret_chars(&vm);
             let preedit_pinned = overlay_preedit_pinned(st, &vm);
-            let (nova_letters, nova_cursor, _, nova_key_ranges) = nova_panel_geometry(&vm);
+            let (nova_letters, nova_cursor, nova_syllable_lens, nova_key_ranges) = nova_panel_geometry(&vm);
             let nova_focus_range = st.nova_alt_menu.as_ref().map(|m| (m.start, m.end));
             OverlayPush {
                 overlay: Some(TsfCandidateOverlay {
@@ -4379,6 +4380,7 @@ unsafe fn push_overlay_to_inproc_ui() {
                     nova_letters,
                     nova_cursor,
                     nova_key_ranges,
+                    nova_syllable_lens,
                     nova_focus_range,
                 }),
                 anchor_x: st.cand_pos.0,

@@ -360,7 +360,7 @@ fn build_view(o: &TsfCandidateOverlay) -> CandView {
                     }
                 })
                 .collect();
-            build_nova_panel(&o.nova_letters, o.nova_cursor, &inputs)
+            build_nova_panel(&o.nova_letters, o.nova_cursor, &inputs, &o.nova_syllable_lens)
         })
     } else {
         None

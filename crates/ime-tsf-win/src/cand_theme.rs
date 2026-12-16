@@ -142,16 +142,15 @@ impl Default for CandTheme {
             nova_orange: rgb(0xd2, 0x66, 0x24),
             nova_green: rgb(0x1f, 0x9d, 0x6b),
             nova_focus: rgb(0xf5, 0xc5, 0x18),
-            // 与星语 nova-ui/themes/light.yaml 一致。
-            nova_chip_text: rgb(0xff, 0xff, 0xff),
-            nova_focus_text: rgb(0x00, 0x00, 0x00),
-            nova_alt_fill: rgb(0xed, 0xed, 0xed),
-            nova_share: rgb(0x80, 0x80, 0x80),
-            nova_branch: rgb(0x9a, 0x9a, 0x9a),
-            // 字母行：星语用深色底 + 白字（与用户截图一致），不随明暗主题翻转。
-            nova_letter_bg: rgb(0x2b, 0x2b, 0x2e),
-            nova_letter_text: rgb(0xf5, 0xf5, 0xf5),
-            nova_letter_dim: rgb(0x9a, 0x9a, 0x9e),
+            // 与星语 nova-ui 默认深色主题（model.cc nova_ui_default_color / dark.yaml）一致。
+            nova_chip_text: rgb(0xff, 0xff, 0xff), // chip_text 白
+            nova_focus_text: rgb(0x00, 0x00, 0x00), // focus_text 黑
+            nova_alt_fill: rgb(0x29, 0x29, 0x29),   // alt_fill #292929 深灰（备选格 + 字母行底）
+            nova_share: rgb(0x80, 0x80, 0x80),      // share #808080
+            nova_branch: rgb(0x8c, 0x8c, 0x8c),     // branch #8c8c8c
+            nova_letter_bg: rgb(0x29, 0x29, 0x29),  // 字母行底同 alt_fill
+            nova_letter_text: rgb(0xff, 0xff, 0xff),// primary 白
+            nova_letter_dim: rgb(0x9e, 0x9e, 0x9e), // dim #9e9e9e 未覆盖字母
         }
     }
 }

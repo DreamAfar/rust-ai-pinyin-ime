@@ -138,6 +138,9 @@ pub struct TsfCandidateOverlay {
     /// 星语整句面板：词块对应的按键字符区间，与 `candidate_blocks[selected]` 对齐。
     #[serde(default)]
     pub nova_key_ranges: Vec<(usize, usize)>,
+    /// 星语整句面板：每个音节的按键字符数（用于字母行按音节分组留空隙）。
+    #[serde(default)]
+    pub nova_syllable_lens: Vec<usize>,
     /// 星语整句面板：用户点选焦点的词块字符区间 `(start,end)`。
     #[serde(default)]
     pub nova_focus_range: Option<(usize, usize)>,

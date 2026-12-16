@@ -422,55 +422,40 @@ fn nova_norm(text: &str) -> String {
 
 /// 用词库把整句切成词块：与星语 `split_blocks` 一样「取词库里最长的词」，
 /// 但这里按词库代价做 DP，避免局部最长词把后面的切法带偏。
+/// 星语 split_blocks 的做法：从当前位置按词库最长匹配切词，最长 3 音节
+/// （`MAX_BLOCK_SYLLABLES`），找不到词就退成单字。这样整句不会被吞成一个大块，
+/// 「你在干嘛」会切成「你 / 在 / 干嘛」，词块才可逐块换词。
 fn segment_nova_sentence(
     lexicon: &CompiledLexicon,
     syllables: &[String],
     chars: &[char],
 ) -> Vec<(usize, usize)> {
+    const MAX_BLOCK_SYLLABLES: usize = 3;
     let n = syllables.len().min(chars.len());
     if n == 0 {
         return Vec::new();
     }
-    let inf = f32::MAX / 4.0;
-    let mut best = vec![inf; n + 1];
-    let mut prev = vec![usize::MAX; n + 1];
-    best[0] = 0.0;
-    for end in 1..=n {
-        for len in 1..=4.min(end) {
-            let start = end - len;
-            if !best[start].is_finite() {
-                continue;
-            }
-            let key = syllables[start..end].join("'");
-            let word: String = chars[start..end].iter().collect();
-            let cost = lexicon
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let mut len = 1usize;
+        // 从长到短试，命中词库里与生成文本完全一致的词条就切（照 split_blocks）。
+        for try_len in (2..=MAX_BLOCK_SYLLABLES.min(n - i)).rev() {
+            let key = syllables[i..i + try_len].join("'");
+            let word: String = chars[i..i + try_len].iter().collect();
+            let hit = lexicon
                 .syllable_trie()
                 .exact_lookup(&key)
                 .iter()
-                .find_map(|id| {
-                    let entry = lexicon.entry(id);
-                    (entry.text() == word).then_some(entry.cost())
-                })
-                .unwrap_or(20.0 + len as f32 * 2.0);
-            let score = best[start] + cost;
-            if score < best[end] {
-                best[end] = score;
-                prev[end] = start;
+                .any(|id| lexicon.entry(id).text() == word);
+            if hit {
+                len = try_len;
+                break;
             }
         }
+        out.push((i, i + len));
+        i += len;
     }
-    let mut out = Vec::new();
-    let mut end = n;
-    while end > 0 {
-        let start = if prev[end] == usize::MAX {
-            end - 1
-        } else {
-            prev[end]
-        };
-        out.push((start, end));
-        end = start;
-    }
-    out.reverse();
     out
 }
 
@@ -624,7 +609,7 @@ fn attach_nova_blocks(
                 text: cur,
                 start,
                 end,
-                confidence,
+                confidence: confidence.clamp(0.0, 1.0),
                 alternatives,
                 pinned: false,
                 focused: false,
@@ -1719,6 +1704,34 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "首选偏离目标句: {bad:?}");
+    }
+
+    /// 星语 split_blocks：整句不能被吞成一个大块，要按词库最长匹配切成多个词块，
+    /// 用户才能逐块换词（「你在干嘛」应比一块更细）。
+    #[test]
+    fn nova_segment_splits_into_words_not_one_block() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(&root).unwrap();
+        let syllables = vec![
+            "ni".to_string(),
+            "zai".to_string(),
+            "gan".to_string(),
+            "ma".to_string(),
+        ];
+        let chars: Vec<char> = "你在干嘛".chars().collect();
+        let spans = segment_nova_sentence(&lexicon, &syllables, &chars);
+        // 至少切成两块，且边界连续、覆盖全部音节。
+        assert!(spans.len() >= 2, "整句被吞成一个块: {spans:?}");
+        assert_eq!(spans.first().unwrap().0, 0);
+        assert_eq!(spans.last().unwrap().1, 4);
+        for pair in spans.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0, "块边界不连续: {spans:?}");
+        }
     }
 
     /// 星语把 的/地/得、他/她/它 视为同一类，份额不会被同音写法摊薄。
