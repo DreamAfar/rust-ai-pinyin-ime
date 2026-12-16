@@ -506,6 +506,12 @@ pub struct KeySession {
     pub ai: DualModeAiOrchestrator,
     /// Nova 式整句异步调度器；`None` 时完全保持原有规则 + 大模型重排路径。
     pub nova: Option<NovaScheduler>,
+    /// Nova 结果就绪的 UI 唤醒回调，持久保存在会话层。
+    /// 调度器会在模式切换 / 设置变更时被反复重建（`set_nova_generator`），
+    /// 若回调只装在某一个调度器实例上，重建后就会丢失：异步结果写进缓存后无人发
+    /// `WM_APP_AI_READY`，候选栏停在重排前的旧首选，直到下一次击键才"突然生效"。
+    /// 每次安装新调度器都从这里重装，保证通知链路不随重建而断。
+    nova_notify: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// 当前生效的内置本地模型模式（设置保存后由 `apply_persistent_config` 同步）。
     pub local_model_mode: LocalModelMode,
     pub english_passthrough_mode: bool,
@@ -571,6 +577,7 @@ impl KeySession {
             core,
             ai,
             nova: None,
+            nova_notify: None,
             local_model_mode: LocalModelMode::Off,
             english_passthrough_mode: false,
             input_buffer: String::new(),
@@ -605,11 +612,21 @@ impl KeySession {
     /// 安装 Nova 式拼音约束整句生成器（自动改为异步调度）。未安装时不改变任何现有行为。
     pub fn set_nova_generator(&mut self, generator: Option<NovaGenerator>) {
         self.nova = generator.map(NovaScheduler::new);
+        self.reinstall_nova_notify();
     }
 
     /// 直接安装已经配置好通知回调的 Nova 调度器。
     pub fn set_nova_scheduler(&mut self, scheduler: Option<NovaScheduler>) {
         self.nova = scheduler;
+        self.reinstall_nova_notify();
+    }
+
+    /// 把持久保存的 UI 唤醒回调装到当前调度器上。
+    /// 调度器每次重建后都要调用，否则 Nova 异步结果算完也无人通知候选窗刷新。
+    fn reinstall_nova_notify(&self) {
+        if let (Some(nova), Some(callback)) = (self.nova.as_ref(), self.nova_notify.as_ref()) {
+            nova.set_notify_callback(Arc::clone(callback));
+        }
     }
 
     /// Nova 整句结果是否仍在后台计算。
@@ -618,10 +635,12 @@ impl KeySession {
     }
 
     /// 注册 Nova 结果就绪后的 UI 唤醒回调。
-    pub fn set_nova_notify_callback(&self, callback: Arc<dyn Fn() + Send + Sync>) {
+    /// 同时持久保存：即便之后调度器被重建，新实例也会自动重装该回调。
+    pub fn set_nova_notify_callback(&mut self, callback: Arc<dyn Fn() + Send + Sync>) {
         if let Some(nova) = self.nova.as_ref() {
-            nova.set_notify_callback(callback);
+            nova.set_notify_callback(Arc::clone(&callback));
         }
+        self.nova_notify = Some(callback);
     }
 
     /// 当焦点窗口切换时更新当前进程场景（例如在 IDE 中自动调整英文权重与空格策略）
@@ -2588,6 +2607,45 @@ mod tests {
     use super::*;
     use ime_lexicon::CompiledLexicon;
     use std::path::PathBuf;
+
+    /// 回归「第一次打候选不刷新、第二次才生效」：
+    /// Nova 调度器会因模式切换 / 设置变更被反复 set_nova_generator 重建，
+    /// UI 唤醒回调必须随之重装，否则异步结果写缓存后无人发通知，候选栏停旧画面。
+    #[test]
+    fn nova_notify_survives_scheduler_rebuild() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent().unwrap().parent().unwrap().to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(root).unwrap();
+        let mut session = KeySession::new(
+            ImeCoreEngine::new(lexicon.clone()),
+            DualModeAiOrchestrator::default(),
+        );
+        session.set_nova_notify_callback(Arc::new(|| {}));
+
+        let cfg = NovaConfig { enabled: true, ..NovaConfig::default() };
+        // 用最轻的 PinyinGeneration 引擎构造调度器（不读 GGUF），只验证回调链路。
+        let cfg = NovaConfig { engine: ime_ai::NovaEngine::PinyinGeneration, ..cfg };
+        let gen = NovaGenerator::new(cfg, &lexicon).unwrap();
+
+        // 第一次安装：调度器应自动带上持久回调。
+        session.set_nova_generator(Some(gen));
+        assert!(session.nova.as_ref().unwrap().has_notify_callback(),
+                "首次安装的调度器应带 UI 回调");
+
+        // 模拟模式切换：重建调度器（None → Some），回调必须自动重装。
+        session.set_nova_generator(None);
+        let gen2 = NovaGenerator::new(
+            NovaConfig {
+                enabled: true,
+                engine: ime_ai::NovaEngine::PinyinGeneration,
+                ..NovaConfig::default()
+            },
+            &lexicon,
+        ).unwrap();
+        session.set_nova_generator(Some(gen2));
+        assert!(session.nova.as_ref().unwrap().has_notify_callback(),
+                "调度器重建后回调丢失——异步结果算完也无法通知候选窗刷新");
+    }
 
     #[test]
     fn test_tsf_key_session_workflow_and_ghost_text() {

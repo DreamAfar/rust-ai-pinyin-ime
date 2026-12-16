@@ -1204,6 +1204,11 @@ impl NovaScheduler {
         }
     }
 
+    /// 诊断：当前调度器是否已装 UI 唤醒回调（用于验证调度器重建后回调未丢失）。
+    pub fn has_notify_callback(&self) -> bool {
+        self.inner.notify.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
     pub fn result_pending(&self) -> bool {
         self.inner
             .pending

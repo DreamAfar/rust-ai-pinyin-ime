@@ -1289,11 +1289,11 @@ fn overlay_candidate_hints(vm: &CandidateWindowViewModel) -> Vec<Option<String>>
         .collect()
 }
 
-/// 每条候选是否带 AI 标记。
+/// 每条候选是否带模型标记（Qwen 重排 / Nova 生成均算）。
 fn overlay_candidate_ai(vm: &CandidateWindowViewModel) -> Vec<bool> {
     vm.visible_candidates
         .iter()
-        .map(|c| c.tag.contains("AI"))
+        .map(|c| candidate_is_model_generated(&c.tag))
         .collect()
 }
 
@@ -2920,7 +2920,7 @@ fn build_cand_view(
             hint: cand.pronunciation_hint.clone(),
             selected: !vm.full_sentence_selected && idx == vm.selected_candidate_index,
             hover: hover == CandHitZone::CandidateRow(idx),
-            ai: cand.tag.contains("AI"),
+            ai: candidate_is_model_generated(&cand.tag),
         })
         .collect();
 
@@ -4226,6 +4226,13 @@ unsafe fn send_overlay_push(hwnd: isize, pid: u32, push: &OverlayPush) {
         json.len(),
         ret
     ));
+}
+
+/// 候选是否来自大模型（Qwen 重排或星语 Nova 生成）。
+/// 两者都会在候选文字右侧画一个圆点，作为「模型已生效」的可视标识。
+/// Nova 候选的 tag 形如 `[Nova nova-1-gpt2]`，旧判定只认 `AI`，导致 Nova 模式无标识。
+fn candidate_is_model_generated(tag: &str) -> bool {
+    tag.contains("AI") || tag.contains("Nova")
 }
 
 /// 悬浮候选框窗口过程（`WS_EX_NOACTIVATE` 无焦点点击）
