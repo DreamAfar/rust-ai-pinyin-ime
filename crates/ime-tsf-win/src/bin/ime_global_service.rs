@@ -31,8 +31,8 @@ use ime_tsf_win::{
     WM_APP_TSF_TIP_STATE,
 };
 use ime_tsf_win::cand_ui::{
-    CandAltItem, CandAltView, CandBlock, CandBlockColor, CandCandidate, CandFonts, CandLayout,
-    CandSentence, CandSyllable, CandView, SpotKind,
+    build_nova_panel, map_word_range_to_keys, CandAltItem, CandAltView, CandCandidate, CandFonts,
+    CandLayout, CandSentence, CandSyllable, CandView, NovaChipInput, SpotKind,
 };
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
@@ -1952,6 +1952,12 @@ enum CandHitZone {
     /// 星语词块热区 `(候选下标, 词块下标)`。
     NovaBlock(usize, usize),
     NovaAlt(usize),
+    /// 星语整句面板：字母行第 N 格。
+    NovaLetter(usize),
+    /// 星语整句面板：第 N 个词块。
+    NovaChip(usize),
+    /// 星语整句面板：焦点块下第 N 个备选格。
+    NovaChoice(usize),
     AcceptGhostBtn,
 }
 
@@ -2917,6 +2923,92 @@ fn overlay_preedit_pinned(st: &GlobalImeState, vm: &CandidateWindowViewModel) ->
         .collect()
 }
 
+/// 当前应展示整句面板的词块组下标（选中候选，为空退回首选）。
+fn nova_panel_cand_idx(vm: &CandidateWindowViewModel) -> Option<usize> {
+    if vm
+        .candidate_blocks
+        .get(vm.selected_candidate_index)
+        .is_some_and(|b| !b.is_empty())
+    {
+        Some(vm.selected_candidate_index)
+    } else if vm.candidate_blocks.first().is_some_and(|b| !b.is_empty()) {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+/// 从音节按键串算出整句面板的字母行、光标字符位置，以及每个词块的按键字符区间。
+fn nova_panel_geometry(vm: &CandidateWindowViewModel) -> (String, usize, Vec<usize>, Vec<(usize, usize)>) {
+    let mut letters = String::new();
+    let mut syllable_key_lens: Vec<usize> = Vec::with_capacity(vm.syllable_spans.len());
+    for span in &vm.syllable_spans {
+        let n = span.code_key.chars().count();
+        letters.push_str(&span.code_key);
+        syllable_key_lens.push(n);
+    }
+    let cursor_char = vm
+        .syllable_spans
+        .iter()
+        .enumerate()
+        .find(|(i, s)| vm.cursor_byte_pos <= s.end || *i + 1 == vm.syllable_spans.len())
+        .map(|(i, s)| {
+            let base = syllable_key_lens.iter().take(i).sum::<usize>();
+            let span_len = s.end.saturating_sub(s.start).max(1);
+            let rel = vm.cursor_byte_pos.saturating_sub(s.start).min(span_len);
+            let key_len = syllable_key_lens.get(i).copied().unwrap_or(0);
+            base + (rel * key_len / span_len)
+        })
+        .unwrap_or(letters.chars().count());
+    let key_ranges = nova_panel_cand_idx(vm)
+        .map(|ci| {
+            vm.candidate_blocks[ci]
+                .iter()
+                .map(|b| map_word_range_to_keys(&syllable_key_lens, b.start, b.end))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    (letters, cursor_char, syllable_key_lens, key_ranges)
+}
+
+/// 从视图模型构建星语整句面板（独立显示模式）。
+/// 仅当选中的候选带 Nova 词块时返回 `Some`；否则 `None`，候选栏走原来的普通列表。
+fn build_nova_panel_from_vm(
+    vm: &CandidateWindowViewModel,
+    focus_range: Option<(usize, usize)>,
+) -> Option<ime_tsf_win::cand_ui::NovaPanelView> {
+    let ci = nova_panel_cand_idx(vm)?;
+    let blocks = vm.candidate_blocks.get(ci)?;
+    let (letters, cursor_char, _key_lens, key_ranges) = nova_panel_geometry(vm);
+    let inputs: Vec<NovaChipInput> = blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let (ks, ke) = key_ranges.get(i).copied().unwrap_or((0, 0));
+            let focused = focus_range
+                .map(|(s, e)| b.start == s && b.end == e)
+                .unwrap_or(b.focused);
+            NovaChipInput {
+                text: b.text.clone(),
+                share: b.confidence,
+                has_share: b.confidence > 0.0,
+                pinned: b.pinned,
+                focused,
+                corrected: b.corrected,
+                uncertain: b.uncertain,
+                key_start: ks,
+                key_end: ke,
+                alts: b
+                    .alternatives
+                    .iter()
+                    .map(|a| (a.text.clone(), a.confidence))
+                    .collect(),
+            }
+        })
+        .collect();
+    Some(build_nova_panel(&letters, cursor_char, &inputs))
+}
+
 /// 把服务侧视图模型 + 会话状态填成共享渲染器的 `CandView`。
 /// 布局与绘制都用它，保证服务浮窗和宿主内候选窗的样式来自同一份数据模型。
 fn build_cand_view(
@@ -2968,32 +3060,17 @@ fn build_cand_view(
             selected: !vm.full_sentence_selected && idx == vm.selected_candidate_index,
             hover: hover == CandHitZone::CandidateRow(idx),
             ai: candidate_is_model_generated(&cand.tag),
-            blocks: vm
-                .candidate_blocks
-                .get(idx)
-                .map(|blocks| {
-                    blocks
-                        .iter()
-                        .map(|b| CandBlock {
-                            text: b.text.clone(),
-                            color: if b.pinned {
-                                CandBlockColor::Green
-                            } else if b.corrected {
-                                CandBlockColor::Purple
-                            } else if b.uncertain {
-                                CandBlockColor::Orange
-                            } else if b.focused {
-                                CandBlockColor::Focus
-                            } else {
-                                CandBlockColor::Blue
-                            },
-                            alt_count: b.alternatives.len(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+            // 普通候选列表保持原样：词块只在独立的星语整句面板里着色。
+            blocks: Vec::new(),
         })
         .collect();
+
+    // 星语整句面板只在有 Nova 词块时接管候选栏；无词块时保持普通候选列表。
+    let focus_range = st
+        .nova_alt_menu
+        .as_ref()
+        .map(|m| (m.start, m.end));
+    let nova_panel = build_nova_panel_from_vm(vm, focus_range);
 
     let alt = st.nova_alt_menu.as_ref().map(|menu| CandAltView {
         title: menu.title.clone(),
@@ -3022,6 +3099,7 @@ fn build_cand_view(
         ghost: ghost.map(|g| g.to_string()),
         ghost_hover: hover == CandHitZone::AcceptGhostBtn,
         alt,
+        nova_panel,
         tool_hover,
         prev_enabled: vm.page_index > 0,
         next_enabled: (vm.page_index + 1) * vm.page_size.max(1) < vm.total_candidates,
@@ -3054,6 +3132,9 @@ unsafe fn compute_cand_layout(view: &CandView) -> (i32, i32, Vec<CandHotspot>) {
             SpotKind::Sentence => CandHitZone::CommitFullSentenceBtn,
             SpotKind::Candidate(i) => CandHitZone::CandidateRow(i),
             SpotKind::NovaBlock(c, b) => CandHitZone::NovaBlock(c, b),
+            SpotKind::NovaLetter(i) => CandHitZone::NovaLetter(i),
+            SpotKind::NovaChip(i) => CandHitZone::NovaChip(i),
+            SpotKind::NovaChoice(i) => CandHitZone::NovaChoice(i),
             SpotKind::NovaAlt(i) if i != usize::MAX => CandHitZone::NovaAlt(i),
             // 备选列空白处也当作「关闭」处理。
             SpotKind::NovaAlt(_) => CandHitZone::None,
@@ -3677,6 +3758,8 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                 let (has_prev_page, has_next_page) = overlay_page_flags(&vm);
                 let preedit_caret_chars = overlay_preedit_caret_chars(&vm);
                 let preedit_pinned = overlay_preedit_pinned(st, &vm);
+                let (nova_letters, nova_cursor, _, nova_key_ranges) = nova_panel_geometry(&vm);
+                let nova_focus_range = st.nova_alt_menu.as_ref().map(|m| (m.start, m.end));
                 resp.overlay = Some(TsfCandidateOverlay {
                     visible: true,
                     preedit: vm.preedit_text,
@@ -3700,6 +3783,10 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                     has_prev_page,
                     has_next_page,
                     sentence_active_syllable: vm.active_syllable_index.is_some(),
+                    nova_letters,
+                    nova_cursor,
+                    nova_key_ranges,
+                    nova_focus_range,
                 });
                 need_ui_sync = true;
             }
@@ -4267,6 +4354,8 @@ unsafe fn push_overlay_to_inproc_ui() {
             let (has_prev_page, has_next_page) = overlay_page_flags(&vm);
             let preedit_caret_chars = overlay_preedit_caret_chars(&vm);
             let preedit_pinned = overlay_preedit_pinned(st, &vm);
+            let (nova_letters, nova_cursor, _, nova_key_ranges) = nova_panel_geometry(&vm);
+            let nova_focus_range = st.nova_alt_menu.as_ref().map(|m| (m.start, m.end));
             OverlayPush {
                 overlay: Some(TsfCandidateOverlay {
                     visible: true,
@@ -4287,6 +4376,10 @@ unsafe fn push_overlay_to_inproc_ui() {
                     has_prev_page,
                     has_next_page,
                     sentence_active_syllable: vm.active_syllable_index.is_some(),
+                    nova_letters,
+                    nova_cursor,
+                    nova_key_ranges,
+                    nova_focus_range,
                 }),
                 anchor_x: st.cand_pos.0,
                 anchor_y: st.cand_pos.1,
@@ -4650,6 +4743,52 @@ unsafe extern "system" fn wnd_proc_cand(
                                     );
                                 }
                             }
+                        }
+                        // 星语整句面板：点词块使其获得焦点并弹出备选列。
+                        CandHitZone::NovaChip(chip_idx) => {
+                            let vm = st.session.build_view_model();
+                            let cand_idx = vm
+                                .candidate_blocks
+                                .get(vm.selected_candidate_index)
+                                .filter(|b| !b.is_empty())
+                                .map(|_| vm.selected_candidate_index)
+                                .unwrap_or(0);
+                            if let Some(block) = vm
+                                .candidate_blocks
+                                .get(cand_idx)
+                                .and_then(|blocks| blocks.get(chip_idx))
+                            {
+                                if !block.alternatives.is_empty() {
+                                    st.nova_alt_menu = Some(NovaAltMenu {
+                                        visible_idx: cand_idx,
+                                        start: block.start,
+                                        end: block.end,
+                                        title: block.text.clone(),
+                                        alts: block
+                                            .alternatives
+                                            .iter()
+                                            .map(|a| (a.text.clone(), a.confidence))
+                                            .collect(),
+                                    });
+                                }
+                            }
+                        }
+                        // 星语整句面板：点备选格原地替换该词块。
+                        CandHitZone::NovaChoice(idx) => {
+                            if let Some(menu) = st.nova_alt_menu.take() {
+                                if let Some((text, _)) = menu.alts.get(idx).cloned() {
+                                    st.session.replace_nova_block(
+                                        menu.visible_idx,
+                                        menu.start,
+                                        menu.end,
+                                        &text,
+                                    );
+                                }
+                            }
+                        }
+                        // 星语整句面板：点字母行把光标移到对应音节。
+                        CandHitZone::NovaLetter(_) => {
+                            st.session.return_cursor_to_end();
                         }
                         CandHitZone::CandidateRow(idx) => {
                             if let KeyAction::EatAndCommit { committed_text, .. } =

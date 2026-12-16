@@ -122,6 +122,12 @@ pub enum SpotKind {
     NovaBlock(usize, usize),
     /// 快速替换列中的第 N 个备选。
     NovaAlt(usize),
+    /// 星语整句面板：字母行第 N 格（点击移动光标）。
+    NovaLetter(usize),
+    /// 星语整句面板：第 N 个词块 chip（点击设焦点 / 弹备选）。
+    NovaChip(usize),
+    /// 星语整句面板：焦点块下第 N 个备选格（点击原地替换）。
+    NovaChoice(usize),
     PrevPage,
     NextPage,
     AcceptGhost,
@@ -245,6 +251,180 @@ pub struct CandAltView {
     pub items: Vec<CandAltItem>,
 }
 
+// ---------------------------------------------------------------------------
+// 星语整句面板（独立显示模式）
+//
+// 这是与「普通候选列表」并列的另一套候选栏：星语在有整句词块树时用它替换
+// 整条候选栏。视觉严格照搬 nova-ui/src/layout.cc 的 AddLetters + AddTree：
+//   1. 顶部深色字母行：原始按键一字一格，被词块覆盖的字母下方画同色线，
+//      焦点块黄色、光标一根黄色竖线；
+//   2. 中间彩色圆角词块 chip 一行，块下可显示 share 百分比；
+//   3. 焦点块下方用竖线分支引出深灰备选格 1/2/3/4，点按即原地替换。
+// 普通候选栏代码路径完全不引用这些结构，所以关闭 Nova 时界面与旧版一致。
+// ---------------------------------------------------------------------------
+
+/// 字母行中的一格：`text` 是单个原始按键字符（如 `a` / `m`），
+/// `color` 是覆盖它的词块语义色（用于下方同色线），`covered=false` 时用暗色。
+#[derive(Clone, Debug, Default)]
+pub struct NovaLetter {
+    pub text: String,
+    pub color: CandBlockColor,
+    pub covered: bool,
+}
+
+/// 一个词块 chip。
+#[derive(Clone, Debug, Default)]
+pub struct NovaChip {
+    pub text: String,
+    pub color: CandBlockColor,
+    /// 句子份额 0..1；`has_share=false` 时不画百分比。
+    pub share: f32,
+    pub has_share: bool,
+    /// 焦点块：黄底黑字。
+    pub focused: bool,
+    /// 该块在输入按键串里的起止位置，用于字母行下划线对齐（字节偏移）。
+    pub key_start: usize,
+    pub key_end: usize,
+}
+
+/// 焦点块下方的一个备选格。
+#[derive(Clone, Debug, Default)]
+pub struct NovaChoice {
+    pub text: String,
+    pub share: f32,
+    pub has_share: bool,
+    /// 当前用上下键选中的备选（蓝底）。
+    pub current: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NovaPanelView {
+    /// 原始按键字母行（逐字符）；为空时不画字母行。
+    pub letters: Vec<NovaLetter>,
+    /// 字母行光标位置（0..=letters.len()）；画在光标左侧。
+    pub cursor: usize,
+    pub chips: Vec<NovaChip>,
+    /// 焦点词块下标；`None` 表示没有焦点，备选列不显示。
+    pub focused: Option<usize>,
+    /// 焦点块的备选格（仅 `focused` 为 Some 时有意义）。
+    pub choices: Vec<NovaChoice>,
+}
+
+/// 与平台无关的词块输入：两个调用端（服务浮窗 / 宿主内候选窗）各自把
+/// 自己的词块类型转成它，再交给 `build_nova_panel` 统一构造面板。
+#[derive(Clone, Debug, Default)]
+pub struct NovaChipInput {
+    pub text: String,
+    pub share: f32,
+    pub has_share: bool,
+    /// 星语 flags 语义：优先级 pinned > corrected > uncertain > 普通；focused 单独生效。
+    pub pinned: bool,
+    pub focused: bool,
+    pub corrected: bool,
+    pub uncertain: bool,
+    /// 该块覆盖的按键字符起止（用于字母行下划线对齐）。
+    pub key_start: usize,
+    pub key_end: usize,
+    pub alts: Vec<(String, f32)>,
+}
+
+/// 语义 flags → 星语颜色（nova-ui/src/model.cc 的 `nova_ui_block_color`）。
+pub fn nova_block_color(pinned: bool, corrected: bool, uncertain: bool) -> CandBlockColor {
+    if pinned {
+        CandBlockColor::Green
+    } else if corrected {
+        CandBlockColor::Purple
+    } else if uncertain {
+        CandBlockColor::Orange
+    } else {
+        CandBlockColor::Blue
+    }
+}
+
+/// 把词块的「生成汉字字符区间」映射到「原始按键字符区间」。
+/// 一字对一音节：汉字下标 [word_start, word_end) 对应音节[i]；第 i 个音节在
+/// 按键串里占 `syllable_key_lens[i]` 个字符，累加即得按键字符起止。
+pub fn map_word_range_to_keys(
+    syllable_key_lens: &[usize],
+    word_start: usize,
+    word_end: usize,
+) -> (usize, usize) {
+    let start_chars: usize = syllable_key_lens
+        .iter()
+        .take(word_start.min(syllable_key_lens.len()))
+        .sum();
+    let end_chars: usize = syllable_key_lens
+        .iter()
+        .take(word_end.min(syllable_key_lens.len()))
+        .sum();
+    (start_chars, end_chars.max(start_chars))
+}
+
+/// 把中性的词块输入 + 字母行构造成整句面板视图。
+/// `letters` 为逐字符的原始按键；每块的 `key_start/key_end` 是按键串里的字符下标，
+/// 落在该区间内的字母标为该块颜色（下划线）；未覆盖的字母用暗色。
+pub fn build_nova_panel(
+    letters_raw: &str,
+    cursor: usize,
+    inputs: &[NovaChipInput],
+) -> NovaPanelView {
+    let letter_chars: Vec<char> = letters_raw.chars().collect();
+    let mut letters: Vec<NovaLetter> = letter_chars
+        .iter()
+        .map(|c| NovaLetter {
+            text: c.to_string(),
+            color: CandBlockColor::Blue,
+            covered: false,
+        })
+        .collect();
+    let mut chips = Vec::with_capacity(inputs.len());
+    let mut focused = None;
+    for (idx, b) in inputs.iter().enumerate() {
+        let color = nova_block_color(b.pinned, b.corrected, b.uncertain);
+        // 标记被该块覆盖的字母（字符下标区间）。
+        let s = b.key_start.min(letters.len());
+        let e = b.key_end.min(letters.len()).max(s);
+        for letter in letters.iter_mut().take(e).skip(s) {
+            letter.covered = true;
+            letter.color = color;
+        }
+        if b.focused {
+            focused = Some(idx);
+        }
+        chips.push(NovaChip {
+            text: b.text.clone(),
+            color,
+            share: b.share,
+            has_share: b.has_share,
+            focused: b.focused,
+            key_start: b.key_start,
+            key_end: b.key_end,
+        });
+    }
+    let choices = focused
+        .and_then(|f| inputs.get(f))
+        .map(|b| {
+            b.alts
+                .iter()
+                .enumerate()
+                .map(|(i, (text, share))| NovaChoice {
+                    text: text.clone(),
+                    share: *share,
+                    has_share: b.has_share,
+                    current: i == 0,
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    NovaPanelView {
+        letters,
+        cursor,
+        chips,
+        focused,
+        choices,
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CandView {
     pub appearance: OverlayAppearance,
@@ -256,6 +436,9 @@ pub struct CandView {
     pub ghost_hover: bool,
     /// 星语式快速替换列；存在时窗口只画这张备选列表。
     pub alt: Option<CandAltView>,
+    /// 星语整句面板；存在时窗口只画「字母行 + 词块树 + 备选分支」，
+    /// 完全跳过普通候选列表。这是与星语候选栏一致的独立显示模式。
+    pub nova_panel: Option<NovaPanelView>,
     pub tool_hover: Option<SpotKind>,
     pub prev_enabled: bool,
     pub next_enabled: bool,
@@ -342,6 +525,167 @@ impl CandFonts {
 // 布局
 // ---------------------------------------------------------------------------
 
+/// 星语整句面板的独立布局（照搬 nova-ui/src/layout.cc 的 AddLetters + AddTree）。
+/// 返回与普通候选栏同型的 `CandLayout`，调用方无需感知两套布局的差异。
+fn layout_nova_panel<F: Fn(FontKind, &str) -> i32>(
+    panel: &NovaPanelView,
+    s: i32,
+    max_w_raw: i32,
+    measure: &F,
+) -> CandLayout {
+    // 与星语 layout.cc 一致的 100% 基准常量（按 scale 缩放）。
+    let edge = px(10, s);
+    let chip_pad = px(8, s);
+    let col_gap = px(12, s);
+    let share_h = px(13, s);
+    let alt_indent = px(16, s);
+    let alt_pad = px(6, s);
+    let busy_gap = px(5, s);
+    let row_h = px(24, s); // ≈ ceil(font_size * 1.5)
+    let chip_h = px(26, s); // ≈ ceil(font_size * 1.6)
+    let max_w = max_w_raw.max(px(160, s)).min(px(980, s));
+
+    let mk = |l: i32, t: i32, r: i32, b: i32, kind: SpotKind| CandSpot {
+        kind,
+        rect: PRect::new(l, t, r, b),
+    };
+    let mut spots: Vec<CandSpot> = Vec::new();
+    let mut y = edge;
+
+    // ---- 第 1 段：字母行（等宽字符网格） ----
+    let cell_w = measure(FontKind::Pinyin, "m").max(px(8, s));
+    let mut x = edge + chip_pad;
+    let mut letter_rects: Vec<(usize, i32, i32)> = Vec::new();
+    for idx in 0..panel.letters.len() {
+        let r = x + cell_w;
+        letter_rects.push((idx, x, r));
+        x = r;
+    }
+    let letters_w = if panel.letters.is_empty() {
+        0
+    } else {
+        x - edge - chip_pad + chip_pad * 2
+    };
+    let letters_h = row_h;
+    if !panel.letters.is_empty() {
+        y += letters_h + px(6, s);
+    }
+
+    // ---- 第 2 段：词块 chip 行（放不下另起一排） ----
+    let mut chip_rows: Vec<Vec<(usize, i32, i32, i32)>> = Vec::new(); // (idx, l, r, text_w)
+    let mut row: Vec<(usize, i32, i32, i32)> = Vec::new();
+    let mut cx = edge;
+    let limit = max_w - edge;
+    for (idx, chip) in panel.chips.iter().enumerate() {
+        let tw = measure(FontKind::Cand, &chip.text);
+        let cw = tw + chip_pad * 2;
+        if !row.is_empty() && cx + cw > limit {
+            chip_rows.push(std::mem::take(&mut row));
+            cx = edge;
+        }
+        row.push((idx, cx, cx + cw, tw));
+        cx += cw + col_gap;
+    }
+    if !row.is_empty() {
+        chip_rows.push(row);
+    }
+    let share_row = if panel.chips.iter().any(|c| c.has_share) {
+        share_h
+    } else {
+        0
+    };
+    // 焦点块是否有备选分支（决定该词块排下方留多高）。
+    let choice_count = panel.choices.len() as i32;
+    let focus_row_idx = panel.focused.and_then(|f| {
+        chip_rows
+            .iter()
+            .position(|r| r.iter().any(|(idx, _, _, _)| *idx == f))
+    });
+    let mut chip_tops: Vec<Vec<(usize, i32, i32, i32, i32)>> = Vec::new(); // row -> (idx, l, r, tw, top)
+    for chips in chip_rows.iter() {
+        let top = y;
+        let mut out = Vec::new();
+        for &(idx, l, r, tw) in chips {
+            out.push((idx, l, r, tw, top));
+            spots.push(mk(l, top, r, top + chip_h, SpotKind::NovaChip(idx)));
+        }
+        chip_tops.push(out);
+        let has_choices = focus_row_idx == Some(chip_tops.len() - 1) && choice_count > 0;
+        let extra = if has_choices {
+            busy_gap + choice_count * (row_h + share_h.max(px(3, s)))
+        } else {
+            0
+        };
+        y += chip_h + share_row + extra;
+        if chip_tops.len() < chip_rows.len() {
+            y += px(8, s);
+        }
+    }
+    let chips_w = chip_rows
+        .iter()
+        .flat_map(|r| r.iter())
+        .map(|(_, _, r, _)| *r)
+        .max()
+        .unwrap_or(0);
+
+    // ---- 第 3 段：字母行热区（最后入列，避免盖住词块） ----
+    for &(idx, l, r) in &letter_rects {
+        spots.push(mk(l, edge, r, edge + letters_h, SpotKind::NovaLetter(idx)));
+    }
+
+    // ---- 备选格热区：定位到焦点 chip 下方 ----
+    let mut choice_w = 0;
+    for (ci, ch) in panel.choices.iter().enumerate() {
+        let line = format!("{}. {}", ci + 1, ch.text);
+        choice_w = choice_w.max(measure(FontKind::Cand, &line));
+    }
+    choice_w += alt_pad * 2;
+    if let (Some(fi), Some(ri)) = (panel.focused, focus_row_idx) {
+        if let Some(&(_, fl, _, _, top)) = chip_tops
+            .get(ri)
+            .and_then(|r| r.iter().find(|(idx, _, _, _, _)| *idx == fi))
+        {
+            let base = top + chip_h + share_row + busy_gap;
+            let step = row_h + share_h.max(px(3, s));
+            let cell_x = fl + alt_indent;
+            for (ci, _) in panel.choices.iter().enumerate() {
+                let ct = base + ci as i32 * step;
+                spots.push(mk(
+                    cell_x,
+                    ct,
+                    (cell_x + choice_w).min(max_w - edge),
+                    ct + row_h,
+                    SpotKind::NovaChoice(ci),
+                ));
+            }
+        }
+    }
+
+    let content_w = letters_w.max(chips_w).max(px(120, s));
+    let w = (content_w + edge + col_gap).min(max_w);
+    CandLayout {
+        w,
+        h: y + edge,
+        geom: rows_normal(s),
+        spots,
+    }
+}
+
+/// 整句面板用的最小行几何（绘制端读它做间距基准）。
+fn rows_normal(s: i32) -> RowGeom {
+    RowGeom {
+        r1_t: px(10, s),
+        r1_b: px(10, s) + px(24, s),
+        r2_t: px(40, s),
+        r2_b: px(66, s),
+        div_y: 0,
+        r3_t: 0,
+        row_h: px(24, s),
+        row_pitch: px(24, s),
+        total_h: 0,
+    }
+}
+
 /// 唯一的候选栏布局算法：给定视图、DPI 比例、屏幕可用宽度和文本测量函数，
 /// 返回窗口尺寸、行几何和全部热区（物理像素）。
 pub fn layout_cand<F: Fn(FontKind, &str) -> i32>(
@@ -363,6 +707,11 @@ pub fn layout_cand<F: Fn(FontKind, &str) -> i32>(
         kind,
         rect: PRect::new(l, t, r, b),
     };
+
+    // 星语整句面板：独立于普通候选列表的显示模式，命中即整窗改画词块树。
+    if let Some(panel) = &view.nova_panel {
+        return layout_nova_panel(panel, s, max_w, measure);
+    }
 
     if let Some(g) = &view.ghost {
         let tw = measure(FontKind::Cand, &ghost_label(g)).min(max_w - px(140, s));
@@ -1144,6 +1493,188 @@ unsafe fn draw_candidate_text(
     x
 }
 
+/// 画星语整句面板：字母行 + 词块 chip 行 + 焦点块备选分支。
+/// 几何全部来自 layout 生成的 spots，保证与命中检测严格一致。
+unsafe fn paint_nova_panel(
+    hdc: Hdc,
+    panel: &NovaPanelView,
+    layout: &CandLayout,
+    fonts: &CandFonts,
+    theme: &CandTheme,
+    s: i32,
+    chrome: bool,
+) {
+    let (w, h) = (layout.w, layout.h);
+    let chip_pad = px(8, s);
+    let link_h = px(3, s);
+    if chrome {
+        fill_round(hdc, 0, 0, w, h, px(10, s), theme.bg, theme.border);
+    }
+    SetBkMode(hdc, TRANSPARENT);
+
+    // ---- 字母行：深底 + 逐字符 + 词块同色下划线 + 黄光标 ----
+    let letter_rects: Vec<(usize, PRect)> = layout
+        .spots
+        .iter()
+        .filter_map(|sp| match sp.kind {
+            SpotKind::NovaLetter(i) => Some((i, sp.rect)),
+            _ => None,
+        })
+        .collect();
+    if !letter_rects.is_empty() {
+        let first = letter_rects.first().unwrap().1;
+        let last = letter_rects.last().unwrap().1;
+        fill_round(
+            hdc,
+            first.left - chip_pad,
+            first.top,
+            last.right + px(2, s),
+            first.bottom,
+            px(6, s),
+            theme.nova_letter_bg,
+            theme.nova_letter_bg,
+        );
+        for (idx, rc) in &letter_rects {
+            let letter = panel.letters.get(*idx);
+            let covered = letter.map(|l| l.covered).unwrap_or(false);
+            let color = if covered {
+                block_color(theme, letter.map(|l| l.color).unwrap_or_default())
+            } else {
+                theme.nova_letter_dim
+            };
+            draw_text(
+                hdc,
+                fonts.pinyin,
+                if covered { theme.nova_letter_text } else { theme.nova_letter_dim },
+                PRect::new(rc.left, rc.top, rc.right, rc.bottom),
+                letter.map(|l| l.text.as_str()).unwrap_or(""),
+                T_CENTER,
+            );
+            // 词块覆盖的字母下方画连续同色线：从格左缘画到下一格左缘（无 1px 断点）。
+            if covered {
+                fill_rect(
+                    hdc,
+                    rc.left,
+                    rc.bottom - px(5, s),
+                    rc.right,
+                    rc.bottom - px(3, s),
+                    color,
+                );
+            }
+        }
+        // 黄色光标竖线：落在光标下标对应格的左缘，末尾落在最后一格右缘。
+        let cur = panel.cursor.min(panel.letters.len());
+        let cursor_x = if cur < panel.letters.len() {
+            letter_rects.get(cur).map(|(_, r)| r.left).unwrap_or(first.left)
+        } else {
+            last.right
+        };
+        fill_rect(
+            hdc,
+            cursor_x - px(1, s),
+            first.top + px(3, s),
+            cursor_x + px(1, s),
+            first.bottom - px(3, s),
+            theme.nova_focus,
+        );
+    }
+
+    // ---- 词块 chip 行 ----
+    let chip_rects: Vec<(usize, PRect)> = layout
+        .spots
+        .iter()
+        .filter_map(|sp| match sp.kind {
+            SpotKind::NovaChip(i) => Some((i, sp.rect)),
+            _ => None,
+        })
+        .collect();
+    for (idx, rc) in &chip_rects {
+        let Some(chip) = panel.chips.get(*idx) else { continue };
+        let (bg, fg) = if chip.focused {
+            (theme.nova_focus, theme.nova_focus_text)
+        } else {
+            (block_color(theme, chip.color), theme.nova_chip_text)
+        };
+        fill_round(hdc, rc.left, rc.top, rc.right, rc.bottom, px(6, s), bg, bg);
+        draw_text(
+            hdc,
+            fonts.cand,
+            fg,
+            PRect::new(rc.left + px(2, s), rc.top, rc.right - px(2, s), rc.bottom),
+            &chip.text,
+            T_CENTER,
+        );
+        if chip.has_share {
+            let share = format!("{:.0}%", chip.share * 100.0);
+            let sw = measure_text(hdc, fonts.small, &share);
+            let cy = rc.bottom;
+            draw_text(
+                hdc,
+                fonts.small,
+                theme.nova_share,
+                PRect::new(rc.left + (rc.width() - sw) / 2, cy, rc.right, cy + px(13, s)),
+                &share,
+                T_LINE,
+            );
+        }
+    }
+
+    // ---- 焦点块下方的备选分支：竖线 + 横线 + 深灰圆角格 ----
+    let choice_rects: Vec<(usize, PRect)> = layout
+        .spots
+        .iter()
+        .filter_map(|sp| match sp.kind {
+            SpotKind::NovaChoice(i) => Some((i, sp.rect)),
+            _ => None,
+        })
+        .collect();
+    if !choice_rects.is_empty() {
+        let branch_x = choice_rects.first().unwrap().1.left - px(10, s);
+        let top = choice_rects.first().unwrap().1.top;
+        let bottom = choice_rects.last().unwrap().1.bottom;
+        // 竖线
+        fill_rect(hdc, branch_x, top - px(2, s), branch_x + link_h, bottom, theme.nova_branch);
+        for (ci, rc) in &choice_rects {
+            // 每格一条短横线连回竖线
+            fill_rect(hdc, branch_x, rc.top + rc.height() / 2, rc.left, rc.top + rc.height() / 2 + link_h, theme.nova_branch);
+            let Some(ch) = panel.choices.get(*ci) else { continue };
+            let bg = if ch.current { theme.nova_blue } else { theme.nova_alt_fill };
+            let fg = if ch.current { theme.nova_chip_text } else { theme.text };
+            fill_round(hdc, rc.left, rc.top, rc.right, rc.bottom, px(5, s), bg, bg);
+            let label = format!("{}.", ci + 1);
+            let lw = measure_text(hdc, fonts.small, &label);
+            draw_text(
+                hdc,
+                fonts.small,
+                if ch.current { theme.nova_chip_text } else { theme.nova_share },
+                PRect::new(rc.left + px(6, s), rc.top, rc.left + px(6, s) + lw + px(4, s), rc.bottom),
+                &label,
+                T_LINE,
+            );
+            draw_text(
+                hdc,
+                fonts.cand,
+                fg,
+                PRect::new(rc.left + px(6, s) + lw + px(4, s), rc.top, rc.right - px(6, s), rc.bottom),
+                &ch.text,
+                T_LINE,
+            );
+            if ch.has_share {
+                let share = format!("{:.0}%", ch.share * 100.0);
+                let sw = measure_text(hdc, fonts.small, &share);
+                draw_text(
+                    hdc,
+                    fonts.small,
+                    theme.nova_share,
+                    PRect::new(rc.right - sw - px(6, s), rc.bottom, rc.right - px(6, s), rc.bottom + px(13, s)),
+                    &share,
+                    T_LINE,
+                );
+            }
+        }
+    }
+}
+
 /// 共享绘制入口：按 `CandView` + `CandLayout` 画出整个候选面板。
 ///
 /// * `chrome=true`：自绘圆角白底 + 描边（宿主内候选窗）；
@@ -1178,6 +1709,12 @@ pub unsafe fn paint_cand(
             .find(|sp| sp.kind == kind)
             .map(|sp| sp.rect)
     };
+
+    // 星语整句面板：独立的第三种显示模式，命中最优先。
+    if let Some(panel) = &view.nova_panel {
+        paint_nova_panel(hdc, panel, layout, fonts, theme, s, chrome);
+        return;
+    }
 
     // 幽灵续写
     if let Some(ghost) = &view.ghost {
@@ -1888,5 +2425,76 @@ mod tests {
         let t = CandTheme::from_json(r##"{"selected":"#112233"}"##).unwrap();
         assert_eq!(t.selected, (0x11) | (0x22 << 8) | (0x33 << 16));
         assert_eq!(t.bg, CandTheme::default().bg);
+    }
+
+    #[test]
+    fn nova_word_range_maps_to_shuangpin_keys() {
+        // 小鹤双拼：每音节 2 键；3 个音节 → 6 个按键字符。
+        // 词块 [0,1) 覆盖第 1 个汉字 → 按键 [0,2)；[1,3) 覆盖后两字 → 按键 [2,6)。
+        let lens = [2usize, 2, 2];
+        assert_eq!(map_word_range_to_keys(&lens, 0, 1), (0, 2));
+        assert_eq!(map_word_range_to_keys(&lens, 1, 3), (2, 6));
+        // 越界钳制
+        assert_eq!(map_word_range_to_keys(&lens, 2, 99), (4, 6));
+    }
+
+    #[test]
+    fn nova_panel_applies_star_language_colors_and_focus() {
+        let inputs = vec![
+            NovaChipInput {
+                text: "阿敏".into(),
+                share: 0.42,
+                has_share: true,
+                pinned: false,
+                focused: false,
+                corrected: false,
+                uncertain: false,
+                key_start: 0,
+                key_end: 4,
+                alts: vec![],
+            },
+            NovaChipInput {
+                text: "回".into(),
+                share: 0.05,
+                has_share: true,
+                pinned: false,
+                focused: false,
+                corrected: true,
+                uncertain: false,
+                key_start: 4,
+                key_end: 6,
+                alts: vec![("会".into(), 0.31), ("惠".into(), 0.12)],
+            },
+        ];
+        // 双拼按键串：阿=a* 敏=m* 回=h*
+        let panel = build_nova_panel("aammhh", 4, &inputs);
+        assert_eq!(panel.chips.len(), 2);
+        assert_eq!(panel.chips[0].color, CandBlockColor::Blue);
+        assert_eq!(panel.chips[1].color, CandBlockColor::Purple, "corrected → 紫");
+        assert_eq!(panel.focused, None, "没有块标 focused 时无焦点");
+        assert_eq!(panel.letters.len(), 6);
+        assert!(panel.letters[0].covered && panel.letters[0].color == CandBlockColor::Blue);
+        assert!(panel.letters[5].covered && panel.letters[5].color == CandBlockColor::Purple);
+        assert_eq!(panel.cursor, 4);
+
+        // 用户点选第二块 → 焦点 + 备选列出现。
+        let mut focused_inputs = inputs.clone();
+        focused_inputs[1].focused = true;
+        let panel2 = build_nova_panel("aammhh", 6, &focused_inputs);
+        assert_eq!(panel2.focused, Some(1));
+        assert_eq!(panel2.chips[1].color, CandBlockColor::Purple, "focused 不改语义色，绘制端用黄底");
+        assert_eq!(panel2.choices.len(), 2);
+        assert_eq!(panel2.choices[0].text, "会");
+        assert!(panel2.choices[0].current);
+        assert_eq!(panel2.cursor, 6);
+    }
+
+    #[test]
+    fn nova_panel_color_priority() {
+        // pinned > corrected > uncertain > blue（照搬 nova_ui_block_color）
+        assert_eq!(nova_block_color(true, true, true), CandBlockColor::Green);
+        assert_eq!(nova_block_color(false, true, true), CandBlockColor::Purple);
+        assert_eq!(nova_block_color(false, false, true), CandBlockColor::Orange);
+        assert_eq!(nova_block_color(false, false, false), CandBlockColor::Blue);
     }
 }

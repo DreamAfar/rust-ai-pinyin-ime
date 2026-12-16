@@ -12,8 +12,8 @@
 
 use crate::cand_theme::CandTheme;
 use crate::cand_ui::{
-    self, CandBlock, CandBlockColor, CandCandidate, CandFonts, CandLayout, CandSentence,
-    CandSyllable, CandView, MeasureDc,
+    self, build_nova_panel, CandCandidate, CandFonts, CandLayout, CandSentence, CandSyllable,
+    CandView, NovaChipInput, MeasureDc,
 };
 use crate::tsf_com::{TsfCandidateOverlay, TSF_IPC_PORT};
 use std::ffi::c_void;
@@ -313,32 +313,59 @@ fn build_view(o: &TsfCandidateOverlay) -> CandView {
             selected: !o.sentence_selected && i == o.selected,
             hover: false,
             ai: o.candidate_ai.get(i).copied().unwrap_or(false),
-            blocks: o
-                .candidate_blocks
-                .get(i)
-                .map(|blocks| {
-                    blocks
-                        .iter()
-                        .map(|b| CandBlock {
-                            text: b.text.clone(),
-                            color: if b.pinned {
-                                CandBlockColor::Green
-                            } else if b.corrected {
-                                CandBlockColor::Purple
-                            } else if b.uncertain {
-                                CandBlockColor::Orange
-                            } else if b.focused {
-                                CandBlockColor::Focus
-                            } else {
-                                CandBlockColor::Blue
-                            },
-                            alt_count: b.alternatives.len(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+            // 普通候选列表保持原样：词块只在独立的星语整句面板里着色。
+            blocks: Vec::new(),
         })
         .collect();
+
+    // 星语整句面板：服务已算好字母行/光标/按键区间；有词块时接管候选栏。
+    let nova_panel = if !o.nova_letters.is_empty() {
+        let ci = o
+            .candidate_blocks
+            .get(o.selected)
+            .filter(|b| !b.is_empty())
+            .map(|_| o.selected)
+            .or_else(|| {
+                o.candidate_blocks
+                    .first()
+                    .filter(|b| !b.is_empty())
+                    .map(|_| 0)
+            });
+        ci.map(|idx| {
+            let blocks = &o.candidate_blocks[idx];
+            let inputs: Vec<NovaChipInput> = blocks
+                .iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    let (ks, ke) = o.nova_key_ranges.get(i).copied().unwrap_or((0, 0));
+                    let focused = o
+                        .nova_focus_range
+                        .map(|(s, e)| b.start == s && b.end == e)
+                        .unwrap_or(b.focused);
+                    NovaChipInput {
+                        text: b.text.clone(),
+                        share: b.confidence,
+                        has_share: b.confidence > 0.0,
+                        pinned: b.pinned,
+                        focused,
+                        corrected: b.corrected,
+                        uncertain: b.uncertain,
+                        key_start: ks,
+                        key_end: ke,
+                        alts: b
+                            .alternatives
+                            .iter()
+                            .map(|a| (a.text.clone(), a.confidence))
+                            .collect(),
+                    }
+                })
+                .collect();
+            build_nova_panel(&o.nova_letters, o.nova_cursor, &inputs)
+        })
+    } else {
+        None
+    };
+
     CandView {
         appearance: app,
         syllables,
@@ -347,6 +374,7 @@ fn build_view(o: &TsfCandidateOverlay) -> CandView {
         ghost: None,
         ghost_hover: false,
         alt: None,
+        nova_panel,
         tool_hover: None,
         prev_enabled: o.has_prev_page,
         next_enabled: o.has_next_page,

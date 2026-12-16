@@ -91,6 +91,30 @@ pub struct CandTheme {
     pub nova_green: u32,
     #[serde(with = "hex_color")]
     pub nova_focus: u32,
+    /// 星语整句面板：词块上的字（白）。
+    #[serde(with = "hex_color")]
+    pub nova_chip_text: u32,
+    /// 星语整句面板：焦点词块上的字（黑）。
+    #[serde(with = "hex_color")]
+    pub nova_focus_text: u32,
+    /// 星语整句面板：字母行底色 + 备选格底色（浅灰）。
+    #[serde(with = "hex_color")]
+    pub nova_alt_fill: u32,
+    /// 星语整句面板：词频份额 / 次要文字（灰）。
+    #[serde(with = "hex_color")]
+    pub nova_share: u32,
+    /// 星语整句面板：备选分支连线（灰）。
+    #[serde(with = "hex_color")]
+    pub nova_branch: u32,
+    /// 星语整句面板：字母行底色（深色，白字压在上面）。
+    #[serde(with = "hex_color")]
+    pub nova_letter_bg: u32,
+    /// 星语整句面板：字母行文字（白 / 暗灰区分是否覆盖）。
+    #[serde(with = "hex_color")]
+    pub nova_letter_text: u32,
+    /// 星语整句面板：未被词块覆盖的字母（暗灰）。
+    #[serde(with = "hex_color")]
+    pub nova_letter_dim: u32,
 }
 
 impl Default for CandTheme {
@@ -118,6 +142,16 @@ impl Default for CandTheme {
             nova_orange: rgb(0xd2, 0x66, 0x24),
             nova_green: rgb(0x1f, 0x9d, 0x6b),
             nova_focus: rgb(0xf5, 0xc5, 0x18),
+            // 与星语 nova-ui/themes/light.yaml 一致。
+            nova_chip_text: rgb(0xff, 0xff, 0xff),
+            nova_focus_text: rgb(0x00, 0x00, 0x00),
+            nova_alt_fill: rgb(0xed, 0xed, 0xed),
+            nova_share: rgb(0x80, 0x80, 0x80),
+            nova_branch: rgb(0x9a, 0x9a, 0x9a),
+            // 字母行：星语用深色底 + 白字（与用户截图一致），不随明暗主题翻转。
+            nova_letter_bg: rgb(0x2b, 0x2b, 0x2e),
+            nova_letter_text: rgb(0xf5, 0xf5, 0xf5),
+            nova_letter_dim: rgb(0x9a, 0x9a, 0x9e),
         }
     }
 }

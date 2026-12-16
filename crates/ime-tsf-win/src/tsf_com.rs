@@ -129,6 +129,18 @@ pub struct TsfCandidateOverlay {
     /// 当前有活跃音节（整句行显示 "↑ 整句" 提示）。
     #[serde(default)]
     pub sentence_active_syllable: bool,
+    /// 星语整句面板：原始按键字母行（逐字符）。非空时宿主内候选窗改画整句面板。
+    #[serde(default)]
+    pub nova_letters: String,
+    /// 星语整句面板：字母行光标字符位置。
+    #[serde(default)]
+    pub nova_cursor: usize,
+    /// 星语整句面板：词块对应的按键字符区间，与 `candidate_blocks[selected]` 对齐。
+    #[serde(default)]
+    pub nova_key_ranges: Vec<(usize, usize)>,
+    /// 星语整句面板：用户点选焦点的词块字符区间 `(start,end)`。
+    #[serde(default)]
+    pub nova_focus_range: Option<(usize, usize)>,
 }
 
 /// 宿主内候选窗外观。字段直接对应「候选与界面」页里用户已设置的值，
