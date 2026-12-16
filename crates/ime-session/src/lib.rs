@@ -823,12 +823,22 @@ impl KeySession {
     /// 安装 Nova 式拼音约束整句生成器（自动改为异步调度）。未安装时不改变任何现有行为。
     pub fn set_nova_generator(&mut self, generator: Option<NovaGenerator>) {
         self.nova = generator.map(NovaScheduler::new);
+        if self.nova.is_some() {
+            // 安装 Nova 调度器即进入星语 GPT-2 模式：`recompute_candidates` 依赖该标志把
+            // 模型整句提到首位。Windows 服务启动时只装了生成器、没走 apply_persistent_config，
+            // 曾导致 local_model_mode 停在 Off —— Nova 被当成补充候选排在词库后面，
+            // 首屏显示词库首选（如「握」「测试」），移动光标后才看到 Nova 词块。
+            self.local_model_mode = LocalModelMode::NovaGpt2;
+        }
         self.reinstall_nova_notify();
     }
 
     /// 直接安装已经配置好通知回调的 Nova 调度器。
     pub fn set_nova_scheduler(&mut self, scheduler: Option<NovaScheduler>) {
         self.nova = scheduler;
+        if self.nova.is_some() {
+            self.local_model_mode = LocalModelMode::NovaGpt2;
+        }
         self.reinstall_nova_notify();
     }
 
@@ -2013,7 +2023,10 @@ impl KeySession {
                 .map(|g| g.text.clone())
                 .collect();
             dedup_candidates_against_texts(&mut l1_candidates, &nova_texts);
-            let nova_gpt2_mode = self.local_model_mode == LocalModelMode::NovaGpt2;
+            // 装了 Nova 调度器就应走星语提权逻辑（正常由 set_nova_generator 同步模式，
+            // 这里再兜底一次，避免任何路径漏设 local_model_mode 把模型整句压到词库后面）。
+            let nova_gpt2_mode =
+                self.local_model_mode == LocalModelMode::NovaGpt2 || self.nova.is_some();
             // 词块视图要的 pinned/focused 是字符下标；这里先把输入的字节区间换算成音节序号。
             let active_syllable = self.active_syllable_index();
             let pinned_char_ranges: Vec<(usize, usize)> = self
@@ -2032,8 +2045,13 @@ impl KeySession {
                         .map(|(&a, &b)| (a, b + 1))
                 })
                 .collect();
+            let mut inserted_texts: std::collections::HashSet<String> = std::collections::HashSet::new();
             for (rank, generated) in hits.into_iter().take(4).enumerate() {
                 if generated.text.chars().count() != spans.len() || !generated.score.is_finite() {
+                    continue;
+                }
+                // 束搜索 + 词库候选可能给出同一文本（如两个 侧），同一文本只保留排位靠前的一份。
+                if !inserted_texts.insert(generated.text.clone()) {
                     continue;
                 }
                 if nova_gpt2_mode && nova_promoted.is_none() {
@@ -6210,5 +6228,73 @@ mod tests {
                 "api_base={api_base}"
             );
         }
+    }
+
+    /// 回归「打完编码首屏显示的不是 Nova 首选，按左方向键移动光标后才正确」：
+    /// 服务启动时只安装了 Nova 生成器、没把持久化配置里的 NovaGpt2 同步进会话，
+    /// `local_model_mode` 停在 Off → Nova 整句被按「补充候选」压到词库后面、`nova_promoted`
+    /// 恒为 None，首屏显示词库首选（如「测试」「握」）；按 ← 走局部音节候选时，
+    /// 候选文本又恰好命中 `nova_blocks_by_text` 拿到模型词块，看起来反而正确。
+    /// 现在 `set_nova_generator(Some(_))` 自身必须把会话切到 NovaGpt2，模型整句排第一且词块对齐。
+    #[test]
+    fn installing_nova_generator_promotes_model_sentence_to_front() {
+        use ime_ai::{NovaConfig, NovaEngine, NovaGenerator};
+        use std::time::{Duration, Instant};
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(root).unwrap();
+        let pairs = [("na", '那'), ("shi", '是'), ("yong", '用'), ("qi", '起'), ("lai", '来')];
+        let (model_path, charmap_path) = write_fixed_nova_model("promote", &pairs);
+        let cfg = NovaConfig {
+            enabled: true,
+            engine: NovaEngine::Gpt2Charmap,
+            model_path: model_path.to_string_lossy().to_string(),
+            charmap_path: charmap_path.to_string_lossy().to_string(),
+            prompt_prefix: String::new(),
+            ..NovaConfig::default()
+        };
+        let generator = NovaGenerator::new(cfg, &lexicon)
+            .unwrap()
+            .with_scorer(Arc::new(FixedNovaScorer));
+        let _ = std::fs::remove_file(&model_path);
+        let _ = std::fs::remove_file(&charmap_path);
+
+        // 模拟服务启动路径：不手动设 local_model_mode（默认 Off），只安装生成器。
+        let mut session = KeySession::new(
+            ImeCoreEngine::new(lexicon.clone()),
+            DualModeAiOrchestrator::default(),
+        );
+        assert_eq!(session.local_model_mode, LocalModelMode::Off);
+        session.set_nova_generator(Some(generator));
+        assert_eq!(
+            session.local_model_mode,
+            LocalModelMode::NovaGpt2,
+            "安装 Nova 生成器后会话必须进入星语 NovaGpt2 模式"
+        );
+
+        type_str(&mut session, "nashiyongqilai");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while session.nova_result_pending() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!session.nova_result_pending(), "Nova 后台计算超时");
+        let vm = session.refresh_candidates_after_ai();
+        assert_eq!(
+            vm.visible_candidates.first().map(|c| c.text.as_str()),
+            Some("那是用起来"),
+            "Nova 整句必须为首选，不能被压到词库候选后面"
+        );
+        let blocks = vm.candidate_blocks.first().cloned().unwrap_or_default();
+        let block_text: String = blocks.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(block_text, "那是用起来", "首屏词块必须拼出首选整句文本");
+        assert!(
+            blocks.iter().all(|b| b.end > b.start),
+            "词块区间必须有效：{blocks:?}"
+        );
     }
 }

@@ -9297,6 +9297,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut session = TsfKeySession::new(core, ai);
     // 全局版关闭演示用的 Ghost Text 续写，避免在真实应用里劫持 Tab 键（表单切换、代码缩进等）
     session.ghost_text_enabled = false;
+    // 启动时必须把持久化配置同步进会话（尤其 local_model_mode）：只装 Nova 生成器而不设模式，
+    // 会话会停在默认 Off，Nova 整句被当成补充候选排在词库后面，首屏显示错的首选。
+    session.apply_persistent_config(&persistent_cfg);
     session.set_nova_generator(nova_generator);
 
     if is_self_test {
