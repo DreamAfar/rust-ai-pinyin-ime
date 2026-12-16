@@ -80,6 +80,17 @@ pub struct CandTheme {
     pub vert_sel_bg: u32,
     #[serde(with = "hex_color")]
     pub ai_dot: u32,
+    /// 星语原色：蓝（普通）、紫（词频被模型推翻）、橙（模型拿不准）、绿（用户选过）、黄（焦点）。
+    #[serde(with = "hex_color")]
+    pub nova_blue: u32,
+    #[serde(with = "hex_color")]
+    pub nova_purple: u32,
+    #[serde(with = "hex_color")]
+    pub nova_orange: u32,
+    #[serde(with = "hex_color")]
+    pub nova_green: u32,
+    #[serde(with = "hex_color")]
+    pub nova_focus: u32,
 }
 
 impl Default for CandTheme {
@@ -101,6 +112,12 @@ impl Default for CandTheme {
             pinned_bg: rgb(231, 245, 236),
             vert_sel_bg: rgb(35, 133, 84),
             ai_dot: rgb(124, 58, 237),
+            // 与星语 nova-ui/src/model.cc 的默认色一致（#RRGGBB）。
+            nova_blue: rgb(0x2f, 0x6f, 0xde),
+            nova_purple: rgb(0x7b, 0x48, 0xd8),
+            nova_orange: rgb(0xd2, 0x66, 0x24),
+            nova_green: rgb(0x1f, 0x9d, 0x6b),
+            nova_focus: rgb(0xf5, 0xc5, 0x18),
         }
     }
 }

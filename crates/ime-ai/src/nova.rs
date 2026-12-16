@@ -137,12 +137,41 @@ impl NovaConfig {
     }
 }
 
+/// 星语式词块语义：颜色由 pinned / corrected / uncertain / focused 四个 flag 决定，
+/// 与 `nova-ui` 的 `NOVA_COLOR_*` 一一对应。
+#[derive(Debug, Clone, PartialEq)]
+pub struct NovaBlock {
+    pub text: String,
+    /// 句内字符下标区间 `[start, end)`。
+    pub start: usize,
+    pub end: usize,
+    /// GPT-2 对整句做 softmax 后，认同该写法的句子份额。
+    pub confidence: f64,
+    pub alternatives: Vec<NovaAlternative>,
+    pub pinned: bool,
+    pub focused: bool,
+    /// 词频首选被 GPT-2 推翻（紫）。
+    pub corrected: bool,
+    /// GPT-2 拿不准（橙，`confidence < tau`）。
+    pub uncertain: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NovaAlternative {
+    pub text: String,
+    pub confidence: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct NovaCandidate {
     pub text: String,
     /// 平均每个汉字的对数概率，越大越好。
     pub score: f64,
+    /// 整句累计对数概率；星语式 softmax 用的是它，不是平均分。
+    pub full_score: f64,
     pub syllables: Vec<String>,
+    /// 星语式词块（含置信度与快速替换备选）；HTTP 路径为空。
+    pub blocks: Vec<NovaBlock>,
 }
 
 #[derive(Debug, Clone)]
@@ -376,6 +405,236 @@ const DECODER_PRIOR_WEIGHT: f64 = 0.15;
 const CHAR_PRIOR_WEIGHT: f64 = 0.12;
 /// 星语上下文窗口：只取最近 30 个字作为 GPT-2 / Qwen3 的左侧上文。
 const CONTEXT_CHARS: usize = 30;
+/// 星语 `nova_lm/tau`：词块认同度低于该值标橙（解码器拿不准）。
+const NOVA_TAU: f64 = 0.075;
+
+/// 星语 `norm()`：的/地/得、他/她/它在计算 share 时算同一类，
+/// 否则「用的/用地」这类同音写法会把模型份额摊薄，误标成橙色。
+fn nova_norm(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            '地' | '得' => '的',
+            '她' | '它' => '他',
+            other => other,
+        })
+        .collect()
+}
+
+/// 用词库把整句切成词块：与星语 `split_blocks` 一样「取词库里最长的词」，
+/// 但这里按词库代价做 DP，避免局部最长词把后面的切法带偏。
+fn segment_nova_sentence(
+    lexicon: &CompiledLexicon,
+    syllables: &[String],
+    chars: &[char],
+) -> Vec<(usize, usize)> {
+    let n = syllables.len().min(chars.len());
+    if n == 0 {
+        return Vec::new();
+    }
+    let inf = f32::MAX / 4.0;
+    let mut best = vec![inf; n + 1];
+    let mut prev = vec![usize::MAX; n + 1];
+    best[0] = 0.0;
+    for end in 1..=n {
+        for len in 1..=4.min(end) {
+            let start = end - len;
+            if !best[start].is_finite() {
+                continue;
+            }
+            let key = syllables[start..end].join("'");
+            let word: String = chars[start..end].iter().collect();
+            let cost = lexicon
+                .syllable_trie()
+                .exact_lookup(&key)
+                .iter()
+                .find_map(|id| {
+                    let entry = lexicon.entry(id);
+                    (entry.text() == word).then_some(entry.cost())
+                })
+                .unwrap_or(20.0 + len as f32 * 2.0);
+            let score = best[start] + cost;
+            if score < best[end] {
+                best[end] = score;
+                prev[end] = start;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut end = n;
+    while end > 0 {
+        let start = if prev[end] == usize::MAX {
+            end - 1
+        } else {
+            prev[end]
+        };
+        out.push((start, end));
+        end = start;
+    }
+    out.reverse();
+    out
+}
+
+/// 星语 `span_weights` 的本地近似：同一段编码下按词库代价换算词频份额。
+/// `max_cost - cost` 对应星语里的 `quality - lowest`，再归一到 0..1。
+fn lexicon_span_shares(
+    lexicon: &CompiledLexicon,
+    syllables: &[String],
+    chars: &[char],
+) -> HashMap<String, f64> {
+    let mut out = HashMap::new();
+    if syllables.len() != chars.len() || chars.is_empty() {
+        return out;
+    }
+    let key = syllables.join("'");
+    let word_len = chars.len();
+    let mut seen = HashSet::new();
+    let mut top: Vec<(String, f32)> = Vec::new();
+    for id in lexicon.syllable_trie().exact_lookup(&key).iter() {
+        let entry = lexicon.entry(id);
+        let text = entry.text();
+        if text.chars().count() != word_len || !seen.insert(text.to_string()) {
+            continue;
+        }
+        top.push((text.to_string(), entry.cost()));
+        if top.len() >= WORDS_PER_SPAN {
+            break;
+        }
+    }
+    if top.is_empty() {
+        return out;
+    }
+    let max_cost = top.iter().fold(f32::NEG_INFINITY, |m, (_, c)| m.max(*c));
+    let weights: Vec<(String, f64)> = top
+        .into_iter()
+        .map(|(text, cost)| (text, (max_cost - cost).max(0.0) as f64 + 0.001))
+        .collect();
+    let total: f64 = weights.iter().map(|(_, w)| *w).sum();
+    if total <= 0.0 {
+        return out;
+    }
+    for (text, w) in weights {
+        out.insert(text, w / total);
+    }
+    out
+}
+
+/// 照搬星语的颜色来源：GPT-2 对整句解码结果 + beam 句做 softmax，
+/// 每个词块得到「认同该写法的句子份额」；低于 `tau` 标橙，词频首选被推翻标紫。
+fn attach_nova_blocks(
+    candidates: &mut [NovaCandidate],
+    lexicon: &CompiledLexicon,
+    syllables: &[String],
+) {
+    if candidates.is_empty() || syllables.is_empty() {
+        return;
+    }
+    let best = candidates
+        .iter()
+        .map(|c| c.full_score)
+        .fold(f64::NEG_INFINITY, f64::max);
+    if !best.is_finite() {
+        return;
+    }
+    let z: f64 = candidates.iter().map(|c| (c.full_score - best).exp()).sum();
+    if !z.is_finite() || z <= 0.0 {
+        return;
+    }
+
+    // 先把整句字符与 softmax 权重冻结，避免在给候选写入 blocks 时再借 candidates。
+    let scored: Vec<Vec<char>> = candidates
+        .iter()
+        .map(|c| c.text.chars().collect())
+        .collect();
+    let weights: Vec<f64> = candidates
+        .iter()
+        .map(|c| (c.full_score - best).exp() / z)
+        .collect();
+
+    for (ci, cand) in candidates.iter_mut().enumerate() {
+        let chars = scored[ci].clone();
+        if chars.len() != syllables.len() {
+            continue;
+        }
+        let spans = segment_nova_sentence(lexicon, syllables, &chars);
+        let mut blocks = Vec::with_capacity(spans.len());
+        for (start, end) in spans {
+            // softmax over sentences：与星语 `nova_lm.cc` 的 `mass[cls] += w` 一致。
+            let mut mass: HashMap<String, f64> = HashMap::new();
+            let mut shown: HashMap<String, (f64, String)> = HashMap::new();
+            for (sc, w) in scored.iter().zip(weights.iter()) {
+                if sc.len() != chars.len() || end > sc.len() {
+                    continue;
+                }
+                let part: String = sc[start..end].iter().collect();
+                let cls = nova_norm(&part);
+                *mass.entry(cls.clone()).or_insert(0.0) += *w;
+                let entry = shown.entry(cls).or_insert((-1.0, String::new()));
+                if *w > entry.0 {
+                    *entry = (*w, part);
+                }
+            }
+            let cur: String = chars[start..end].iter().collect();
+            let cls = nova_norm(&cur);
+            let confidence = mass.get(&cls).copied().unwrap_or(0.0);
+            let (alt_text, alt_conf) = mass
+                .iter()
+                .filter(|(k, _)| **k != cls)
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(k, v)| {
+                    (
+                        shown.get(k).map(|(_, t)| t.clone()).unwrap_or_default(),
+                        *v,
+                    )
+                })
+                .unwrap_or_default();
+
+            // 词频份额：星语 `span_weights` 用同编码候选的相对权重；紫块只在词频也支持别的写法时出现。
+            let freq = lexicon_span_shares(lexicon, &syllables[start..end], &chars[start..end]);
+            let own_freq = freq.get(&cur).copied();
+            let corrected = if end - start == 1 && own_freq.is_none() && !freq.is_empty() {
+                true
+            } else if let Some(own) = own_freq {
+                freq.iter().any(|(text, share)| text != &cur && *share > own)
+            } else {
+                false
+            };
+
+            let mut alternatives: Vec<NovaAlternative> = freq
+                .iter()
+                .filter(|(text, _)| *text != &cur)
+                .map(|(text, share)| NovaAlternative {
+                    text: text.clone(),
+                    confidence: *share,
+                })
+                .collect();
+            if !alt_text.is_empty() && alt_text != cur {
+                if let Some(existing) = alternatives.iter_mut().find(|a| a.text == alt_text) {
+                    existing.confidence = existing.confidence.max(alt_conf);
+                } else {
+                    alternatives.push(NovaAlternative {
+                        text: alt_text,
+                        confidence: alt_conf,
+                    });
+                }
+            }
+            alternatives.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
+            alternatives.truncate(8);
+
+            blocks.push(NovaBlock {
+                text: cur,
+                start,
+                end,
+                confidence,
+                alternatives,
+                pinned: false,
+                focused: false,
+                corrected,
+                uncertain: confidence < NOVA_TAU,
+            });
+        }
+        cand.blocks = blocks;
+    }
+}
 
 /// 前缀 → 下一 token 的 Top-256 对数概率缓存。整句重选与字级 beam 共用；
 /// 用 `Arc` 包一层，让命中缓存时只复制一个指针，而不是复制两万多个 `(id, logprob)`。
@@ -730,10 +989,15 @@ impl NovaGenerator {
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
         scored
             .into_iter()
-            .map(|(text, _, score)| NovaCandidate {
-                text,
-                score,
-                syllables: Vec::new(),
+            .map(|(text, _, score)| {
+                let full_score = score * text.chars().count().max(1) as f64;
+                NovaCandidate {
+                    text,
+                    score,
+                    full_score,
+                    syllables: Vec::new(),
+                    blocks: Vec::new(),
+                }
             })
             .collect()
     }
@@ -948,12 +1212,15 @@ impl NovaGenerator {
             .filter(|b| b.syllable_index == syllables.len())
             .map(|b| NovaCandidate {
                 score: b.score / syllables.len() as f64,
+                full_score: b.score,
                 text: b.text,
                 syllables: syllables.to_vec(),
+                blocks: Vec::new(),
             })
             .collect();
         out.sort_by(|a, b| b.score.total_cmp(&a.score));
         out.dedup_by(|a, b| a.text == b.text);
+        attach_nova_blocks(&mut out, &self.lexicon, syllables);
         out
     }
 
@@ -1087,12 +1354,15 @@ impl NovaGenerator {
             .into_iter()
             .map(|(_, text, score)| NovaCandidate {
                 score: score / syllables.len() as f64,
+                full_score: score,
                 text,
                 syllables: syllables.to_vec(),
+                blocks: Vec::new(),
             })
             .collect();
         out.sort_by(|a, b| b.score.total_cmp(&a.score));
         out.dedup_by(|a, b| a.text == b.text);
+        attach_nova_blocks(&mut out, &self.lexicon, syllables);
         out
     }
 }
@@ -1449,5 +1719,56 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "首选偏离目标句: {bad:?}");
+    }
+
+    /// 星语把 的/地/得、他/她/它 视为同一类，份额不会被同音写法摊薄。
+    #[test]
+    fn nova_norm_merges_homophone_classes() {
+        assert_eq!(nova_norm("我的"), "我的");
+        assert_eq!(nova_norm("的地得"), "的的的");
+        assert_eq!(nova_norm("他们她们它们"), "他们他们他们");
+    }
+
+    /// 词块置信度必须来自整句 softmax，而不是平均每字 logprob；
+    /// 多个近似整句平分概率时，词块应被标成橙色（低于 tau）。
+    #[test]
+    fn attach_nova_blocks_uses_sentence_softmax() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(&root).unwrap();
+        let syllables = vec!["ni".to_string(), "hao".to_string()];
+        // 20 个完全不同的同长度整句平分概率：任一写法的 share = 1/20 < tau。
+        let mut candidates: Vec<NovaCandidate> = (0..20)
+            .map(|i| {
+                let ch = char::from_u32(0x4F00 + i).unwrap();
+                let text = format!("{ch}好");
+                NovaCandidate {
+                    text,
+                    score: -2.0,
+                    full_score: -2.0,
+                    syllables: syllables.clone(),
+                    blocks: Vec::new(),
+                }
+            })
+            .collect();
+        attach_nova_blocks(&mut candidates, &lexicon, &syllables);
+        let top = &candidates[0];
+        assert!(!top.blocks.is_empty(), "应按词库切出至少一个词块");
+        assert!(
+            top.blocks
+                .iter()
+                .all(|b| (0.0..=1.0).contains(&b.confidence)),
+            "share 必须落在 0..1"
+        );
+        // 20 句同分：单个写法的 share 远低于星语 tau=0.075，应标橙并提供替换。
+        assert!(
+            top.blocks.iter().any(|b| b.uncertain),
+            "低 share 词块必须可标橙: {:?}",
+            top.blocks
+        );
     }
 }

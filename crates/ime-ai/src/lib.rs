@@ -26,7 +26,9 @@ pub use inprocess::{
     choose_with_user_priors, USER_PRIOR_WEIGHT, EXPLICIT_CHOICE_PRIOR_FACTOR, UserMemory, scores_are_usable,
 };
 pub use local_engine::{AiRerankReport, CachedContextState, OnDeviceAiEngine};
-pub use nova::{NovaCandidate, NovaConfig, NovaEngine, NovaGenerator, NovaScheduler};
+pub use nova::{
+    NovaAlternative, NovaBlock, NovaCandidate, NovaConfig, NovaEngine, NovaGenerator, NovaScheduler,
+};
 #[cfg(feature = "managed-llm")]
 pub use managed_llm::{
     BuiltinModelTier, ManagedLocalLlm, NovaModelTier, MANAGED_LLM_BASE_URL, MANAGED_LLM_PORT,

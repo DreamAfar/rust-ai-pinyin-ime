@@ -12,7 +12,8 @@
 
 use crate::cand_theme::CandTheme;
 use crate::cand_ui::{
-    self, CandCandidate, CandFonts, CandLayout, CandSentence, CandSyllable, CandView, MeasureDc,
+    self, CandBlock, CandBlockColor, CandCandidate, CandFonts, CandLayout, CandSentence,
+    CandSyllable, CandView, MeasureDc,
 };
 use crate::tsf_com::{TsfCandidateOverlay, TSF_IPC_PORT};
 use std::ffi::c_void;
@@ -312,6 +313,30 @@ fn build_view(o: &TsfCandidateOverlay) -> CandView {
             selected: !o.sentence_selected && i == o.selected,
             hover: false,
             ai: o.candidate_ai.get(i).copied().unwrap_or(false),
+            blocks: o
+                .candidate_blocks
+                .get(i)
+                .map(|blocks| {
+                    blocks
+                        .iter()
+                        .map(|b| CandBlock {
+                            text: b.text.clone(),
+                            color: if b.pinned {
+                                CandBlockColor::Green
+                            } else if b.corrected {
+                                CandBlockColor::Purple
+                            } else if b.uncertain {
+                                CandBlockColor::Orange
+                            } else if b.focused {
+                                CandBlockColor::Focus
+                            } else {
+                                CandBlockColor::Blue
+                            },
+                            alt_count: b.alternatives.len(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
         .collect();
     CandView {
@@ -321,6 +346,7 @@ fn build_view(o: &TsfCandidateOverlay) -> CandView {
         candidates,
         ghost: None,
         ghost_hover: false,
+        alt: None,
         tool_hover: None,
         prev_enabled: o.has_prev_page,
         next_enabled: o.has_next_page,

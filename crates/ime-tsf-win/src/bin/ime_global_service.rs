@@ -24,13 +24,15 @@ use ime_tsf_win::{
     invalidate_tsf_active_cache, is_shell_appcontainer_host, is_tsf_com_registered,
     registered_tip_dll_path, registered_tip_dll_path_x86, send_tsf_ipc,
     CandTheme, CandidateAppearance, CandidateLayout, CandidateWindowViewModel, ImePersistentConfig,
-    KeyAction, LocalModelMode, OverlayAppearance, PreeditMode, TsfCandidateOverlay, TsfIpcRequest, TsfIpcResponse,
+    KeyAction, LocalModelMode, OverlayAppearance, PreeditMode, TsfCandidateOverlay, TsfIpcRequest,
+    TsfIpcResponse, TsfNovaAlternative, TsfNovaBlock,
     TsfKeySession, VirtualKey, TSF_IPC_PORT, OverlayPush, WM_APP_TSF_CANCEL_COMPOSITION,
     WM_APP_TSF_OVERLAY_ANCHOR, WM_APP_TSF_OVERLAY_REGISTER, WM_APP_TSF_SHIFT_ARMED,
     WM_APP_TSF_TIP_STATE,
 };
 use ime_tsf_win::cand_ui::{
-    CandCandidate, CandFonts, CandLayout, CandSentence, CandSyllable, CandView, SpotKind,
+    CandAltItem, CandAltView, CandBlock, CandBlockColor, CandCandidate, CandFonts, CandLayout,
+    CandSentence, CandSyllable, CandView, SpotKind,
 };
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
@@ -1297,6 +1299,36 @@ fn overlay_candidate_ai(vm: &CandidateWindowViewModel) -> Vec<bool> {
         .collect()
 }
 
+/// 星语式词块语义随候选数据一起推给宿主内候选窗，保证两处颜色一致。
+fn overlay_candidate_blocks(vm: &CandidateWindowViewModel) -> Vec<Vec<TsfNovaBlock>> {
+    vm.candidate_blocks
+        .iter()
+        .map(|blocks| {
+            blocks
+                .iter()
+                .map(|b| TsfNovaBlock {
+                    text: b.text.clone(),
+                    start: b.start,
+                    end: b.end,
+                    confidence: b.confidence,
+                    alternatives: b
+                        .alternatives
+                        .iter()
+                        .map(|a| TsfNovaAlternative {
+                            text: a.text.clone(),
+                            confidence: a.confidence,
+                        })
+                        .collect(),
+                    pinned: b.pinned,
+                    focused: b.focused,
+                    corrected: b.corrected,
+                    uncertain: b.uncertain,
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// 当前页是否还有上一页 / 下一页。
 fn overlay_page_flags(vm: &CandidateWindowViewModel) -> (bool, bool) {
     let has_prev = vm.page_index > 0;
@@ -1917,6 +1949,9 @@ enum CandHitZone {
     CommitFullSentenceBtn,
     ClearPinyinBtn,
     CandidateRow(usize),
+    /// 星语词块热区 `(候选下标, 词块下标)`。
+    NovaBlock(usize, usize),
+    NovaAlt(usize),
     AcceptGhostBtn,
 }
 
@@ -1936,6 +1971,16 @@ struct CandHotspot {
     zone: CandHitZone,
 }
 
+/// 用户点开某个星语词块后的快速替换列状态。
+#[derive(Clone, Debug)]
+struct NovaAltMenu {
+    visible_idx: usize,
+    start: usize,
+    end: usize,
+    title: String,
+    alts: Vec<(String, f32)>,
+}
+
 struct GlobalImeState {
     session: TsfKeySession,
     /// 与 `session.core` 共享同一份词库映射；设置页切换 GPT-2 模式时用它重建生成器。
@@ -1950,6 +1995,7 @@ struct GlobalImeState {
     hwnd_settings: isize,
     settings_ctrls: SettingsControls,
     cand_hover: CandHitZone,
+    nova_alt_menu: Option<NovaAltMenu>,
     status_hover: StatusHitZone,
     cand_pos: (i32, i32),
     status_pos: (i32, i32),
@@ -1963,6 +2009,7 @@ struct GlobalImeState {
 /// 真正取消当前组合。焦点丢失/进程切换/停用都必须走这里，而不是手工 clear 三个字段——
 /// 后者会留下锁定词块、翻页位置、幽灵文本，并在下一次组合里以「旧输入残留 / 候选栏漂移」的形式出现。
 fn cancel_composition_state(st: &mut GlobalImeState) {
+    st.nova_alt_menu = None;
     if st.session.is_composing()
         || !st.session.current_candidates.is_empty()
         || st.session.pending_ghost_text.is_some()
@@ -2921,8 +2968,44 @@ fn build_cand_view(
             selected: !vm.full_sentence_selected && idx == vm.selected_candidate_index,
             hover: hover == CandHitZone::CandidateRow(idx),
             ai: candidate_is_model_generated(&cand.tag),
+            blocks: vm
+                .candidate_blocks
+                .get(idx)
+                .map(|blocks| {
+                    blocks
+                        .iter()
+                        .map(|b| CandBlock {
+                            text: b.text.clone(),
+                            color: if b.pinned {
+                                CandBlockColor::Green
+                            } else if b.corrected {
+                                CandBlockColor::Purple
+                            } else if b.uncertain {
+                                CandBlockColor::Orange
+                            } else if b.focused {
+                                CandBlockColor::Focus
+                            } else {
+                                CandBlockColor::Blue
+                            },
+                            alt_count: b.alternatives.len(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
         .collect();
+
+    let alt = st.nova_alt_menu.as_ref().map(|menu| CandAltView {
+        title: menu.title.clone(),
+        items: menu
+            .alts
+            .iter()
+            .map(|(text, share)| CandAltItem {
+                text: text.clone(),
+                share: *share,
+            })
+            .collect(),
+    });
 
     let tool_hover = match hover {
         CandHitZone::PrevSyllableBtn => Some(SpotKind::PrevSyllable),
@@ -2938,6 +3021,7 @@ fn build_cand_view(
         candidates,
         ghost: ghost.map(|g| g.to_string()),
         ghost_hover: hover == CandHitZone::AcceptGhostBtn,
+        alt,
         tool_hover,
         prev_enabled: vm.page_index > 0,
         next_enabled: (vm.page_index + 1) * vm.page_size.max(1) < vm.total_candidates,
@@ -2969,6 +3053,10 @@ unsafe fn compute_cand_layout(view: &CandView) -> (i32, i32, Vec<CandHotspot>) {
             SpotKind::ClearPinyin => CandHitZone::ClearPinyinBtn,
             SpotKind::Sentence => CandHitZone::CommitFullSentenceBtn,
             SpotKind::Candidate(i) => CandHitZone::CandidateRow(i),
+            SpotKind::NovaBlock(c, b) => CandHitZone::NovaBlock(c, b),
+            SpotKind::NovaAlt(i) if i != usize::MAX => CandHitZone::NovaAlt(i),
+            // 备选列空白处也当作「关闭」处理。
+            SpotKind::NovaAlt(_) => CandHitZone::None,
             SpotKind::PrevPage => CandHitZone::PrevPageBtn,
             SpotKind::NextPage => CandHitZone::NextPageBtn,
             SpotKind::AcceptGhost => CandHitZone::AcceptGhostBtn,
@@ -3436,10 +3524,40 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                     }
                     debug_log_caret(&format!("  -> cand_pos=({},{})", st.cand_pos.0, st.cand_pos.1));
 
+                    // 星语快速替换列打开时，数字键直接选备选，Esc 收起。
+                    let mut alt_handled = false;
+                    if st.nova_alt_menu.is_some() {
+                        if vk == 0x1B {
+                            st.nova_alt_menu = None;
+                            resp.eaten = true;
+                            need_ui_sync = true;
+                            alt_handled = true;
+                        } else if (0x31..=0x39).contains(&vk) {
+                            let idx = (vk - 0x31) as usize;
+                            if let Some(menu) = st.nova_alt_menu.take() {
+                                if let Some((text, _)) = menu.alts.get(idx).cloned() {
+                                    st.session.replace_nova_block(
+                                        menu.visible_idx,
+                                        menu.start,
+                                        menu.end,
+                                        &text,
+                                    );
+                                }
+                            }
+                            resp.eaten = true;
+                            need_ui_sync = true;
+                            alt_handled = true;
+                        } else {
+                            // 继续输入其它键时自动收起备选列，再按正常输入流程处理。
+                            st.nova_alt_menu = None;
+                            need_ui_sync = true;
+                        }
+                    }
+
                     // 单 Delete：忘掉当前高亮候选的个人记忆（微软拼音 / 搜狗 / QQ 都是这个习惯）。
                     // 只删个人记忆，系统词库里的词删不掉；删到后按新词库重排，候选随响应推回宿主。
                     // 光标在编码中间时这里返回 false，继续往下走正常的删字母逻辑。
-                    if try_delete_candidate_memory(st, vk, req.shift, req.ctrl, req.alt) {
+                    if !alt_handled && try_delete_candidate_memory(st, vk, req.shift, req.ctrl, req.alt) {
                         resp.eaten = true;
                         need_ui_sync = true;
                     } else if req.ctrl && !req.alt && vk == 0x20 {
@@ -3555,6 +3673,7 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                 let sentence_selected = vm.full_sentence_selected;
                 let candidate_hints = overlay_candidate_hints(&vm);
                 let candidate_ai = overlay_candidate_ai(&vm);
+                let candidate_blocks = overlay_candidate_blocks(&vm);
                 let (has_prev_page, has_next_page) = overlay_page_flags(&vm);
                 let preedit_caret_chars = overlay_preedit_caret_chars(&vm);
                 let preedit_pinned = overlay_preedit_pinned(st, &vm);
@@ -3577,6 +3696,7 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                     sentence_selected,
                     candidate_hints,
                     candidate_ai,
+                    candidate_blocks,
                     has_prev_page,
                     has_next_page,
                     sentence_active_syllable: vm.active_syllable_index.is_some(),
@@ -4143,6 +4263,7 @@ unsafe fn push_overlay_to_inproc_ui() {
             let sentence_selected = vm.full_sentence_selected;
             let candidate_hints = overlay_candidate_hints(&vm);
             let candidate_ai = overlay_candidate_ai(&vm);
+            let candidate_blocks = overlay_candidate_blocks(&vm);
             let (has_prev_page, has_next_page) = overlay_page_flags(&vm);
             let preedit_caret_chars = overlay_preedit_caret_chars(&vm);
             let preedit_pinned = overlay_preedit_pinned(st, &vm);
@@ -4162,6 +4283,7 @@ unsafe fn push_overlay_to_inproc_ui() {
                     sentence_selected,
                     candidate_hints,
                     candidate_ai,
+                    candidate_blocks,
                     has_prev_page,
                     has_next_page,
                     sentence_active_syllable: vm.active_syllable_index.is_some(),
@@ -4494,6 +4616,40 @@ unsafe extern "system" fn wnd_proc_cand(
                         }
                         CandHitZone::ClearPinyinBtn => {
                             st.session.process_key(VirtualKey::Escape);
+                        }
+                        CandHitZone::NovaBlock(cand_idx, block_idx) => {
+                            let vm = st.session.build_view_model();
+                            if let Some(block) = vm
+                                .candidate_blocks
+                                .get(cand_idx)
+                                .and_then(|blocks| blocks.get(block_idx))
+                            {
+                                if !block.alternatives.is_empty() {
+                                    st.nova_alt_menu = Some(NovaAltMenu {
+                                        visible_idx: cand_idx,
+                                        start: block.start,
+                                        end: block.end,
+                                        title: format!("替换「{}」", block.text),
+                                        alts: block
+                                            .alternatives
+                                            .iter()
+                                            .map(|a| (a.text.clone(), a.confidence))
+                                            .collect(),
+                                    });
+                                }
+                            }
+                        }
+                        CandHitZone::NovaAlt(idx) => {
+                            if let Some(menu) = st.nova_alt_menu.take() {
+                                if let Some((text, _)) = menu.alts.get(idx).cloned() {
+                                    st.session.replace_nova_block(
+                                        menu.visible_idx,
+                                        menu.start,
+                                        menu.end,
+                                        &text,
+                                    );
+                                }
+                            }
                         }
                         CandHitZone::CandidateRow(idx) => {
                             if let KeyAction::EatAndCommit { committed_text, .. } =
@@ -8666,6 +8822,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             hwnd_settings: 0,
             settings_ctrls: SettingsControls::default(),
             cand_hover: CandHitZone::None,
+            nova_alt_menu: None,
             status_hover: StatusHitZone::None,
             cand_pos: init_cand_pos,
             status_pos: init_status_pos,

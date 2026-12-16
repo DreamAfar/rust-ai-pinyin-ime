@@ -9,8 +9,8 @@
 //! 4. **触屏键盘入口**：按下标选词、设置页大小、由宿主注入光标前文本、直接设置场景、取消组合与查询组合状态。
 
 use ime_ai::{
-    DualModeAiOrchestrator, NovaConfig, NovaGenerator, NovaScheduler, OpenAiCompatibleConfig,
-    UserMemory,
+    DualModeAiOrchestrator, NovaBlock, NovaConfig, NovaGenerator, NovaScheduler,
+    OpenAiCompatibleConfig, UserMemory,
 };
 
 pub mod emoji;
@@ -331,6 +331,34 @@ impl VirtualKey {
     }
 }
 
+/// 星语式词块视图：平台层只按语义 flag 选颜色，不自己算置信度。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CandidateBlockAlternative {
+    pub text: String,
+    pub confidence: f32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CandidateBlockView {
+    pub text: String,
+    /// 句内字符下标 `[start, end)`，用于把点击热区映射回输入按键区间。
+    pub start: usize,
+    pub end: usize,
+    pub confidence: f32,
+    #[serde(default)]
+    pub alternatives: Vec<CandidateBlockAlternative>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub focused: bool,
+    /// 词频首选被模型推翻：紫。
+    #[serde(default)]
+    pub corrected: bool,
+    /// 模型认同度低于 tau：橙。
+    #[serde(default)]
+    pub uncertain: bool,
+}
+
 /// 候选框悬浮窗渲染所需的完整视图数据
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CandidateWindowViewModel {
@@ -340,6 +368,9 @@ pub struct CandidateWindowViewModel {
     pub page_size: usize,
     pub total_candidates: usize,
     pub visible_candidates: Vec<Candidate>,
+    /// 与 `visible_candidates` 一一对应的星语式词块；非 Nova 候选为空数组。
+    #[serde(default)]
+    pub candidate_blocks: Vec<Vec<CandidateBlockView>>,
     /// 当前页内通过上下键高亮的候选项下标 (`0..visible_candidates.len()`)
     pub selected_candidate_index: usize,
     /// 是否通过按上方向键 `↑` 选中了第 2 行的「整句」预览项（选中时按空格直接将整句上屏）
@@ -538,6 +569,42 @@ fn build_nova_candidate_spans(
     (segment_spans, syllable_spans)
 }
 
+/// 把 Nova 生成器算出的词块转成与平台无关、可 IPC 序列化的视图数据。
+/// pinned / focused 是会话层才知道的状态，在这里补上；颜色仍由平台按语义 flag 决定。
+fn to_candidate_block_views(
+    blocks: &[NovaBlock],
+    text: &str,
+    active_syllable: Option<usize>,
+    pinned_ranges: &[(usize, usize)],
+) -> Vec<CandidateBlockView> {
+    let char_len = text.chars().count();
+    blocks
+        .iter()
+        .map(|b| {
+            let pinned = pinned_ranges.iter().any(|&(s, e)| b.start >= s && b.end <= e);
+            let focused = active_syllable.is_some_and(|idx| idx >= b.start && idx < b.end);
+            CandidateBlockView {
+                text: b.text.clone(),
+                start: b.start.min(char_len),
+                end: b.end.min(char_len),
+                confidence: b.confidence as f32,
+                alternatives: b
+                    .alternatives
+                    .iter()
+                    .map(|a| CandidateBlockAlternative {
+                        text: a.text.clone(),
+                        confidence: a.confidence as f32,
+                    })
+                    .collect(),
+                pinned,
+                focused,
+                corrected: b.corrected,
+                uncertain: b.uncertain,
+            }
+        })
+        .collect()
+}
+
 /// TSF 文本输入会话状态机（遵循主流输入法标准逻辑：拼音光标移动 + 光标处直接增删改拼音 + 光标音节联动选词）
 pub struct KeySession {
     pub core: ImeCoreEngine,
@@ -565,6 +632,8 @@ pub struct KeySession {
     /// 本轮输入是否因光标跳到非句首音节选词而自动锁定了光标前未手动选择的默认前缀
     pub had_auto_prefix_lock: bool,
     pub current_candidates: Vec<Candidate>,
+    /// 本轮 Nova 候选的星语式词块，按候选文本索引；`build_view_model` 把它挂到可见候选上。
+    nova_blocks_by_text: HashMap<String, Vec<CandidateBlockView>>,
     pub current_page: usize,
     pub page_size: usize,
     /// 当前页面中由上下方向键选中的高亮候选词下标 (`0..page_size`)
@@ -625,6 +694,7 @@ impl KeySession {
             last_op_was_pinyin_edit: false,
             had_auto_prefix_lock: false,
             current_candidates: Vec::new(),
+            nova_blocks_by_text: HashMap::new(),
             current_page: 0,
             page_size: 5,
             selected_candidate_index: 0,
@@ -977,6 +1047,48 @@ impl KeySession {
         self.current_page = 0;
         self.selected_candidate_index = 0;
         self.recompute_candidates();
+    }
+
+    /// 星语式快速替换：把第 `visible_idx` 条候选的第 `[start, end)` 个字符块
+    /// 锁成 `alt_text`，后续整句重算会保留这个选择（等价于星语 `NOVA_ACTION_PIN`）。
+    pub fn replace_nova_block(
+        &mut self,
+        visible_idx: usize,
+        start: usize,
+        end: usize,
+        alt_text: &str,
+    ) -> bool {
+        let global = self.current_page * self.page_size + visible_idx;
+        let Some(cand) = self.current_candidates.get(global).cloned() else {
+            return false;
+        };
+        let char_len = cand.text.chars().count();
+        if start >= end || end > char_len || cand.syllable_spans.len() != char_len {
+            return false;
+        }
+        let (Some(first), Some(last)) = (
+            cand.syllable_spans.get(start),
+            cand.syllable_spans.get(end - 1),
+        ) else {
+            return false;
+        };
+        if alt_text.chars().count() == 0 || alt_text.chars().count() > 8 {
+            return false;
+        }
+        let (s, e) = (first.start, last.end);
+        if self.sentence_before_pins.is_empty() {
+            self.sentence_before_pins = cand.text.clone();
+        }
+        self.pinned_segments
+            .retain(|&ps, value| value.0 <= s || ps >= e);
+        self.pinned_segments.insert(s, (e, alt_text.to_string()));
+        self.current_page = 0;
+        self.selected_candidate_index = 0;
+        self.cursor_pos = self.input_buffer.len();
+        self.cursor_syllable_mode = false;
+        self.full_sentence_selected = false;
+        self.recompute_candidates();
+        true
     }
 
     /// 鼠标点击回到整句模式（或按 End 键跳回拼音末尾）
@@ -1702,6 +1814,7 @@ impl KeySession {
 
     pub fn recompute_candidates(&mut self) {
         self.cursor_pos = self.cursor_pos.min(self.input_buffer.len());
+        self.nova_blocks_by_text.clear();
         let context: &str = self
             .host_context
             .as_deref()
@@ -1742,6 +1855,24 @@ impl KeySession {
                 .map(|c| c.l1_cost)
                 .unwrap_or(0.0);
             let nova_gpt2_mode = self.local_model_mode == LocalModelMode::NovaGpt2;
+            // 词块视图要的 pinned/focused 是字符下标；这里先把输入的字节区间换算成音节序号。
+            let active_syllable = self.active_syllable_index();
+            let pinned_char_ranges: Vec<(usize, usize)> = self
+                .pinned_segments
+                .iter()
+                .filter_map(|(&s, &(e, _))| {
+                    let covered: Vec<usize> = spans
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, sp)| sp.start >= s && sp.end <= e)
+                        .map(|(i, _)| i)
+                        .collect();
+                    covered
+                        .first()
+                        .zip(covered.last())
+                        .map(|(&a, &b)| (a, b + 1))
+                })
+                .collect();
             for (rank, generated) in hits.into_iter().take(4).enumerate() {
                 if generated.text.chars().count() != spans.len() || !generated.score.is_finite() {
                     continue;
@@ -1749,6 +1880,14 @@ impl KeySession {
                 if nova_gpt2_mode && nova_promoted.is_none() {
                     nova_promoted = Some(generated.text.clone());
                 }
+                let block_views = to_candidate_block_views(
+                    &generated.blocks,
+                    &generated.text,
+                    active_syllable,
+                    &pinned_char_ranges,
+                );
+                self.nova_blocks_by_text
+                    .insert(generated.text.clone(), block_views);
                 let (new_segment_spans, new_syllable_spans) =
                     build_nova_candidate_spans(&generated.text, spans);
                 let segments = generated
@@ -2605,6 +2744,15 @@ impl KeySession {
             let (s, e) = (s.min(n), e.min(n));
             (s < e).then_some((s, e))
         });
+        let candidate_blocks = visible_candidates
+            .iter()
+            .map(|c| {
+                self.nova_blocks_by_text
+                    .get(&c.text)
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>();
 
         CandidateWindowViewModel {
             visible: true,
@@ -2613,6 +2761,7 @@ impl KeySession {
             page_size: self.page_size,
             total_candidates: self.current_candidates.len(),
             visible_candidates,
+            candidate_blocks,
             selected_candidate_index: selected_idx,
             full_sentence_selected: self.full_sentence_selected,
             active_scene_label: self.active_scene.label().to_string(),
@@ -3290,6 +3439,41 @@ mod tests {
             .to_path_buf();
         let lexicon = CompiledLexicon::load_or_build_default(root).unwrap();
         KeySession::new(ImeCoreEngine::new(lexicon), DualModeAiOrchestrator::default())
+    }
+
+    /// 星语快速替换点击词块后必须变成锁定片段，否则下一次 Nova 异步刷新会把它冲掉。
+    #[test]
+    fn nova_quick_replacement_pins_block() {
+        let mut session = new_test_session();
+        session.input_buffer = "nihao".to_string();
+        session.cursor_pos = session.input_buffer.len();
+        let syllable_spans = vec![
+            SegmentSpan::plain(0, 2, "你", "ni"),
+            SegmentSpan::plain(2, 5, "好", "hao"),
+        ];
+        session.current_candidates = vec![Candidate {
+            text: "你好".to_string(),
+            preedit: "nihao".to_string(),
+            consumed_len: session.input_buffer.len(),
+            l1_cost: 0.0,
+            final_score: 0.0,
+            ai_boosted: false,
+            tag: "[Nova test]".to_string(),
+            pronunciation_hint: None,
+            segments: vec!["你".to_string(), "好".to_string()],
+            segment_spans: vec![
+                SegmentSpan::plain(0, 3, "你", "ni"),
+                SegmentSpan::plain(3, 6, "好", "hao"),
+            ],
+            syllable_spans: syllable_spans.clone(),
+        }];
+        assert!(session.replace_nova_block(0, 0, 1, "您"));
+        assert_eq!(
+            session.pinned_segments.get(&0).map(|(end, text)| (*end, text.as_str())),
+            Some((2, "您")),
+            "应按输入按键字节区间锁定被替换的词块"
+        );
+        assert_eq!(session.nova_blocks_by_text.len(), 0);
     }
 
     fn type_str(session: &mut KeySession, s: &str) {

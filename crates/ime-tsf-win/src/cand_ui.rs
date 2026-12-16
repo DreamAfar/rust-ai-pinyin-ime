@@ -118,6 +118,10 @@ pub enum SpotKind {
     ClearPinyin,
     Sentence,
     Candidate(usize),
+    /// 星语式词块热区：(候选下标, 词块下标)。
+    NovaBlock(usize, usize),
+    /// 快速替换列中的第 N 个备选。
+    NovaAlt(usize),
     PrevPage,
     NextPage,
     AcceptGhost,
@@ -198,6 +202,24 @@ pub struct CandSentence {
     pub active_syllable: bool,
 }
 
+/// 星语 `nova_ui_block_color()` 的语义色，不含具体 RGB。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CandBlockColor {
+    #[default]
+    Blue,
+    Purple,
+    Orange,
+    Green,
+    Focus,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CandBlock {
+    pub text: String,
+    pub color: CandBlockColor,
+    pub alt_count: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CandCandidate {
     /// 显示的序号（1 起始）
@@ -207,6 +229,20 @@ pub struct CandCandidate {
     pub selected: bool,
     pub hover: bool,
     pub ai: bool,
+    /// 非空时按词块分段着色；为空时退回整条纯文本绘制。
+    pub blocks: Vec<CandBlock>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CandAltItem {
+    pub text: String,
+    pub share: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CandAltView {
+    pub title: String,
+    pub items: Vec<CandAltItem>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -218,6 +254,8 @@ pub struct CandView {
     /// 幽灵续写文本（AI 续写提示）；存在时窗口只画一行采纳提示。
     pub ghost: Option<String>,
     pub ghost_hover: bool,
+    /// 星语式快速替换列；存在时窗口只画这张备选列表。
+    pub alt: Option<CandAltView>,
     pub tool_hover: Option<SpotKind>,
     pub prev_enabled: bool,
     pub next_enabled: bool,
@@ -346,6 +384,38 @@ pub fn layout_cand<F: Fn(FontKind, &str) -> i32>(
         };
     }
 
+    // 星语快速替换列：点词块后临时占用候选窗，数字键或再次点击即替换。
+    if let Some(alt) = &view.alt {
+        let row_h = px(24, s);
+        let title_w = measure(FontKind::SmallB, &alt.title);
+        let mut item_w = 0;
+        for (idx, item) in alt.items.iter().enumerate() {
+            item_w = item_w.max(measure(FontKind::Cand, &alt_line(idx, item)));
+        }
+        let w = (title_w.max(item_w) + px(36, s))
+            .clamp(px(220, s).min(max_w), max_w);
+        let h = px(12, s) + row_h * (alt.items.len().max(1) as i32 + 1);
+        let mut spots = vec![mk(
+            px(4, s),
+            px(4, s),
+            w - px(4, s),
+            h - px(4, s),
+            SpotKind::NovaAlt(usize::MAX),
+        )];
+        for (idx, item) in alt.items.iter().enumerate() {
+            let top = px(12, s) + row_h * (idx as i32 + 1);
+            let lw = measure(FontKind::Cand, &alt_line(idx, item)).min(w - px(24, s));
+            spots.push(mk(
+                px(10, s),
+                top,
+                px(10, s) + lw + px(8, s),
+                top + row_h,
+                SpotKind::NovaAlt(idx),
+            ));
+        }
+        return CandLayout { w, h, geom: geo, spots };
+    }
+
     let sep_w = measure(FontKind::Pinyin, "'");
 
     // 第 1 行：拼音音节（紧凑排布，音节之间用 `'` 分隔，尽量一行显示完整编码）
@@ -471,8 +541,34 @@ pub fn layout_cand<F: Fn(FontKind, &str) -> i32>(
         }
         syl_end = syl_rects.last().map(|r| r.2).unwrap_or(px(8, s));
 
+        // 词块热区必须先于整行候选热区入列：命中检测取第一个匹配项。
+        let mut block_spots: Vec<(usize, usize, i32, i32)> = Vec::new();
+        for (idx, cand) in view.candidates.iter().enumerate() {
+            let num_w = measure(FontKind::Num, &format!("{}", cand.num));
+            let mut bx = px(36, s) + num_w;
+            let limit = w - px(18, s);
+            for (bi, block) in cand.blocks.iter().enumerate() {
+                let bw = measure(FontKind::Cand, &block.text);
+                if bx >= limit {
+                    break;
+                }
+                block_spots.push((idx, bi, bx, (bx + bw).min(limit)));
+                bx += bw;
+            }
+        }
+
         let mut spots = Vec::new();
         push_common(&mut spots, &syl_rects, syl_end, w);
+        for (idx, bi, l, r) in block_spots {
+            let top = geo.r3_t + idx as i32 * geo.row_pitch;
+            spots.push(mk(
+                l,
+                top + px(2, s),
+                r,
+                top + geo.row_h - px(6, s),
+                SpotKind::NovaBlock(idx, bi),
+            ));
+        }
         for idx in 0..view.candidates.len() {
             let top = geo.r3_t + idx as i32 * geo.row_pitch;
             spots.push(mk(
@@ -505,6 +601,7 @@ pub fn layout_cand<F: Fn(FontKind, &str) -> i32>(
     // 横排候选
     let arrows_w = 2 * px(C_ARROW_W, s) + px(6, s);
     let mut items: Vec<(usize, i32, i32)> = Vec::new();
+    let mut block_spots: Vec<(usize, usize, i32, i32)> = Vec::new();
     let mut cx = px(8, s);
     for (idx, cand) in view.candidates.iter().enumerate() {
         let num_w = measure(FontKind::Num, &format!("{}", cand.num));
@@ -520,6 +617,17 @@ pub fn layout_cand<F: Fn(FontKind, &str) -> i32>(
             .unwrap_or(0);
         let tw = (measure(FontKind::Cand, &cand.text) + hint_extra).min(remain);
         let iw = fixed + tw;
+        let text_l = cx + px(14, s) + num_w + px(6, s);
+        let mut bx = text_l;
+        let limit = cx + iw - hint_extra;
+        for (bi, block) in cand.blocks.iter().enumerate() {
+            let bw = measure(FontKind::Cand, &block.text);
+            if bx >= limit {
+                break;
+            }
+            block_spots.push((idx, bi, bx, (bx + bw).min(limit)));
+            bx += bw;
+        }
         items.push((idx, cx, cx + iw));
         cx += iw + px(2, s);
     }
@@ -537,6 +645,15 @@ pub fn layout_cand<F: Fn(FontKind, &str) -> i32>(
 
     let mut spots = Vec::new();
     push_common(&mut spots, &syl_rects, syl_end, w);
+    for (idx, bi, l, r) in block_spots {
+        spots.push(mk(
+            l,
+            geo.r3_t + px(2, s),
+            r,
+            geo.r3_t + geo.row_h - px(2, s),
+            SpotKind::NovaBlock(idx, bi),
+        ));
+    }
     for (idx, l, r) in items {
         spots.push(mk(l, geo.r3_t, r, geo.r3_t + geo.row_h, SpotKind::Candidate(idx)));
     }
@@ -969,6 +1086,64 @@ unsafe fn draw_text(
     SelectObject(hdc, old);
 }
 
+fn alt_line(index: usize, item: &CandAltItem) -> String {
+    format!("{}. {}  {:.0}%", index + 1, item.text, item.share * 100.0)
+}
+
+fn block_color(theme: &CandTheme, color: CandBlockColor) -> u32 {
+    match color {
+        CandBlockColor::Blue => theme.nova_blue,
+        CandBlockColor::Purple => theme.nova_purple,
+        CandBlockColor::Orange => theme.nova_orange,
+        CandBlockColor::Green => theme.nova_green,
+        CandBlockColor::Focus => theme.nova_focus,
+    }
+}
+
+/// 画一条候选的文字：有词块时逐块用星语语义色，没有时退回原来的整条文本。
+/// 返回文字实际结束的 x，供后面的注音/AI 圆点定位。
+unsafe fn draw_candidate_text(
+    hdc: Hdc,
+    fonts: &CandFonts,
+    theme: &CandTheme,
+    cand: &CandCandidate,
+    left: i32,
+    top: i32,
+    bottom: i32,
+    right: i32,
+    fallback_color: u32,
+) -> i32 {
+    if cand.blocks.is_empty() {
+        draw_text(
+            hdc,
+            fonts.cand,
+            fallback_color,
+            PRect::new(left, top, right, bottom),
+            &cand.text,
+            T_LINE_FULL,
+        );
+        return left + measure_text(hdc, fonts.cand, &cand.text);
+    }
+    let mut x = left;
+    for block in &cand.blocks {
+        if block.text.is_empty() || x >= right {
+            continue;
+        }
+        let w = measure_text(hdc, fonts.cand, &block.text);
+        let r = (x + w).min(right);
+        draw_text(
+            hdc,
+            fonts.cand,
+            block_color(theme, block.color),
+            PRect::new(x, top, r, bottom),
+            &block.text,
+            T_LINE_FULL,
+        );
+        x = r;
+    }
+    x
+}
+
 /// 共享绘制入口：按 `CandView` + `CandLayout` 画出整个候选面板。
 ///
 /// * `chrome=true`：自绘圆角白底 + 描边（宿主内候选窗）；
@@ -1034,6 +1209,31 @@ pub unsafe fn paint_cand(
                 PRect::new(rc.left + px(12, s), rc.top, rc.right - px(80, s), rc.bottom),
                 &ghost_label(ghost),
                 T_LINE,
+            );
+        }
+        return;
+    }
+
+    // 星语式快速替换列
+    if let Some(alt) = &view.alt {
+        let row_h = px(24, s);
+        draw_text(
+            hdc,
+            fonts.small_b,
+            theme.accent,
+            PRect::new(px(10, s), px(4, s), w - px(8, s), px(12, s) + row_h),
+            &alt.title,
+            T_LINE,
+        );
+        for (idx, item) in alt.items.iter().enumerate() {
+            let top = px(12, s) + row_h * (idx as i32 + 1);
+            draw_text(
+                hdc,
+                fonts.cand,
+                theme.text,
+                PRect::new(px(10, s), top, w - px(8, s), top + row_h),
+                &alt_line(idx, item),
+                T_LINE_FULL,
             );
         }
         return;
@@ -1306,20 +1506,19 @@ pub unsafe fn paint_cand(
             );
             let text_l = rc.left + px(16, s) + num_w + px(12, s);
             let hint_col = if cand.selected { theme.bg } else { theme.muted };
+            let text_end = draw_candidate_text(
+                hdc,
+                fonts,
+                theme,
+                cand,
+                text_l,
+                rc.top,
+                rc.bottom,
+                rc.right - px(10, s),
+                text_col,
+            );
             if let Some(hint) = &cand.hint {
-                let cw_txt = measure_text(hdc, fonts.cand, &cand.text);
-                // 多留 4s：GDI 的 GetTextExtentPoint32W 与 DrawText 在 ClearType 下
-                // 可能有 1~2px 舍入差，刚好卡住时会误画省略号。
-                let text_r = (text_l + cw_txt + px(6, s)).min(rc.right - px(10, s));
-                draw_text(
-                    hdc,
-                    fonts.cand,
-                    text_col,
-                    PRect::new(text_l, rc.top, text_r, rc.bottom),
-                    &cand.text,
-                    T_LINE,
-                );
-                let hint_l = text_l + cw_txt + px(5, s);
+                let hint_l = text_end + px(5, s);
                 if hint_l < rc.right - px(12, s) {
                     draw_text(
                         hdc,
@@ -1330,15 +1529,6 @@ pub unsafe fn paint_cand(
                         T_LINE,
                     );
                 }
-            } else {
-                draw_text(
-                    hdc,
-                    fonts.cand,
-                    text_col,
-                    PRect::new(text_l, rc.top, rc.right - px(10, s), rc.bottom),
-                    &cand.text,
-                    T_LINE,
-                );
             }
             if cand.ai {
                 fill_ellipse(
@@ -1401,20 +1591,19 @@ pub unsafe fn paint_cand(
                 T_LINE,
             );
             let text_l = rc.left + px(14, s) + num_w + px(6, s);
+            let text_end = draw_candidate_text(
+                hdc,
+                fonts,
+                theme,
+                cand,
+                text_l,
+                rc.top,
+                rc.bottom,
+                rc.right - px(10, s),
+                theme.text,
+            );
             if let Some(hint) = &cand.hint {
-                let cw_txt = measure_text(hdc, fonts.cand, &cand.text);
-                // 多留 4s：GDI 的 GetTextExtentPoint32W 与 DrawText 在 ClearType 下
-                // 可能有 1~2px 舍入差，刚好卡住时会误画省略号。
-                let text_r = (text_l + cw_txt + px(6, s)).min(rc.right - px(10, s));
-                draw_text(
-                    hdc,
-                    fonts.cand,
-                    theme.text,
-                    PRect::new(text_l, rc.top, text_r, rc.bottom),
-                    &cand.text,
-                    T_LINE,
-                );
-                let hint_l = text_l + cw_txt + px(5, s);
+                let hint_l = text_end + px(5, s);
                 if hint_l < rc.right - px(12, s) {
                     draw_text(
                         hdc,
@@ -1425,15 +1614,6 @@ pub unsafe fn paint_cand(
                         T_LINE,
                     );
                 }
-            } else {
-                draw_text(
-                    hdc,
-                    fonts.cand,
-                    theme.text,
-                    PRect::new(text_l, rc.top, rc.right - px(10, s), rc.bottom),
-                    &cand.text,
-                    T_LINE,
-                );
             }
             if cand.ai {
                 fill_ellipse(

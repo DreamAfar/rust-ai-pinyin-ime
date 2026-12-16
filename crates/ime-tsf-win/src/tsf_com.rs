@@ -50,6 +50,31 @@ pub struct TsfIpcRequest {
     pub pid: u32,
 }
 
+/// 星语式候选词块（跨进程 IPC 用轻量子集）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TsfNovaAlternative {
+    pub text: String,
+    pub confidence: f32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TsfNovaBlock {
+    pub text: String,
+    pub start: usize,
+    pub end: usize,
+    pub confidence: f32,
+    #[serde(default)]
+    pub alternatives: Vec<TsfNovaAlternative>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub focused: bool,
+    #[serde(default)]
+    pub corrected: bool,
+    #[serde(default)]
+    pub uncertain: bool,
+}
+
 /// 供宿主进程内 TSF 候选窗绘制的轻量候选数据。
 ///
 /// 星语（Weasel/Nova）在 Immersive 宿主里用 in-process 面板解决 Z 序问题；
@@ -93,6 +118,9 @@ pub struct TsfCandidateOverlay {
     /// 每条候选是否带 AI 标记（与 `candidates` 同下标）。
     #[serde(default)]
     pub candidate_ai: Vec<bool>,
+    /// 每条候选的星语式词块（与 `candidates` 同下标）。老版本服务不推该字段。
+    #[serde(default)]
+    pub candidate_blocks: Vec<Vec<TsfNovaBlock>>,
     /// 当前页是否还有上一页 / 下一页（决定翻页箭头是否禁用）。
     #[serde(default)]
     pub has_prev_page: bool,
