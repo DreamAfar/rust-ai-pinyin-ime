@@ -74,9 +74,78 @@ final class VoiceInputPanelViewTests: XCTestCase {
     }
 
     func testSenseVoiceModeShowsPauseHintPlaceholder() {
-        let panel = VoiceInputPanelView(frame: CGRect(x: 0, y: 0, width: 393, height: 216))
+        let panel = VoiceInputPanelView(frame: CGRect(x: 0, y: 0, width: 393, height: 266))
         panel.apply(.init(phase: .listening, transcript: "", landscape: false, asrMode: .senseVoice))
         panel.layoutIfNeeded()
         XCTAssertEqual(panel.displayedTranscriptText, "请开始说话，停顿或点完成后出字")
+        XCTAssertEqual(panel.displayedEngineBadgeText, "本地模型")
+    }
+
+    func testFloatingOverlayControlsTimerPauseAndUnfoldedLayout() {
+        for (size, landscape) in [
+            (CGSize(width: 393, height: 266), false),
+            (CGSize(width: 852, height: 200), true),
+            (CGSize(width: 951, height: 258), false),
+        ] {
+            let panel = VoiceInputPanelView(frame: CGRect(origin: .zero, size: size))
+            panel.apply(.init(phase: .listening, transcript: "", landscape: landscape, asrMode: .senseVoice, elapsedSeconds: 65))
+            panel.layoutIfNeeded()
+
+            XCTAssertEqual(panel.displayedTimerText, "1:05")
+            XCTAssertTrue(panel.bounds.contains(panel.cancelButtonFrame), "size=\(size) 取消胶囊超出边界")
+            XCTAssertTrue(panel.bounds.contains(panel.finishButtonFrame), "size=\(size) 发送圆钮超出边界")
+            XCTAssertTrue(panel.bounds.contains(panel.capsuleFrame), "size=\(size) 录音胶囊超出边界")
+            XCTAssertLessThan(panel.cancelButtonFrame.maxX, panel.finishButtonFrame.minX, "size=\(size) 顶部取消与完成按钮重叠")
+            XCTAssertGreaterThanOrEqual(panel.capsuleFrame.minY, panel.finishButtonFrame.maxY, "size=\(size) 胶囊与顶部按钮重叠")
+            XCTAssertEqual(panel.capsuleFrame.midX, panel.bounds.midX, accuracy: 1.5, "size=\(size) 录音胶囊应水平居中")
+
+            // 暂停态提示与计时保持
+            panel.apply(.init(phase: .paused, transcript: "", landscape: landscape, asrMode: .senseVoice, elapsedSeconds: 65))
+            panel.layoutIfNeeded()
+            XCTAssertEqual(panel.displayedTranscriptText, "已暂停录音")
+            XCTAssertEqual(panel.displayedTimerText, "1:05")
+            XCTAssertTrue(panel.displayedHintText.contains("已暂停"))
+        }
+    }
+
+    func testKeyboardRootViewBlursLiveKeyboardBehindFullBoundsVoiceOverlay() {
+        let root = KeyboardRootView(frame: CGRect(x: 0, y: 0, width: 393, height: 266))
+        root.isVoiceActive = true
+        root.layoutIfNeeded()
+
+        let voicePanel = try? XCTUnwrap(root.voicePanelIfLoaded)
+        XCTAssertNotNil(voicePanel)
+        XCTAssertEqual(voicePanel?.frame, root.bounds, "语音毛玻璃悬浮层应覆盖整个键盘根视图")
+        XCTAssertFalse(root.keyboard.isHidden, "底层键盘应保持可见以供毛玻璃实时虚化")
+        XCTAssertFalse(root.keyboard.isUserInteractionEnabled, "语音态应禁止底层键盘响应触摸")
+        XCTAssertFalse(root.toolbar.isUserInteractionEnabled, "语音态应禁止底层工具栏响应触摸")
+
+        root.isVoiceActive = false
+        root.layoutIfNeeded()
+        XCTAssertTrue(root.keyboard.isUserInteractionEnabled)
+        XCTAssertTrue(root.toolbar.isUserInteractionEnabled)
+    }
+
+    func testRecoverableEmptyFailuresShowRetryButtonAndHideOpenAppButton() {
+        let panel = VoiceInputPanelView(frame: CGRect(x: 0, y: 0, width: 393, height: 266))
+
+        for failure: VoiceInputController.VoiceFailure in [
+            .noSpeechDetected,
+            .noAudioCaptured,
+            .audioProcessingFailed,
+            .nativeRecognitionFailed,
+            .noValidText,
+        ] {
+            panel.apply(.init(phase: .failed(failure), transcript: "", landscape: false, asrMode: .senseVoice))
+            panel.layoutIfNeeded()
+            XCTAssertEqual(panel.displayedFailureText, failure.message)
+            XCTAssertTrue(panel.isRetryButtonVisible, "\(failure) 应展示一键「再试一次」按钮")
+            XCTAssertFalse(panel.isOpenAppButtonVisible, "\(failure) 不应误显示「去 App 设置」按钮")
+        }
+
+        panel.apply(.init(phase: .failed(.senseVoiceModelNotInstalled), transcript: "", landscape: false, asrMode: .senseVoice))
+        panel.layoutIfNeeded()
+        XCTAssertTrue(panel.isOpenAppButtonVisible)
+        XCTAssertFalse(panel.isRetryButtonVisible)
     }
 }

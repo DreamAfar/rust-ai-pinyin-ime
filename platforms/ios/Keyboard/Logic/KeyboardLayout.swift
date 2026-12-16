@@ -11,6 +11,12 @@ enum KeyboardPage: Equatable {
 enum KeyAction: Equatable {
     /// 字母（小写；大小写由上档键决定）
     case letter(Character)
+    /// 九宫格字母键（2–9 数字与对应字母组，如 digit: "2", letters: "ABC"）
+    case t9Key(digit: Character, letters: String)
+    /// 九宫格 1 键：空闲时为 `@#` 打开符号面板，输入中为「分词」插入隔音符 `'`
+    case t9Separator
+    /// 九宫格输入中「重输」键（一键清空当前未上屏组合）
+    case t9Clear
     /// 数字或标点，按 ASCII 定义，中文模式下经 PunctuationMap 换成中文标点
     case symbol(String)
     /// 原样上屏的字符（中英文模式都不做全角转换，如 x 上划输入半角 `.`）
@@ -50,10 +56,19 @@ struct KeySpec: Equatable {
         }
     }
 
+    /// 参与多指连打提前提交的输入键（包含九宫格数字字母键）
+    var isTypableKey: Bool {
+        switch action {
+        case .letter, .t9Key, .t9Separator, .symbol, .literal: return true
+        default: return false
+        }
+    }
+
     /// 功能键用深一点的底色
     var isFunctionKey: Bool {
         switch action {
-        case .letter, .symbol, .literal, .space, .toggleLanguage: return false
+        case .literal("\n"): return true
+        case .letter, .t9Key, .t9Separator, .symbol, .literal, .space, .toggleLanguage: return false
         default: return true
         }
     }

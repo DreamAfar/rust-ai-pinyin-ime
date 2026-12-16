@@ -100,20 +100,33 @@ final class AppWalkthroughTests: XCTestCase {
         XCTAssertTrue(button("mode-local").isSelected)
         shot("04-ai-local")
 
-        // 输入设置
-        tab("输入设置")
+        // 语音输入
+        tab("语音输入")
         XCTAssertTrue(button("voiceASRMode-apple").waitForExistence(timeout: 5))
         XCTAssertTrue(button("voiceASRMode-senseVoice").exists)
+        shot("05-voice-apple")
+        button("voiceASRMode-senseVoice").tap()
+        XCTAssertTrue(button("voiceASRMode-senseVoice").isSelected)
+        shot("05-voice-sensevoice")
+        button("voiceASRMode-apple").tap()
+
+        // 输入设置（键盘布局置顶 + 模糊音二级页）
+        tab("输入设置")
+        let fuzzyLink = app.buttons["nav-fuzzyPinyin"].firstMatch
+        scrollTo(fuzzyLink)
+        XCTAssertTrue(fuzzyLink.waitForExistence(timeout: 5))
+        shot("06-input-settings")
+        fuzzyLink.tap()
         let zh = app.switches["toggle-z / zh"].firstMatch
-        scrollTo(zh)
         XCTAssertTrue(zh.waitForExistence(timeout: 5))
         flip(zh)
         let inIng = app.switches["toggle-in / ing"].firstMatch
         scrollTo(inIng)
         flip(inIng)
-        shot("05-input-settings")
-        app.swipeUp()
+        shot("06-fuzzy-pinyin")
+        app.navigationBars.buttons.element(boundBy: 0).tap()
         let haptics = app.switches["toggle-haptics"].firstMatch
+        scrollTo(haptics)
         if haptics.waitForExistence(timeout: 2) { flip(haptics) }
         shot("06-input-settings-bottom")
 

@@ -456,4 +456,351 @@ final class KeyboardLayoutTests: XCTestCase {
             XCTAssertTrue(splitTracker.end(id: "split-\(idx)").trackpadEnded)
         }
     }
+
+    func testNineKeyGeometryAndTouchOnPortraitAndIPhoneDuo() {
+        // 1) 直板机竖屏九宫格：5 列 × 4 行，右下角回车跨 2 行，无重叠且全部落在 bounds 内
+        let portraitBounds = CGRect(x: 0, y: 0, width: 390, height: 216)
+        for showsGlobe in [false, true] {
+            for isComposing in [false, true] {
+                let res = KeyboardGeometry.layoutNineKey(
+                    page: .letters,
+                    showsGlobe: showsGlobe,
+                    isComposing: isComposing,
+                    in: portraitBounds
+                )
+                XCTAssertEqual(res.specs.count, res.frames.count)
+                XCTAssertGreaterThan(res.sideRailFrame.width, 40)
+                XCTAssertGreaterThan(res.sideRailFrame.height, 120)
+                XCTAssertTrue(portraitBounds.contains(res.sideRailFrame))
+
+                // 3×3 九宫格含 1 个分词/@# 键 + 8 个数字字母键 (2–9)
+                let t9Keys = res.specs.filter {
+                    if case .t9Key = $0.action { return true }
+                    return false
+                }
+                XCTAssertEqual(t9Keys.count, 8)
+                XCTAssertEqual(res.specs.filter { $0.action == .t9Separator }.count, 1)
+                XCTAssertEqual(res.specs.filter { $0.action == .t9Clear }.count, isComposing ? 1 : 0)
+                XCTAssertEqual(res.specs.filter { $0.action == .literal("\n") }.count, isComposing ? 0 : 1)
+                XCTAssertEqual(res.specs.filter { $0.action == .globe }.count, showsGlobe ? 1 : 0)
+
+                // 右下角回车键高度应接近 2 倍普通键高
+                let returnIdx = res.specs.firstIndex { $0.action == .returnKey }!
+                let backIdx = res.specs.firstIndex { $0.action == .backspace }!
+                XCTAssertGreaterThan(res.frames[returnIdx].frame.height, res.frames[backIdx].frame.height * 1.8)
+
+                // 所有按键互不重叠且不与左侧竖栏重叠
+                for i in 0..<res.frames.count {
+                    XCTAssertTrue(portraitBounds.insetBy(dx: -0.5, dy: -0.5).contains(res.frames[i].frame))
+                    XCTAssertFalse(res.frames[i].frame.intersects(res.sideRailFrame))
+                    for j in (i + 1)..<res.frames.count {
+                        XCTAssertFalse(res.frames[i].frame.intersects(res.frames[j].frame))
+                    }
+                }
+            }
+        }
+
+        // 2) 九宫格触摸状态机：点击 ABC 触发 .t9Key("2", "ABC")，上划 ABC 触发数字 .literal("2")，多指连打不吞键
+        let layoutRes = KeyboardGeometry.layoutNineKey(page: .letters, showsGlobe: false, isComposing: false, in: portraitBounds)
+        var tracker = KeyboardTouchTracker(specs: layoutRes.specs, frames: layoutRes.frames)
+        let abcIdx = layoutRes.specs.firstIndex { $0.action == .t9Key(digit: "2", letters: "ABC") }!
+        let defIdx = layoutRes.specs.firstIndex { $0.action == .t9Key(digit: "3", letters: "DEF") }!
+        let abcCenter = CGPoint(x: layoutRes.frames[abcIdx].frame.midX, y: layoutRes.frames[abcIdx].frame.midY)
+        let defCenter = CGPoint(x: layoutRes.frames[defIdx].frame.midX, y: layoutRes.frames[defIdx].frame.midY)
+
+        _ = tracker.begin(id: 1, at: abcCenter)
+        XCTAssertEqual(tracker.end(id: 1).triggered, [.t9Key(digit: "2", letters: "ABC")])
+
+        _ = tracker.begin(id: 2, at: abcCenter)
+        let swiped = tracker.move(id: 2, to: CGPoint(x: abcCenter.x, y: abcCenter.y - 26))
+        XCTAssertEqual(swiped.preview?.action, .literal("2"))
+        XCTAssertEqual(tracker.end(id: 2).triggered, [.literal("2")])
+
+        // 多指连打：第一指按住 ABC，第二指按下 DEF → 立即先提交 ABC
+        _ = tracker.begin(id: 3, at: abcCenter)
+        let second = tracker.begin(id: 4, at: defCenter)
+        XCTAssertEqual(second.triggered, [.t9Key(digit: "2", letters: "ABC")])
+        XCTAssertEqual(tracker.end(id: 4).triggered, [.t9Key(digit: "3", letters: "DEF")])
+        _ = tracker.end(id: 3)
+
+        // 3) 九宫格数字小键盘（123）含 0–9 十个数字与小数点
+        let numRes = KeyboardGeometry.layoutNineKey(page: .numbers, showsGlobe: true, isComposing: false, in: portraitBounds)
+        for d in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "."] {
+            XCTAssertTrue(numRes.specs.contains { $0.action == .literal(d) }, "数字小键盘缺少 \(d)")
+        }
+
+        // 4) iPhone Duo 展开态双区九宫格（书本态 951pt / 旋转态 669pt × 右手/左手镜像，均严格避开几何中线）
+        for width in [CGFloat(951), CGFloat(669)] {
+            let duoBounds = CGRect(x: 0, y: 0, width: width, height: 208)
+            let midX = duoBounds.midX
+            let rightHand = KeyboardGeometry.layoutUnfoldedNineKey(in: duoBounds, rightHanded: true)
+            XCTAssertLessThan(rightHand.candidatePanelFrame.maxX, rightHand.keypadFrame.minX)
+            XCTAssertLessThanOrEqual(rightHand.keypadFrame.width, 460)
+            XCTAssertGreaterThanOrEqual(rightHand.candidatePanelFrame.width, 240)
+            XCTAssertGreaterThan(rightHand.keypadFrame.minX, midX, "右手九宫格在 \(width)pt 下不应越过几何中线")
+            XCTAssertLessThan(rightHand.candidatePanelFrame.maxX, midX)
+
+            let leftHand = KeyboardGeometry.layoutUnfoldedNineKey(in: duoBounds, rightHanded: false)
+            XCTAssertLessThan(leftHand.keypadFrame.maxX, leftHand.candidatePanelFrame.minX)
+            XCTAssertEqual(leftHand.keypadFrame.width, rightHand.keypadFrame.width, accuracy: 0.5)
+            XCTAssertLessThan(leftHand.keypadFrame.maxX, midX, "左手九宫格在 \(width)pt 下不应越过几何中线")
+            XCTAssertGreaterThan(leftHand.candidatePanelFrame.minX, midX)
+        }
+
+        // 5) 上划后滑回取消上划：九宫格无普通键放大气泡，滑回必须明确 hidePreview
+        _ = tracker.begin(id: 5, at: abcCenter)
+        XCTAssertEqual(tracker.move(id: 5, to: CGPoint(x: abcCenter.x, y: abcCenter.y - 26)).preview?.action, .literal("2"))
+        let cancelledSwipe = tracker.move(id: 5, to: abcCenter)
+        XCTAssertNil(cancelledSwipe.preview)
+        XCTAssertTrue(cancelledSwipe.hidePreview, "九宫格上划滑回时必须隐藏数字气泡")
+        XCTAssertEqual(tracker.end(id: 5).triggered, [.t9Key(digit: "2", letters: "ABC")])
+    }
+
+    func testQuickSettingsPanelAndUnfoldedNineKeyRootViewLayout() {
+        // 1) 快捷设置面板第三行：左侧全键盘/九宫格分段 + 右侧打开 AI 拼音入口，在直板竖屏与 Duo 展开态下均不重叠
+        for (size, isUnfolded, layoutMode) in [
+            (CGSize(width: 390, height: 216), false, IMESettings.KeyboardLayoutMode.qwerty),
+            (CGSize(width: 390, height: 216), false, IMESettings.KeyboardLayoutMode.nineKey),
+            (CGSize(width: 951, height: 208), true, IMESettings.KeyboardLayoutMode.qwerty),
+            (CGSize(width: 951, height: 208), true, IMESettings.KeyboardLayoutMode.nineKey),
+            (CGSize(width: 669, height: 208), true, IMESettings.KeyboardLayoutMode.nineKey),
+        ] {
+            let panel = QuickSettingsPanelView(frame: CGRect(origin: .zero, size: size))
+            var state = QuickSettingsPanelView.State()
+            state.isUnfolded = isUnfolded
+            state.settings.keyboardLayout = layoutMode
+            state.settings.nineKeyRightHanded = true
+            panel.apply(state)
+            panel.layoutIfNeeded()
+
+            // 第三行包含分段容器与「打开 AI 拼音设置」按钮，均处于面板内且左右互不重叠
+            let allControls = panel.subviews
+            let openBtn = allControls.first { $0.accessibilityLabel == "打开 AI 拼音设置" }
+            XCTAssertNotNil(openBtn)
+            let segmentContainer = allControls.first { view in
+                view.subviews.contains { $0.accessibilityIdentifier == "quickSettings-layout-nineKey" }
+            }
+            XCTAssertNotNil(segmentContainer)
+            if let openBtn, let segmentContainer {
+                XCTAssertGreaterThan(segmentContainer.frame.width, 150)
+                XCTAssertGreaterThan(openBtn.frame.width, 120)
+                XCTAssertLessThan(segmentContainer.frame.maxX, openBtn.frame.minX)
+                XCTAssertTrue(panel.bounds.insetBy(dx: -0.5, dy: -0.5).contains(segmentContainer.frame))
+                XCTAssertTrue(panel.bounds.insetBy(dx: -0.5, dy: -0.5).contains(openBtn.frame))
+            }
+
+            if isUnfolded {
+                let expectedTile = layoutMode == .nineKey ? "九宫格位置" : "分离键盘"
+                XCTAssertTrue(allControls.contains { !$0.isHidden && $0.accessibilityLabel == expectedTile },
+                              "展开态第二行应显示 \(expectedTile)")
+            }
+            if let typoTile = allControls.first(where: { $0.accessibilityLabel == "拼写纠错" }) as? UIControl {
+                XCTAssertEqual(typoTile.accessibilityValue, layoutMode == .nineKey ? "仅全键盘" : "已开启")
+                // H 回归：九宫格下拼写纠错磁贴不可点击、带 .notEnabled 特征，不会触发回调或翻转全键盘设置
+                final class SpyDelegate: QuickSettingsPanelDelegate {
+                    var toggled: [QuickSettingsToggle] = []
+                    func quickSettingsPanel(_ panel: QuickSettingsPanelView, didSelectAIMode mode: IMESettings.AIMode) {}
+                    func quickSettingsPanel(_ panel: QuickSettingsPanelView, didSelectKeyboardLayout layout: IMESettings.KeyboardLayoutMode) {}
+                    func quickSettingsPanel(_ panel: QuickSettingsPanelView, didToggle item: QuickSettingsToggle) { toggled.append(item) }
+                    func quickSettingsPanelDidTapOpenApp(_ panel: QuickSettingsPanelView) {}
+                    func quickSettingsPanelDidTouchDownLink(_ panel: QuickSettingsPanelView) {}
+                }
+                let spy = SpyDelegate()
+                panel.delegate = spy
+                typoTile.sendActions(for: .touchUpInside)
+                if layoutMode == .nineKey {
+                    XCTAssertFalse(typoTile.isEnabled, "九宫格下拼写纠错磁贴应禁用交互")
+                    XCTAssertTrue(typoTile.accessibilityTraits.contains(.notEnabled))
+                    XCTAssertTrue(spy.toggled.isEmpty, "九宫格下点击拼写纠错磁贴不应触发切换回调")
+                } else {
+                    XCTAssertTrue(typoTile.isEnabled)
+                    XCTAssertEqual(spy.toggled, [.typoCorrection])
+                }
+            } else {
+                XCTFail("快捷设置面板缺少拼写纠错磁贴")
+            }
+        }
+
+        // 2) KeyboardRootView 在 iPhone Duo 展开态九宫格下的双区排布与左右手镜像
+        let root = KeyboardRootView(frame: CGRect(x: 0, y: 0, width: 951, height: 258))
+        root.unfolded = true
+        root.unfoldedNineKey = true
+        root.nineKeyRightHanded = true
+        root.isComposing = false
+        root.layoutIfNeeded()
+
+        let panel = try? XCTUnwrap(root.t9CandidatePanelIfLoaded)
+        XCTAssertNotNil(panel)
+        if let panel {
+            XCTAssertFalse(panel.isHidden)
+            XCTAssertLessThan(panel.frame.maxX, root.keyboard.frame.minX)
+            XCTAssertEqual(panel.frame.height, root.keyboard.frame.height - 6, accuracy: 0.5)
+        }
+
+        // 校验左侧竖栏内置滚动容器允许在按钮上拖拽滚动（防止标点/音节列表被 UIButton 吃掉拖拽手势）
+        let rail = T9SideRailView(frame: CGRect(x: 0, y: 0, width: 56, height: 156))
+        rail.apply(.punctuation(T9SideRailView.chinesePunctuation), landscape: false)
+        rail.layoutIfNeeded()
+        if let scroll = rail.subviews.first(where: { $0 is UIScrollView }) as? UIScrollView {
+            XCTAssertTrue(scroll.touchesShouldCancel(in: UIButton()), "在标点/音节按钮上纵向滑动应能平滑滚动列表")
+        } else {
+            XCTFail("T9SideRailView 应包含滚动容器")
+        }
+
+        // 切到左手模式（按键区在左、候选面板在右）
+        root.nineKeyRightHanded = false
+        root.layoutIfNeeded()
+        if let panel = root.t9CandidatePanelIfLoaded {
+            XCTAssertLessThan(root.keyboard.frame.maxX, panel.frame.minX)
+        }
+
+        // 组合态隐藏单行 CandidateBar，顶栏完整让给拼音音节条
+        root.isComposing = true
+        root.layoutIfNeeded()
+        XCTAssertEqual(root.stripIfLoaded?.frame.height, KeyboardRootView.topHeight(landscape: false))
+        XCTAssertTrue(root.barIfLoaded?.isHidden ?? true)
+    }
+
+    /// P1 · 02 端到端集成回归：空闲起手双指重叠连打经由真实 `KeyboardView` + `InputController` + 同步 `apply(isComposing: true)` 刷新，
+    /// 绝不吞掉第二键（覆盖两种松手顺序、连续快速输入 `64426` 与上划输入数字）。
+    func testNineKeyIdleStartTwoFingerRolloverThroughRenderLoop() {
+        final class Bridge: KeyboardViewDelegate {
+            let controller: InputController
+            let keyboardView: KeyboardView
+            init(controller: InputController, keyboardView: KeyboardView) {
+                self.controller = controller
+                self.keyboardView = keyboardView
+            }
+            func keyboardView(_ keyboardView: KeyboardView, didTrigger action: KeyAction) {
+                switch action {
+                case .t9Key(let d, _): controller.typeT9Key(d)
+                case .literal(let s): controller.typeLiteral(s)
+                default: break
+                }
+            }
+            func keyboardViewDidTouchDownKey(_ keyboardView: KeyboardView) {}
+        }
+
+        let engine = RecordingEngine()
+        let output = RecordingTextOutput()
+        let controller = InputController(makeEngine: { engine })
+        controller.output = output
+        var settings = IMESettings()
+        settings.keyboardLayout = .nineKey
+        controller.apply(settings)
+
+        let bounds = CGRect(x: 0, y: 0, width: 390, height: 216)
+        let keyboardView = KeyboardView(frame: bounds)
+        let bridge = Bridge(controller: controller, keyboardView: keyboardView)
+        keyboardView.delegate = bridge
+
+        let syncView: () -> Void = {
+            var cfg = KeyboardView.Config()
+            cfg.page = .letters
+            cfg.chineseMode = controller.isChineseMode
+            cfg.nineKey = controller.isT9ModeActive
+            cfg.isComposing = controller.isComposing
+            cfg.t9SideRailMode = .punctuation(T9SideRailView.chinesePunctuation)
+            keyboardView.apply(cfg)
+            keyboardView.layoutIfNeeded()
+        }
+        controller.onChange = syncView
+        syncView()
+
+        let layout = KeyboardGeometry.layoutNineKey(page: .letters, showsGlobe: false, isComposing: false, in: bounds)
+        func center(of digit: Character) -> CGPoint {
+            let idx = layout.specs.firstIndex {
+                if case .t9Key(let d, _) = $0.action { return d == digit }
+                return false
+            }!
+            return CGPoint(x: layout.frames[idx].frame.midX, y: layout.frames[idx].frame.midY)
+        }
+
+        // 1) 空闲起手双指重叠（先松第一指 6，再松第二指 4）
+        keyboardView.dispatchTouchBegin(id: "f1", at: center(of: "6"))
+        keyboardView.dispatchTouchBegin(id: "f2", at: center(of: "4"))
+        XCTAssertTrue(controller.isComposing, "第二指按下应已触发第一指 6 并进入组合态刷新")
+        keyboardView.dispatchTouchEnd(id: "f1")
+        keyboardView.dispatchTouchEnd(id: "f2")
+        XCTAssertEqual(engine.buffer, "64", "首次刷新绝不能取消第二指 4 的在途触摸")
+
+        // 2) 空闲起手双指重叠（反向松手：先松第二指 4，再松第一指 6）
+        controller.resetComposition()
+        keyboardView.dispatchTouchBegin(id: "g1", at: center(of: "6"))
+        keyboardView.dispatchTouchBegin(id: "g2", at: center(of: "4"))
+        keyboardView.dispatchTouchEnd(id: "g2")
+        keyboardView.dispatchTouchEnd(id: "g1")
+        XCTAssertEqual(engine.buffer, "64")
+
+        // 3) 连续快速 5 键重叠连打 64426
+        controller.resetComposition()
+        let seq: [Character] = ["6", "4", "4", "2", "6"]
+        for (i, d) in seq.enumerated() {
+            keyboardView.dispatchTouchBegin(id: "s\(i)", at: center(of: d))
+            if i > 0 {
+                keyboardView.dispatchTouchEnd(id: "s\(i - 1)")
+            }
+        }
+        keyboardView.dispatchTouchEnd(id: "s\(seq.count - 1)")
+        XCTAssertEqual(engine.buffer, "64426")
+
+        // 4) 空闲上划数字 2 正常直出 "2"
+        controller.resetComposition()
+        let p2 = center(of: "2")
+        keyboardView.dispatchTouchBegin(id: "up2", at: p2)
+        keyboardView.dispatchTouchMove(id: "up2", to: CGPoint(x: p2.x, y: p2.y - 26))
+        keyboardView.dispatchTouchEnd(id: "up2")
+        XCTAssertEqual(output.hostText, "2")
+    }
+
+    /// G 回归：iPhone Duo 展开态九宫格在对称及非对称安全区（如单侧 32pt/44pt 刘海/灵动岛）下，
+    /// 不论左手还是右手模式，键区与候选面板均严格不越过屏幕几何中线 `bounds.midX`。
+    func testUnfoldedNineKeyRespectsGeometricCenterWithAsymmetricSafeAreas() {
+        let widths: [CGFloat] = [669, 951]
+        let safePairs: [(CGFloat, CGFloat)] = [(0, 0), (32, 0), (0, 32), (44, 0), (0, 44)]
+        for width in widths {
+            let bounds = CGRect(x: 0, y: 0, width: width, height: 258)
+            for (leftSafe, rightSafe) in safePairs {
+                for rightHanded in [true, false] {
+                    let frames = KeyboardGeometry.layoutUnfoldedNineKey(
+                        in: bounds,
+                        rightHanded: rightHanded,
+                        leftSafeInset: leftSafe,
+                        rightSafeInset: rightSafe
+                    )
+                    XCTAssertGreaterThan(frames.keypadFrame.width, 0)
+                    XCTAssertGreaterThan(frames.candidatePanelFrame.width, 0)
+                    if rightHanded {
+                        XCTAssertGreaterThanOrEqual(
+                            frames.keypadFrame.minX,
+                            bounds.midX,
+                            "w=\(width) safe=(\(leftSafe),\(rightSafe)) rightHanded 键区越过中线: \(frames.keypadFrame)"
+                        )
+                        XCTAssertLessThanOrEqual(
+                            frames.candidatePanelFrame.maxX,
+                            bounds.midX,
+                            "w=\(width) safe=(\(leftSafe),\(rightSafe)) rightHanded 候选面板越过中线: \(frames.candidatePanelFrame)"
+                        )
+                        XCTAssertEqual(frames.keypadFrame.minX - frames.candidatePanelFrame.maxX, 10, accuracy: 0.5)
+                        XCTAssertLessThanOrEqual(frames.keypadFrame.maxX, bounds.maxX - rightSafe - 8 + 0.5)
+                        XCTAssertGreaterThanOrEqual(frames.candidatePanelFrame.minX, bounds.minX + leftSafe + 8 - 0.5)
+                    } else {
+                        XCTAssertLessThanOrEqual(
+                            frames.keypadFrame.maxX,
+                            bounds.midX,
+                            "w=\(width) safe=(\(leftSafe),\(rightSafe)) leftHanded 键区越过中线: \(frames.keypadFrame)"
+                        )
+                        XCTAssertGreaterThanOrEqual(
+                            frames.candidatePanelFrame.minX,
+                            bounds.midX,
+                            "w=\(width) safe=(\(leftSafe),\(rightSafe)) leftHanded 候选面板越过中线: \(frames.candidatePanelFrame)"
+                        )
+                        XCTAssertEqual(frames.candidatePanelFrame.minX - frames.keypadFrame.maxX, 10, accuracy: 0.5)
+                        XCTAssertGreaterThanOrEqual(frames.keypadFrame.minX, bounds.minX + leftSafe + 8 - 0.5)
+                        XCTAssertLessThanOrEqual(frames.candidatePanelFrame.maxX, bounds.maxX - rightSafe - 8 + 0.5)
+                    }
+                }
+            }
+        }
+    }
 }

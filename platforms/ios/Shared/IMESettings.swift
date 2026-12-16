@@ -23,6 +23,14 @@ struct IMESettings: Codable, Equatable {
         case senseVoice
     }
 
+    /// 中文拼音键盘布局
+    enum KeyboardLayoutMode: String, Codable, CaseIterable {
+        /// 26 键全键盘（展开内屏时支持分离键盘）
+        case qwerty
+        /// 九宫格（T9 拼音；切到英文或网址/邮箱/密码框时自动切回 26 键英文全键盘）
+        case nineKey
+    }
+
     /// 模糊音开关，字段和默认值都与 Rust 侧 FuzzyPinyinConfig 一一对应
     /// （平翘舌、前后鼻音默认开，n/l、f/h 默认关——和 Windows 版一致，词库回归也是在这组默认值下做的）
     struct Fuzzy: Codable, Equatable {
@@ -35,6 +43,11 @@ struct IMESettings: Codable, Equatable {
         var enEng = true
         var anAng = true
         var typoCorrection = true
+
+        /// 已开启的模糊音项数（不含 26 键韵母手误纠错）
+        var enabledPhoneticCount: Int {
+            [zZh, cCh, sSh, inIng, enEng, anAng, nL, fH].filter { $0 }.count
+        }
 
         init() {}
 
@@ -65,6 +78,10 @@ struct IMESettings: Codable, Equatable {
     var emojiCandidates = true
     /// 折叠屏展开内屏（如 iPhone Duo）时自动采用左右两侧分离式键盘，方便双手拇指输入
     var splitUnfoldedKeyboard = true
+    /// 中文拼音键盘布局（默认全键盘，可在键盘快捷设置或 App 设置中切换九宫格）
+    var keyboardLayout: KeyboardLayoutMode = .qwerty
+    /// iPhone Duo 展开态九宫格时按键区是否靠右（true = 左候选右九宫格；false = 左九宫格右候选）
+    var nineKeyRightHanded = true
     /// 在键盘顶部工具栏显示离线语音输入麦克风按钮
     var voiceInput = true
     /// 离线语音识别引擎（默认系统自带，可按需下载并切换为本地 SenseVoice 模型）
@@ -86,6 +103,8 @@ struct IMESettings: Codable, Equatable {
         haptics = c.value(.haptics) ?? d.haptics
         emojiCandidates = c.value(.emojiCandidates) ?? d.emojiCandidates
         splitUnfoldedKeyboard = c.value(.splitUnfoldedKeyboard) ?? d.splitUnfoldedKeyboard
+        keyboardLayout = c.value(.keyboardLayout) ?? d.keyboardLayout
+        nineKeyRightHanded = c.value(.nineKeyRightHanded) ?? d.nineKeyRightHanded
         voiceInput = c.value(.voiceInput) ?? d.voiceInput
         voiceASRMode = c.value(.voiceASRMode) ?? d.voiceASRMode
         voicePolish = c.value(.voicePolish) ?? d.voicePolish

@@ -2,7 +2,7 @@ import SwiftUI
 
 struct RootView: View {
     enum SectionTab: Hashable {
-        case home, ai, input, about
+        case home, ai, voice, input, about
     }
 
     @EnvironmentObject private var settings: SettingsStore
@@ -22,6 +22,9 @@ struct RootView: View {
             Tab("AI 选词", systemImage: "sparkles", value: .ai) {
                 NavigationStack { AIChoiceView() }
             }
+            Tab("语音输入", systemImage: "mic", value: .voice) {
+                NavigationStack { VoiceSettingsView() }
+            }
             Tab("输入设置", systemImage: "slider.horizontal.3", value: .input) {
                 NavigationStack { InputSettingsView() }
             }
@@ -34,7 +37,9 @@ struct RootView: View {
             switch url.host?.lowercased() {
             case "ai":
                 selectedTab = .ai
-            case "settings", "input", "voice":
+            case "voice":
+                selectedTab = .voice
+            case "settings", "input":
                 selectedTab = .input
             case "about":
                 selectedTab = .about

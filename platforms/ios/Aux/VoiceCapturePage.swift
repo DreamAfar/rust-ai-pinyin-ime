@@ -30,6 +30,7 @@ enum VoiceCapturePage {
       let processor = null;
       let wakeLock = null;
       let active = false;
+      let paused = false;
 
       async function acquireWakeLock() {
         if (!active || wakeLock) return;
@@ -73,6 +74,7 @@ enum VoiceCapturePage {
 
       function cleanup() {
         active = false;
+        paused = false;
         releaseWakeLock();
         if (processor) {
           try { processor.onaudioprocess = null; } catch (_) {}
@@ -97,6 +99,15 @@ enum VoiceCapturePage {
       window.__aipyStop = function() {
         cleanup();
         post({ t: 'stopped' });
+      };
+
+      window.__aipySetPaused = function(flag) {
+        paused = !!flag;
+        if (stream) {
+          try {
+            stream.getAudioTracks().forEach((t) => { t.enabled = !paused; });
+          } catch (_) {}
+        }
       };
 
       window.__aipyStart = async function() {
@@ -134,7 +145,7 @@ enum VoiceCapturePage {
           active = true;
           acquireWakeLock();
           processor.onaudioprocess = function(e) {
-            if (!active || !ctx) return;
+            if (!active || !ctx || paused) return;
             const input = e.inputBuffer.getChannelData(0);
             const len = input.length;
             const pcm = new Int16Array(len);
@@ -152,7 +163,19 @@ enum VoiceCapturePage {
           };
           source.connect(processor);
           processor.connect(ctx.destination);
-          post({ t: 'started', rate: ctx.sampleRate });
+          let trackSettings = {};
+          try {
+            const track = stream.getAudioTracks()[0];
+            if (track && track.getSettings) {
+              const s = track.getSettings();
+              if (s.sampleRate !== undefined) trackSettings.sampleRate = s.sampleRate;
+              if (s.channelCount !== undefined) trackSettings.channelCount = s.channelCount;
+              if (s.autoGainControl !== undefined) trackSettings.autoGainControl = !!s.autoGainControl;
+              if (s.noiseSuppression !== undefined) trackSettings.noiseSuppression = !!s.noiseSuppression;
+              if (s.echoCancellation !== undefined) trackSettings.echoCancellation = !!s.echoCancellation;
+            }
+          } catch (_) {}
+          post({ t: 'started', rate: ctx.sampleRate, trackSettings: trackSettings });
         } catch (err) {
           cleanup();
           post({

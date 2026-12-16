@@ -14,6 +14,7 @@ final class CompositionStripView: UIView {
     private let sentenceLabel = UILabel()
     private var model: CompositionModel?
     private var landscape = false
+    private var prominent = false
 
     var horizontalInset: CGFloat = 0 {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
@@ -34,10 +35,11 @@ final class CompositionStripView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func show(_ newModel: CompositionModel, landscape newLandscape: Bool) {
-        guard newModel != model || newLandscape != landscape else { return }
+    func show(_ newModel: CompositionModel, landscape newLandscape: Bool, prominent newProminent: Bool = false) {
+        guard newModel != model || newLandscape != landscape || newProminent != prominent else { return }
         model = newModel
         landscape = newLandscape
+        prominent = newProminent
         layoutContent()
     }
 
@@ -50,7 +52,12 @@ final class CompositionStripView: UIView {
         }
     }
 
-    private var font: UIFont { .systemFont(ofSize: landscape ? 12 : 14, weight: .regular) }
+    private var font: UIFont {
+        if prominent {
+            return .systemFont(ofSize: landscape ? 14 : 16.5, weight: .regular)
+        }
+        return .systemFont(ofSize: landscape ? 12 : 14, weight: .regular)
+    }
 
     private func layoutContent() {
         guard let model else { return }
@@ -64,6 +71,8 @@ final class CompositionStripView: UIView {
         let height = scrollView.bounds.height
         var x: CGFloat = 8
         var focusFrame: CGRect?
+        let chipHeight = prominent ? min(32, max(1, height - 10)) : max(1, height - 2)
+        let chipY = floor((height - chipHeight) / 2)
         for (i, chip) in chips.enumerated() {
             guard i < syllables.count else {
                 chip.isHidden = true
@@ -73,9 +82,9 @@ final class CompositionStripView: UIView {
             chip.isHidden = false
             chip.configure(syllable, index: i, font: font)
             let width = chip.preferredWidth
-            chip.frame = CGRect(x: x, y: 1, width: width, height: max(1, height - 2))
+            chip.frame = CGRect(x: x, y: chipY, width: width, height: chipHeight)
             if i == model.scrollFocusIndex { focusFrame = chip.frame }
-            x += width + 1
+            x += width + (prominent ? 3 : 1)
         }
 
         // 整句预览：选定的字用强调色，其余灰色

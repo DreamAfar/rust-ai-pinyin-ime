@@ -18,6 +18,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     private(set) var symbolPanelIfLoaded: SymbolPanelView?
     private(set) var settingsPanelIfLoaded: QuickSettingsPanelView?
     private(set) var voicePanelIfLoaded: VoiceInputPanelView?
+    private(set) var t9CandidatePanelIfLoaded: T9CandidatePanelView?
 
     var onCreateStrip: ((CompositionStripView) -> Void)?
     var onCreateBar: ((CandidateBarView) -> Void)?
@@ -25,6 +26,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     var onCreateSymbolPanel: ((SymbolPanelView) -> Void)?
     var onCreateSettingsPanel: ((QuickSettingsPanelView) -> Void)?
     var onCreateVoicePanel: ((VoiceInputPanelView) -> Void)?
+    var onCreateT9CandidatePanel: ((T9CandidatePanelView) -> Void)?
 
     var strip: CompositionStripView {
         if let existing = stripIfLoaded { return existing }
@@ -87,6 +89,16 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         return created
     }
 
+    var t9CandidatePanel: T9CandidatePanelView {
+        if let existing = t9CandidatePanelIfLoaded { return existing }
+        let created = T9CandidatePanelView()
+        t9CandidatePanelIfLoaded = created
+        insertSubview(created, belowSubview: preview)
+        onCreateT9CandidatePanel?(created)
+        setNeedsLayout()
+        return created
+    }
+
     /// 撑出键盘高度的隐形视图
     private let heightSpacer = UIView()
     private let heightConstraint: NSLayoutConstraint
@@ -136,6 +148,19 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
 
     var unfolded = false {
         didSet { if unfolded != oldValue { setNeedsLayout() } }
+    }
+
+    /// iPhone Duo 展开态双区九宫格：一侧常驻多行候选与联想面板，另一侧为标准九宫格按键区
+    var unfoldedNineKey = false {
+        didSet {
+            guard unfoldedNineKey != oldValue else { return }
+            updateVisibility()
+            setNeedsLayout()
+        }
+    }
+
+    var nineKeyRightHanded = true {
+        didSet { if nineKeyRightHanded != oldValue { setNeedsLayout() } }
     }
 
     // MARK: - 尺寸
@@ -211,14 +236,33 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         let width = bounds.width
 
         toolbar.frame = CGRect(x: 0, y: 0, width: width, height: top)
-        stripIfLoaded?.frame = CGRect(x: 0, y: 1, width: width, height: stripHeight)
-        barIfLoaded?.frame = CGRect(x: 0, y: stripHeight + 1, width: width, height: top - stripHeight - 1)
+        if unfoldedNineKey {
+            // 展开态双区九宫格下左侧常驻多行候选网格，顶栏专注展示宽敞的拼音音节条 + 实时整句预览
+            stripIfLoaded?.frame = CGRect(x: 0, y: 0, width: width, height: top)
+            barIfLoaded?.frame = .zero
+        } else {
+            stripIfLoaded?.frame = CGRect(x: 0, y: 1, width: width, height: stripHeight)
+            barIfLoaded?.frame = CGRect(x: 0, y: stripHeight + 1, width: width, height: top - stripHeight - 1)
+        }
         let keysFrame = CGRect(x: 0, y: top, width: width, height: max(0, bounds.height - top))
-        keyboard.frame = keysFrame
+        if unfoldedNineKey {
+            let splitFrames = KeyboardGeometry.layoutUnfoldedNineKey(
+                in: keysFrame,
+                rightHanded: nineKeyRightHanded,
+                leftSafeInset: safeAreaInsets.left,
+                rightSafeInset: safeAreaInsets.right
+            )
+            t9CandidatePanelIfLoaded?.frame = splitFrames.candidatePanelFrame
+            keyboard.frame = splitFrames.keypadFrame
+        } else {
+            t9CandidatePanelIfLoaded?.frame = .zero
+            keyboard.frame = keysFrame
+        }
         gridIfLoaded?.frame = keysFrame
         symbolPanelIfLoaded?.frame = isComposing ? keysFrame : bounds
         settingsPanelIfLoaded?.frame = keysFrame
-        voicePanelIfLoaded?.frame = keysFrame
+        // 语音输入以整块毛玻璃悬浮层覆盖整个键盘区（含顶栏与键区），底层实时键盘透出柔和虚化背景
+        voicePanelIfLoaded?.frame = bounds
         toolbar.horizontalInset = barInset
         stripIfLoaded?.horizontalInset = barInset
         barIfLoaded?.horizontalInset = barInset
@@ -226,7 +270,11 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         symbolPanelIfLoaded?.horizontalInset = barInset
         settingsPanelIfLoaded?.horizontalInset = barInset
         voicePanelIfLoaded?.horizontalInset = barInset
-        if unfolded && !landscape {
+        if unfoldedNineKey {
+            keyboard.horizontalInset = 0
+            keyboard.leftSafeInset = 0
+            keyboard.rightSafeInset = 0
+        } else if unfolded && !landscape {
             keyboard.horizontalInset = 0
             keyboard.leftSafeInset = safeAreaInsets.left
             keyboard.rightSafeInset = safeAreaInsets.right
@@ -238,27 +286,39 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     }
 
     private func updateVisibility() {
-        let showGrid = isComposing && isGridExpanded
+        let showGrid = isComposing && isGridExpanded && !unfoldedNineKey
         let showVoice = isVoiceActive && !isComposing
         let showSettings = !isComposing && isSettingsExpanded && !showVoice
         let showSymbols = isSymbolPanelVisible && !showSettings && !showGrid && !showVoice
+        let showT9Panel = unfoldedNineKey && !showSettings && !showSymbols && !showGrid
         toolbar.isHidden = isComposing || showSymbols
         if isComposing {
             _ = strip
-            _ = bar
+            if !unfoldedNineKey {
+                _ = bar
+            }
         }
         stripIfLoaded?.isHidden = !isComposing
-        barIfLoaded?.isHidden = !isComposing
+        barIfLoaded?.isHidden = !isComposing || unfoldedNineKey
         if showGrid { _ = grid }
         if showSymbols { _ = symbolPanel }
         if showSettings { _ = settingsPanel }
-        if showVoice { _ = voicePanel }
+        if showVoice {
+            let vp = voicePanel
+            insertSubview(vp, belowSubview: preview)
+        }
+        if showT9Panel { _ = t9CandidatePanel }
         gridIfLoaded?.isHidden = !showGrid
         symbolPanelIfLoaded?.isHidden = !showSymbols
         settingsPanelIfLoaded?.isHidden = !showSettings
         voicePanelIfLoaded?.isHidden = !showVoice
-        keyboard.isHidden = showGrid || showSettings || showSymbols || showVoice
-        if keyboard.isHidden { preview.hide() }
+        t9CandidatePanelIfLoaded?.isHidden = !showT9Panel
+        // 语音态保留底层键盘与顶栏渲染供毛玻璃虚化透出，仅屏蔽底层交互
+        keyboard.isHidden = showGrid || showSettings || showSymbols
+        keyboard.isUserInteractionEnabled = !showVoice
+        toolbar.isUserInteractionEnabled = !showVoice
+        t9CandidatePanelIfLoaded?.isUserInteractionEnabled = !showVoice
+        if keyboard.isHidden || showVoice { preview.hide() }
     }
 
     /// 内存紧张时释放当前不可见的重型面板（UICollectionView 与 SwiftUI 宿主），降低扩展常驻内存
@@ -266,6 +326,10 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         if let existing = gridIfLoaded, existing.isHidden {
             existing.removeFromSuperview()
             gridIfLoaded = nil
+        }
+        if let existing = t9CandidatePanelIfLoaded, existing.isHidden {
+            existing.removeFromSuperview()
+            t9CandidatePanelIfLoaded = nil
         }
         if let existing = symbolPanelIfLoaded, existing.isHidden {
             existing.removeFromSuperview()

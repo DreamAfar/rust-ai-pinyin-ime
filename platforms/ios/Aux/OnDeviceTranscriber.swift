@@ -24,6 +24,8 @@ final class OnDeviceTranscriber {
     private var finalized = ""
     private var volatile = ""
     private var isFinished = false
+    private(set) var receivedInputSamples = 0
+    private(set) var yieldedOutputSamples = 0
 
     private init(
         analyzer: SpeechAnalyzer,
@@ -251,6 +253,7 @@ final class OnDeviceTranscriber {
         guard !isFinished, sampleRate > 0 else { return }
         let frameCount = data.count / MemoryLayout<Int16>.size
         guard frameCount > 0 else { return }
+        receivedInputSamples += frameCount
 
         guard let inFormat = AVAudioFormat(
             commonFormat: .pcmFormatInt16,
@@ -271,6 +274,7 @@ final class OnDeviceTranscriber {
         }
 
         if inFormat == targetFormat {
+            yieldedOutputSamples += frameCount
             continuation.yield(AnalyzerInput(buffer: inBuffer))
             return
         }
@@ -299,8 +303,13 @@ final class OnDeviceTranscriber {
         }
 
         if status != .error && outBuffer.frameLength > 0 {
+            yieldedOutputSamples += Int(outBuffer.frameLength)
             continuation.yield(AnalyzerInput(buffer: outBuffer))
         }
+    }
+
+    func flushForPause() {
+        // Apple Speech 为实时流式转写，暂停时只需停止推送新帧，已有转写会自动保留
     }
 
     func finish() async -> String {

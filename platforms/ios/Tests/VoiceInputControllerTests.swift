@@ -6,6 +6,7 @@ final class VoiceInputControllerTests: XCTestCase {
     private final class FakeVoiceSession: NSObject, AuxVoiceSession {
         let captureView = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
         var starts: [(locale: String, contextualStrings: [String], maxDuration: TimeInterval, engineMode: Int, modelPath: String?)] = []
+        var pauseCalls: [Bool] = []
         var finishCount = 0
         var cancelCount = 0
         var onStart: (() -> Void)?
@@ -17,6 +18,10 @@ final class VoiceInputControllerTests: XCTestCase {
                    modelPath: String?) {
             starts.append((localeIdentifier, contextualStrings, maxDuration, engineMode, modelPath))
             onStart?()
+        }
+
+        func setPaused(_ paused: Bool) {
+            pauseCalls.append(paused)
         }
 
         func finish() {
@@ -376,7 +381,7 @@ final class VoiceInputControllerTests: XCTestCase {
         XCTAssertEqual(controller.phase, .idle)
     }
 
-    func testWhitespaceOnlyResultIsNotCommitted() {
+    func testWhitespaceOnlyResultIsNotCommittedAndShowsFeedback() {
         let fake = FakeVoiceSession()
         var committed: [String] = []
         let controller = VoiceInputController(
@@ -392,6 +397,64 @@ final class VoiceInputControllerTests: XCTestCase {
         controller.voiceSessionDidFinish(transcript: "   \n\t  ")
 
         XCTAssertTrue(committed.isEmpty)
+        XCTAssertEqual(controller.phase, .failed(.noValidText))
+        XCTAssertTrue(VoiceInputController.VoiceFailure.noValidText.canRetry)
+        XCTAssertFalse(VoiceInputController.VoiceFailure.noValidText.showsOpenAppLink)
+    }
+
+    func testEmptyFinishReasonsSurfaceDistinctActionableFailures() {
+        let cases: [(VoiceFinishStatus, VoiceInputController.VoiceFailure, String)] = [
+            (.noAudioCaptured, .noAudioCaptured, "未收到麦克风音频"),
+            (.audioProcessingFailed, .audioProcessingFailed, "音频处理失败"),
+            (.noSpeechDetected, .noSpeechDetected, "没有听清"),
+            (.nativeRecognitionFailed, .nativeRecognitionFailed, "本地语音识别失败"),
+            (.noValidText, .noValidText, "未识别到有效语音"),
+        ]
+        for (status, expectedFailure, expectedSubstr) in cases {
+            let fake = FakeVoiceSession()
+            var committed: [String] = []
+            let controller = VoiceInputController(
+                makeSession: { _ in fake },
+                availableMemory: { 128 * 1024 * 1024 },
+                evictHeavyModels: {}
+            )
+            controller.onCommit = { committed.append($0) }
+
+            controller.begin(hasFullAccess: true)
+            controller.voiceSessionDidBeginListening()
+            controller.finish()
+            controller.voiceSessionDidFinish(transcript: "", status: status.rawValue)
+
+            XCTAssertTrue(committed.isEmpty)
+            XCTAssertEqual(controller.phase, .failed(expectedFailure))
+            XCTAssertTrue(expectedFailure.message.contains(expectedSubstr))
+            XCTAssertTrue(expectedFailure.canRetry)
+            XCTAssertFalse(expectedFailure.showsOpenAppLink)
+        }
+    }
+
+    func testPartialRecognitionFailureCommitsValidTextAndEmitsNotice() {
+        let fake = FakeVoiceSession()
+        var committed: [String] = []
+        var notices: [String] = []
+        let controller = VoiceInputController(
+            makeSession: { _ in fake },
+            availableMemory: { 128 * 1024 * 1024 },
+            evictHeavyModels: {}
+        )
+        controller.onCommit = { committed.append($0) }
+        controller.onNotice = { notices.append($0) }
+
+        controller.begin(hasFullAccess: true)
+        controller.voiceSessionDidBeginListening()
+        controller.finish()
+        controller.voiceSessionDidFinish(
+            transcript: "前半句已经识别成功",
+            status: VoiceFinishStatus.partialRecognitionFailure.rawValue
+        )
+
+        XCTAssertEqual(committed, ["前半句已经识别成功"])
+        XCTAssertEqual(notices, ["部分语音片段未识别"])
         XCTAssertEqual(controller.phase, .idle)
     }
 
@@ -494,5 +557,52 @@ final class VoiceInputControllerTests: XCTestCase {
         XCTAssertEqual(evictCount, 1)
         XCTAssertFalse(sessionCreated)
         XCTAssertEqual(controller.phase, .failed(.lowMemory))
+    }
+
+    func testPauseResumeAndFinishWhilePaused() {
+        let fake = FakeVoiceSession()
+        var committed: [String] = []
+        var levels: [Float] = []
+        let controller = VoiceInputController(
+            makeSession: { _ in fake },
+            availableMemory: { 128 * 1024 * 1024 },
+            evictHeavyModels: {}
+        )
+        controller.onCommit = { committed.append($0) }
+        controller.onLevel = { levels.append($0) }
+
+        controller.begin(hasFullAccess: true)
+        controller.voiceSessionDidBeginListening()
+        XCTAssertEqual(controller.phase, .listening)
+
+        controller.voiceSessionDidUpdateLevel(0.25)
+        XCTAssertEqual(levels, [0.25])
+
+        // 暂停：冻结波形更新，但仍接收暂停冲刷返回的转写预览
+        controller.togglePause()
+        XCTAssertEqual(controller.phase, .paused)
+        XCTAssertEqual(fake.pauseCalls, [true])
+        controller.voiceSessionDidUpdateLevel(0.8)
+        XCTAssertEqual(levels, [0.25], "暂停期间不应继续推进声纹波形")
+        controller.voiceSessionDidUpdateTranscript("先说前半句")
+        XCTAssertEqual(controller.transcript, "先说前半句")
+
+        // 恢复继续录音
+        controller.togglePause()
+        XCTAssertEqual(controller.phase, .listening)
+        XCTAssertEqual(fake.pauseCalls, [true, false])
+        controller.voiceSessionDidUpdateLevel(0.4)
+        XCTAssertEqual(levels, [0.25, 0.4])
+
+        // 再次暂停后直接点发送/完成
+        controller.togglePause()
+        XCTAssertEqual(controller.phase, .paused)
+        controller.finish()
+        XCTAssertEqual(controller.phase, .finalizing)
+        XCTAssertEqual(fake.finishCount, 1)
+        controller.voiceSessionDidFinish(transcript: "先说前半句，再补后半句。")
+        XCTAssertEqual(committed, ["先说前半句，再补后半句。"])
+        XCTAssertEqual(controller.phase, .idle)
+        XCTAssertEqual(controller.elapsedSeconds, 0)
     }
 }

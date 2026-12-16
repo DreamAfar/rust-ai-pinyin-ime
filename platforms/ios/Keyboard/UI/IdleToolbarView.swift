@@ -4,6 +4,13 @@ import UIKit
 /// - 默认：左边是快捷设置按钮 + 状态文字，右边是收起键盘；
 /// - 快捷设置面板展开时：左边变为返回 `<`，中间显示面板标题或提示，右边变为关闭 `⊗`（同元输入法两级防误触交互）。
 final class IdleToolbarView: UIView {
+    /// 折叠屏展开态右上角形态快捷切换按钮
+    enum UnfoldedAccessory: Equatable {
+        case hidden
+        case splitKeyboard(isSplit: Bool)
+        case nineKeyHandedness(rightHanded: Bool)
+    }
+
     private let settingsButton = SafeHitButton(type: .system)
     private let statusLabel = UILabel()
     private let voiceButton = SafeHitButton(type: .system)
@@ -18,8 +25,7 @@ final class IdleToolbarView: UIView {
     private var isPanelOpen = false
     private var showsVoiceButton = false
     private var isVoiceActive = false
-    private var showsSplitToggle = false
-    private var isSplitActive = false
+    private var unfoldedAccessory: UnfoldedAccessory = .hidden
     private var normalStatus = ""
     private var panelNotice: String?
 
@@ -72,9 +78,12 @@ final class IdleToolbarView: UIView {
     }
 
     func setSplitControl(visible: Bool, isSplit: Bool) {
-        guard visible != showsSplitToggle || isSplit != isSplitActive else { return }
-        showsSplitToggle = visible
-        isSplitActive = isSplit
+        setUnfoldedAccessory(visible ? .splitKeyboard(isSplit: isSplit) : .hidden)
+    }
+
+    func setUnfoldedAccessory(_ accessory: UnfoldedAccessory) {
+        guard accessory != unfoldedAccessory else { return }
+        unfoldedAccessory = accessory
         applyAppearance()
     }
 
@@ -127,13 +136,22 @@ final class IdleToolbarView: UIView {
                 voiceButton.accessibilityLabel = isVoiceActive ? "完成语音输入" : "语音输入"
             }
 
-            splitButton.isHidden = !showsSplitToggle
-            if showsSplitToggle {
-                let symbol = isSplitActive ? "rectangle.split.2x1.fill" : "rectangle.split.2x1"
+            switch unfoldedAccessory {
+            case .hidden:
+                splitButton.isHidden = true
+            case .splitKeyboard(let isSplit):
+                splitButton.isHidden = false
+                let symbol = isSplit ? "rectangle.split.2x1.fill" : "rectangle.split.2x1"
                 splitButton.setImage(KeyboardSymbolCache.image(named: symbol, pointSize: 15.5), for: .normal)
-                splitButton.tintColor = isSplitActive ? KeyboardTheme.pinnedText : KeyboardTheme.keyText
-                splitButton.accessibilityLabel = isSplitActive ? "合并键盘" : "分离键盘"
-                splitButton.accessibilityValue = isSplitActive ? "当前为两侧分离" : "当前为整排合并"
+                splitButton.tintColor = isSplit ? KeyboardTheme.pinnedText : KeyboardTheme.keyText
+                splitButton.accessibilityLabel = isSplit ? "合并键盘" : "分离键盘"
+                splitButton.accessibilityValue = isSplit ? "当前为两侧分离" : "当前为整排合并"
+            case .nineKeyHandedness(let rightHanded):
+                splitButton.isHidden = false
+                splitButton.setImage(KeyboardSymbolCache.image(named: "arrow.left.arrow.right", pointSize: 15), for: .normal)
+                splitButton.tintColor = KeyboardTheme.keyText
+                splitButton.accessibilityLabel = "切换左右手九宫格"
+                splitButton.accessibilityValue = rightHanded ? "当前九宫格居右" : "当前九宫格居左"
             }
 
             dismissButton.setImage(KeyboardSymbolCache.image(named: "keyboard.chevron.compact.down", pointSize: 16), for: .normal)

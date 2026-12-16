@@ -26,6 +26,9 @@ final class InputController {
     private(set) var view = IMEView.idle
     private(set) var pager = CandidatePager()
     private(set) var context = ContextTracker()
+    /// 折叠屏展开态九宫格空闲时左侧多行候选面板展示的上下文联想 / 高频起手词
+    private(set) var idlePredictions: [String] = []
+    private var lastIdlePredictionKey: String?
 
     /// 状态变了（视图、模式），界面据此重画
     var onChange: (() -> Void)?
@@ -75,6 +78,12 @@ final class InputController {
         return wantsChinese
     }
 
+    /// 当前按键区是否应当展示九宫格（T9 拼音）：
+    /// 仅当用户选择了九宫格布局且处于中文模式时启用；切到英文或进入网址/邮箱/密码框时自动回退 26 键全键盘。
+    var isT9ModeActive: Bool {
+        settings.keyboardLayout == .nineKey && isChineseMode
+    }
+
     var isComposing: Bool { engine?.isComposing ?? false }
 
     private var wantsChinese: Bool { !forcedEnglish && prefersChinese }
@@ -97,7 +106,11 @@ final class InputController {
     }
 
     func apply(_ newSettings: IMESettings) {
+        let layoutChanged = settings.keyboardLayout != newSettings.keyboardLayout
         settings = newSettings
+        if layoutChanged, isComposing {
+            resetComposition()
+        }
         engine?.apply(newSettings)
     }
 
@@ -149,6 +162,8 @@ final class InputController {
     func beginField(_ traits: FieldTraits, restoring snapshot: String? = nil) {
         resetComposition()
         context.invalidate()
+        idlePredictions = []
+        lastIdlePredictionKey = nil
         pendingRetroactiveDot = false
         forcedEnglish = traits.startsInEnglish
         if let snapshot, !snapshot.isEmpty, !forcedEnglish {
@@ -176,6 +191,7 @@ final class InputController {
     /// 宿主那边的文字或光标变了：本地上文作废，下次开始输入时重读
     func hostTextDidChange() {
         context.invalidate()
+        lastIdlePredictionKey = nil
         pendingRetroactiveDot = false
     }
 
@@ -196,6 +212,84 @@ final class InputController {
     }
 
     // MARK: - 按键
+
+    /// 九宫格数字键（`'2'...'9'`）或输入中分词键（`'\''`）
+    func typeT9Key(_ char: Character) {
+        guard isChineseMode else {
+            insert(String(char))
+            return
+        }
+        let engine = ensureEngine()
+        if !engine.isComposing { prepareContext(for: engine) }
+        let start = now()
+        let result = engine.handle(.character(char))
+        let end = now()
+        if case .passThrough = result {
+            // 未进入解码
+        } else {
+            latencyStats.recordDecode(ms: (end - start) * 1000.0)
+            aiRequestedAt = engine.aiPending ? end : nil
+        }
+        apply(result) {
+            if char != "'" { insert(String(char)) }
+        }
+    }
+
+    /// 九宫格音节筛选栏点选音节（锁定 / 再次点选解锁）
+    func selectT9Syllable(_ option: IMET9Syllable) {
+        guard let engine, engine.isComposing else { return }
+        let result = engine.selectT9Syllable(option.syllable, start: option.start, end: option.end)
+        aiRequestedAt = engine.aiPending ? now() : nil
+        apply(result)
+    }
+
+    /// 九宫格「重输」键：一键清空当前未上屏组合
+    func clearComposition() {
+        guard isComposing else { return }
+        resetComposition()
+    }
+
+    /// 空闲态点选折叠屏左侧面板的联想词或高频起手词：直接上屏并继续联动下一词联想
+    func commitIdlePrediction(_ word: String) {
+        guard !word.isEmpty else { return }
+        pendingRetroactiveDot = false
+        insert(word)
+        refreshIdlePredictions()
+        onChange?()
+    }
+
+    /// 结合当前光标前上文刷新空闲态下一词联想列表（仅在展开态九宫格空闲展示时按需调用，不增加普通直板机开销）
+    func refreshIdlePredictions(limit: Int = 24, force: Bool = false) {
+        guard let engine else {
+            if idlePredictions.isEmpty {
+                idlePredictions = Self.defaultStarterWords(limit: limit)
+            }
+            return
+        }
+        if !context.isFresh {
+            context.refresh(from: output?.documentContextBeforeInput)
+        }
+        let ctxText = context.text ?? ""
+        let key = "\(ctxText)|\(limit)"
+        if !force, key == lastIdlePredictionKey, !idlePredictions.isEmpty {
+            return
+        }
+        lastIdlePredictionKey = key
+        engine.setContext(ctxText)
+        let predicted = engine.predictNextWords(limit: limit)
+        idlePredictions = predicted.isEmpty ? Self.defaultStarterWords(limit: limit) : predicted
+    }
+
+    private static func defaultStarterWords(limit: Int) -> [String] {
+        let words = [
+            "我", "你", "是", "好", "有",
+            "可以", "在", "哈哈", "不", "没",
+            "现在", "今天", "明天", "我们", "这个",
+            "怎么", "什么", "觉得", "好的", "谢谢",
+            "已经", "就是", "一下", "还是",
+        ]
+        return Array(words.prefix(max(0, limit)))
+    }
 
     /// 字母。大小写已由界面按上档键处理好
     func typeLetter(_ letter: Character) {

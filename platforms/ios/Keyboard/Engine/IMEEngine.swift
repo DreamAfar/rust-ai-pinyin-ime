@@ -98,6 +98,14 @@ struct IMEByteRange: Decodable, Equatable {
     }
 }
 
+/// 九宫格（T9）音节筛选栏中的一个候选音节，对应 Rust 侧 T9SyllableOption
+struct IMET9Syllable: Decodable, Equatable {
+    let syllable: String
+    let start: Int
+    let end: Int
+    let isLocked: Bool
+}
+
 /// 界面渲染所需的全部状态，对应 Rust 侧 CandidateWindowViewModel 的 JSON。
 /// 用 JSONDecoder.keyDecodingStrategy = .convertFromSnakeCase 解码。
 struct IMEView: Decodable, Equatable {
@@ -123,10 +131,14 @@ struct IMEView: Decodable, Equatable {
     var activeSyllableIndex: Int?
     /// 触屏模式下正在原处改写的拼音字节区间；非 nil 时落在该区间内的音节及其对应文字标蓝，但候选保持整句
     var editedByteRange: IMEByteRange?
+    /// 九宫格（T9）模式下当前聚焦位置的可选拼音音节筛选列表；全键盘下为 nil
+    var t9Syllables: [IMET9Syllable]?
     /// AI 语境提示（调试 / 状态展示用）
     var aiSemanticHint = ""
     /// 续写建议（目前引擎侧未启用）
     var ghostTextPreview: String?
+
+    var effectiveT9Syllables: [IMET9Syllable] { t9Syllables ?? [] }
 
     static let idle = IMEView()
 }
@@ -150,6 +162,10 @@ protocol IMEEngine: AnyObject {
     func candidates(from offset: Int, count: Int) -> [IMECandidate]
     /// 点击预编辑栏里的第 index 个音节，把拼音光标移过去
     func tapSyllable(at index: Int) -> IMEResult
+    /// 九宫格音节筛选栏点选音节：锁定（或再次点选解锁）[start, end) 为指定音节
+    func selectT9Syllable(_ syllable: String, start: Int, end: Int) -> IMEResult
+    /// 空闲态结合当前上文（Bigram + 个人词库 + 高频起手词）预测下一词联想列表
+    func predictNextWords(limit: Int) -> [String]
     /// 把当前整句预览直接上屏。
     /// 引擎不处理标点：输入中途按标点时，由键盘先调用它上屏整句，再自己插入对应的中文标点
     /// （见 Tests/Fixtures/commit_with_punctuation.json：把 "," 当字符送进引擎只会并入拼音串）。
@@ -204,6 +220,8 @@ extension IMEEngine {
     var aiPending: Bool { false }
     func compositionSnapshot() -> String? { nil }
     func restoreComposition(_ snapshot: String) -> IMEResult { .passThrough }
+    func selectT9Syllable(_ syllable: String, start: Int, end: Int) -> IMEResult { .passThrough }
+    func predictNextWords(limit: Int) -> [String] { [] }
     func voiceVocabulary(limit: Int) -> [String] { [] }
     func correctVoiceTranscript(_ text: String) -> String { text }
     /// 将引擎移交后台线程异步销毁前，在主线程提前摘除回调与引用

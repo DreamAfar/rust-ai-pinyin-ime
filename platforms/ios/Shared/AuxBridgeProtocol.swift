@@ -38,13 +38,25 @@ enum VoiceEngineKind: Int {
     case senseVoice = 1
 }
 
+/// 语音会话结束状态码（用于精准区分正常完成、无音频、转换失败、未听清、底层推理失败与无有效文字）
+enum VoiceFinishStatus: Int {
+    case ok = 0
+    case noAudioCaptured = 1
+    case audioProcessingFailed = 2
+    case noSpeechDetected = 3
+    case nativeRecognitionFailed = 4
+    case noValidText = 5
+    /// 已有部分片段成功识别并上屏，但存在其他片段底层识别失败
+    case partialRecognitionFailure = 6
+}
+
 /// 键盘扩展侧接收 Aux 语音会话状态与实时转写的回调协议
 @objc(AIPinyinAuxVoiceSessionDelegate)
 public protocol AuxVoiceSessionDelegate: AnyObject {
     @MainActor func voiceSessionDidBeginListening()
     @MainActor func voiceSessionDidUpdateTranscript(_ text: String)
     @MainActor func voiceSessionDidUpdateLevel(_ level: Float)
-    @MainActor func voiceSessionDidFinish(transcript: String)
+    @MainActor func voiceSessionDidFinish(transcript: String, status: Int)
     @MainActor func voiceSessionDidFail(code: Int, message: String)
 }
 
@@ -58,6 +70,8 @@ public protocol AuxVoiceSession: AnyObject {
                           maxDuration: TimeInterval,
                           engineMode: Int,
                           modelPath: String?)
+    /// 暂停或恢复收音（暂停期间静音麦克风并保留当前转写，恢复后继续追加）
+    @MainActor func setPaused(_ paused: Bool)
     /// 停止收音 → 定稿 → 回调 voiceSessionDidFinish
     @MainActor func finish()
     /// 停止并丢弃，不回调 finish

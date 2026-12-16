@@ -59,7 +59,7 @@ enum AppleModelStatus: Equatable {
         }
     }
 
-    /// 输入设置页「AI 整理语音结果」开关下的状态说明（结合本地模型与离线规则回退链）。
+    /// 语音输入页「AI 整理语音结果」开关下的状态说明（结合本地模型与离线规则回退链）。
     func voicePolishSubtitle(hasLocalModel: Bool) -> String {
         switch self {
         case .available:

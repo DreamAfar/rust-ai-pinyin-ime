@@ -105,6 +105,21 @@ final class SenseVoiceTranscriber {
         }
     }
 
+    struct FinishSummary: Equatable {
+        let transcript: String
+        let status: VoiceFinishStatus
+        let receivedChunks: Int
+        let receivedInputSamples: Int
+        let convertedSamples: Int
+        let dispatchedSegments: Int
+        let dispatchedSamples: Int
+        let nativeFailureCount: Int
+        let emptyReturnCount: Int
+        let filteredEmptyCount: Int
+        let meaningfulSegmentCount: Int
+        let chunkerDiagnostics: VoiceAudioChunker.Diagnostics
+    }
+
     private let runtime: NativeRuntime
     private let targetFormat: AVAudioFormat
     private let onTranscript: @MainActor (String) -> Void
@@ -115,6 +130,16 @@ final class SenseVoiceTranscriber {
     private var committedSegments: [String] = []
     private var decodeTailTask: Task<Void, Never>?
     private var isFinished = false
+
+    private var receivedChunks = 0
+    private var receivedInputSamples = 0
+    private var convertedSamples = 0
+    private var dispatchedSegments = 0
+    private var dispatchedSamples = 0
+    private var nativeFailureCount = 0
+    private var emptyReturnCount = 0
+    private var filteredEmptyCount = 0
+    private var meaningfulSegmentCount = 0
 
     private init(
         runtime: NativeRuntime,
@@ -153,40 +178,97 @@ final class SenseVoiceTranscriber {
 
     func appendPCM16(_ data: Data, sampleRate: Double) {
         guard !isFinished, sampleRate > 0 else { return }
+        let frameCount = data.count / MemoryLayout<Int16>.size
+        guard frameCount > 0 else { return }
+        receivedChunks += 1
+        receivedInputSamples += frameCount
+
         let samples16k = resampleTo16kPCM16(data, sampleRate: sampleRate)
         guard !samples16k.isEmpty else { return }
+        convertedSamples += samples16k.count
         let segments = chunker.append(samples16k)
         for seg in segments {
             enqueueSegmentDecode(seg)
         }
     }
 
-    func finish() async -> String {
-        guard !isFinished else {
-            return VoiceAudioChunker.joinSegments(committedSegments)
-        }
-        isFinished = true
-
-        // 冲刷重采样滤波器尾帧 + 剩余音频缓冲区
+    func flushForPause() {
+        guard !isFinished else { return }
         let drained = flushConverter()
         if !drained.isEmpty {
+            convertedSamples += drained.count
             let ready = chunker.append(drained)
             for seg in ready {
                 enqueueSegmentDecode(seg)
             }
         }
-        if let tail = chunker.finish() {
-            enqueueSegmentDecode(tail)
+        // 重建重采样滤波器状态，避免暂停前后的残余抽头互相污染
+        converter?.reset()
+        if let segment = chunker.flushForPause() {
+            enqueueSegmentDecode(segment)
+        }
+    }
+
+    func finish() async -> String {
+        await finishWithSummary().transcript
+    }
+
+    func finishWithSummary() async -> FinishSummary {
+        if !isFinished {
+            isFinished = true
+
+            // 冲刷重采样滤波器尾帧 + 剩余音频缓冲区
+            let drained = flushConverter()
+            if !drained.isEmpty {
+                convertedSamples += drained.count
+                let ready = chunker.append(drained)
+                for seg in ready {
+                    enqueueSegmentDecode(seg)
+                }
+            }
+            if let tail = chunker.finish() {
+                enqueueSegmentDecode(tail)
+            }
+
+            if let pending = decodeTailTask {
+                await pending.value
+                decodeTailTask = nil
+            }
+
+            // 立即释放 SenseVoice 计算图缓冲与 mmap，把内存空间还给后续本地 LLM 语音整理与选词
+            await runtime.release()
         }
 
-        if let pending = decodeTailTask {
-            await pending.value
-            decodeTailTask = nil
+        let joined = VoiceAudioChunker.joinSegments(committedSegments)
+        let status: VoiceFinishStatus
+        if !joined.isEmpty {
+            status = nativeFailureCount > 0 ? .partialRecognitionFailure : .ok
+        } else if receivedInputSamples == 0 {
+            status = .noAudioCaptured
+        } else if convertedSamples == 0 {
+            status = .audioProcessingFailed
+        } else if dispatchedSegments == 0 {
+            status = .noSpeechDetected
+        } else if nativeFailureCount > 0 && emptyReturnCount == 0 && filteredEmptyCount == 0 {
+            status = .nativeRecognitionFailed
+        } else {
+            status = .noValidText
         }
 
-        // 立即释放 SenseVoice 计算图缓冲与 mmap，把内存空间还给后续本地 LLM 语音整理与选词
-        await runtime.release()
-        return VoiceAudioChunker.joinSegments(committedSegments)
+        return FinishSummary(
+            transcript: joined,
+            status: status,
+            receivedChunks: receivedChunks,
+            receivedInputSamples: receivedInputSamples,
+            convertedSamples: convertedSamples,
+            dispatchedSegments: dispatchedSegments,
+            dispatchedSamples: dispatchedSamples,
+            nativeFailureCount: nativeFailureCount,
+            emptyReturnCount: emptyReturnCount,
+            filteredEmptyCount: filteredEmptyCount,
+            meaningfulSegmentCount: meaningfulSegmentCount,
+            chunkerDiagnostics: chunker.diagnostics
+        )
     }
 
     func cancel() async {
@@ -205,18 +287,30 @@ final class SenseVoiceTranscriber {
     // MARK: - 串行分段调度
 
     private func enqueueSegmentDecode(_ samples: [Int16]) {
+        dispatchedSegments += 1
+        dispatchedSamples += samples.count
         let previous = decodeTailTask
         let runtime = self.runtime
         decodeTailTask = Task { @MainActor [weak self] in
             await previous?.value
             guard let self, !Task.isCancelled, !runtime.isCancelled else { return }
-            if let text = await runtime.decodeSegment(samples, language: "auto"),
-               !Task.isCancelled,
-               !runtime.isCancelled,
-               VoiceAudioChunker.isMeaningfulTranscript(text) {
+            let decoded = await runtime.decodeSegment(samples, language: "auto")
+            guard !Task.isCancelled, !runtime.isCancelled else { return }
+            guard let text = decoded else {
+                self.nativeFailureCount += 1
+                return
+            }
+            if text.isEmpty {
+                self.emptyReturnCount += 1
+                return
+            }
+            if VoiceAudioChunker.isMeaningfulTranscript(text) {
+                self.meaningfulSegmentCount += 1
                 self.committedSegments.append(text)
                 let joined = VoiceAudioChunker.joinSegments(self.committedSegments)
                 self.onTranscript(joined)
+            } else {
+                self.filteredEmptyCount += 1
             }
         }
     }

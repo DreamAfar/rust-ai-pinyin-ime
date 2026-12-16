@@ -11,6 +11,11 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         case senseVoiceModelNotInstalled
         case microphoneDenied
         case lowMemory
+        case noAudioCaptured
+        case audioProcessingFailed
+        case noSpeechDetected
+        case nativeRecognitionFailed
+        case noValidText
         case other(String)
 
         var message: String {
@@ -27,6 +32,16 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
                 return "麦克风权限未开启，请在 AI 拼音 App 或系统设置中允许"
             case .lowMemory:
                 return "内存不足，请稍后再试"
+            case .noAudioCaptured:
+                return "未收到麦克风音频，请重试"
+            case .audioProcessingFailed:
+                return "音频处理失败，请重试"
+            case .noSpeechDetected:
+                return "没有听清，请靠近麦克风重试"
+            case .nativeRecognitionFailed:
+                return "本地语音识别失败，请重试"
+            case .noValidText:
+                return "未识别到有效语音，请重试"
             case .other(let msg):
                 return "语音识别出错：\(msg)"
             }
@@ -40,12 +55,35 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
                 return false
             }
         }
+
+        var canRetry: Bool {
+            switch self {
+            case .noAudioCaptured, .audioProcessingFailed, .noSpeechDetected,
+                 .nativeRecognitionFailed, .noValidText, .lowMemory, .other:
+                return true
+            case .noFullAccess, .unsupported, .modelNotInstalled,
+                 .senseVoiceModelNotInstalled, .microphoneDenied:
+                return false
+            }
+        }
+
+        var iconSymbol: String {
+            switch self {
+            case .noSpeechDetected, .noValidText:
+                return "waveform.slash"
+            case .audioProcessingFailed, .nativeRecognitionFailed:
+                return "exclamationmark.triangle.fill"
+            default:
+                return "mic.slash.fill"
+            }
+        }
     }
 
     enum Phase: Equatable {
         case idle
         case preparing
         case listening
+        case paused
         case finalizing
         case polishing
         case failed(VoiceFailure)
@@ -72,10 +110,15 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
     private var polishGeneration: UInt64 = 0
     private var polishTask: Task<Void, Never>?
     private var availabilityRefreshTask: Task<Void, Never>?
+    private var elapsedTimer: Timer?
+    private var listeningSegmentStart: Date?
+    private var accumulatedListeningTime: TimeInterval = 0
+    private var pendingPartialNotice: String?
 
     private(set) var phase: Phase = .idle
     private(set) var transcript = ""
     private(set) var activeASRMode: IMESettings.VoiceASRMode = .apple
+    private(set) var elapsedSeconds: Int = 0
 
     var isActive: Bool { phase != .idle }
     var captureView: UIView? { session?.captureView }
@@ -83,6 +126,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
     var onChange: (() -> Void)?
     var onLevel: ((Float) -> Void)?
     var onCommit: ((String) -> Void)?
+    var onNotice: ((String) -> Void)?
 
     init(
         makeSession: @escaping @MainActor (AuxVoiceSessionDelegate) -> AuxVoiceSession?,
@@ -182,6 +226,8 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
             }
         }
 
+        resetElapsedClock()
+        pendingPartialNotice = nil
         transcript = ""
         phase = .preparing
         // 先通知界面展示语音面板并挂载 captureView，再启动隐藏 WKWebView 收音
@@ -196,9 +242,27 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         )
     }
 
+    func togglePause() {
+        switch phase {
+        case .listening:
+            pauseElapsedClock()
+            phase = .paused
+            session?.setPaused(true)
+            onChange?()
+        case .paused:
+            phase = .listening
+            resumeElapsedClock()
+            session?.setPaused(false)
+            onChange?()
+        default:
+            break
+        }
+    }
+
     func finish() {
         switch phase {
-        case .preparing, .listening:
+        case .preparing, .listening, .paused:
+            pauseElapsedClock()
             phase = .finalizing
             onChange?()
             session?.finish()
@@ -207,13 +271,21 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
             polishTask?.cancel()
             polishTask = nil
             let base = transcript
+            let notice = pendingPartialNotice
+            pendingPartialNotice = nil
+            resetElapsedClock()
             phase = .idle
             transcript = ""
             if !base.isEmpty {
                 onCommit?(base)
             }
+            if let notice {
+                onNotice?(notice)
+            }
             onChange?()
         case .failed:
+            resetElapsedClock()
+            pendingPartialNotice = nil
             phase = .idle
             transcript = ""
             onChange?()
@@ -226,6 +298,8 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         polishGeneration &+= 1
         polishTask?.cancel()
         polishTask = nil
+        pendingPartialNotice = nil
+        resetElapsedClock()
         session?.cancel()
         guard phase != .idle || !transcript.isEmpty else { return }
         phase = .idle
@@ -240,20 +314,65 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         session = nil
     }
 
+    // MARK: - 录制计时
+
+    private func resumeElapsedClock() {
+        listeningSegmentStart = Date()
+        elapsedTimer?.invalidate()
+        elapsedTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.tickElapsedClock()
+            }
+        }
+        tickElapsedClock()
+    }
+
+    private func pauseElapsedClock() {
+        if let start = listeningSegmentStart {
+            accumulatedListeningTime += max(0, Date().timeIntervalSince(start))
+            listeningSegmentStart = nil
+        }
+        elapsedTimer?.invalidate()
+        elapsedTimer = nil
+        let next = Int(accumulatedListeningTime)
+        if next != elapsedSeconds {
+            elapsedSeconds = next
+        }
+    }
+
+    private func resetElapsedClock() {
+        elapsedTimer?.invalidate()
+        elapsedTimer = nil
+        listeningSegmentStart = nil
+        accumulatedListeningTime = 0
+        elapsedSeconds = 0
+    }
+
+    private func tickElapsedClock() {
+        guard phase == .listening else { return }
+        let live = listeningSegmentStart.map { max(0, Date().timeIntervalSince($0)) } ?? 0
+        let next = Int(accumulatedListeningTime + live)
+        if next != elapsedSeconds {
+            elapsedSeconds = next
+            onChange?()
+        }
+    }
+
     // MARK: - AuxVoiceSessionDelegate
 
     private var acceptsSessionCallbacks: Bool {
         switch phase {
         case .idle, .failed, .polishing:
             return false
-        case .preparing, .listening, .finalizing:
+        case .preparing, .listening, .paused, .finalizing:
             return true
         }
     }
 
     func voiceSessionDidBeginListening() {
-        guard acceptsSessionCallbacks else { return }
+        guard acceptsSessionCallbacks, phase == .preparing else { return }
         phase = .listening
+        resumeElapsedClock()
         onChange?()
     }
 
@@ -264,19 +383,41 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
     }
 
     func voiceSessionDidUpdateLevel(_ level: Float) {
-        guard acceptsSessionCallbacks else { return }
+        guard phase == .listening else { return }
         onLevel?(level)
     }
 
     func voiceSessionDidFinish(transcript text: String) {
+        voiceSessionDidFinish(transcript: text, status: VoiceFinishStatus.ok.rawValue)
+    }
+
+    func voiceSessionDidFinish(transcript text: String, status: Int) {
         guard acceptsSessionCallbacks else { return }
+        resetElapsedClock()
+        let finishStatus = VoiceFinishStatus(rawValue: status) ?? .ok
         let base = correct(VoiceTextNormalizer.normalize(text))
         guard !base.isEmpty else {
-            phase = .idle
+            pendingPartialNotice = nil
             transcript = ""
+            let emptyFailure: VoiceFailure
+            switch finishStatus {
+            case .noAudioCaptured:
+                emptyFailure = .noAudioCaptured
+            case .audioProcessingFailed:
+                emptyFailure = .audioProcessingFailed
+            case .noSpeechDetected:
+                emptyFailure = .noSpeechDetected
+            case .nativeRecognitionFailed:
+                emptyFailure = .nativeRecognitionFailed
+            case .noValidText, .ok, .partialRecognitionFailure:
+                emptyFailure = .noValidText
+            }
+            phase = .failed(emptyFailure)
             onChange?()
             return
         }
+
+        let partialNotice = (finishStatus == .partialRecognitionFailure) ? "部分语音片段未识别" : nil
 
         if polishEnabled(),
            let polisher,
@@ -284,6 +425,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
            Self.polishLengthRange.contains(VoicePolishGuard.contentCount(base)) {
             phase = .polishing
             transcript = base
+            pendingPartialNotice = partialNotice
             onChange?()
 
             polishGeneration &+= 1
@@ -293,25 +435,35 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
                 let raw = await polisher.polish(base)
                 guard let self, self.polishGeneration == gen, self.phase == .polishing else { return }
                 self.polishTask = nil
+                let notice = self.pendingPartialNotice
+                self.pendingPartialNotice = nil
                 let final = raw.flatMap { VoicePolishGuard.accept(original: base, polished: $0) } ?? base
                 self.phase = .idle
                 self.transcript = ""
                 if !final.isEmpty {
                     self.onCommit?(final)
                 }
+                if let notice {
+                    self.onNotice?(notice)
+                }
                 self.onChange?()
             }
             return
         }
 
+        pendingPartialNotice = nil
         phase = .idle
         transcript = ""
         onCommit?(base)
+        if let partialNotice {
+            onNotice?(partialNotice)
+        }
         onChange?()
     }
 
     func voiceSessionDidFail(code: Int, message: String) {
         guard acceptsSessionCallbacks else { return }
+        resetElapsedClock()
         let failure: VoiceFailure
         switch VoiceErrorCode(rawValue: code) {
         case .unsupported:

@@ -135,15 +135,65 @@ char *ime_sv_transcribe_pcm16(void *raw_handle,
 
     std::string raw_text;
     const auto &ids = handle->ctx->state->ids;
-    for (size_t i = 4; i < ids.size(); ++i) {
-        const int id = ids[i];
-        if (i > 0 && ids[i - 1] == id) {
-            continue;
+    if (ids.size() > 4) {
+        auto token_of = [&](size_t idx) -> const std::string * {
+            auto it = handle->ctx->vocab.id_to_token.find(ids[idx]);
+            return it != handle->ctx->vocab.id_to_token.end() ? &it->second : nullptr;
+        };
+        // 若前置控制头明确标记无语音，直接返回空串
+        for (size_t i = 0; i < 4; ++i) {
+            if (const auto *tok = token_of(i)) {
+                if (*tok == "<|nospeech|>") {
+                    char *empty = static_cast<char *>(std::malloc(1));
+                    if (empty) empty[0] = '\0';
+                    return empty;
+                }
+            }
         }
-        if (id > 0) {
-            auto it = handle->ctx->vocab.id_to_token.find(id);
-            if (it != handle->ctx->vocab.id_to_token.end()) {
-                raw_text += it->second;
+        for (size_t i = 4; i < ids.size(); ++i) {
+            const int id = ids[i];
+            if (i > 0 && ids[i - 1] == id) {
+                continue;
+            }
+            if (id > 0) {
+                auto it = handle->ctx->vocab.id_to_token.find(id);
+                if (it != handle->ctx->vocab.id_to_token.end()) {
+                    raw_text += it->second;
+                }
+            }
+        }
+
+        const std::string cleaned_candidate = strip_special_tags(raw_text);
+        // SenseVoice 在纯静音/白噪且 lang=auto 下常输出 `<|EMO_UNKNOWN|>`（搭配 `<|ko|>` 或 `<|yue|>` 等标签）
+        // 与孤立非中英文字符（如韩文 `그.` 或零碎假名）：
+        // 若情绪未知且输出既不含汉字也不含 ASCII 字母数字，过滤掉该静音/噪声幻觉，同时完整保留所有中英文短回答。
+        const auto *emo_tok = token_of(1);
+        if (emo_tok && *emo_tok == "<|EMO_UNKNOWN|>") {
+            bool has_cjk_or_ascii_alnum = false;
+            const auto *bytes = reinterpret_cast<const unsigned char *>(cleaned_candidate.data());
+            const size_t n = cleaned_candidate.size();
+            for (size_t i = 0; i < n; ++i) {
+                const unsigned char b = bytes[i];
+                if ((b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')) {
+                    has_cjk_or_ascii_alnum = true;
+                    break;
+                }
+                // UTF-8 CJK Unified Ideographs (U+3400..U+4DBF => E3 90 80..E4 B6 BF, U+4E00..U+9FFF => E4 B8 80..E9 BF BF)
+                if (i + 2 < n) {
+                    if (b >= 0xE4 && b <= 0xE9) {
+                        has_cjk_or_ascii_alnum = true;
+                        break;
+                    }
+                    if (b == 0xE3 && bytes[i + 1] >= 0x90) {
+                        has_cjk_or_ascii_alnum = true;
+                        break;
+                    }
+                }
+            }
+            if (!has_cjk_or_ascii_alnum) {
+                char *empty = static_cast<char *>(std::malloc(1));
+                if (empty) empty[0] = '\0';
+                return empty;
             }
         }
     }

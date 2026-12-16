@@ -9,11 +9,17 @@ protocol KeyboardViewDelegate: AnyObject {
     func keyboardView(_ keyboardView: KeyboardView, didChangeTrackpadActive active: Bool)
     /// 触控板滑动产生的光标步进（负值向左，正值向右）
     func keyboardView(_ keyboardView: KeyboardView, didMoveCursorBy offset: Int)
+    /// 九宫格左侧标点竖栏点选标点/符号
+    func keyboardView(_ keyboardView: KeyboardView, didSelectT9Punctuation symbol: String)
+    /// 九宫格左侧音节筛选竖栏点选音节
+    func keyboardView(_ keyboardView: KeyboardView, didSelectT9Syllable syllable: IMET9Syllable)
 }
 
 extension KeyboardViewDelegate {
     func keyboardView(_ keyboardView: KeyboardView, didChangeTrackpadActive active: Bool) {}
     func keyboardView(_ keyboardView: KeyboardView, didMoveCursorBy offset: Int) {}
+    func keyboardView(_ keyboardView: KeyboardView, didSelectT9Punctuation symbol: String) {}
+    func keyboardView(_ keyboardView: KeyboardView, didSelectT9Syllable syllable: IMET9Syllable) {}
 }
 
 /// 按键区。所有键是一组复用的 KeyView，排布由 KeyboardGeometry 计算，触摸在这里统一处理：
@@ -28,6 +34,8 @@ final class KeyboardView: UIView {
         var showsGlobe = false
         var landscape = false
         var split = false
+        var nineKey = false
+        var t9SideRailMode: T9SideRailView.Mode = .empty
         var isComposing = false
     }
 
@@ -55,6 +63,27 @@ final class KeyboardView: UIView {
     private var keyFrames: [KeyboardGeometry.KeyFrame] = []
     private let leftBankPlate = UIView()
     private let rightBankPlate = UIView()
+    /// 九宫格左侧标点 / 音节筛选竖栏（仅在九宫格模式下按需创建，不影响全键盘冷启动）
+    private var t9SideRailIfLoaded: T9SideRailView?
+    private var t9SideRail: T9SideRailView {
+        if let existing = t9SideRailIfLoaded { return existing }
+        let rail = T9SideRailView()
+        rail.onTouchDown = { [weak self] in
+            guard let self else { return }
+            self.delegate?.keyboardViewDidTouchDownKey(self)
+        }
+        rail.onSelectPunctuation = { [weak self] symbol in
+            guard let self else { return }
+            self.delegate?.keyboardView(self, didSelectT9Punctuation: symbol)
+        }
+        rail.onSelectSyllable = { [weak self] option in
+            guard let self else { return }
+            self.delegate?.keyboardView(self, didSelectT9Syllable: option)
+        }
+        addSubview(rail)
+        t9SideRailIfLoaded = rail
+        return rail
+    }
     /// 覆盖在地球键上的原生透明 UIButton，直接绑定 `UIInputViewController.handleInputModeList(from:with:)`（`.allTouchEvents`）：
     /// UIKit 内部按 `event.touches(for: view)` 追踪按压并以该 view 的 frame 锚定输入法切换弹窗，
     /// 必须是实际接收触摸的控件（不能是 `isUserInteractionEnabled = false` 的 KeyView，也不能是整块 KeyboardView）。
@@ -103,19 +132,35 @@ final class KeyboardView: UIView {
     func apply(_ newConfig: Config, force: Bool = false) {
         let forceBuild = force || !isConfigured
         guard forceBuild || newConfig != config else { return }
-        let rowsChanged = forceBuild
+        let structuralRowsChanged = forceBuild
             || newConfig.page != config.page
             || newConfig.showsGlobe != config.showsGlobe
             || newConfig.split != config.split
+            || newConfig.nineKey != config.nineKey
             || (newConfig.page != .letters && newConfig.chineseMode != config.chineseMode)
+        let nineKeyComposingChanged = !structuralRowsChanged
+            && newConfig.nineKey
+            && newConfig.isComposing != config.isComposing
         isConfigured = true
         config = newConfig
         touchTracker.trackpadStepWidth = newConfig.isComposing
             ? Self.composingTrackpadStepWidth
             : KeyboardTouchTracker.defaultTrackpadStepWidth
-        if rowsChanged {
+        if structuralRowsChanged {
             cancelAllTouches()
-            if newConfig.split {
+            if newConfig.nineKey {
+                rows = []
+                splitRows = []
+                let sampleBounds = bounds.width > 0 && bounds.height > 0
+                    ? bounds
+                    : CGRect(x: 0, y: 0, width: 390, height: 216)
+                specs = KeyboardGeometry.layoutNineKey(
+                    page: newConfig.page,
+                    showsGlobe: newConfig.showsGlobe,
+                    isComposing: newConfig.isComposing,
+                    in: sampleBounds
+                ).specs
+            } else if newConfig.split {
                 rows = []
                 splitRows = KeyboardLayout.splitRows(for: newConfig.page, chineseMode: newConfig.chineseMode,
                                                      showsGlobe: newConfig.showsGlobe)
@@ -133,6 +178,33 @@ final class KeyboardView: UIView {
             }
             for (i, view) in keyViews.enumerated() { view.isHidden = i >= specs.count }
             setNeedsLayout()
+        } else if nineKeyComposingChanged {
+            // 九宫格空闲↔组合态切换时键位排布完全不变，仅「@#/分词」与「换行/重输」两键动作变化：
+            // 就地更新规格与键面，保留在途数字键触摸，防止空闲起手双指重叠连打吞掉第二键。
+            let sampleBounds = bounds.width > 0 && bounds.height > 0
+                ? bounds
+                : CGRect(x: 0, y: 0, width: 390, height: 216)
+            let updatedSpecs = KeyboardGeometry.layoutNineKey(
+                page: newConfig.page,
+                showsGlobe: newConfig.showsGlobe,
+                isComposing: newConfig.isComposing,
+                in: sampleBounds
+            ).specs
+            if updatedSpecs.count == specs.count {
+                specs = updatedSpecs
+                touchTracker.updateSpecsPreservingUnchangedTouches(updatedSpecs)
+            } else {
+                cancelAllTouches()
+                specs = updatedSpecs
+                setNeedsLayout()
+            }
+        }
+        if newConfig.nineKey {
+            let rail = t9SideRail
+            rail.isHidden = false
+            rail.apply(newConfig.t9SideRailMode, landscape: newConfig.landscape)
+        } else {
+            t9SideRailIfLoaded?.isHidden = true
         }
         var spaceOrdinal = 0
         for (i, spec) in specs.enumerated() {
@@ -148,6 +220,7 @@ final class KeyboardView: UIView {
                 keyViews[i].accessibilityIdentifier = nil
             }
         }
+        syncPressedStates()
         if !specs.contains(where: { $0.action == .globe }) {
             globeButton.isHidden = true
             globeButton.frame = .zero
@@ -156,7 +229,27 @@ final class KeyboardView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        if config.split {
+        if config.nineKey {
+            leftBankPlate.isHidden = true
+            rightBankPlate.isHidden = true
+            var metrics = KeyboardGeometry.NineKeyMetrics()
+            metrics.sideInset = (config.landscape ? 3 : 4) + horizontalInset
+            metrics.gap = config.landscape ? 5 : 6
+            metrics.rowGap = max(4, (bounds.height / 4.0 * 0.16).rounded())
+            let result = KeyboardGeometry.layoutNineKey(
+                page: config.page,
+                showsGlobe: config.showsGlobe,
+                isComposing: config.isComposing,
+                in: bounds,
+                metrics: metrics
+            )
+            keyFrames = result.frames
+            let rail = t9SideRail
+            rail.isHidden = false
+            rail.frame = result.sideRailFrame
+            bringSubviewToFront(rail)
+        } else if config.split {
+            t9SideRailIfLoaded?.isHidden = true
             let rowCount = max(1, splitRows.count)
             var metrics = KeyboardGeometry.SplitMetrics()
             metrics.leftSafeInset = max(horizontalInset, leftSafeInset)
@@ -169,6 +262,7 @@ final class KeyboardView: UIView {
             rightBankPlate.frame = result.rightBankFrame
             keyFrames = result.frames
         } else {
+            t9SideRailIfLoaded?.isHidden = true
             leftBankPlate.isHidden = true
             rightBankPlate.isHidden = true
             var metrics: KeyboardGeometry.Metrics = config.landscape ? .landscape : .portrait
@@ -243,6 +337,18 @@ final class KeyboardView: UIView {
         case .letter(let c):
             face.title = config.shift == .off ? String(c) : c.uppercased()
             face.fontSize = subTitle != nil ? (config.landscape ? 16 : 22) : large
+        case .t9Key(_, let letters):
+            face.title = letters
+            face.fontSize = config.landscape ? 14.5 : 17.5
+            face.subFontSize = config.landscape ? 8.5 : 10
+        case .t9Separator:
+            face.title = config.isComposing ? "分词" : "@#"
+            face.subTitle = config.isComposing ? nil : subTitle
+            face.fontSize = config.landscape ? 13.5 : 16
+            face.subFontSize = config.landscape ? 8.5 : 10
+        case .t9Clear:
+            face.title = "重输"
+            face.fontSize = config.landscape ? 13 : 15.5
         case .symbol(let s):
             let text = PunctuationMap.label(for: s, chineseMode: config.chineseMode)
             face.title = text
@@ -251,9 +357,12 @@ final class KeyboardView: UIView {
             } else {
                 face.fontSize = subTitle != nil ? (config.landscape ? 16 : 20) : large - 1
             }
+        case .literal("\n"):
+            face.title = "换行"
+            face.fontSize = config.landscape ? 13 : 15.5
         case .literal(let s):
             face.title = s
-            face.fontSize = s.count > 1 ? small + 2 : large - 1
+            face.fontSize = s.count > 1 ? small + 2 : (config.nineKey ? (config.landscape ? 18 : 22) : large - 1)
         case .shift:
             switch config.shift {
             case .off: face.symbolName = "shift"
@@ -296,7 +405,11 @@ final class KeyboardView: UIView {
     private func accessibilityTitle(for spec: KeySpec) -> String {
         switch spec.action {
         case .letter(let c): return String(c)
+        case .t9Key(let digit, let letters): return "\(letters)，数字 \(digit)"
+        case .t9Separator: return config.isComposing ? "分词" : "常用符号"
+        case .t9Clear: return "重输"
         case .symbol(let s): return PunctuationMap.label(for: s, chineseMode: config.chineseMode)
+        case .literal("\n"): return "换行"
         case .literal(let s): return s
         case .shift: return "上档"
         case .backspace: return "删除"
@@ -352,6 +465,19 @@ final class KeyboardView: UIView {
         for touch in touches {
             applyOutcome(touchTracker.end(id: ObjectIdentifier(touch), trigger: false), event: event)
         }
+    }
+
+    /// 供单元测试按触摸标识直接驱动真实 `KeyboardView` 触摸与 `apply(_:)` 重入闭环（与 `touchesBegan/Moved/Ended` 共用同一条 `applyOutcome` 路径）
+    func dispatchTouchBegin(id: AnyHashable, at point: CGPoint) {
+        applyOutcome(touchTracker.begin(id: id, at: point), event: nil)
+    }
+
+    func dispatchTouchMove(id: AnyHashable, to point: CGPoint) {
+        applyOutcome(touchTracker.move(id: id, to: point), event: nil)
+    }
+
+    func dispatchTouchEnd(id: AnyHashable, trigger: Bool = true) {
+        applyOutcome(touchTracker.end(id: id, trigger: trigger), event: nil)
     }
 
     private func applyOutcome(_ outcome: KeyboardTouchTracker.Outcome, event: UIEvent?) {
@@ -439,6 +565,7 @@ final class KeyboardView: UIView {
             for view in self.keyViews {
                 view.isTrackpadDimmed = active
             }
+            self.t9SideRailIfLoaded?.alpha = active ? 0 : 1
         }
         if window != nil {
             UIView.animate(withDuration: 0.14, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction], animations: applyDimming)
@@ -449,8 +576,9 @@ final class KeyboardView: UIView {
     }
 
     private func showPreview(for index: Int, action: KeyAction) {
+        let allowsPreview = specs[index].showsPreview || specs[index].swipeUpAction == action
         guard let preview, let container = preview.superview,
-              specs[index].showsPreview, let title = actionTitle(for: action) else {
+              allowsPreview, let title = actionTitle(for: action) else {
             preview?.hide()
             return
         }

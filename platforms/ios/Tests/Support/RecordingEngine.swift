@@ -11,6 +11,8 @@ final class RecordingEngine: IMEEngine {
         case select(Int)
         case candidates(Int, Int)
         case tapSyllable(Int)
+        case selectT9Syllable(String, Int, Int)
+        case predictNextWords(Int)
         case commitFullSentence
         case refreshAfterAI
         case setContext(String?)
@@ -43,6 +45,8 @@ final class RecordingEngine: IMEEngine {
     }
     var candidateCount = 3
     var pageSize = 10
+    var t9Mode = false
+    var predictedNextWords: [String] = ["天气", "晚上", "我", "你", "是"]
     private var pageIndex = 0
     private var cursorPos = 0
 
@@ -78,7 +82,8 @@ final class RecordingEngine: IMEEngine {
         }
         switch key {
         case .character(let c):
-            guard c.isLetter, c.isASCII else { return isComposing ? .update(view()) : .passThrough }
+            let allowed = t9Mode ? (c >= "2" && c <= "9" || (c == "'" && isComposing)) : (c.isLetter && c.isASCII)
+            guard allowed else { return isComposing ? .update(view()) : .passThrough }
             buffer.append(c)
             cursorPos = buffer.utf8.count
             pageIndex = 0
@@ -134,6 +139,16 @@ final class RecordingEngine: IMEEngine {
         return .update(v)
     }
 
+    func selectT9Syllable(_ syllable: String, start: Int, end: Int) -> IMEResult {
+        calls.append(.selectT9Syllable(syllable, start, end))
+        return .update(view())
+    }
+
+    func predictNextWords(limit: Int) -> [String] {
+        calls.append(.predictNextWords(limit))
+        return Array(predictedNextWords.prefix(limit))
+    }
+
     func commitFullSentence() -> IMEResult {
         calls.append(.commitFullSentence)
         return isComposing ? commit("[\(buffer)]") : .passThrough
@@ -178,6 +193,7 @@ final class RecordingEngine: IMEEngine {
 
     func apply(_ settings: IMESettings) {
         calls.append(.apply)
+        t9Mode = settings.keyboardLayout == .nineKey
     }
 
     func reloadUserDictionaryIfChanged() -> Bool {

@@ -2,6 +2,7 @@ import AVFoundation
 import CoreMedia
 import CoreVideo
 import Foundation
+import os
 import UIKit
 import WebKit
 
@@ -160,19 +161,66 @@ private final class DisplayKeepAwake: @unchecked Sendable {
 @MainActor
 private protocol VoiceStreamingTranscribing: AnyObject {
     func appendPCM16(_ data: Data, sampleRate: Double)
-    func finish() async -> String
+    func flushForPause()
+    func finishWithOutcome() async -> (transcript: String, status: VoiceFinishStatus, diagnostics: String)
     func cancel() async
 }
 
-extension OnDeviceTranscriber: VoiceStreamingTranscribing {}
-extension SenseVoiceTranscriber: VoiceStreamingTranscribing {}
+extension OnDeviceTranscriber: VoiceStreamingTranscribing {
+    func finishWithOutcome() async -> (transcript: String, status: VoiceFinishStatus, diagnostics: String) {
+        let text = await finish()
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let status: VoiceFinishStatus
+        if !trimmed.isEmpty {
+            status = .ok
+        } else if receivedInputSamples == 0 {
+            status = .noAudioCaptured
+        } else if yieldedOutputSamples == 0 {
+            status = .audioProcessingFailed
+        } else {
+            status = .noValidText
+        }
+        let diag = "inSamples=\(receivedInputSamples) outSamples=\(yieldedOutputSamples)"
+        return (text, status, diag)
+    }
+}
+
+extension SenseVoiceTranscriber: VoiceStreamingTranscribing {
+    func finishWithOutcome() async -> (transcript: String, status: VoiceFinishStatus, diagnostics: String) {
+        let summary = await finishWithSummary()
+        let c = summary.chunkerDiagnostics
+        let diag = String(
+            format: "inChunks=%d inSamples=%d convSamples=%d segs=%d segSamples=%d nativeFail=%d emptyRet=%d filtEmpty=%d okSeg=%d peak=%d maxBP=%.5f floor=%.5f splitP=%d splitCap=%d flushP=%d emitF=%d rej=%d trim=%d",
+            summary.receivedChunks,
+            summary.receivedInputSamples,
+            summary.convertedSamples,
+            summary.dispatchedSegments,
+            summary.dispatchedSamples,
+            summary.nativeFailureCount,
+            summary.emptyReturnCount,
+            summary.filteredEmptyCount,
+            summary.meaningfulSegmentCount,
+            c.maxPeak,
+            c.maxVoicedBPRMS,
+            c.estimatedSpeechBandFloorRMS,
+            c.pauseSplitCount,
+            c.hardCapSplitCount,
+            c.pauseFlushCount,
+            c.finishEmitCount,
+            c.rejectedSegmentCount,
+            c.silentTrimCount
+        )
+        return (summary.transcript, summary.status, diag)
+    }
+}
 
 /// 隐藏 WKWebView 收音 + 端侧识别会话（支持 Apple Speech 与本地 SenseVoice，运行在按需加载的 `AIPinyinAux.framework` 内）。
 @objc(AIPinyinWebVoiceSession)
 @MainActor
 final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler {
     private static let handlerName = "voice"
-    private static let maxBufferedSeconds: Double = 5.0
+    private static let maxBufferedSeconds: Double = 8.0
+    private static let logger = Logger(subsystem: "com.zengji.aipinyin", category: "voice")
 
     private weak var delegate: AuxVoiceSessionDelegate?
 
@@ -185,14 +233,25 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
 
     private var generation: UInt64 = 0
     private var isActive = false
+    private var isPaused = false
+    private var pendingPauseFlush = false
     private var isFinishing = false
     private var isDrainingJS = false
+    private var activeEngineKind: VoiceEngineKind = .apple
     private var transcriber: (any VoiceStreamingTranscribing)?
     private var prepareTask: Task<Void, Never>?
     private var maxDurationTimer: Timer?
     private var currentMaxDuration: TimeInterval = 180
+    private var activeListeningStart: Date?
+    private var accumulatedListeningDuration: TimeInterval = 0
     private var bufferedChunks: [(Data, Double)] = []
     private var bufferedSeconds: Double = 0
+    private var receivedPCMPackets: Int = 0
+    private var receivedPCMSamples: Int = 0
+    private var droppedPrePrepareChunks: Int = 0
+    private var droppedPrePrepareSamples: Int = 0
+    private var lastSampleRate: Double = 0
+    private var trackSettingsSummary: String = "unknown"
 
     init(delegate: AuxVoiceSessionDelegate) {
         self.delegate = delegate
@@ -226,11 +285,21 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
         generation &+= 1
         let gen = generation
         isActive = true
+        isPaused = false
+        pendingPauseFlush = false
         isFinishing = false
         isDrainingJS = false
         currentMaxDuration = maxDuration
+        activeListeningStart = nil
+        accumulatedListeningDuration = 0
         bufferedChunks.removeAll()
         bufferedSeconds = 0
+        receivedPCMPackets = 0
+        receivedPCMSamples = 0
+        droppedPrePrepareChunks = 0
+        droppedPrePrepareSamples = 0
+        lastSampleRate = 0
+        trackSettingsSummary = "unknown"
 
         keepAwake.start(in: captureView)
         ensureWebView()
@@ -242,6 +311,7 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
         }
 
         let engineKind = VoiceEngineKind(rawValue: engineMode) ?? .apple
+        activeEngineKind = engineKind
         prepareTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
@@ -281,9 +351,13 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
                     created.appendPCM16(data, sampleRate: rate)
                 }
 
-                // 若用户在模型 prepare 完成前就点了「完成」且 JS 尾帧已冲刷完毕，立刻补做定稿并回调
+                // 若用户在模型 prepare 完成前就点了「完成」或「暂停」，就绪后立即补执行对应动作
                 if self.isFinishing && !self.isDrainingJS {
+                    self.pendingPauseFlush = false
                     self.finalizeTranscriberIfReady(generation: gen)
+                } else if self.isPaused || self.pendingPauseFlush {
+                    self.pendingPauseFlush = false
+                    created.flushForPause()
                 }
             } catch let failure as OnDeviceTranscriber.Failure {
                 guard self.generation == gen, self.isActive else { return }
@@ -306,8 +380,38 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
         }
     }
 
+    func setPaused(_ paused: Bool) {
+        guard isActive, !isFinishing, isPaused != paused else { return }
+        isPaused = paused
+        if let wv = webView, isPageReady {
+            wv.evaluateJavaScript(
+                "window.__aipySetPaused && window.__aipySetPaused(\(paused ? "true" : "false"))",
+                completionHandler: nil
+            )
+        }
+        if paused {
+            if let start = activeListeningStart {
+                accumulatedListeningDuration += max(0, Date().timeIntervalSince(start))
+                activeListeningStart = nil
+            }
+            stopTimer()
+            if let activeTranscriber = transcriber {
+                pendingPauseFlush = false
+                activeTranscriber.flushForPause()
+            } else {
+                pendingPauseFlush = true
+            }
+        } else {
+            pendingPauseFlush = false
+            activeListeningStart = Date()
+            let remaining = max(1, currentMaxDuration - accumulatedListeningDuration)
+            scheduleMaxDurationTimer(maxDuration: remaining, generation: generation)
+        }
+    }
+
     func finish() {
         guard isActive, !isFinishing else { return }
+        isPaused = false
         isFinishing = true
         keepAwake.stop()
         stopTimer()
@@ -340,20 +444,80 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
         guard generation == gen, isActive, isFinishing, !isDrainingJS else { return }
         if let activeTranscriber = transcriber {
             transcriber = nil
+            let engineName = activeEngineKind == .senseVoice ? "senseVoice" : "apple"
+            let rxPackets = receivedPCMPackets
+            let rxSamples = receivedPCMSamples
+            let dropChunks = droppedPrePrepareChunks
+            let dropSamples = droppedPrePrepareSamples
+            let rate = lastSampleRate
+            let trackInfo = trackSettingsSummary
             Task { @MainActor [weak self] in
-                let transcript = await activeTranscriber.finish()
+                let outcome = await activeTranscriber.finishWithOutcome()
                 guard let self, self.generation == gen else { return }
+                let resolvedStatus: VoiceFinishStatus
+                if outcome.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && rxSamples == 0 {
+                    resolvedStatus = .noAudioCaptured
+                } else {
+                    resolvedStatus = outcome.status
+                }
+                Self.logSessionMetrics(
+                    engine: engineName,
+                    sampleRate: rate,
+                    trackSettings: trackInfo,
+                    receivedPackets: rxPackets,
+                    receivedSamples: rxSamples,
+                    droppedChunks: dropChunks,
+                    droppedSamples: dropSamples,
+                    transcriberDiag: outcome.diagnostics,
+                    status: resolvedStatus,
+                    transcriptCharCount: outcome.transcript.count
+                )
                 self.keepAwake.stop()
                 self.isActive = false
                 self.isFinishing = false
-                self.delegate?.voiceSessionDidFinish(transcript: transcript)
+                self.delegate?.voiceSessionDidFinish(
+                    transcript: outcome.transcript,
+                    status: resolvedStatus.rawValue
+                )
             }
         } else if prepareTask == nil {
+            let status: VoiceFinishStatus = receivedPCMSamples == 0 ? .noAudioCaptured : .audioProcessingFailed
+            Self.logSessionMetrics(
+                engine: activeEngineKind == .senseVoice ? "senseVoice" : "apple",
+                sampleRate: lastSampleRate,
+                trackSettings: trackSettingsSummary,
+                receivedPackets: receivedPCMPackets,
+                receivedSamples: receivedPCMSamples,
+                droppedChunks: droppedPrePrepareChunks,
+                droppedSamples: droppedPrePrepareSamples,
+                transcriberDiag: "transcriber=nil",
+                status: status,
+                transcriptCharCount: 0
+            )
             keepAwake.stop()
             isActive = false
             isFinishing = false
-            delegate?.voiceSessionDidFinish(transcript: "")
+            delegate?.voiceSessionDidFinish(transcript: "", status: status.rawValue)
         }
+    }
+
+    private static func logSessionMetrics(
+        engine: String,
+        sampleRate: Double,
+        trackSettings: String,
+        receivedPackets: Int,
+        receivedSamples: Int,
+        droppedChunks: Int,
+        droppedSamples: Int,
+        transcriberDiag: String,
+        status: VoiceFinishStatus,
+        transcriptCharCount: Int
+    ) {
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        // 仅记录数值与状态码，绝不记录原始音频或任何识别文本
+        logger.info(
+            "voice_finish ver=\(ver, privacy: .public) engine=\(engine, privacy: .public) sr=\(Int(sampleRate)) track=\(trackSettings, privacy: .public) rxPkt=\(receivedPackets) rxSmp=\(receivedSamples) dropClk=\(droppedChunks) dropSmp=\(droppedSamples) \(transcriberDiag, privacy: .public) status=\(status.rawValue) chars=\(transcriptCharCount)"
+        )
     }
 
     func cancel() {
@@ -401,11 +565,21 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
         keepAwake.stop()
         stopTimer()
         isActive = false
+        isPaused = false
+        pendingPauseFlush = false
         isFinishing = false
         isDrainingJS = false
         pendingJSStart = false
+        activeListeningStart = nil
+        accumulatedListeningDuration = 0
         bufferedChunks.removeAll()
         bufferedSeconds = 0
+        receivedPCMPackets = 0
+        receivedPCMSamples = 0
+        droppedPrePrepareChunks = 0
+        droppedPrePrepareSamples = 0
+        lastSampleRate = 0
+        trackSettingsSummary = "unknown"
         prepareTask?.cancel()
         prepareTask = nil
         if notifyJS {
@@ -483,27 +657,55 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
 
         case "started":
             guard isActive, !isFinishing else { return }
+            if let rate = (body["rate"] as? NSNumber)?.doubleValue, rate > 0 {
+                lastSampleRate = rate
+            }
+            if let ts = body["trackSettings"] as? [String: Any] {
+                let sr = (ts["sampleRate"] as? NSNumber)?.intValue ?? 0
+                let ch = (ts["channelCount"] as? NSNumber)?.intValue ?? 0
+                let agc = (ts["autoGainControl"] as? NSNumber).map { $0.boolValue ? "1" : "0" } ?? "?"
+                let ns = (ts["noiseSuppression"] as? NSNumber).map { $0.boolValue ? "1" : "0" } ?? "?"
+                let ec = (ts["echoCancellation"] as? NSNumber).map { $0.boolValue ? "1" : "0" } ?? "?"
+                trackSettingsSummary = "sr=\(sr),ch=\(ch),agc=\(agc),ns=\(ns),ec=\(ec)"
+            }
+            if isPaused, let wv = webView {
+                wv.evaluateJavaScript("window.__aipySetPaused && window.__aipySetPaused(true)", completionHandler: nil)
+            } else {
+                activeListeningStart = Date()
+                let remaining = max(1, currentMaxDuration - accumulatedListeningDuration)
+                scheduleMaxDurationTimer(maxDuration: remaining, generation: generation)
+            }
             delegate?.voiceSessionDidBeginListening()
-            scheduleMaxDurationTimer(maxDuration: currentMaxDuration, generation: generation)
 
         case "pcm":
-            guard isActive, (!isFinishing || isDrainingJS),
+            guard isActive, !isPaused, (!isFinishing || isDrainingJS),
                   let b64 = body["d"] as? String,
                   let data = Data(base64Encoded: b64) else {
                 return
             }
             let rate = (body["r"] as? NSNumber)?.doubleValue ?? 48_000
             let level = (body["l"] as? NSNumber)?.floatValue ?? 0
+            let sampleCount = data.count / MemoryLayout<Int16>.size
+            lastSampleRate = rate
+            receivedPCMPackets += 1
+            receivedPCMSamples += sampleCount
+            var accepted = true
             if let activeTranscriber = transcriber {
                 activeTranscriber.appendPCM16(data, sampleRate: rate)
             } else {
-                let chunkSeconds = Double(data.count / MemoryLayout<Int16>.size) / max(rate, 1)
+                let chunkSeconds = Double(sampleCount) / max(rate, 1)
                 if bufferedSeconds < Self.maxBufferedSeconds {
                     bufferedChunks.append((data, rate))
                     bufferedSeconds += chunkSeconds
+                } else {
+                    accepted = false
+                    droppedPrePrepareChunks += 1
+                    droppedPrePrepareSamples += sampleCount
                 }
             }
-            delegate?.voiceSessionDidUpdateLevel(level)
+            if accepted {
+                delegate?.voiceSessionDidUpdateLevel(level)
+            }
 
         case "error":
             guard isActive else { return }

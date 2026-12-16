@@ -784,4 +784,98 @@ final class RustEngineTests: XCTestCase {
         // 模拟器上通常 1–3 毫秒；这里只防明显的退化
         XCTAssertLessThan(mean, 0.02)
     }
+
+    /// 九宫格（T9）解码、音节筛选锁定与空闲态 Bigram 下一词联想
+    func testNineKeyDecodingSyllableLockAndIdlePrediction() {
+        var s = IMESettings()
+        s.keyboardLayout = .nineKey
+        engine.apply(s)
+
+        // 1) 输入 64426 -> 你好，音节筛选包含 ni / mi
+        var last = IMEView.idle
+        for digit in "64426" {
+            guard case .update(let v) = engine.handle(.character(digit)) else {
+                return XCTFail("T9 输入 \(digit) 应返回 update")
+            }
+            last = v
+        }
+        XCTAssertEqual(last.visibleCandidates.first?.text, "你好")
+        XCTAssertEqual(last.preeditText, "ni'hao")
+        XCTAssertTrue(last.effectiveT9Syllables.contains { $0.syllable == "ni" && $0.start == 0 && $0.end == 2 })
+        XCTAssertTrue(last.effectiveT9Syllables.contains { $0.syllable == "mi" && $0.start == 0 && $0.end == 2 })
+
+        // 2) 点选筛选栏锁定 mi，首选不再以「你」开头；再次点选解锁恢复「你好」
+        guard case .update(let locked) = engine.selectT9Syllable("mi", start: 0, end: 2) else {
+            return XCTFail("锁定音节应返回 update")
+        }
+        XCTAssertFalse(locked.visibleCandidates.first?.text.hasPrefix("你") == true)
+        guard case .update(let unlocked) = engine.selectT9Syllable("mi", start: 0, end: 2) else {
+            return XCTFail("解锁音节应返回 update")
+        }
+        XCTAssertEqual(unlocked.visibleCandidates.first?.text, "你好")
+
+        // 3) T9 回车直接提交当前中文整句（而非数字 "64426"）
+        guard case .commit(let committed, _) = engine.handle(.enter) else {
+            return XCTFail("T9 回车应直接提交中文整句")
+        }
+        XCTAssertEqual(committed, "你好")
+
+        // 4) 空闲上下文联想
+        engine.setContext("")
+        let starters = engine.predictNextWords(limit: 12)
+        XCTAssertEqual(starters.count, 12)
+        XCTAssertEqual(starters.first, "我")
+
+        engine.setContext("今天")
+        let nextAfterToday = engine.predictNextWords(limit: 12)
+        XCTAssertEqual(nextAfterToday.count, 12)
+        XCTAssertNotEqual(nextAfterToday.first, "我")
+
+        // 5) P1 · 01：单键声母锁（9 -> w -> 6 -> 我，7 -> s 不输出数字）
+        _ = engine.handle(.character("9"))
+        _ = engine.selectT9Syllable("w", start: 0, end: 1)
+        _ = engine.handle(.character("6"))
+        if case .commit(let text, _) = engine.handle(.enter) {
+            XCTAssertEqual(text, "我")
+        } else {
+            XCTFail("9 -> w -> 6 应正常上屏「我」")
+        }
+
+        // 6) P1 · 03：跨布局快照拒绝恢复，防止字母与数字混排
+        for ch in "64426" { _ = engine.handle(.character(ch)) }
+        _ = engine.selectT9Syllable("mi", start: 0, end: 2)
+        let t9Snapshot = try? XCTUnwrap(engine.compositionSnapshot())
+        var qwerty = IMESettings()
+        qwerty.keyboardLayout = .qwerty
+        engine.apply(qwerty)
+        if let t9Snapshot {
+            if case .passThrough = engine.restoreComposition(t9Snapshot) {
+                // expected
+            } else {
+                XCTFail("全键盘模式绝不应恢复九宫格快照")
+            }
+        }
+        XCTAssertFalse(engine.isComposing)
+
+        _ = type("nihao")
+        let qwertySnapshot = try? XCTUnwrap(engine.compositionSnapshot())
+        engine.apply(s)
+        if let qwertySnapshot {
+            if case .passThrough = engine.restoreComposition(qwertySnapshot) {
+                // expected
+            } else {
+                XCTFail("九宫格模式绝不应恢复全键盘快照")
+            }
+        }
+        XCTAssertFalse(engine.isComposing)
+
+        // 回到原九宫格布局恢复原快照：锁定状态完整保留
+        if let t9Snapshot {
+            guard case .update(let restored) = engine.restoreComposition(t9Snapshot) else {
+                return XCTFail("同布局应正常恢复九宫格快照")
+            }
+            XCTAssertFalse(restored.visibleCandidates.first?.text.hasPrefix("你") == true)
+        }
+        engine.reset()
+    }
 }

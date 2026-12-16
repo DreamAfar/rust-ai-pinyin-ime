@@ -11,18 +11,12 @@
 #define M_2PI 6.283185307179586476925286766559005
 #define SIN_COS_N_COUNT 512
 
-// In FFT, we frequently use sine and cosine operations with the same values.
-// We can use precalculated values to speed up the process.
-std::vector<int> ip_(2 + std::sqrt(SIN_COS_N_COUNT / 2));
-std::vector<double> w_(SIN_COS_N_COUNT / 2);
-
 // see fftsg.cc
 void rdft(int n, int isgn, double *a, int *ip, double *w);
 
-static void rfft(const std::vector<double> &in) {
+static void rfft(std::vector<double> &in, std::vector<int> &ip, std::vector<double> &w) {
   int n = static_cast<int>(in.size());
-  rdft(n, 1, (double *)in.data(), ip_.data(), (double *)w_.data());
-
+  rdft(n, 1, in.data(), ip.data(), w.data());
 }
 
 inline int round_to_nearest_power_two(int n) {
@@ -65,6 +59,9 @@ static void fbank_feature_worker_thread(int ith,
   std::vector<double> window;
   const int padded_window_size = round_to_nearest_power_two(frame_size);
   window.resize(padded_window_size);
+  // 每条工作线程持有独立的 FFT 工作表，彻底避免多线程首帧并发写全局 ip_/w_ 引发的数据竞争
+  std::vector<int> fft_ip(2 + static_cast<size_t>(std::sqrt(padded_window_size / 2.0)), 0);
+  std::vector<double> fft_w(static_cast<size_t>(padded_window_size / 2), 0.0);
 
   // calculate FFT only when fft_in are not all zero
   int n_fft = std::min(n_samples / frame_step + 1, mel.n_len);
@@ -108,7 +105,7 @@ static void fbank_feature_worker_thread(int ith,
 
     // FFT
     // window is input and output
-    rfft(window);
+    rfft(window, fft_ip, fft_w);
 
 
     // Calculate modulus^2 of complex numbers，Power Spectrum
@@ -267,6 +264,9 @@ static void fbank_feature_worker_thread_float(int ith,
   std::vector<double> window;
   const int padded_window_size = round_to_nearest_power_two(frame_size);
   window.resize(padded_window_size);
+  // 每条工作线程持有独立的 FFT 工作表，彻底避免多线程首帧并发写全局 ip_/w_ 引发的数据竞争
+  std::vector<int> fft_ip(2 + static_cast<size_t>(std::sqrt(padded_window_size / 2.0)), 0);
+  std::vector<double> fft_w(static_cast<size_t>(padded_window_size / 2), 0.0);
 
   // calculate FFT only when fft_in are not all zero
   int n_fft = std::min(n_samples / frame_step + 1, mel.n_len);
@@ -312,7 +312,7 @@ static void fbank_feature_worker_thread_float(int ith,
 
     // FFT
     // window is input and output
-    rfft(window);
+    rfft(window, fft_ip, fft_w);
 
     // Calculate modulus^2 of complex numbers，Power Spectrum
     // Use pow(fft_out[2 * j + 0], 2) + pow(fft_out[2 * j + 1], 2) causes

@@ -545,4 +545,151 @@ final class InputControllerTests: XCTestCase {
         XCTAssertNil(reader.take(for: a, contextBefore: "上文甲"), "A 已经取走的记录不能被 B 写回")
         XCTAssertNil(reader.take(for: b, contextBefore: "上文乙"))
     }
+
+    // MARK: - 九宫格（T9 拼音）与自动回退全键盘
+
+    func testNineKeyModeAutoFallsBackToQwertyInEnglishAndAsciiFields() {
+        var settings = IMESettings()
+        settings.keyboardLayout = .nineKey
+        controller.apply(settings)
+        controller.beginField(FieldTraits(keyboardType: .default))
+        XCTAssertTrue(controller.isT9ModeActive)
+
+        // 手动切英文：自动回退 26 键英文全键盘
+        controller.toggleLanguage()
+        XCTAssertFalse(controller.isChineseMode)
+        XCTAssertFalse(controller.isT9ModeActive)
+
+        // 切回中文：恢复九宫格
+        controller.toggleLanguage()
+        XCTAssertTrue(controller.isChineseMode)
+        XCTAssertTrue(controller.isT9ModeActive)
+
+        // 进入网址、邮箱、ASCII 输入框：自动切英文 26 键全键盘
+        for traits in [
+            FieldTraits(keyboardType: .URL),
+            FieldTraits(keyboardType: .emailAddress),
+            FieldTraits(keyboardType: .asciiCapable),
+        ] {
+            controller.beginField(traits)
+            XCTAssertFalse(controller.isChineseMode)
+            XCTAssertFalse(controller.isT9ModeActive)
+        }
+
+        // 回到普通中文输入框：自动恢复九宫格
+        controller.beginField(FieldTraits(keyboardType: .default))
+        XCTAssertTrue(controller.isChineseMode)
+        XCTAssertTrue(controller.isT9ModeActive)
+    }
+
+    func testNineKeyTypingSyllableLockClearAndIdlePredictions() {
+        var settings = IMESettings()
+        settings.keyboardLayout = .nineKey
+        controller.apply(settings)
+        controller.beginField(FieldTraits())
+
+        controller.typeT9Key("6")
+        controller.typeT9Key("4")
+        XCTAssertTrue(engine.t9Mode)
+        XCTAssertEqual(engine.handledKeys, [.character("6"), .character("4")])
+        XCTAssertTrue(controller.isComposing)
+
+        let opt = IMET9Syllable(syllable: "ni", start: 0, end: 2, isLocked: false)
+        controller.selectT9Syllable(opt)
+        XCTAssertEqual(engine.calls.last, .selectT9Syllable("ni", 0, 2))
+
+        controller.clearComposition()
+        XCTAssertFalse(controller.isComposing)
+        XCTAssertTrue(output.operations.isEmpty, "重输应清空组合不上屏")
+
+        // 空闲联想与连续点选上屏
+        output.hostText = "今天"
+        controller.hostTextDidChange()
+        controller.refreshIdlePredictions(limit: 4)
+        XCTAssertEqual(controller.idlePredictions, ["天气", "晚上", "我", "你"])
+
+        engine.predictedNextWords = ["不错", "真好", "很冷"]
+        controller.commitIdlePrediction("天气")
+        XCTAssertEqual(output.hostText, "今天天气")
+        XCTAssertEqual(engine.contexts.last, "今天天气")
+        XCTAssertEqual(controller.idlePredictions, ["不错", "真好", "很冷"])
+    }
+
+    func testSwitchingKeyboardLayoutResetsActiveComposition() {
+        type("nihao")
+        XCTAssertTrue(controller.isComposing)
+
+        var settings = IMESettings()
+        settings.keyboardLayout = .nineKey
+        controller.apply(settings)
+        XCTAssertFalse(controller.isComposing, "切换全键盘/九宫格时应先重置未完成组合")
+        XCTAssertTrue(controller.isT9ModeActive)
+    }
+
+    func testPendingCompositionStoreIsolatesLayoutsAndPreservesOtherLayoutSnapshot() {
+        let store = PendingCompositionStore()
+        let fieldA = UUID()
+        let t9Snap = #"{"input_buffer":"64426","t9_mode":true}"#
+        let qwertySnap = #"{"input_buffer":"nihao","t9_mode":false}"#
+
+        // 1) 九宫格下暂存 A 框 -> 切全键盘回到 A 框不取回也不误删 -> 切回九宫格仍可取回
+        store.save(t9Snap, for: fieldA, isT9: true, contextBefore: "上文")
+        XCTAssertFalse(store.hasExactEntry(for: fieldA, isT9: false))
+        XCTAssertNil(store.take(for: fieldA, isT9: false, contextBefore: "上文"))
+        // 在全键盘离开空闲 A 框时带 matchingIsT9: false 清理，不应删掉保留中的九宫格快照
+        store.remove(for: fieldA, matchingIsT9: false)
+        XCTAssertTrue(store.hasExactEntry(for: fieldA, isT9: true))
+        XCTAssertEqual(store.take(for: fieldA, isT9: true, contextBefore: "上文"), t9Snap)
+
+        // 2) 同框双布局共存（E 回归）：九宫格暂存后切全键盘再暂存另一草稿，绝不互相覆盖
+        store.save(t9Snap, for: fieldA, isT9: true, contextBefore: "上文")
+        store.save(qwertySnap, for: fieldA, isT9: false, contextBefore: "上文")
+        XCTAssertTrue(store.hasExactEntry(for: fieldA, isT9: true))
+        XCTAssertTrue(store.hasExactEntry(for: fieldA, isT9: false))
+        // 全键盘清理仅删全键盘槽位，九宫格草稿完整保留
+        store.remove(for: fieldA, matchingIsT9: false)
+        XCTAssertFalse(store.hasExactEntry(for: fieldA, isT9: false))
+        XCTAssertTrue(store.hasExactEntry(for: fieldA, isT9: true))
+        // 再存回全键盘草稿并依次取回，两条草稿互不干扰
+        store.save(qwertySnap, for: fieldA, isT9: false, contextBefore: "上文")
+        XCTAssertEqual(store.take(for: fieldA, isT9: false, contextBefore: "上文"), qwertySnap)
+        XCTAssertTrue(store.hasExactEntry(for: fieldA, isT9: true))
+        XCTAssertEqual(store.take(for: fieldA, isT9: true, contextBefore: "上文"), t9Snap)
+
+        // 3) 跨重启磁盘持久化与旧版裸 UUID 迁移兼容
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("pending-dual-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let fileURL = tmpDir.appendingPathComponent("pending.json")
+
+        let diskStore1 = PendingCompositionStore(fileURL: fileURL)
+        diskStore1.save(t9Snap, for: fieldA, isT9: true, contextBefore: "上文")
+        diskStore1.save(qwertySnap, for: fieldA, isT9: false, contextBefore: "上文")
+
+        let diskStore2 = PendingCompositionStore(fileURL: fileURL)
+        XCTAssertTrue(diskStore2.hasExactEntry(for: fieldA, isT9: true))
+        XCTAssertTrue(diskStore2.hasExactEntry(for: fieldA, isT9: false))
+        XCTAssertEqual(diskStore2.take(for: fieldA, isT9: true, contextBefore: "上文"), t9Snap)
+        XCTAssertEqual(diskStore2.take(for: fieldA, isT9: false, contextBefore: "上文"), qwertySnap)
+
+        // 4) 旧版无 isT9 标记的快照按内容自动推断
+        let legacyT9 = #"{"input_buffer":"64426"}"#
+        let legacyQwerty = #"{"input_buffer":"nihao"}"#
+        XCTAssertTrue(PendingCompositionStore.inferIsT9(from: legacyT9))
+        XCTAssertFalse(PendingCompositionStore.inferIsT9(from: legacyQwerty))
+    }
+
+    func testBeginFieldClearsStaleIdlePredictions() {
+        var settings = IMESettings()
+        settings.keyboardLayout = .nineKey
+        controller.apply(settings)
+        controller.beginField(FieldTraits())
+        controller.ensureEngine()
+        controller.refreshIdlePredictions(limit: 4)
+        XCTAssertFalse(controller.idlePredictions.isEmpty)
+
+        // 切换新输入框后立即清空旧输入框残留的联想列表
+        controller.beginField(FieldTraits())
+        XCTAssertTrue(controller.idlePredictions.isEmpty)
+    }
 }

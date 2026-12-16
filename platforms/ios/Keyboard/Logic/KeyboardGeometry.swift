@@ -68,6 +68,258 @@ enum KeyboardGeometry {
         let frames: [KeyFrame]
     }
 
+    struct NineKeyMetrics: Equatable {
+        var sideInset: CGFloat = 4
+        var gap: CGFloat = 6
+        var rowGap: CGFloat = 8
+        /// 是否显示左侧竖条（标点或音节筛选）；直板与展开屏均开启
+        var showsSideRail: Bool = true
+    }
+
+    struct NineKeyLayoutResult: Equatable {
+        /// 左侧竖条（占 Col 0 的第 0–2 行）
+        let sideRailFrame: CGRect
+        let specs: [KeySpec]
+        let frames: [KeyFrame]
+    }
+
+    struct UnfoldedNineKeyFrames: Equatable {
+        /// 常驻多行候选与联想面板区域
+        let candidatePanelFrame: CGRect
+        /// 标准 5 列 × 4 行九宫格按键区域
+        let keypadFrame: CGRect
+    }
+
+    /// 折叠屏展开态（iPhone Duo `669–951pt`）九宫格非对称双区排布：
+    /// 一侧保留手感与直板机一致的标准九宫格（宽度封顶 460pt，不跨折痕变形），另一侧整块铺开多行候选/联想面板。
+    static func layoutUnfoldedNineKey(
+        in bounds: CGRect,
+        rightHanded: Bool,
+        leftSafeInset: CGFloat = 0,
+        rightSafeInset: CGFloat = 0
+    ) -> UnfoldedNineKeyFrames {
+        guard bounds.width > 0, bounds.height > 0 else {
+            return UnfoldedNineKeyFrames(candidatePanelFrame: .zero, keypadFrame: .zero)
+        }
+        let outerInset: CGFloat = 8
+        let centerGap: CGFloat = 10
+        let leftX = bounds.minX + leftSafeInset + outerInset
+        let rightMaxX = bounds.maxX - rightSafeInset - outerInset
+        let usableWidth = max(1, rightMaxX - leftX)
+        // 严格尊重屏幕几何中线 `bounds.midX`（折痕位置），兼容左右非对称安全区（如单侧刘海 / 灵动岛 32pt）：
+        // 键区宽度受本侧到 `midX ± centerGap/2` 的真实可用宽度封顶（最高 460pt），保证不论对称还是非对称安全区、
+        // 左手还是右手模式，键区与候选面板均不越过屏幕几何中线。
+        let midX = bounds.midX
+        let halfGap = centerGap / 2
+        let sideAvailable: CGFloat = rightHanded
+            ? floor(rightMaxX - (midX + halfGap))
+            : floor((midX - halfGap) - leftX)
+        let keypadWidth: CGFloat
+        if sideAvailable >= 240 {
+            keypadWidth = min(460, sideAvailable)
+        } else if sideAvailable > 0 {
+            keypadWidth = sideAvailable
+        } else {
+            let halfUsable = floor((usableWidth - centerGap) / 2)
+            keypadWidth = min(460, max(1, halfUsable))
+        }
+        let panelWidth = max(1, usableWidth - centerGap - keypadWidth)
+
+        let topPad: CGFloat = 3
+        let bottomPad: CGFloat = 3
+        let panelHeight = max(0, bounds.height - topPad - bottomPad)
+
+        if rightHanded {
+            let panelFrame = CGRect(x: leftX, y: bounds.minY + topPad, width: panelWidth, height: panelHeight)
+            let keypadFrame = CGRect(x: panelFrame.maxX + centerGap, y: bounds.minY, width: keypadWidth, height: bounds.height)
+            return UnfoldedNineKeyFrames(candidatePanelFrame: panelFrame, keypadFrame: keypadFrame)
+        } else {
+            let keypadFrame = CGRect(x: leftX, y: bounds.minY, width: keypadWidth, height: bounds.height)
+            let panelFrame = CGRect(x: keypadFrame.maxX + centerGap, y: bounds.minY + topPad, width: panelWidth, height: panelHeight)
+            return UnfoldedNineKeyFrames(candidatePanelFrame: panelFrame, keypadFrame: keypadFrame)
+        }
+    }
+
+    /// 标准 5 列 × 4 行九宫格按键区排布（支持九宫格拼音页与九宫格数字小键盘页，右下角回车/确认键跨第 2–3 行）。
+    static func layoutNineKey(
+        page: KeyboardPage,
+        showsGlobe: Bool,
+        isComposing: Bool,
+        in bounds: CGRect,
+        metrics: NineKeyMetrics = NineKeyMetrics()
+    ) -> NineKeyLayoutResult {
+        guard bounds.width > 0, bounds.height > 0 else {
+            return NineKeyLayoutResult(sideRailFrame: .zero, specs: [], frames: [])
+        }
+        let innerWidth = max(1, bounds.width - 2 * metrics.sideInset)
+        let gap = metrics.gap
+        let pitch = bounds.height / 4.0
+        let keyHeight = max(1, pitch - metrics.rowGap)
+        let halfRowGap = metrics.rowGap / 2.0
+
+        // 5 列宽度比例：左侧竖栏 1.05u | 中间 3×3 各 1.55u | 右侧功能列 1.25u（共 6.95u）
+        let usableCols = max(1, innerWidth - 4 * gap)
+        let unit = usableCols / 6.95
+        let railW = floor(1.05 * unit)
+        let rightW = floor(1.25 * unit)
+        let midTotal = max(3, usableCols - railW - rightW)
+        let midW = floor(midTotal / 3.0)
+        let midLastW = midTotal - 2 * midW
+
+        let x0 = bounds.minX + metrics.sideInset
+        let x1 = x0 + railW + gap
+        let x2 = x1 + midW + gap
+        let x3 = x2 + midW + gap
+        let x4 = x3 + midLastW + gap
+        let colXs = [x1, x2, x3]
+        let colWs = [midW, midW, midLastW]
+
+        let rowTop: (Int) -> CGFloat = { bounds.minY + CGFloat($0) * pitch }
+        let keyY: (Int) -> CGFloat = { rowTop($0) + halfRowGap }
+
+        // 左侧竖栏占第 0–2 行（与 3×3 九宫格上下严格齐平）
+        let sideRailFrame = CGRect(
+            x: x0,
+            y: keyY(0),
+            width: railW,
+            height: max(1, 3 * pitch - metrics.rowGap)
+        )
+
+        var specs: [KeySpec] = []
+        var frames: [KeyFrame] = []
+
+        func appendKey(_ spec: KeySpec, row: Int, index: Int, frame: CGRect, touchFrame: CGRect) {
+            specs.append(spec)
+            frames.append(KeyFrame(row: row, index: index, frame: frame, touchFrame: touchFrame))
+        }
+
+        // 中间 3×3 主键区（第 0–2 行）
+        let gridSpecs: [[KeySpec]]
+        if page == .numbers {
+            gridSpecs = [
+                [KeySpec(.literal("1")), KeySpec(.literal("2")), KeySpec(.literal("3"))],
+                [KeySpec(.literal("4")), KeySpec(.literal("5")), KeySpec(.literal("6"))],
+                [KeySpec(.literal("7")), KeySpec(.literal("8")), KeySpec(.literal("9"))],
+            ]
+        } else {
+            gridSpecs = [
+                [
+                    KeySpec(.t9Separator, swipeUp: isComposing ? nil : .literal("1")),
+                    KeySpec(.t9Key(digit: "2", letters: "ABC"), swipeUp: .literal("2")),
+                    KeySpec(.t9Key(digit: "3", letters: "DEF"), swipeUp: .literal("3")),
+                ],
+                [
+                    KeySpec(.t9Key(digit: "4", letters: "GHI"), swipeUp: .literal("4")),
+                    KeySpec(.t9Key(digit: "5", letters: "JKL"), swipeUp: .literal("5")),
+                    KeySpec(.t9Key(digit: "6", letters: "MNO"), swipeUp: .literal("6")),
+                ],
+                [
+                    KeySpec(.t9Key(digit: "7", letters: "PQRS"), swipeUp: .literal("7")),
+                    KeySpec(.t9Key(digit: "8", letters: "TUV"), swipeUp: .literal("8")),
+                    KeySpec(.t9Key(digit: "9", letters: "WXYZ"), swipeUp: .literal("9")),
+                ],
+            ]
+        }
+
+        for r in 0..<3 {
+            for c in 0..<3 {
+                let frame = CGRect(x: colXs[c], y: keyY(r), width: colWs[c], height: keyHeight)
+                let tLeft = colXs[c] - gap / 2
+                let tRight = colXs[c] + colWs[c] + gap / 2
+                let touch = CGRect(x: tLeft, y: rowTop(r), width: tRight - tLeft, height: pitch)
+                appendKey(gridSpecs[r][c], row: r, index: c, frame: frame, touchFrame: touch)
+            }
+        }
+
+        // 右侧列（Col 4）：第 0 行 ⌫，第 1 行 重输/换行（数字页为空格），第 2–3 行跨两行 确认/搜索
+        let rightTouchLeft = x4 - gap / 2
+        let rightTouchW = bounds.maxX - rightTouchLeft
+        appendKey(
+            KeySpec(.backspace),
+            row: 0,
+            index: 3,
+            frame: CGRect(x: x4, y: keyY(0), width: rightW, height: keyHeight),
+            touchFrame: CGRect(x: rightTouchLeft, y: rowTop(0), width: rightTouchW, height: pitch)
+        )
+
+        let row1RightSpec: KeySpec
+        if page == .numbers {
+            row1RightSpec = KeySpec(.space)
+        } else if isComposing {
+            row1RightSpec = KeySpec(.t9Clear)
+        } else {
+            row1RightSpec = KeySpec(.literal("\n"))
+        }
+        appendKey(
+            row1RightSpec,
+            row: 1,
+            index: 3,
+            frame: CGRect(x: x4, y: keyY(1), width: rightW, height: keyHeight),
+            touchFrame: CGRect(x: rightTouchLeft, y: rowTop(1), width: rightTouchW, height: pitch)
+        )
+
+        let tallReturnFrame = CGRect(x: x4, y: keyY(2), width: rightW, height: max(1, 2 * pitch - metrics.rowGap))
+        let tallReturnTouch = CGRect(x: rightTouchLeft, y: rowTop(2), width: rightTouchW, height: 2 * pitch)
+        appendKey(KeySpec(.returnKey), row: 2, index: 3, frame: tallReturnFrame, touchFrame: tallReturnTouch)
+
+        // 底行（Row 3，铺满 Col 0..3）：
+        // 拼音页：符号 | [🌐] | 123 | 空格(flexible) | 中/En
+        // 数字页：符号 | [🌐] | 拼音 | 0(flexible)    | .
+        let bottomSpanWidth = max(1, (x4 - gap) - x0)
+        let bottomSpecs: [(KeySpec, CGFloat?)] // nil = flexible
+        if page == .numbers {
+            if showsGlobe {
+                bottomSpecs = [
+                    (KeySpec(.page(.symbols)), railW),
+                    (KeySpec(.globe), floor(0.78 * unit)),
+                    (KeySpec(.page(.letters)), floor(0.95 * unit)),
+                    (KeySpec(.literal("0")), nil),
+                    (KeySpec(.literal(".")), floor(0.92 * unit)),
+                ]
+            } else {
+                bottomSpecs = [
+                    (KeySpec(.page(.symbols)), railW),
+                    (KeySpec(.page(.letters)), floor(1.05 * unit)),
+                    (KeySpec(.literal("0")), nil),
+                    (KeySpec(.literal(".")), floor(1.05 * unit)),
+                ]
+            }
+        } else {
+            if showsGlobe {
+                bottomSpecs = [
+                    (KeySpec(.page(.symbols)), railW),
+                    (KeySpec(.globe), floor(0.78 * unit)),
+                    (KeySpec(.page(.numbers)), floor(0.88 * unit)),
+                    (KeySpec(.space), nil),
+                    (KeySpec(.toggleLanguage), floor(0.95 * unit)),
+                ]
+            } else {
+                bottomSpecs = [
+                    (KeySpec(.page(.symbols)), railW),
+                    (KeySpec(.page(.numbers)), floor(0.98 * unit)),
+                    (KeySpec(.space), nil),
+                    (KeySpec(.toggleLanguage), floor(1.05 * unit)),
+                ]
+            }
+        }
+
+        let bottomGaps = CGFloat(max(0, bottomSpecs.count - 1)) * gap
+        let fixedSum = bottomSpecs.compactMap(\.1).reduce(0, +)
+        let flexW = max(24, bottomSpanWidth - bottomGaps - fixedSum)
+        var bx = x0
+        for (i, entry) in bottomSpecs.enumerated() {
+            let w = entry.1 ?? flexW
+            let frame = CGRect(x: bx, y: keyY(3), width: w, height: keyHeight)
+            let tLeft = i == 0 ? bounds.minX : bx - gap / 2
+            let tRight = bx + w + gap / 2
+            let touch = CGRect(x: tLeft, y: rowTop(3), width: max(0, tRight - tLeft), height: pitch)
+            appendKey(entry.0, row: 3, index: i, frame: frame, touchFrame: touch)
+            bx += w + gap
+        }
+
+        return NineKeyLayoutResult(sideRailFrame: sideRailFrame, specs: specs, frames: frames)
+    }
+
     /// 一个字母键宽：第一行十个键刚好排满
     static func unitWidth(totalWidth: CGFloat, metrics: Metrics) -> CGFloat {
         max(1, (totalWidth - 2 * metrics.sideInset - 9 * metrics.gap) / 10)
@@ -302,10 +554,13 @@ struct KeyboardTouchTracker {
     }
 
     private func preview(for index: Int, swipedUp: Bool) -> Preview? {
-        guard index < specs.count, specs[index].showsPreview else { return nil }
+        guard index < specs.count else { return nil }
         let spec = specs[index]
-        let action = (swipedUp ? spec.swipeUpAction : nil) ?? spec.action
-        return Preview(keyIndex: index, action: action)
+        if swipedUp, let swipeUp = spec.swipeUpAction {
+            return Preview(keyIndex: index, action: swipeUp)
+        }
+        guard spec.showsPreview else { return nil }
+        return Preview(keyIndex: index, action: spec.action)
     }
 
     mutating func begin(id: AnyHashable, at point: CGPoint) -> Outcome {
@@ -322,7 +577,7 @@ struct KeyboardTouchTracker {
         }
 
         // 多指连打：新手指按下时，先让还按着的字符键按当前姿态（普通或已上划）生效
-        for (otherID, state) in tracked where !state.consumed && specs[state.keyIndex].showsPreview {
+        for (otherID, state) in tracked where !state.consumed && specs[state.keyIndex].isTypableKey {
             tracked[otherID]?.consumed = true
             out.triggered.append(effectiveAction(for: state))
         }
@@ -423,7 +678,11 @@ struct KeyboardTouchTracker {
                 if -dy < swipeUpCancelDistance {
                     state.isSwipedUp = false
                     tracked[id] = state
-                    out.preview = preview(for: state.keyIndex, swipedUp: false)
+                    if let p = preview(for: state.keyIndex, swipedUp: false) {
+                        out.preview = p
+                    } else {
+                        out.hidePreview = true
+                    }
                 } else {
                     return out
                 }
@@ -473,7 +732,7 @@ struct KeyboardTouchTracker {
         } else if trigger, !state.consumed {
             out.triggered.append(effectiveAction(for: state))
         }
-        if !tracked.values.contains(where: { specs[$0.keyIndex].showsPreview && !$0.consumed }) {
+        if !tracked.values.contains(where: { (specs[$0.keyIndex].showsPreview || $0.isSwipedUp) && !$0.consumed }) {
             out.hidePreview = true
         }
         return out
@@ -484,5 +743,24 @@ struct KeyboardTouchTracker {
         pendingSpaceTrackpadID = nil
         activeTrackpadTouchID = nil
         trackpadRemainderX = 0
+    }
+
+    /// 原位更新规格表（例如九宫格空闲↔组合态切换仅改变「@#/分词」与「换行/重输」两键），
+    /// 保留位置与主动作未变的在途触摸，确保空闲起手双指重叠连打绝不吞掉第二键。
+    mutating func updateSpecsPreservingUnchangedTouches(_ newSpecs: [KeySpec]) {
+        let oldSpecs = specs
+        specs = newSpecs
+        guard oldSpecs.count == newSpecs.count else {
+            cancelAll()
+            return
+        }
+        for (id, state) in Array(tracked) {
+            let idx = state.keyIndex
+            if idx >= newSpecs.count || oldSpecs[idx].action != newSpecs[idx].action {
+                tracked.removeValue(forKey: id)
+                if pendingSpaceTrackpadID == id { pendingSpaceTrackpadID = nil }
+                if activeTrackpadTouchID == id { activeTrackpadTouchID = nil }
+            }
+        }
     }
 }

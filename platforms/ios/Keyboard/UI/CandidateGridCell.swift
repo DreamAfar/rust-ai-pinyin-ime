@@ -41,6 +41,17 @@ final class CandidateGridCell: UICollectionViewCell {
         accessibilityLabel = CandidateCell.accessibilityDescription(for: candidate, boosted: boosted)
     }
 
+    /// 空闲态联想词 / 高频起手词展示（折叠屏九宫格左侧面板用）
+    func configureWord(_ word: String, landscape: Bool) {
+        label.attributedText = nil
+        label.text = word
+        label.font = .systemFont(ofSize: landscape ? 15 : 17, weight: .regular)
+        label.textColor = KeyboardTheme.keyText
+        marker.isHidden = true
+        accessibilityIdentifier = word
+        accessibilityLabel = word
+    }
+
     override var isHighlighted: Bool {
         didSet { contentView.backgroundColor = isHighlighted ? KeyboardTheme.candidatePressed : .clear }
     }

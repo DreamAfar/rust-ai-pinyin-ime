@@ -10,6 +10,7 @@ enum QuickSettingsToggle: CaseIterable {
 
 protocol QuickSettingsPanelDelegate: AnyObject {
     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didSelectAIMode mode: IMESettings.AIMode)
+    func quickSettingsPanel(_ panel: QuickSettingsPanelView, didSelectKeyboardLayout layout: IMESettings.KeyboardLayoutMode)
     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didToggle item: QuickSettingsToggle)
     func quickSettingsPanelDidTapOpenApp(_ panel: QuickSettingsPanelView)
     func quickSettingsPanelDidTouchDownLink(_ panel: QuickSettingsPanelView)
@@ -43,6 +44,7 @@ final class QuickSettingsPanelView: UIView {
     private let soundTile = ToggleTileButton()
     private let hapticsTile = ToggleTileButton()
 
+    private let layoutSwitch = LayoutModeSegmentControl()
     private let openAppButton = OpenAppRowButton()
 
     private static let settingsURL = URL(string: "aipinyin://settings")!
@@ -79,12 +81,18 @@ final class QuickSettingsPanelView: UIView {
             (hapticsTile, .haptics),
         ]
         for (tile, item) in togglePairs {
-            tile.addAction(UIAction { [weak self] _ in
-                guard let self else { return }
+            tile.addAction(UIAction { [weak self, weak tile] _ in
+                guard let self, tile?.isEnabled == true else { return }
                 self.delegate?.quickSettingsPanel(self, didToggle: item)
             }, for: .touchUpInside)
             addSubview(tile)
         }
+
+        layoutSwitch.onSelect = { [weak self] mode in
+            guard let self else { return }
+            self.delegate?.quickSettingsPanel(self, didSelectKeyboardLayout: mode)
+        }
+        addSubview(layoutSwitch)
 
         openAppButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
@@ -187,14 +195,25 @@ final class QuickSettingsPanelView: UIView {
 
         splitTile.isHidden = !newState.isUnfolded
         if newState.isUnfolded {
-            splitTile.configure(
-                icon: s.splitUnfoldedKeyboard ? "rectangle.split.2x1.fill" : "rectangle.split.2x1",
-                title: "分离键盘",
-                subtitle: s.splitUnfoldedKeyboard ? "已开启" : "已关闭",
-                isOn: s.splitUnfoldedKeyboard,
-                dimmed: false,
-                compact: compact
-            )
+            if s.keyboardLayout == .nineKey {
+                splitTile.configure(
+                    icon: "arrow.left.arrow.right",
+                    title: "九宫格位置",
+                    subtitle: s.nineKeyRightHanded ? "靠右（右手）" : "靠左（左手）",
+                    isOn: true,
+                    dimmed: false,
+                    compact: compact
+                )
+            } else {
+                splitTile.configure(
+                    icon: s.splitUnfoldedKeyboard ? "rectangle.split.2x1.fill" : "rectangle.split.2x1",
+                    title: "分离键盘",
+                    subtitle: s.splitUnfoldedKeyboard ? "已开启" : "已关闭",
+                    isOn: s.splitUnfoldedKeyboard,
+                    dimmed: false,
+                    compact: compact
+                )
+            }
         }
 
         emojiTile.configure(
@@ -205,13 +224,15 @@ final class QuickSettingsPanelView: UIView {
             dimmed: false,
             compact: compact
         )
+        let isNineKey = s.keyboardLayout == .nineKey
         typoTile.configure(
             icon: "character.textbox",
             title: "拼写纠错",
-            subtitle: s.fuzzy.typoCorrection ? "已开启" : "已关闭",
-            isOn: s.fuzzy.typoCorrection,
-            dimmed: false,
-            compact: compact
+            subtitle: isNineKey ? "仅全键盘" : (s.fuzzy.typoCorrection ? "已开启" : "已关闭"),
+            isOn: !isNineKey && s.fuzzy.typoCorrection,
+            dimmed: isNineKey,
+            compact: compact,
+            interactive: !isNineKey
         )
 
         let soundSubtitle: String
@@ -248,6 +269,7 @@ final class QuickSettingsPanelView: UIView {
             compact: compact
         )
 
+        layoutSwitch.configure(selected: s.keyboardLayout, compact: compact)
         openAppButton.configure(
             hasFullAccess: newState.hasFullAccess,
             compact: compact
@@ -361,10 +383,149 @@ final class QuickSettingsPanelView: UIView {
             tile.frame = CGRect(x: x, y: tileY, width: w, height: toggleHeight)
         }
 
-        // 第三行：打开宿主 App 入口
+        // 第三行：左侧「全键盘｜九宫格」分段切换 + 右侧「打开 AI 拼音」入口（保持 3 行不压缩纵向高度）
         let openY = tileY + toggleHeight + rowGap
-        openAppButton.frame = CGRect(x: padX, y: openY, width: contentWidth, height: openHeight)
+        let switchWidth = min(240, max(168, floor((contentWidth - colGap) * 0.54)))
+        let openX = padX + switchWidth + colGap
+        let openWidth = max(0, padX + contentWidth - openX)
+        layoutSwitch.frame = CGRect(x: padX, y: openY, width: switchWidth, height: openHeight)
+        openAppButton.frame = CGRect(x: openX, y: openY, width: openWidth, height: openHeight)
         openAppLinkHost?.viewController.view.frame = openAppButton.frame
+    }
+}
+
+// MARK: - 键盘布局分段切换（全键盘｜九宫格）
+
+private final class LayoutModeSegmentControl: UIView {
+    var onSelect: ((IMESettings.KeyboardLayoutMode) -> Void)?
+
+    private let qwertyButton = SegmentOptionButton()
+    private let nineKeyButton = SegmentOptionButton()
+    private var selectedMode: IMESettings.KeyboardLayoutMode = .qwerty
+    private var compact = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = KeyboardTheme.panelCard
+        layer.cornerRadius = 11
+        layer.cornerCurve = .continuous
+
+        qwertyButton.accessibilityIdentifier = "quickSettings-layout-qwerty"
+        qwertyButton.addAction(UIAction { [weak self] _ in
+            self?.onSelect?(.qwerty)
+        }, for: .touchUpInside)
+        addSubview(qwertyButton)
+
+        nineKeyButton.accessibilityIdentifier = "quickSettings-layout-nineKey"
+        nineKeyButton.addAction(UIAction { [weak self] _ in
+            self?.onSelect?(.nineKey)
+        }, for: .touchUpInside)
+        addSubview(nineKeyButton)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(selected: IMESettings.KeyboardLayoutMode, compact: Bool) {
+        selectedMode = selected
+        self.compact = compact
+        qwertyButton.configure(
+            icon: "keyboard",
+            title: "全键盘",
+            selected: selected == .qwerty,
+            compact: compact
+        )
+        nineKeyButton.configure(
+            icon: "square.grid.3x3",
+            title: "九宫格",
+            selected: selected == .nineKey,
+            compact: compact
+        )
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let inset: CGFloat = 3
+        let gap: CGFloat = 3
+        let innerW = max(0, bounds.width - 2 * inset - gap)
+        let innerH = max(0, bounds.height - 2 * inset)
+        let leftW = floor(innerW / 2)
+        let rightW = max(0, innerW - leftW)
+        qwertyButton.frame = CGRect(x: inset, y: inset, width: leftW, height: innerH)
+        nineKeyButton.frame = CGRect(x: inset + leftW + gap, y: inset, width: rightW, height: innerH)
+    }
+}
+
+private final class SegmentOptionButton: UIControl {
+    private let iconView = UIImageView()
+    private let titleLabel = UILabel()
+    private var isChosen = false
+    private var compact = false
+
+    override var isHighlighted: Bool {
+        didSet { updateColors() }
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        layer.cornerRadius = 8.5
+        layer.cornerCurve = .continuous
+        isAccessibilityElement = true
+
+        iconView.contentMode = .scaleAspectFit
+        addSubview(iconView)
+
+        titleLabel.textAlignment = .left
+        titleLabel.adjustsFontSizeToFitWidth = true
+        titleLabel.minimumScaleFactor = 0.8
+        addSubview(titleLabel)
+
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
+            self.updateColors()
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(icon: String, title: String, selected: Bool, compact: Bool) {
+        isChosen = selected
+        self.compact = compact
+        let iconPt: CGFloat = compact ? 12 : 13.5
+        iconView.image = UIImage(systemName: icon, withConfiguration: UIImage.SymbolConfiguration(pointSize: iconPt, weight: selected ? .semibold : .medium))
+        titleLabel.text = title
+        titleLabel.font = .systemFont(ofSize: compact ? 12 : 13, weight: selected ? .semibold : .medium)
+        accessibilityLabel = title
+        accessibilityTraits = selected ? [.button, .selected] : [.button]
+        updateColors()
+        setNeedsLayout()
+    }
+
+    private func updateColors() {
+        if isHighlighted {
+            backgroundColor = KeyboardTheme.panelCardPressed
+        } else {
+            backgroundColor = isChosen ? KeyboardTheme.panelAccentFill : .clear
+        }
+        layer.borderWidth = isChosen ? 1.1 : 0
+        layer.borderColor = isChosen ? KeyboardTheme.panelAccentBorder.resolvedColor(with: traitCollection).cgColor : nil
+
+        let fg = isChosen ? KeyboardTheme.pinnedText : KeyboardTheme.keyText
+        iconView.tintColor = fg
+        titleLabel.textColor = fg
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let iconSize: CGFloat = compact ? 14 : 16
+        let spacing: CGFloat = 4
+        let textW = min(max(0, bounds.width - iconSize - spacing - 10), ceil(titleLabel.intrinsicContentSize.width))
+        let groupW = iconSize + spacing + textW
+        let startX = max(5, floor((bounds.width - groupW) / 2))
+        iconView.frame = CGRect(x: startX, y: floor((bounds.height - iconSize) / 2), width: iconSize, height: iconSize)
+        titleLabel.frame = CGRect(x: iconView.frame.maxX + spacing, y: 0, width: textW, height: bounds.height)
     }
 }
 
@@ -500,10 +661,11 @@ private final class ToggleTileButton: UIControl {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(icon: String, title: String, subtitle: String, isOn: Bool, dimmed: Bool, compact: Bool) {
+    func configure(icon: String, title: String, subtitle: String, isOn: Bool, dimmed: Bool, compact: Bool, interactive: Bool = true) {
         self.isOn = isOn
         self.dimmed = dimmed
         self.compact = compact
+        self.isEnabled = interactive
 
         let iconPt: CGFloat = compact ? 15 : 19
         iconView.image = UIImage(systemName: icon, withConfiguration: UIImage.SymbolConfiguration(pointSize: iconPt, weight: .medium))
@@ -514,12 +676,23 @@ private final class ToggleTileButton: UIControl {
 
         accessibilityLabel = title
         accessibilityValue = subtitle
-        accessibilityTraits = isOn ? [.button, .selected] : [.button]
+        if !interactive {
+            accessibilityTraits = [.button, .notEnabled]
+        } else {
+            accessibilityTraits = isOn ? [.button, .selected] : [.button]
+        }
         updateColors()
         setNeedsLayout()
     }
 
     private func updateColors() {
+        if !isEnabled {
+            backgroundColor = KeyboardTheme.panelCard
+            iconView.tintColor = KeyboardTheme.secondaryText
+            stateLabel.textColor = KeyboardTheme.secondaryText
+            titleLabel.textColor = KeyboardTheme.secondaryText
+            return
+        }
         if isHighlighted {
             backgroundColor = KeyboardTheme.panelCardPressed
         } else {
@@ -620,18 +793,27 @@ private final class OpenAppRowButton: UIControl {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let padX: CGFloat = 12
-        let iconSize: CGFloat = compact ? 17 : 19
-        let trailingSize: CGFloat = compact ? 15 : 16
+        let padX: CGFloat = bounds.width < 220 ? 10 : 12
+        let iconSize: CGFloat = compact ? 16 : 18
+        let trailingSize: CGFloat = compact ? 14 : 15
         leadingIcon.frame = CGRect(x: padX, y: floor((bounds.height - iconSize) / 2), width: iconSize, height: iconSize)
         trailingIcon.frame = CGRect(x: bounds.width - padX - trailingSize, y: floor((bounds.height - trailingSize) / 2), width: trailingSize, height: trailingSize)
 
-        let titleX = leadingIcon.frame.maxX + 8
-        let titleWidth: CGFloat = 96
-        titleLabel.frame = CGRect(x: titleX, y: 0, width: titleWidth, height: bounds.height)
-
-        let subX = titleLabel.frame.maxX + 6
-        let subW = max(0, trailingIcon.frame.minX - 6 - subX)
-        subtitleLabel.frame = CGRect(x: subX, y: 0, width: subW, height: bounds.height)
+        let titleX = leadingIcon.frame.maxX + 6
+        let availableText = max(0, trailingIcon.frame.minX - 6 - titleX)
+        let showsSubtitle = bounds.width >= 270
+        subtitleLabel.isHidden = !showsSubtitle
+        if showsSubtitle {
+            let titleWidth = min(96, availableText)
+            titleLabel.frame = CGRect(x: titleX, y: 0, width: titleWidth, height: bounds.height)
+            let subX = titleLabel.frame.maxX + 6
+            let subW = max(0, trailingIcon.frame.minX - 6 - subX)
+            subtitleLabel.frame = CGRect(x: subX, y: 0, width: subW, height: bounds.height)
+        } else {
+            titleLabel.adjustsFontSizeToFitWidth = true
+            titleLabel.minimumScaleFactor = 0.8
+            titleLabel.frame = CGRect(x: titleX, y: 0, width: availableText, height: bounds.height)
+            subtitleLabel.frame = .zero
+        }
     }
 }

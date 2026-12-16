@@ -85,8 +85,26 @@ final class KeyboardViewController: UIInputViewController {
                 self?.aiStorage?.restoreLocalModelIfYielded()
             }
         }
+        created.onNotice = { [weak self] note in
+            self?.showTemporaryVoiceNotice(note)
+        }
         voiceStorage = created
         return created
+    }
+
+    private var voiceNotice: String?
+    private var voiceNoticeClearTask: Task<Void, Never>?
+
+    private func showTemporaryVoiceNotice(_ note: String) {
+        voiceNotice = note
+        voiceNoticeClearTask?.cancel()
+        voiceNoticeClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(3.5))
+            guard let self, !Task.isCancelled else { return }
+            self.voiceNotice = nil
+            self.render()
+        }
+        render()
     }
 
     private let pendingCompositions = PendingCompositionStore(fileURL: EngineFactory.pendingCompositionsURL)
@@ -231,6 +249,22 @@ final class KeyboardViewController: UIInputViewController {
                 self.feedback.keyDown()
                 self.voiceStorage?.cancel()
             }
+            panel.onTogglePause = { [weak self] in
+                guard let self else { return }
+                self.feedback.keyDown()
+                self.voiceStorage?.togglePause()
+            }
+            panel.onRetry = { [weak self] in
+                guard let self else { return }
+                self.feedback.keyDown()
+                self.voiceNotice = nil
+                self.voiceNoticeClearTask?.cancel()
+                self.voice.begin(hasFullAccess: self.effectiveHasFullAccess)
+                self.render()
+            }
+        }
+        rootView.onCreateT9CandidatePanel = { [weak self] panel in
+            panel.delegate = self
         }
         rootView.toolbar.onToggleSettings = { [weak self] in
             guard let self else { return }
@@ -248,6 +282,8 @@ final class KeyboardViewController: UIInputViewController {
                 self.voiceStorage?.finish()
             } else {
                 self.setSettingsExpanded(false)
+                self.voiceNotice = nil
+                self.voiceNoticeClearTask?.cancel()
                 self.voice.begin(hasFullAccess: self.effectiveHasFullAccess)
             }
             self.render()
@@ -257,8 +293,13 @@ final class KeyboardViewController: UIInputViewController {
             self.ensureSettingsLoaded()
             self.feedback.keyDown()
             self.settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
-            self.settings.splitUnfoldedKeyboard.toggle()
+            if self.input.isT9ModeActive {
+                self.settings.nineKeyRightHanded.toggle()
+            } else {
+                self.settings.splitUnfoldedKeyboard.toggle()
+            }
             self.settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+            self.input.apply(self.settings)
             self.render()
         }
         rootView.toolbar.onDismiss = { [weak self] in self?.dismissKeyboard() }
@@ -438,9 +479,9 @@ final class KeyboardViewController: UIInputViewController {
             self.appearSetupPending = false
             let settingsStart = KeyboardTrace.now
             self.ensureSettingsLoaded()
-            if self.rootView.unfolded != self.isUnfoldedDisplay {
+            let postureChanged = self.rootView.unfolded != self.isUnfoldedDisplay
+            if postureChanged {
                 self.rootView.unfolded = self.isUnfoldedDisplay
-                self.render()
             }
             let settingsMs = KeyboardTrace.ms(since: settingsStart)
             if !self.input.isComposing {
@@ -450,6 +491,9 @@ final class KeyboardViewController: UIInputViewController {
             let engineStart = KeyboardTrace.now
             self.ensureEngineAndAI(deferColdLocalLoad: true)
             let engineMs = KeyboardTrace.ms(since: engineStart)
+            if postureChanged || self.rootView.keyboard.config.nineKey != self.input.isT9ModeActive || self.rootView.unfoldedNineKey {
+                self.render()
+            }
             if self.pendingCompositions.mayHaveEntries {
                 self.pendingCompositions.purgeExpired()
             }
@@ -496,14 +540,18 @@ final class KeyboardViewController: UIInputViewController {
         if unfolded && !hasLoadedSettings {
             ensureSettingsLoaded()
         }
-        let split = unfolded && settings.splitUnfoldedKeyboard
+        let nineKey = input.isT9ModeActive
+        let unfoldedNineKey = unfolded && !landscape && nineKey
+        let split = unfolded && !nineKey && settings.splitUnfoldedKeyboard
         rootView.landscape = landscape
         rootView.unfolded = unfolded
         rootView.updateHeight(landscape: landscape, unfolded: unfolded, width: view.bounds.width)
         if !rootView.keyboard.isConfigured
             || rootView.keyboard.config.showsGlobe != needsInputModeSwitchKey
             || rootView.keyboard.config.landscape != landscape
-            || rootView.keyboard.config.split != split {
+            || rootView.keyboard.config.split != split
+            || rootView.keyboard.config.nineKey != nineKey
+            || rootView.unfoldedNineKey != unfoldedNineKey {
             render()
         }
         super.viewWillLayoutSubviews()
@@ -563,10 +611,17 @@ final class KeyboardViewController: UIInputViewController {
 
     private func saveCurrentComposition() {
         guard let docID = documentID else { return }
+        let currentIsT9 = settings.keyboardLayout == .nineKey
         if let snapshot = input.compositionSnapshot() {
-            pendingCompositions.save(snapshot, for: docID, traits: traits, contextBefore: input.context.text)
+            pendingCompositions.save(
+                snapshot,
+                for: docID,
+                traits: traits,
+                isT9: currentIsT9,
+                contextBefore: input.context.text
+            )
         } else if pendingDeferredRestore?.docID != docID {
-            pendingCompositions.remove(for: docID)
+            pendingCompositions.remove(for: docID, matchingIsT9: currentIsT9)
         }
     }
 
@@ -580,6 +635,7 @@ final class KeyboardViewController: UIInputViewController {
         let snapshot = pendingCompositions.take(
             for: pending.docID,
             traits: traits,
+            isT9: settings.keyboardLayout == .nineKey,
             contextBefore: textDocumentProxy.documentContextBeforeInput,
             excludingFallbackID: pending.excluded
         )
@@ -615,6 +671,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         setGridExpanded(false)
         setSettingsExpanded(false)
+        let currentIsT9 = settings.keyboardLayout == .nineKey
         let snapshot: String?
         if let newID, !newTraits.startsInEnglish {
             // 同一屏幕直接从输入框 A 点到另一个同类型输入框 B 时（previousDocID 非空且未经过收起 / 失活），
@@ -626,10 +683,11 @@ final class KeyboardViewController: UIInputViewController {
                 pendingDeferredRestore = (docID: newID, excluded: excluded)
                 snapshot = nil
             case .exactOnlyDeferFallback:
-                if pendingCompositions.hasExactEntry(for: newID) {
+                if pendingCompositions.hasExactEntry(for: newID, isT9: currentIsT9) {
                     snapshot = pendingCompositions.take(
                         for: newID,
                         traits: newTraits,
+                        isT9: currentIsT9,
                         contextBefore: textDocumentProxy.documentContextBeforeInput,
                         excludingFallbackID: excluded
                     )
@@ -644,6 +702,7 @@ final class KeyboardViewController: UIInputViewController {
                     snapshot = pendingCompositions.take(
                         for: newID,
                         traits: newTraits,
+                        isT9: currentIsT9,
                         contextBefore: textDocumentProxy.documentContextBeforeInput,
                         excludingFallbackID: excluded
                     )
@@ -666,7 +725,28 @@ final class KeyboardViewController: UIInputViewController {
         let chinese = input.isChineseMode
         let landscape = rootView.landscape
         let unfolded = rootView.unfolded
-        let split = unfolded && settings.splitUnfoldedKeyboard
+        let nineKey = input.isT9ModeActive
+        let unfoldedNineKey = unfolded && !landscape && nineKey
+        let split = unfolded && !nineKey && settings.splitUnfoldedKeyboard
+
+        let t9RailMode: T9SideRailView.Mode
+        if !nineKey {
+            t9RailMode = .empty
+        } else if page == .numbers {
+            t9RailMode = .punctuation(T9SideRailView.numericSymbols)
+        } else if composing && !unfoldedNineKey {
+            let syls = input.view.effectiveT9Syllables
+            t9RailMode = syls.isEmpty ? .punctuation(T9SideRailView.chinesePunctuation) : .syllables(syls)
+        } else {
+            t9RailMode = .punctuation(T9SideRailView.chinesePunctuation)
+        }
+
+        rootView.unfoldedNineKey = unfoldedNineKey
+        rootView.nineKeyRightHanded = settings.nineKeyRightHanded
+        // 组合中途由直板展开为双区九宫格时，立即同步清除旧的候选网格展开状态，防止不可见的 isGridExpanded 持续拦截异步 AI 改选
+        if unfoldedNineKey && (rootView.isGridExpanded || input.isGridExpanded) {
+            setGridExpanded(false)
+        }
 
         var config = KeyboardView.Config()
         config.page = page
@@ -677,6 +757,8 @@ final class KeyboardViewController: UIInputViewController {
         config.showsGlobe = needsInputModeSwitchKey
         config.landscape = landscape
         config.split = split
+        config.nineKey = nineKey
+        config.t9SideRailMode = t9RailMode
         config.isComposing = composing
         rootView.keyboard.apply(config)
 
@@ -687,23 +769,26 @@ final class KeyboardViewController: UIInputViewController {
                 setSettingsExpanded(false)
             }
             let pager = input.pager
-            rootView.strip.show(CompositionModel(view: input.view), landscape: landscape)
-            rootView.bar.show(pager.candidates, hasMore: pager.hasMore, landscape: landscape)
-            if rootView.isGridExpanded {
-                rootView.grid.show(pager.candidates, hasMore: pager.hasMore, landscape: landscape)
+            rootView.strip.show(CompositionModel(view: input.view), landscape: landscape, prominent: unfoldedNineKey)
+            if !unfoldedNineKey {
+                rootView.bar.show(pager.candidates, hasMore: pager.hasMore, landscape: landscape)
+                if rootView.isGridExpanded {
+                    rootView.grid.show(pager.candidates, hasMore: pager.hasMore, landscape: landscape)
+                }
             }
         } else {
             if hadActiveComposition {
                 hadActiveComposition = false
                 if pendingDeferredRestore == nil, pendingCompositions.mayHaveEntries, let docID = documentID {
-                    pendingCompositions.remove(for: docID)
+                    pendingCompositions.remove(for: docID, matchingIsT9: settings.keyboardLayout == .nineKey)
                 }
             }
             setGridExpanded(false)
         }
-        let mode = chinese ? "中文" : "英文"
+        let mode = chinese ? (nineKey ? "九宫格" : "中文") : "英文"
         var status = aiStatus.isEmpty ? mode : "\(mode) · \(aiStatus)"
         if let note = lexiconNote { status = "\(mode) · \(note)" }
+        if let vNote = voiceNotice, !composing { status = vNote }
         if rootView.keyboard.isTrackpadActive {
             status = "左右滑动移动光标"
         }
@@ -712,7 +797,13 @@ final class KeyboardViewController: UIInputViewController {
         if voiceActive, let vc = voiceStorage {
             status = "语音输入中"
             let panel = rootView.voicePanel
-            panel.apply(.init(phase: vc.phase, transcript: vc.transcript, landscape: landscape, asrMode: vc.activeASRMode))
+            panel.apply(.init(
+                phase: vc.phase,
+                transcript: vc.transcript,
+                landscape: landscape,
+                asrMode: vc.activeASRMode,
+                elapsedSeconds: vc.elapsedSeconds
+            ))
             if let cap = vc.captureView, cap.superview !== panel.captureContainer {
                 cap.removeFromSuperview()
                 cap.frame = panel.captureContainer.bounds
@@ -725,7 +816,15 @@ final class KeyboardViewController: UIInputViewController {
         #endif
         rootView.toolbar.setStatus(status)
         rootView.toolbar.setVoiceControl(visible: settings.voiceInput && !composing, active: voiceActive)
-        rootView.toolbar.setSplitControl(visible: unfolded, isSplit: split)
+        let unfoldedAccessory: IdleToolbarView.UnfoldedAccessory
+        if !unfolded {
+            unfoldedAccessory = .hidden
+        } else if nineKey {
+            unfoldedAccessory = .nineKeyHandedness(rightHanded: settings.nineKeyRightHanded)
+        } else {
+            unfoldedAccessory = .splitKeyboard(isSplit: split)
+        }
+        rootView.toolbar.setUnfoldedAccessory(unfoldedAccessory)
         let showSettings = !composing && !voiceActive && rootView.isSettingsExpanded
         rootView.toolbar.setPanelOpen(showSettings, notice: panelNotice)
         if showSettings {
@@ -735,6 +834,21 @@ final class KeyboardViewController: UIInputViewController {
         rootView.isSymbolPanelVisible = showSymbols
         if showSymbols {
             rootView.symbolPanel.apply(.init(category: symbolCategory, isLocked: isSymbolPanelLocked, landscape: landscape))
+        }
+        if unfoldedNineKey && !showSettings && !showSymbols && !voiceActive {
+            if composing {
+                rootView.t9CandidatePanel.apply(
+                    .composing(
+                        candidates: input.pager.candidates,
+                        hasMore: input.pager.hasMore,
+                        syllables: input.view.effectiveT9Syllables
+                    ),
+                    landscape: landscape
+                )
+            } else {
+                input.refreshIdlePredictions()
+                rootView.t9CandidatePanel.apply(.idle(words: input.idlePredictions), landscape: landscape)
+            }
         }
     }
 
@@ -842,6 +956,20 @@ extension KeyboardViewController: KeyboardViewDelegate {
             let letter = shift.isUppercase ? Character(c.uppercased()) : c
             shift.didTypeLetter()
             input.typeLetter(letter)
+        case .t9Key(let digit, _):
+            restoreDeferredPendingCompositionIfNeeded()
+            if isVisible { aiStorage?.restoreLocalModelIfYielded() }
+            input.typeT9Key(digit)
+        case .t9Separator:
+            if input.isComposing {
+                input.typeT9Key("'")
+            } else {
+                page = .symbols
+                shift.reset()
+                render()
+            }
+        case .t9Clear:
+            input.clearComposition()
         case .symbol(let s):
             input.typeSymbol(s)
         case .literal(let s):
@@ -885,11 +1013,21 @@ extension KeyboardViewController: KeyboardViewDelegate {
             feedback.trackpadStep()
         }
     }
+
+    func keyboardView(_ keyboardView: KeyboardView, didSelectT9Punctuation symbol: String) {
+        ensureSettingsLoaded()
+        input.typeLiteral(symbol)
+    }
+
+    func keyboardView(_ keyboardView: KeyboardView, didSelectT9Syllable syllable: IMET9Syllable) {
+        ensureSettingsLoaded()
+        input.selectT9Syllable(syllable)
+    }
 }
 
 // MARK: - 候选与音节
 
-extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, CompositionStripDelegate {
+extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, CompositionStripDelegate, T9CandidatePanelDelegate {
     func candidateBar(_ bar: CandidateBarView, didSelect index: Int) {
         pickCandidate(at: index)
     }
@@ -921,6 +1059,33 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
 
     func compositionStrip(_ strip: CompositionStripView, didTapSyllable index: Int) {
         input.tapSyllable(at: index)
+    }
+
+    func t9CandidatePanel(_ panel: T9CandidatePanelView, didSelectCandidateAt index: Int) {
+        pickCandidate(at: index)
+    }
+
+    func t9CandidatePanel(_ panel: T9CandidatePanelView, didSelectIdleWord word: String) {
+        ensureSettingsLoaded()
+        input.commitIdlePrediction(word)
+    }
+
+    func t9CandidatePanel(_ panel: T9CandidatePanelView, didSelectSyllable syllable: IMET9Syllable) {
+        ensureSettingsLoaded()
+        input.selectT9Syllable(syllable)
+    }
+
+    func t9CandidatePanel(_ panel: T9CandidatePanelView, isTouchingCandidate: Bool) {
+        input.isTouchingCandidate = isTouchingCandidate
+    }
+
+    func t9CandidatePanelNeedsMoreCandidates(_ panel: T9CandidatePanelView) {
+        input.loadMoreCandidates()
+    }
+
+    func t9CandidatePanelDidTouchDown(_ panel: T9CandidatePanelView) {
+        ensureSettingsLoaded()
+        feedback.keyDown()
     }
 }
 
@@ -970,6 +1135,24 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
         render()
     }
 
+    func quickSettingsPanel(_ panel: QuickSettingsPanelView, didSelectKeyboardLayout layout: IMESettings.KeyboardLayoutMode) {
+        guard panelAcceptsTouches else { return }
+        feedback.keyDown()
+        panelNotice = nil
+        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        guard settings.keyboardLayout != layout else { return }
+        settings.keyboardLayout = layout
+        settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        input.apply(settings)
+        if layout == .nineKey && !traits.startsInEnglish && !input.isChineseMode {
+            input.toggleLanguage()
+        }
+        page = .letters
+        shift.reset()
+        panelNotice = layout == .nineKey ? "已切换为九宫格拼音" : "已切换为 26 键全键盘"
+        render()
+    }
+
     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didToggle item: QuickSettingsToggle) {
         guard panelAcceptsTouches else { return }
         feedback.keyDown()
@@ -977,10 +1160,15 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
         settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
         switch item {
         case .splitKeyboard:
-            settings.splitUnfoldedKeyboard.toggle()
+            if settings.keyboardLayout == .nineKey {
+                settings.nineKeyRightHanded.toggle()
+            } else {
+                settings.splitUnfoldedKeyboard.toggle()
+            }
         case .emoji:
             settings.emojiCandidates.toggle()
         case .typoCorrection:
+            guard settings.keyboardLayout != .nineKey else { return }
             settings.fuzzy.typoCorrection.toggle()
         case .keyClickSound:
             settings.keyClickSound.toggle()

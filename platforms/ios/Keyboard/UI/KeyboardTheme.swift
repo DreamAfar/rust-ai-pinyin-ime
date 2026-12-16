@@ -39,4 +39,20 @@ enum KeyboardTheme {
     static let panelAccentBorder = dynamic(light: rgb(0, 122, 255, 0.55), dark: rgb(100, 170, 255, 0.65))
     /// 折叠屏展开态左右分离键盘的半区托盘底色
     static let splitBankPlate = dynamic(light: rgb(210, 213, 222, 0.78), dark: rgb(46, 46, 50, 0.88))
+    /// 九宫格左侧竖条（标点/音节筛选）与展开态候选面板底色
+    static let t9RailBackground = dynamic(light: rgb(196, 200, 210, 0.92), dark: rgb(54, 54, 58, 0.96))
+    static let t9PanelBackground = dynamic(light: rgb(236, 237, 242, 0.96), dark: rgb(46, 46, 50, 0.96))
+    static let t9PanelRailBackground = dynamic(light: rgb(218, 220, 228, 0.96), dark: rgb(38, 38, 42, 0.98))
+    /// 语音悬浮浮层：浅色通透冷霜玻璃、深色暗黑磨砂玻璃
+    static let voiceBackdropScrim = dynamic(light: rgb(232, 236, 244, 0.42), dark: rgb(12, 13, 18, 0.56))
+    static let voiceCapsuleBackground = dynamic(light: rgb(255, 255, 255, 0.88), dark: rgb(28, 29, 34, 0.88))
+    static let voiceCapsuleBorder = dynamic(light: rgb(255, 255, 255, 0.95), dark: rgb(255, 255, 255, 0.14))
+    static let voicePillBackground = dynamic(light: rgb(255, 255, 255, 0.72), dark: rgb(34, 35, 42, 0.78))
+    static let voicePillBorder = dynamic(light: rgb(0, 0, 0, 0.08), dark: rgb(255, 255, 255, 0.12))
+    static let voiceControlFill = dynamic(light: rgb(0, 122, 255, 0.12), dark: rgb(255, 255, 255, 0.12))
+    static let voiceFinishHalo = dynamic(light: rgb(0, 122, 255, 0.20), dark: rgb(255, 255, 255, 0.18))
+    static let voiceWaveActive = dynamic(light: rgb(0, 114, 245, 0.95), dark: rgb(92, 168, 255, 0.98))
+    static let voiceWaveTrail = dynamic(light: rgb(60, 66, 82, 0.36), dark: rgb(235, 238, 248, 0.42))
+    static let voiceRecordingDot = dynamic(light: rgb(255, 59, 48, 1.0), dark: rgb(255, 69, 58, 1.0))
+    static let voicePausedDot = dynamic(light: rgb(255, 149, 0, 1.0), dark: rgb(255, 159, 10, 1.0))
 }

@@ -140,6 +140,22 @@ final class RustEngine: IMEEngine {
         return result(ime_engine_tap_syllable(handle, UInt32(clamping: index)))
     }
 
+    func selectT9Syllable(_ syllable: String, start: Int, end: Int) -> IMEResult {
+        guard !syllable.isEmpty, start >= 0, end > start else { return .update(currentView()) }
+        return syllable.withCString {
+            result(ime_engine_select_t9_syllable(handle, $0, UInt32(clamping: start), UInt32(clamping: end)))
+        }
+    }
+
+    func predictNextWords(limit: Int) -> [String] {
+        guard limit > 0,
+              let data = take(ime_engine_predict_next(handle, UInt32(clamping: limit))),
+              let words = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
+        return words
+    }
+
     func commitFullSentence() -> IMEResult {
         result(ime_engine_commit_full_sentence(handle))
     }
@@ -179,10 +195,11 @@ final class RustEngine: IMEEngine {
 
     func apply(_ settings: IMESettings) {
         let f = settings.fuzzy
+        let t9Mode = settings.keyboardLayout == .nineKey
         let json = """
         {"fuzzy":{"z_zh":\(f.zZh),"c_ch":\(f.cCh),"s_sh":\(f.sSh),"n_l":\(f.nL),"f_h":\(f.fH),\
         "in_ing":\(f.inIng),"en_eng":\(f.enEng),"an_ang":\(f.anAng),"typo_correction":\(f.typoCorrection)},\
-        "emoji":\(settings.emojiCandidates)}
+        "emoji":\(settings.emojiCandidates),"t9_mode":\(t9Mode)}
         """
         let status = ime_engine_configure(handle, json)
         assert(status == 0, "引擎不接受设置：\(json)")

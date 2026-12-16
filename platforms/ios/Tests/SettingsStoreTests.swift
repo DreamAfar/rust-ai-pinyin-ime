@@ -215,4 +215,45 @@ final class SettingsStoreTests: XCTestCase {
         store.reload(using: { IMESettings.load(from: self.fileURL) })
         XCTAssertEqual(store.settings, external)
     }
+
+    func testNineKeySettingsRoundTripAndIndependentDefaults() throws {
+        XCTAssertEqual(IMESettings().keyboardLayout, .qwerty)
+        XCTAssertTrue(IMESettings().nineKeyRightHanded)
+
+        var custom = IMESettings()
+        custom.keyboardLayout = .nineKey
+        custom.nineKeyRightHanded = false
+        try custom.save(to: fileURL)
+        XCTAssertEqual(IMESettings.load(from: fileURL), custom)
+
+        // 旧版本配置文件缺少新增字段或遇到未知布局枚举值时，只回退对应字段
+        let loaded = try loadAfterEditing { object in
+            object["keyboardLayout"] = "unknown_layout"
+            object["nineKeyRightHanded"] = nil
+        }
+        XCTAssertEqual(loaded.keyboardLayout, .qwerty)
+        XCTAssertTrue(loaded.nineKeyRightHanded)
+        XCTAssertEqual(loaded.aiMode, .local)
+    }
+
+    func testFuzzyEnabledPhoneticCountExcludesTypoCorrection() {
+        var fuzzy = IMESettings.Fuzzy()
+        // 默认开启平翘舌 3 项 + 前后鼻音 3 项 = 6 项，不含 typoCorrection
+        XCTAssertEqual(fuzzy.enabledPhoneticCount, 6)
+        fuzzy.typoCorrection = false
+        XCTAssertEqual(fuzzy.enabledPhoneticCount, 6)
+        fuzzy.nL = true
+        fuzzy.fH = true
+        XCTAssertEqual(fuzzy.enabledPhoneticCount, 8)
+        fuzzy.zZh = false
+        fuzzy.cCh = false
+        fuzzy.sSh = false
+        fuzzy.inIng = false
+        fuzzy.enEng = false
+        fuzzy.anAng = false
+        fuzzy.nL = false
+        fuzzy.fH = false
+        fuzzy.typoCorrection = true
+        XCTAssertEqual(fuzzy.enabledPhoneticCount, 0)
+    }
 }
