@@ -28,7 +28,7 @@ use ime_tsf_win::{
     TsfIpcResponse, TsfNovaAlternative, TsfNovaBlock,
     TsfKeySession, VirtualKey, TSF_IPC_PORT, OverlayPush, WM_APP_TSF_CANCEL_COMPOSITION,
     WM_APP_TSF_OVERLAY_ANCHOR, WM_APP_TSF_OVERLAY_REGISTER, WM_APP_TSF_SHIFT_ARMED,
-    WM_APP_TSF_TIP_STATE,
+    WM_APP_TSF_TIP_STATE, WM_APP_TSF_UI_VERSION,
 };
 use ime_tsf_win::cand_ui::{
     build_nova_panel, map_word_range_to_keys, CandAltItem, CandAltView, CandCandidate, CandFonts,
@@ -56,6 +56,13 @@ static INPROC_CAND_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomic
 /// 单个全局 HWND 会被后注册的旧窗覆盖；一旦那个进程退出，服务就以为
 /// 「没有 inproc 窗口」，又画一份浮窗，和别的宿主窗口双显。
 static INPROC_REGS: Mutex<Vec<(u32, isize, u64)>> = Mutex::new(Vec::new());
+/// 宿主进程内 DLL 上报的 UI 协议版本：(候选窗 HWND, 版本号)。
+/// 只有版本号 >= `INPROC_UI_MIN_VERSION` 的 DLL 才允许自己画候选窗（支持透明整句面板）；
+/// 旧版 DLL 还驻留在长驻宿主进程里时，服务收回显示权改用自己的浮窗，避免旧样式残留。
+static INPROC_UI_VERSIONS: Mutex<Vec<(isize, usize)>> = Mutex::new(Vec::new());
+/// 仍加载着旧版 DLL 的宿主 PID：服务不把候选数据回传/推送给它，由服务浮窗负责绘制。
+static STALE_INPROC_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+const INPROC_UI_MIN_VERSION: usize = 2;
 /// 宿主进程内 DLL 已上报过本次组合的真实锚点；钩子路径不得再用顶部居中覆盖它。
 static INPROC_ANCHOR_VALID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 壳层宿主（开始菜单 / 搜索）等 DLL 真实锚点的起始时刻（mono_ms）。
@@ -3781,6 +3788,16 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
             // 照抄星语：把当前候选随响应回传给宿主进程内的 TSF DLL，让它自己画候选窗。
             // 跨进程 topmost 浮窗在 Win11 Immersive 层（开始菜单/搜索）永远压不过宿主面板。
             if resp.commit_text.is_empty() && st.session.is_composing() {
+                // 旧版 DLL 驻留的宿主进程：不回传 overlay，旧窗口会隐藏，
+                // 候选由服务自己的浮窗绘制（新代码，透明整句面板）。
+                let stale_inproc = STALE_INPROC_PIDS
+                    .lock()
+                    .map(|pids| pids.contains(&req.pid))
+                    .unwrap_or(false);
+                if stale_inproc {
+                    need_ui_sync = true;
+                    // 跳过下面的 overlay 组装
+                } else {
                 let vm = st.session.build_view_model();
                 let app = &st.persistent_cfg.candidate_appearance;
                 let vertical = st.persistent_cfg.candidate_layout == CandidateLayout::Vertical;
@@ -3830,6 +3847,7 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                     nova_focus_range,
                 });
                 need_ui_sync = true;
+                }
             }
 
             if !resp.commit_text.is_empty() {
@@ -4530,6 +4548,24 @@ unsafe extern "system" fn wnd_proc_cand(
             sync_ui_windows();
             0
         }
+        WM_APP_TSF_UI_VERSION => {
+            let ver = w_param;
+            let hwnd = l_param as isize;
+            if hwnd != 0 {
+                if let Ok(mut vers) = INPROC_UI_VERSIONS.lock() {
+                    if let Some(slot) = vers.iter_mut().find(|(h, _)| *h == hwnd) {
+                        slot.1 = ver;
+                    } else {
+                        vers.push((hwnd, ver));
+                    }
+                    if vers.len() > 32 {
+                        let drop_n = vers.len() - 32;
+                        vers.drain(0..drop_n);
+                    }
+                }
+            }
+            0
+        }
         WM_APP_TSF_OVERLAY_REGISTER => {
             // 宿主进程内的 TSF DLL 注册自己的候选窗 HWND；
             // l_param=0 表示该进程的候选窗已销毁，需要注销。
@@ -4542,6 +4578,36 @@ unsafe extern "system" fn wnd_proc_cand(
                 select_inproc_registration();
                 sync_ui_windows();
                 return 0;
+            }
+            // 旧版 DLL（不支持透明整句面板）会直接注册、不发版本消息：
+            // 不注册它的窗口，让它先隐藏，改由服务自己的浮窗绘制新样式。
+            let ui_supported = INPROC_UI_VERSIONS
+                .lock()
+                .map(|vers| {
+                    vers.iter()
+                        .any(|(h, v)| *h == new_hwnd && *v >= INPROC_UI_MIN_VERSION)
+                })
+                .unwrap_or(false);
+            if !ui_supported {
+                if let Ok(mut regs) = INPROC_REGS.lock() {
+                    regs.retain(|(pid, hwnd, _)| *pid != new_pid || *hwnd != new_hwnd);
+                }
+                if let Ok(mut pids) = STALE_INPROC_PIDS.lock() {
+                    if !pids.contains(&new_pid) {
+                        pids.push(new_pid);
+                    }
+                }
+                debug_log_caret(&format!(
+                    "stale inproc DLL pid={} hwnd={} -> service floating window takes over",
+                    new_pid, new_hwnd
+                ));
+                send_hide_push(new_hwnd, new_pid);
+                select_inproc_registration();
+                sync_ui_windows();
+                return 0;
+            }
+            if let Ok(mut pids) = STALE_INPROC_PIDS.lock() {
+                pids.retain(|p| *p != new_pid);
             }
 
             let mut old_hwnd = 0isize;
@@ -9274,6 +9340,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = ChangeWindowMessageFilterEx(
             hwnd_cand,
             WM_APP_TSF_OVERLAY_REGISTER,
+            1, /* MSGFLT_ALLOW */
+            std::ptr::null_mut(),
+        );
+        let _ = ChangeWindowMessageFilterEx(
+            hwnd_cand,
+            WM_APP_TSF_UI_VERSION,
             1, /* MSGFLT_ALLOW */
             std::ptr::null_mut(),
         );

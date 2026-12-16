@@ -24,7 +24,10 @@ pub use tsf_com::{
     WM_APP_TSF_TIP_STATE,
 };
 #[cfg(target_os = "windows")]
-pub use inproc_ui::{OverlayPush, WM_APP_TSF_OVERLAY_PUSH, WM_APP_TSF_OVERLAY_REGISTER};
+pub use inproc_ui::{
+    OverlayPush, UI_PROTOCOL_VERSION, WM_APP_TSF_OVERLAY_PUSH, WM_APP_TSF_OVERLAY_REGISTER,
+    WM_APP_TSF_UI_VERSION,
+};
 pub use cand_theme::CandTheme;
 
 pub use ime_session::{

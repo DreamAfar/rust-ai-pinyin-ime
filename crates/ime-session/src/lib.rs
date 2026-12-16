@@ -595,6 +595,77 @@ fn build_nova_candidate_spans(
     (segment_spans, syllable_spans)
 }
 
+/// 非 Nova 候选的兜底词块：直接取词库解码给出的分词结果，转成与 Nova 词块同型的
+/// 视图数据（蓝色普通块、无 share、无备选），让整句面板在异步结果到达前也有稳定样式。
+fn fallback_blocks_from_candidate(cand: &Candidate) -> Vec<CandidateBlockView> {
+    let char_len = cand.text.chars().count();
+    if char_len == 0 {
+        return Vec::new();
+    }
+    // 字节偏移 → 字符下标（SegmentSpan.start/end 是候选文本的字节坐标）。
+    let byte_to_char = |byte: usize| -> usize {
+        let mut ci = 0usize;
+        let mut b = 0usize;
+        for ch in cand.text.chars() {
+            if b >= byte {
+                break;
+            }
+            b += ch.len_utf8();
+            ci += 1;
+        }
+        ci.min(char_len)
+    };
+    let mut blocks = Vec::new();
+    let spans_text: String = cand.segment_spans.iter().map(|s| s.text.as_str()).collect();
+    if !cand.segment_spans.is_empty() && spans_text == cand.text {
+        for s in &cand.segment_spans {
+            if s.text.is_empty() {
+                continue;
+            }
+            let start = byte_to_char(s.start).min(char_len);
+            let end = (start + s.text.chars().count()).min(char_len);
+            if end <= start {
+                continue;
+            }
+            blocks.push(CandidateBlockView {
+                text: s.text.clone(),
+                start,
+                end,
+                ..Default::default()
+            });
+        }
+    }
+    if blocks.is_empty() && !cand.segments.is_empty() && cand.segments.concat() == cand.text {
+        let mut idx = 0usize;
+        for seg in &cand.segments {
+            if seg.is_empty() {
+                continue;
+            }
+            let n = seg.chars().count();
+            let end = (idx + n).min(char_len);
+            if end <= idx {
+                continue;
+            }
+            blocks.push(CandidateBlockView {
+                text: seg.clone(),
+                start: idx,
+                end,
+                ..Default::default()
+            });
+            idx = end;
+        }
+    }
+    if blocks.is_empty() {
+        blocks.push(CandidateBlockView {
+            text: cand.text.clone(),
+            start: 0,
+            end: char_len,
+            ..Default::default()
+        });
+    }
+    blocks
+}
+
 /// 从候选表里移除文本命中 `texts` 的项，用于把词库候选让位给 Nova 的同文本版本。
 /// 保留第一个命中项之后的所有项原顺序，去重不改其它候选的相对次序。
 fn dedup_candidates_against_texts(candidates: &mut Vec<Candidate>, texts: &std::collections::HashSet<String>) {
@@ -2795,7 +2866,7 @@ impl KeySession {
             let (s, e) = (s.min(n), e.min(n));
             (s < e).then_some((s, e))
         });
-        let candidate_blocks = visible_candidates
+        let mut candidate_blocks: Vec<Vec<CandidateBlockView>> = visible_candidates
             .iter()
             .map(|c| {
                 self.nova_blocks_by_text
@@ -2803,7 +2874,47 @@ impl KeySession {
                     .cloned()
                     .unwrap_or_default()
             })
-            .collect::<Vec<_>>();
+            .collect();
+        // 整句模式下 Nova 是异步生成的：结果回来之前如果没有词块，UI 只能回退到传统
+        // 候选列表，打字时就会在「星语面板 ↔ 传统列表」之间来回跳。这里先用词库
+        // 分词给每个候选合成兜底词块（蓝色、无 share），面板样式从第一个键起就稳定，
+        // Nova 结果到达后再由真实词块替换。
+        let mut fallback_block_flags = vec![false; candidate_blocks.len()];
+        for (i, cand) in visible_candidates.iter().enumerate() {
+            if !candidate_blocks[i].is_empty() {
+                continue;
+            }
+            let blocks = fallback_blocks_from_candidate(cand);
+            if !blocks.is_empty() {
+                candidate_blocks[i] = blocks;
+                fallback_block_flags[i] = true;
+            }
+        }
+        // 单字兜底：同页其它单字候选作为备选列（星语单字面板：1 一 / 2 已 / 3 壹…）。
+        for i in 0..candidate_blocks.len() {
+            if !fallback_block_flags[i] || candidate_blocks[i].len() != 1 {
+                continue;
+            }
+            if visible_candidates[i].text.chars().count() != 1 {
+                continue;
+            }
+            let current = visible_candidates[i].text.clone();
+            let alts: Vec<CandidateBlockAlternative> = visible_candidates
+                .iter()
+                .enumerate()
+                .filter(|(j, c)| {
+                    *j != i && c.text != current && c.text.chars().count() == 1
+                })
+                .take(6)
+                .map(|(_, c)| CandidateBlockAlternative {
+                    text: c.text.clone(),
+                    confidence: 0.0,
+                })
+                .collect();
+            if !alts.is_empty() {
+                candidate_blocks[i][0].alternatives = alts;
+            }
+        }
 
         CandidateWindowViewModel {
             visible: true,

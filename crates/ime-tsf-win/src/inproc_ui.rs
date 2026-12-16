@@ -44,6 +44,12 @@ const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_APP_TSF_OVERLAY_PUSH: u32 = 0x8000 + 0x7E;
 /// DLL 向服务注册进程内候选窗 HWND 的窗口消息（w_param=PID, l_param=HWND）。
 pub const WM_APP_TSF_OVERLAY_REGISTER: u32 = 0x8000 + 0x7F;
+/// DLL 向服务上报候选窗 UI 协议版本（w_param=版本号, l_param=HWND）。
+/// 服务据此识别仍驻留在宿主进程里的旧版 DLL：旧版不会发这条消息，
+/// 服务会改用自己的浮窗接管显示，避免旧 DLL 继续画白色不透明候选栏。
+pub const WM_APP_TSF_UI_VERSION: u32 = 0x8000 + 0x7D;
+/// 当前 DLL 的候选窗 UI 协议版本：2 = 整句面板透明逐像素 alpha 分层窗。
+pub const UI_PROTOCOL_VERSION: usize = 2;
 
 const MONITOR_DEFAULTTONEAREST: u32 = 0x0000_0002;
 
@@ -1367,6 +1373,14 @@ fn notify_service_registration(hwnd: Hwnd) {
         std::process::id()
     ));
     unsafe {
+        // 先报 UI 协议版本再注册：服务先看到版本消息，才能判断这个 DLL 是否支持
+        // 透明整句面板；旧版 DLL 不会发版本消息，服务会接管显示。
+        PostMessageW(
+            service_hwnd,
+            WM_APP_TSF_UI_VERSION,
+            UI_PROTOCOL_VERSION,
+            hwnd,
+        );
         PostMessageW(
             service_hwnd,
             WM_APP_TSF_OVERLAY_REGISTER,
