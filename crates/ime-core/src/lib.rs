@@ -10,8 +10,9 @@ pub mod user_dict;
 pub mod voice;
 
 pub use decoder::{
-    is_classifier_phrase, is_countable_single_noun, is_ungrammatical_after_classifier, AppScene,
-    BilingualDecoder, Candidate, DecoderConfig, SegmentSpan,
+    decode_shuangpin_slice, is_classifier_phrase, is_countable_single_noun,
+    is_ungrammatical_after_classifier, AppScene, BilingualDecoder, Candidate, DecoderConfig,
+    SegmentSpan,
 };
 pub use lattice::{BilingualLattice, EdgeKind, LatticeEdge};
 pub use pinyin::{FuzzyPinyinConfig, PhonotacticDetector, ShuangpinScheme};
@@ -73,11 +74,12 @@ impl UserDictPersistence {
 /// 这里把首尾相接的连续片段合并成一段，再按 2 个字母重新切。
 ///
 /// 对已经正确的片段是幂等的（每段本来就只有 2 键，重新切还是它自己）。
-fn regroup_shuangpin_spans(spans: &mut Vec<SegmentSpan>, input: &str) {
+fn regroup_shuangpin_spans(spans: &mut Vec<SegmentSpan>, input: &str, scheme: ShuangpinScheme) {
     if spans.is_empty() {
         return;
     }
     let bytes = input.as_bytes();
+    let table = scheme.scheme();
     let mut out: Vec<SegmentSpan> = Vec::with_capacity(spans.len());
     let mut i = 0;
     while i < spans.len() {
@@ -123,12 +125,22 @@ fn regroup_shuangpin_spans(spans: &mut Vec<SegmentSpan>, input: &str) {
                 .unwrap_or("")
                 .trim_matches('\'')
                 .to_string();
-            // 拼音：只在这一组恰好等于某个原有片段时沿用它的拼音，否则按原始按键原样显示
+            // 拼音：只在这一组恰好等于某个原有片段时沿用它的拼音；否则按双拼键位解一次全拼，
+            // 仍解不出（如英文串）才退回原始按键。
             let pinyin = spans[i..=j]
                 .iter()
                 .find(|s| s.start == gs && s.end == ge)
                 .map(|s| s.pinyin.clone())
-                .filter(|p| !p.is_empty())
+                .filter(|p| !p.is_empty() && p != &code)
+                .or_else(|| {
+                    let keys = code.as_bytes();
+                    if keys.len() == 2 {
+                        table
+                            .and_then(|t| t.decode(keys[0], keys[1]).first().map(|s| s.to_string()))
+                    } else {
+                        None
+                    }
+                })
                 .unwrap_or_else(|| code.clone());
             out.push(SegmentSpan::with_pinyin(gs, ge, text, code, pinyin));
         }
@@ -410,7 +422,7 @@ impl ImeCoreEngine {
             candidates
                 .into_iter()
                 .map(|mut c| {
-                    regroup_shuangpin_spans(&mut c.syllable_spans, input);
+                    regroup_shuangpin_spans(&mut c.syllable_spans, input, self.shuangpin);
                     c
                 })
                 .collect()

@@ -498,6 +498,88 @@ pub enum FontKind {
     Cand,
     Icon,
     Arrow,
+    /// 整句面板正文（星语 `NOVA_FONT_BODY`）
+    NovaBody,
+    /// 整句面板字母行（星语 `NOVA_FONT_LETTER`）
+    NovaLetter,
+    /// 整句面板备选编号（星语 `NOVA_FONT_LABEL`）
+    NovaLabel,
+    /// 整句面板词频 share（星语 `NOVA_FONT_SHARE`）
+    NovaShare,
+}
+
+/// 整句面板的正文逻辑字号：把本输入法的 `font_size`（px，默认 17）换算成
+/// 星语主题默认的 15pt（96 DPI 下 20 逻辑 px）。整句面板的字号、行高、词块高都从它派生；
+/// 传统候选栏仍用 `font_size` 原值，互不影响。
+pub fn nova_body_logical(font_size: i32) -> i32 {
+    let fs = if font_size > 0 { font_size } else { 17 };
+    ((fs * 20 + 8) / 17).max(12)
+}
+
+/// 星语 `nova_ui_font_size`：正文、字母、编号、share 四档字号（逻辑 px）。
+pub fn nova_font_sizes(font_size: i32) -> (i32, i32, i32, i32) {
+    let body = nova_body_logical(font_size);
+    let letter = ((body as f32 * 0.9).round() as i32).max(1);
+    let label = ((body as f32 * 0.68).round() as i32).max(1);
+    let share = ((body as f32 * 0.62).round() as i32).max(1);
+    (body, letter, label, share)
+}
+
+/// 星语整句面板的几何常量（逻辑 px，已按正文比例换算并乘 DPI 比例）。
+///
+/// 星语主题 `font.size: 15`（点），形状常量（edge=10、chip_padding=8、column_gap=12、
+/// kShareRow=13…）也以点计；这里以 `k = 正文逻辑字号 / 15` 等比换算，行高/词块高按
+/// `ceil(body*1.5)` / `ceil(body*1.6)` 计算，保证整句面板与星语默认外观一致。
+#[derive(Clone, Copy, Debug)]
+struct NovaMetrics {
+    edge: i32,
+    chip_pad: i32,
+    col_gap: i32,
+    chip_h: i32,
+    row_h: i32,
+    share_h: i32,
+    alt_indent: i32,
+    alt_pad: i32,
+    label_gap: i32,
+    bus_gap: i32,
+    link_h: i32,
+    spine_offset: i32,
+    branch_indent: i32,
+    alt_spacing: i32,
+    row_gap: i32,
+    letters_gap: i32,
+    ul_gap: i32,
+    ul_h: i32,
+    cursor_inset: i32,
+}
+
+impl NovaMetrics {
+    fn new(font_size: i32, s: i32) -> Self {
+        let body_l = nova_body_logical(font_size);
+        let k = body_l as f32 / 15.0;
+        let l = |v: f32| px((v * k).round() as i32, s);
+        Self {
+            edge: l(10.0),
+            chip_pad: l(8.0),
+            col_gap: l(12.0),
+            chip_h: px((body_l as f32 * 1.6).ceil() as i32, s),
+            row_h: px((body_l as f32 * 1.5).ceil() as i32, s),
+            share_h: l(13.0),
+            alt_indent: l(16.0),
+            alt_pad: l(6.0),
+            label_gap: l(4.0),
+            bus_gap: l(5.0),
+            link_h: l(3.0),
+            spine_offset: l(10.0),
+            branch_indent: l(6.0),
+            alt_spacing: l(3.0),
+            row_gap: l(8.0),
+            letters_gap: l(6.0),
+            ul_gap: l(5.0),
+            ul_h: l(2.0),
+            cursor_inset: l(3.0),
+        }
+    }
 }
 
 /// 候选栏字体组合。服务用自己已有的字体句柄填充；宿主内候选窗用 `build` 创建。
@@ -510,6 +592,10 @@ pub struct CandFonts {
     pub cand: Hfont,
     pub icon: Hfont,
     pub arrow: Hfont,
+    pub nova_body: Hfont,
+    pub nova_letter: Hfont,
+    pub nova_label: Hfont,
+    pub nova_share: Hfont,
 }
 
 impl CandFonts {
@@ -522,12 +608,17 @@ impl CandFonts {
             FontKind::Cand => self.cand,
             FontKind::Icon => self.icon,
             FontKind::Arrow => self.arrow,
+            FontKind::NovaBody => self.nova_body,
+            FontKind::NovaLetter => self.nova_letter,
+            FontKind::NovaLabel => self.nova_label,
+            FontKind::NovaShare => self.nova_share,
         }
     }
 
     /// 按外观设置 + DPI 比例创建整套物理像素字体（空串族名回落微软雅黑 UI）。
     pub unsafe fn build(app: &OverlayAppearance, scale: i32) -> Self {
         let a = normalize_app(app);
+        let (nb, nl, nlab, nsh) = nova_font_sizes(a.font_size);
         Self {
             pinyin: make_font(&a.font_family, false, px(a.preedit_font_size, scale)),
             small: make_font(&a.font_family, false, px(12, scale)),
@@ -536,6 +627,10 @@ impl CandFonts {
             cand: make_font(&a.font_family, false, px(a.font_size, scale)),
             icon: make_font("Segoe MDL2 Assets", false, px(12, scale)),
             arrow: make_font("Segoe UI Symbol", false, px(10, scale)),
+            nova_body: make_font(&a.font_family, false, px(nb, scale)),
+            nova_letter: make_font(&a.font_family, false, px(nl, scale)),
+            nova_label: make_font(&a.font_family, false, px(nlab, scale)),
+            nova_share: make_font(&a.font_family, false, px(nsh, scale)),
         }
     }
 
@@ -548,6 +643,10 @@ impl CandFonts {
             self.cand,
             self.icon,
             self.arrow,
+            self.nova_body,
+            self.nova_letter,
+            self.nova_label,
+            self.nova_share,
         ] {
             if h != 0 {
                 DeleteObject(h);
@@ -570,19 +669,21 @@ fn layout_nova_panel<F: Fn(FontKind, &str) -> i32>(
     panel: &NovaPanelView,
     s: i32,
     max_w_raw: i32,
+    font_size: i32,
     upward: bool,
     measure: &F,
 ) -> CandLayout {
-    // 与 layout.cc MakeStyle / 常量表一致（100% 基准，再按 scale 缩放）。
-    let edge = px(10, s);
-    let chip_pad = px(8, s);
-    let col_gap = px(12, s);
-    let chip_h = px(26, s);      // chip_height = 1.6 * size
-    let share_h = px(13, s);     // kShareRow
-    let row_h = px(24, s);       // row_height = 1.5 * size
-    let alt_indent = px(16, s);  // kAltIndent
-    let alt_pad = px(6, s);      // kAltPadding
-    let bus_gap = px(5, s);      // kBusGap
+    // 与 layout.cc MakeStyle / 常量表一致：常量以星语 15pt 为基准，按正文字号等比换算再按 scale 缩放。
+    let m = NovaMetrics::new(font_size, s);
+    let edge = m.edge;
+    let chip_pad = m.chip_pad;
+    let col_gap = m.col_gap;
+    let chip_h = m.chip_h;
+    let share_h = m.share_h;
+    let row_h = m.row_h;
+    let alt_indent = m.alt_indent;
+    let alt_pad = m.alt_pad;
+    let bus_gap = m.bus_gap;
     let max_w = max_w_raw.max(px(160, s)).min(px(980, s));
 
     let mk = |l: i32, t: i32, r: i32, b: i32, kind: SpotKind| CandSpot {
@@ -595,7 +696,7 @@ fn layout_nova_panel<F: Fn(FontKind, &str) -> i32>(
     let show_share = panel.chips.iter().any(|c| c.has_share)
         || panel.choices.iter().any(|c| c.has_share);
     let share_row = if show_share { share_h } else { 0 };
-    let alt_row_h = row_h + if show_share { share_h } else { px(3, s) };
+    let alt_row_h = row_h + if show_share { share_h } else { m.alt_spacing };
 
     let mut y = edge;
     let mut content_right = 0;
@@ -605,7 +706,7 @@ fn layout_nova_panel<F: Fn(FontKind, &str) -> i32>(
     let mut letter_items: Vec<(usize, i32, i32, usize)> = Vec::new();
     let mut letter_rows: usize = 0;
     if !panel.letters.is_empty() {
-        let cell_w = measure(FontKind::Pinyin, "m").max(px(8, s));
+        let cell_w = measure(FontKind::NovaLetter, "m").max(px(8, s));
         let gap = (cell_w + 1) / 2; // ceil(width/2)
         let limit = (max_w - edge * 2 - chip_pad * 2).max(cell_w * 4);
         let mut x = edge + chip_pad;
@@ -640,7 +741,7 @@ fn layout_nova_panel<F: Fn(FontKind, &str) -> i32>(
     let mut cur: Vec<(usize, i32, i32)> = Vec::new();
     let mut cx = edge;
     for (idx, chip) in panel.chips.iter().enumerate() {
-        let cw = measure(FontKind::Cand, &chip.text) + chip_pad * 2;
+        let cw = measure(FontKind::NovaBody, &chip.text) + chip_pad * 2;
         if !cur.is_empty() && (cx - edge) + cw > chip_limit {
             rows.push(std::mem::take(&mut cur));
             cx = edge;
@@ -654,12 +755,17 @@ fn layout_nova_panel<F: Fn(FontKind, &str) -> i32>(
 
     let choices_chip = panel.choices_chip.filter(|i| *i < panel.chips.len());
     let choice_w = {
+        // layout.cc MakeAlt：width = kAltPadding*2 + ceil(label_width) + kLabelGap + ceil(text_width)
         let mut w = 0;
         for (ci, ch) in panel.choices.iter().enumerate() {
-            let line = format!("{} {}", ci + 1, ch.text);
-            w = w.max(measure(FontKind::Cand, &line));
+            let label = format!("{}", ci + 1);
+            let cell = alt_pad * 2
+                + measure(FontKind::NovaLabel, &label)
+                + m.label_gap
+                + measure(FontKind::NovaBody, &ch.text);
+            w = w.max(cell);
         }
-        w + alt_pad * 2
+        w
     };
 
     if upward {
@@ -698,11 +804,11 @@ fn layout_nova_panel<F: Fn(FontKind, &str) -> i32>(
             }
             y = tier_top + tier_h;
             if ri + 1 < rows.len() {
-                y += px(8, s); // layout.cc: 多 tier 之间 bottom_ += 8
+                y += m.row_gap; // layout.cc: 多 tier 之间 bottom_ += 8
             }
         }
         if !letter_items.is_empty() {
-            y += px(6, s); // layout.cc: AddLetters 前 upward_ 时 bottom_ += 6
+            y += m.letters_gap; // layout.cc: AddLetters 前 upward_ 时 bottom_ += 6
             place_letters(y, &mut spots);
             y += letter_total_h;
         }
@@ -711,7 +817,7 @@ fn layout_nova_panel<F: Fn(FontKind, &str) -> i32>(
         if !letter_items.is_empty() {
             place_letters(y, &mut spots);
             y += letter_total_h;
-            y += px(6, s); // layout.cc: AddLetters 后 !upward_ 时 bottom_ += 6
+            y += m.letters_gap; // layout.cc: AddLetters 后 !upward_ 时 bottom_ += 6
         }
         for (ri, row) in rows.iter().enumerate() {
             let shows_choices = choices_chip
@@ -743,7 +849,7 @@ fn layout_nova_panel<F: Fn(FontKind, &str) -> i32>(
             }
             y = tier_top + tier_h;
             if ri + 1 < rows.len() {
-                y += px(8, s);
+                y += m.row_gap;
             }
         }
     }
@@ -752,22 +858,22 @@ fn layout_nova_panel<F: Fn(FontKind, &str) -> i32>(
     CandLayout {
         w,
         h: y + edge,
-        geom: rows_normal(s),
+        geom: rows_normal(&m),
         spots,
     }
 }
 
 /// 整句面板用的最小行几何（绘制端读它做间距基准）。
-fn rows_normal(s: i32) -> RowGeom {
+fn rows_normal(m: &NovaMetrics) -> RowGeom {
     RowGeom {
-        r1_t: px(10, s),
-        r1_b: px(10, s) + px(24, s),
-        r2_t: px(40, s),
-        r2_b: px(66, s),
+        r1_t: m.edge,
+        r1_b: m.edge + m.row_h,
+        r2_t: m.edge + m.row_h + m.letters_gap,
+        r2_b: m.edge + m.row_h * 2 + m.letters_gap,
         div_y: 0,
         r3_t: 0,
-        row_h: px(24, s),
-        row_pitch: px(24, s),
+        row_h: m.row_h,
+        row_pitch: m.row_h,
         total_h: 0,
     }
 }
@@ -796,7 +902,14 @@ pub fn layout_cand<F: Fn(FontKind, &str) -> i32>(
 
     // 星语整句面板：独立于普通候选列表的显示模式，命中即整窗改画词块树。
     if let Some(panel) = &view.nova_panel {
-        return layout_nova_panel(panel, s, max_w, view.upward, measure);
+        return layout_nova_panel(
+            panel,
+            s,
+            max_w,
+            view.appearance.font_size,
+            view.upward,
+            measure,
+        );
     }
 
     if let Some(g) = &view.ghost {
@@ -1836,15 +1949,17 @@ unsafe fn paint_nova_panel(
     fonts: &CandFonts,
     theme: &CandTheme,
     s: i32,
+    font_size: i32,
     upward: bool,
     chrome: bool,
 ) {
-    let chip_pad = px(8, s);
-    let link_h = px(3, s);
-    let share_h = px(13, s);
-    let bus_gap = px(5, s);
-    let spine_offset = px(10, s);
-    let branch_indent = px(6, s);
+    let m = NovaMetrics::new(font_size, s);
+    let chip_pad = m.chip_pad;
+    let link_h = m.link_h;
+    let share_h = m.share_h;
+    let bus_gap = m.bus_gap;
+    let spine_offset = m.spine_offset;
+    let branch_indent = m.branch_indent;
     // 整句面板没有整窗卡片底（星语 layout.cc: card_ = block_count == 0 && !letters_only）：
     // 只有字母行、词块、备选格各自着色，其余区域透明。
     let _ = chrome;
@@ -1898,7 +2013,7 @@ unsafe fn paint_nova_panel(
             };
             draw_text(
                 hdc,
-                fonts.pinyin,
+                fonts.nova_letter,
                 color,
                 PRect::new(rc.left, rc.top, rc.right, rc.bottom),
                 &letter.text,
@@ -1920,9 +2035,9 @@ unsafe fn paint_nova_panel(
                     fill_rect(
                         hdc,
                         first.left + px(1, s),
-                        first.bottom - px(5, s),
+                        first.bottom - m.ul_gap,
                         last_right - px(1, s),
-                        first.bottom - px(3, s),
+                        first.bottom - m.ul_gap + m.ul_h,
                         block_color(theme, c),
                     );
                 }
@@ -1937,9 +2052,9 @@ unsafe fn paint_nova_panel(
             fill_rect(
                 hdc,
                 first.left + px(1, s),
-                first.bottom - px(5, s),
+                first.bottom - m.ul_gap,
                 last_right - px(1, s),
-                first.bottom - px(3, s),
+                first.bottom - m.ul_gap + m.ul_h,
                 block_color(theme, c),
             );
         }
@@ -1978,9 +2093,9 @@ unsafe fn paint_nova_panel(
         fill_rect(
             hdc,
             cursor_x - px(1, s),
-            cursor_rc.top + px(3, s),
+            cursor_rc.top + m.cursor_inset,
             cursor_x + px(1, s),
-            cursor_rc.bottom - px(3, s),
+            cursor_rc.bottom - m.cursor_inset,
             theme.nova_focus,
         );
     }
@@ -1996,7 +2111,7 @@ unsafe fn paint_nova_panel(
         fill_round(hdc, rc.left, rc.top, rc.right, rc.bottom, px(6, s), bg, bg);
         draw_text(
             hdc,
-            fonts.cand,
+            fonts.nova_body,
             fg,
             PRect::new(rc.left + px(2, s), rc.top, rc.right - px(2, s), rc.bottom),
             &chip.text,
@@ -2012,7 +2127,7 @@ unsafe fn paint_nova_panel(
             };
             draw_text(
                 hdc,
-                fonts.small,
+                fonts.nova_share,
                 theme.nova_share,
                 share_rc,
                 &share,
@@ -2098,20 +2213,21 @@ unsafe fn paint_nova_panel(
             };
             fill_round(hdc, rc.left, rc.top, rc.right, rc.bottom, px(5, s), bg, bg);
             let label = format!("{}", ci + 1);
-            let lw = measure_text(hdc, fonts.small, &label);
+            let lw = measure_text(hdc, fonts.nova_label, &label);
             let num_color = if ch.current {
                 theme.nova_chip_text
             } else {
                 theme.nova_letter_dim
             };
+            let text_left = rc.left + m.alt_pad + lw + m.label_gap;
             draw_text(
                 hdc,
-                fonts.small,
+                fonts.nova_label,
                 num_color,
                 PRect::new(
-                    rc.left + px(6, s),
+                    rc.left + m.alt_pad,
                     rc.top,
-                    rc.left + px(6, s) + lw + px(4, s),
+                    rc.left + m.alt_pad + lw,
                     rc.bottom,
                 ),
                 &label,
@@ -2119,12 +2235,12 @@ unsafe fn paint_nova_panel(
             );
             draw_text(
                 hdc,
-                fonts.cand,
+                fonts.nova_body,
                 fg,
                 PRect::new(
-                    rc.left + px(6, s) + lw + px(4, s),
+                    text_left,
                     rc.top,
-                    rc.right - px(6, s),
+                    rc.right - m.alt_pad,
                     rc.bottom,
                 ),
                 &ch.text,
@@ -2139,7 +2255,7 @@ unsafe fn paint_nova_panel(
                 };
                 draw_text(
                     hdc,
-                    fonts.small,
+                    fonts.nova_share,
                     theme.nova_share,
                     share_rc,
                     &share,
@@ -2184,7 +2300,17 @@ pub unsafe fn paint_cand(
 
     // 星语整句面板：独立的第三种显示模式，命中最优先。
     if let Some(panel) = &view.nova_panel {
-        paint_nova_panel(hdc, panel, layout, fonts, theme, s, view.upward, chrome);
+        paint_nova_panel(
+            hdc,
+            panel,
+            layout,
+            fonts,
+            theme,
+            s,
+            app.font_size,
+            view.upward,
+            chrome,
+        );
         return;
     }
 
@@ -2735,6 +2861,10 @@ mod tests {
             FontKind::Cand => 17,
             FontKind::Icon => 7,
             FontKind::Arrow => 6,
+            FontKind::NovaBody => 20,
+            FontKind::NovaLetter => 18,
+            FontKind::NovaLabel => 14,
+            FontKind::NovaShare => 12,
         };
         s.chars().count() as i32 * unit
     }
@@ -3062,6 +3192,56 @@ mod tests {
         assert!(choices[1].1.top < choices[2].1.top, "2 应在 3 上方");
         assert!(choices[2].1.bottom <= chip.rect.top, "备选列应在词块上方");
         assert!(chip.rect.bottom <= letter.rect.top, "词块应在字母行上方");
+    }
+
+    #[test]
+    fn nova_panel_font_sizes_follow_star_theme_ratios() {
+        // 星语默认 font.size 15pt → 96 DPI 下 20px；字母/编号/share 按 0.9/0.68/0.62 缩放。
+        assert_eq!(nova_font_sizes(17), (20, 18, 14, 12));
+        // 星语自身用例：body=15 → label 10、share 9、letter 14。
+        assert_eq!(nova_font_sizes(13), (15, 14, 10, 9));
+        // 用户调大字号时线性跟随。
+        assert!(nova_font_sizes(24).0 > nova_font_sizes(17).0);
+    }
+
+    #[test]
+    fn nova_panel_metrics_scale_with_star_body_size() {
+        let inputs = vec![NovaChipInput {
+            text: "服务".into(),
+            share: 1.0,
+            has_share: true,
+            focused: false,
+            pinned: false,
+            corrected: false,
+            uncertain: false,
+            key_start: 0,
+            key_end: 4,
+            alts: vec![],
+        }];
+        let panel = build_nova_panel("fu'wu", 4, &inputs, &[2, 2]);
+        let layout = layout_cand(
+            &CandView {
+                nova_panel: Some(panel),
+                ..Default::default()
+            },
+            100,
+            1200,
+            &est,
+        );
+        let chip = layout
+            .spots
+            .iter()
+            .find(|sp| matches!(sp.kind, SpotKind::NovaChip(_)))
+            .expect("词块热区");
+        // 正文 20px：chip_height = ceil(20*1.6) = 32，比旧写死的 26 更接近星语视觉。
+        assert_eq!(chip.rect.height(), 32, "词块高度应按正文 20px 计算");
+        let letter = layout
+            .spots
+            .iter()
+            .find(|sp| matches!(sp.kind, SpotKind::NovaLetter(_)))
+            .expect("字母热区");
+        // row_height = ceil(20*1.5) = 30。
+        assert_eq!(letter.rect.height(), 30, "字母行行高应按正文 20px 计算");
     }
 
     #[test]

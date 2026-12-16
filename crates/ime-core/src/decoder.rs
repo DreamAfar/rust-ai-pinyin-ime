@@ -362,6 +362,19 @@ impl BilingualDecoder {
                         {
                             continue;
                         }
+                        // 双拼下把原始按键解回全拼音节：既是给 `SegmentSpan::pinyin` 用，也用来
+                        // 校验记录与按键是否对得上。整句编码下误存的单字记录（如 `tadehzxrzihc -> 号`）
+                        // 解出的音节数与字数不符，直接丢弃，避免整串输入只剩一个单字候选。
+                        let sp_syllables = if lattice.shuangpin != crate::pinyin::ShuangpinScheme::None
+                            && !urec.text.is_ascii()
+                        {
+                            match decode_shuangpin_slice(&lattice.input, i, end_pos, lattice.shuangpin) {
+                                Some(syls) if syls.len() == char_cnt => Some(syls),
+                                _ => continue,
+                            }
+                        } else {
+                            None
+                        };
                         let matched_code_key = (!urec.text.is_ascii() && char_cnt >= 2)
                             .then(|| {
                                 edges_at_i
@@ -374,6 +387,14 @@ impl BilingualDecoder {
                                     .map(|e| e.code_key.clone())
                             })
                             .flatten()
+                            .or_else(|| {
+                                sp_syllables.as_ref().map(|syls| {
+                                    syls.iter()
+                                        .map(|(_, _, p)| p.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("'")
+                                })
+                            })
                             .unwrap_or_else(|| raw_slice.to_string());
                         // 晶格图内部仅注入 <= 4 字的词汇级用户记忆（如人名「武增吉」、专有名词「文摘集」），
                         // 5 字及以上的长短语/整句交由末尾 User Memory Top Promotion 处理，避免将多段整句坍缩成单段而丢失递进前缀候选
@@ -2132,6 +2153,15 @@ impl BilingualDecoder {
                 {
                     continue;
                 }
+                // 双拼下记录应按「每字 2 键」存；对不上的是整句编码下误存的单字（`tadehzxrzihc -> 号`）之类，
+                // 绝不能让它顶掉正常整句。
+                if lattice.shuangpin != crate::pinyin::ShuangpinScheme::None
+                    && !urec.text.is_ascii()
+                    && UserDict::normalize_key(&urec.code_key).len()
+                        != urec.text.chars().count() * 2
+                {
+                    continue;
+                }
                 let is_jp_recall = jianpin_set.contains(&urec.text);
                 if urec.dynamic_score >= 4.5
                     || urec.commit_count >= 2
@@ -2145,8 +2175,36 @@ impl BilingualDecoder {
                         item.l1_cost = 0.05;
                         candidates.insert(0, item);
                     } else {
-                        let split_syls =
-                            split_raw_pinyin_to_char_spans(&lattice.input, 0, n, &urec.text);
+                        // 双拼记忆词不在词库里时，按键就是它的全部拼音信息：解回全拼音节。
+                        let sp_syls = if lattice.shuangpin != crate::pinyin::ShuangpinScheme::None {
+                            decode_shuangpin_slice(&lattice.input, 0, n, lattice.shuangpin).map(
+                                |syls| {
+                                    syls.into_iter()
+                                        .enumerate()
+                                        .map(|(idx, (s, e, py))| {
+                                            let text = urec
+                                                .text
+                                                .chars()
+                                                .nth(idx)
+                                                .map(|c| c.to_string())
+                                                .unwrap_or_default();
+                                            SegmentSpan::with_pinyin(
+                                                s,
+                                                e,
+                                                text,
+                                                lattice.input.get(s..e).unwrap_or("").to_string(),
+                                                py,
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                },
+                            )
+                        } else {
+                            None
+                        };
+                        let split_syls = sp_syls.or_else(|| {
+                            split_raw_pinyin_to_char_spans(&lattice.input, 0, n, &urec.text)
+                        });
                         let fallback_syls = split_syls.unwrap_or_else(|| {
                             candidates
                                 .first()
@@ -4319,6 +4377,9 @@ fn split_shuangpin_edge(input: &str, edge: &LatticeEdge) -> Option<Vec<SegmentSp
         return None;
     }
     let chars: Vec<char> = edge.text.chars().collect();
+    if chars.len() != syls.len() {
+        return None;
+    }
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(syls.len());
     let mut cur = edge.start;
@@ -4365,7 +4426,61 @@ fn split_shuangpin_edge(input: &str, edge: &LatticeEdge) -> Option<Vec<SegmentSp
     Some(out)
 }
 
-/// 将单条晶格图边（如多字中文词 `0..9 "wo'shi'yong" -> "我使用"`）拆解为逐个独立音节区间
+/// 双拼原始按键串按每 2 键一个音节解成全拼音节，返回 `(start, end, pinyin)`。
+/// 跳过隔音符 `'`；键数为奇数（末尾半截音节）或任意一组解不出合法音节时返回 `None`。
+///
+/// 个人词库在双拼下按原始按键记录（如 `tadehzxr -> 他的候选`、`hzxr -> 候选`），
+/// 构造用户记忆边时必须把按键解回全拼音节（`ta'de'hou'xuan`），否则
+/// `SegmentSpan::pinyin` 会退化成按键本身（`hz` / `xr`），下游 Nova 再拿它们查
+/// 自然码 charmap 就会把 `hz` 当「黑」、`xr` 当「旋」。
+pub fn decode_shuangpin_slice(
+    input: &str,
+    start: usize,
+    end: usize,
+    scheme: ShuangpinScheme,
+) -> Option<Vec<(usize, usize, String)>> {
+    let table = scheme.scheme()?;
+    let bytes = input.as_bytes();
+    let end = end.min(bytes.len());
+    if start >= end {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut i = start;
+    while i < end {
+        while i < end && bytes[i] == b'\'' {
+            i += 1;
+        }
+        if i >= end {
+            break;
+        }
+        let s = i;
+        let mut keys = [0u8; 2];
+        let mut picked = 0usize;
+        while i < end && picked < 2 {
+            let b = bytes[i];
+            if b == b'\'' {
+                i += 1;
+                continue;
+            }
+            if !(b.is_ascii_lowercase() || b == b';') {
+                return None;
+            }
+            keys[picked] = b;
+            picked += 1;
+            i += 1;
+        }
+        if picked != 2 {
+            return None;
+        }
+        let decoded = table.decode(keys[0], keys[1]);
+        let pinyin = decoded.first()?.to_string();
+        out.push((s, i, pinyin));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// 把单条晶格图边（如多字中文词 `0..9 "wo'shi'yong" -> "我使用"`）拆解为逐个独立音节区间
 /// 这样预编辑音节栏中的每一个拼音音节都有精确对应的 `[start..end]` 字节范围与单字
 fn split_edge_into_syllables(
     input: &str,

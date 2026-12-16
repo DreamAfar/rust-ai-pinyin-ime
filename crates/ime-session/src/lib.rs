@@ -602,37 +602,27 @@ fn fallback_blocks_from_candidate(cand: &Candidate) -> Vec<CandidateBlockView> {
     if char_len == 0 {
         return Vec::new();
     }
-    // 字节偏移 → 字符下标（SegmentSpan.start/end 是候选文本的字节坐标）。
-    let byte_to_char = |byte: usize| -> usize {
-        let mut ci = 0usize;
-        let mut b = 0usize;
-        for ch in cand.text.chars() {
-            if b >= byte {
-                break;
-            }
-            b += ch.len_utf8();
-            ci += 1;
-        }
-        ci.min(char_len)
-    };
     let mut blocks = Vec::new();
     let spans_text: String = cand.segment_spans.iter().map(|s| s.text.as_str()).collect();
     if !cand.segment_spans.is_empty() && spans_text == cand.text {
+        // 词库候选的 `segment_spans.start/end` 是**输入串按键偏移**（不是候选文本的字节偏移），
+        // 不能拿去 `byte_to_char` 换算；各段文本按顺序拼起来就是候选文本，直接按字数累加下标。
+        let mut idx = 0usize;
         for s in &cand.segment_spans {
             if s.text.is_empty() {
                 continue;
             }
-            let start = byte_to_char(s.start).min(char_len);
-            let end = (start + s.text.chars().count()).min(char_len);
-            if end <= start {
+            let end = (idx + s.text.chars().count()).min(char_len);
+            if end <= idx {
                 continue;
             }
             blocks.push(CandidateBlockView {
                 text: s.text.clone(),
-                start,
+                start: idx,
                 end,
                 ..Default::default()
             });
+            idx = end;
         }
     }
     if blocks.is_empty() && !cand.segments.is_empty() && cand.segments.concat() == cand.text {
@@ -966,6 +956,43 @@ impl KeySession {
         }
     }
 
+    /// 写入个人词库 / 上文改选时使用的编码键。
+    ///
+    /// 双拼模式下 `input_buffer` 是原始按键串（如 `tadehzxr`），直接按按键记账会把 `hz`、`xr`、
+    /// `tadehzxrzihc` 这类按键串写进用户词库；之后它们被当作拼音码参与匹配，会让 Nova 拿
+    /// `hz` 去查自然码 charmap 得到「黑」，或让整句编码下误存单字（`tadehzxrzihc -> 号`）顶掉整句。
+    /// 这里统一把双拼按键解成全拼（以 `'` 连接，如 `ta'de'hou'xuan`），`UserDict::normalize_key`
+    /// 会再归一化成 `tadehouxuan`，与全拼输入/词库边对齐。全拼模式原样返回。
+    fn memory_code_for(&self, raw_code: &str, spans: &[SegmentSpan]) -> String {
+        if self.core.shuangpin == ShuangpinScheme::None {
+            return raw_code.to_string();
+        }
+        if let Some(syls) =
+            ime_core::decode_shuangpin_slice(raw_code, 0, raw_code.len(), self.core.shuangpin)
+        {
+            if !syls.is_empty() {
+                return syls
+                    .into_iter()
+                    .map(|(_, _, p)| p)
+                    .collect::<Vec<_>>()
+                    .join("'");
+            }
+        }
+        let pinyins: Vec<&str> = spans
+            .iter()
+            .map(|s| s.pinyin.as_str())
+            .filter(|p| {
+                !p.is_empty()
+                    && p.bytes().all(|b| b.is_ascii_lowercase())
+                    && ime_core::pinyin::is_valid_or_alias_syllable(p)
+            })
+            .collect();
+        if !pinyins.is_empty() {
+            return pinyins.join("'");
+        }
+        raw_code.to_string()
+    }
+
     /// 切换双拼方案。组合中会立即按新方案重算候选
     pub fn set_shuangpin(&mut self, scheme: ShuangpinScheme) {
         if self.core.shuangpin == scheme {
@@ -1224,10 +1251,11 @@ impl KeySession {
         }
         if start == 0 && end >= char_len {
             let code = self.input_buffer.clone();
+            let record_code = self.memory_code_for(&code, &cand.syllable_spans);
             let text = alt_text.to_string();
             self.ai.invalidate_cache_for_pinyin(&code);
             if text.chars().count() <= 4 {
-                self.core.commit_candidate_ex(&code, &text, None, true);
+                self.core.commit_candidate_ex(&record_code, &text, None, true);
             }
             self.reset_input_state();
             self.append_history(&text);
@@ -1934,7 +1962,12 @@ impl KeySession {
             return false;
         }
         let code = self.input_buffer[..consumed].to_string();
-        let mut removed = self.core.forget_user_word(&code, &cand.text);
+        let record_code = self.memory_code_for(&code, &cand.syllable_spans);
+        let mut removed = self.core.forget_user_word(&record_code, &cand.text);
+        // 兼容旧版本按双拼原始按键写入的记录（如 `tadehzxrzihc -> 号`、`hzxr -> 候选`）
+        if record_code != code {
+            removed |= self.core.forget_user_word(&code, &cand.text);
+        }
         // 多段候选上屏时按段记过（见 commit_candidate_global_index），逐段一并清掉
         if cand.segment_spans.len() > 1 {
             for span in &cand.segment_spans {
@@ -1942,6 +1975,10 @@ impl KeySession {
                     continue;
                 }
                 let seg_code = &self.input_buffer[span.start..span.end];
+                let seg_record = self.memory_code_for(seg_code, std::slice::from_ref(span));
+                if seg_record != record_code {
+                    removed |= self.core.forget_user_word(&seg_record, &span.text);
+                }
                 if seg_code != code {
                     removed |= self.core.forget_user_word(seg_code, &span.text);
                 }
@@ -2509,8 +2546,9 @@ impl KeySession {
         if (has_pins && !self.had_auto_prefix_lock && full_char_cnt <= 4)
             || (!has_pins && full_segments.len() <= 1 && full_char_cnt <= 4)
         {
+            let record_code = self.memory_code_for(&full_code, &full_segments);
             self.core
-                .commit_candidate_ex(&full_code, &full_text, None, changed_by_user);
+                .commit_candidate_ex(&record_code, &full_text, None, changed_by_user);
         }
         if has_pins {
             for pair in full_segments.windows(2) {
@@ -2644,8 +2682,9 @@ impl KeySession {
                 } else if chosen.segment_spans.len() == 1
                     || (!self.had_auto_prefix_lock && chosen.text.chars().count() <= 6)
                 {
+                    let record_code = self.memory_code_for(&slice_code, &chosen.segment_spans);
                     self.core.commit_candidate_ex(
-                        &slice_code,
+                        &record_code,
                         &chosen.text,
                         prev_word.as_deref(),
                         !accepts_shown,
@@ -2692,6 +2731,7 @@ impl KeySession {
 
         let consumed = chosen.consumed_len.min(n);
         let consumed_code = self.input_buffer[..consumed].to_string();
+        let record_code = self.memory_code_for(&consumed_code, &chosen.syllable_spans);
         // 按选词来学（只有一段或不超过 6 个字的整句也记下，多段时再学相邻词块的搭配和其中的词；
         // 不然只记 4 个字以内的单段词）：没要首选；或者有锁定词块（回到整句后选整句）
         let learn_as_choice = global_idx > 0 || !self.pinned_segments.is_empty();
@@ -2709,7 +2749,7 @@ impl KeySession {
             // 用户没要首选、改选了别的整词：记住在这段上文下选的是它
             let context = self.context_before_cursor().to_string();
             self.core
-                .learn_context_choice(&context, &consumed_code, &chosen.text);
+                .learn_context_choice(&context, &record_code, &chosen.text);
         }
 
         self.ai.invalidate_cache_for_pinyin(&consumed_code);
@@ -2720,7 +2760,7 @@ impl KeySession {
             || (!learn_as_choice && chosen.segment_spans.len() <= 1 && chosen_char_cnt <= 4)
         {
             self.core
-                .commit_candidate_ex(&consumed_code, &chosen.text, None, is_explicit);
+                .commit_candidate_ex(&record_code, &chosen.text, None, is_explicit);
         }
         if chosen.segment_spans.len() > 1 && learn_as_choice {
             for pair in chosen.segment_spans.windows(2) {
@@ -2737,8 +2777,9 @@ impl KeySession {
                 {
                     let seg_code = &self.input_buffer[span.start..span.end];
                     if seg_code != consumed_code {
+                        let seg_record = self.memory_code_for(seg_code, std::slice::from_ref(span));
                         self.core
-                            .commit_candidate_ex(seg_code, &span.text, None, false);
+                            .commit_candidate_ex(&seg_record, &span.text, None, false);
                         self.ai.invalidate_cache_for_pinyin(seg_code);
                     }
                 }
@@ -6295,6 +6336,84 @@ mod tests {
         assert!(
             blocks.iter().all(|b| b.end > b.start),
             "词块区间必须有效：{blocks:?}"
+        );
+    }
+
+    /// 双拼旧词库记录是按原始按键写入的（如 `hzxr -> 候选`），
+    /// 构造记忆候选时必须解成全拼音节，否则 Nova 会拿 `hz`/`xr` 当拼音码生成「黑旋」。
+    #[test]
+    fn shuangpin_legacy_key_records_decode_to_full_pinyin_spans() {
+        let mut session = new_test_session();
+        session.set_shuangpin(ShuangpinScheme::Xiaohe);
+        session
+            .core
+            .user_dict
+            .record_commit_ex("hzxr", "候选", None, true);
+        let l1 = session.core.decode_with_pins(
+            "hzxr",
+            session.active_scene,
+            "",
+            &Default::default(),
+        );
+        let cand = l1
+            .candidates
+            .iter()
+            .find(|c| c.text == "候选")
+            .expect("应召回记忆候选「候选」");
+        let pinyins: Vec<&str> = cand.syllable_spans.iter().map(|s| s.pinyin.as_str()).collect();
+        assert_eq!(pinyins, vec!["hou", "xuan"], "记忆候选音节必须是全拼");
+    }
+
+    /// 双拼整句编码下误存的单字记忆（`tadehzxrzihc -> 号`）不能顶掉整句首选。
+    #[test]
+    fn shuangpin_whole_sentence_key_single_char_memory_is_ignored() {
+        let mut session = new_test_session();
+        session.set_shuangpin(ShuangpinScheme::Xiaohe);
+        session
+            .core
+            .user_dict
+            .record_commit_ex("tadehzxrzihc", "号", None, true);
+        let l1 = session.core.decode_with_pins(
+            "tadehzxrzihc",
+            session.active_scene,
+            "",
+            &Default::default(),
+        );
+        let top = l1.candidates.first().expect("应有候选");
+        assert_ne!(top.text, "号", "整句编码下误存的单字不能成为首选");
+        assert!(
+            top.text.chars().count() >= 4,
+            "整句输入应优先整句/多字候选，实际 {}",
+            top.text
+        );
+        assert!(
+            top.syllable_spans.iter().all(|s| s.pinyin != "hz" && s.pinyin != "xr" && s.pinyin != "hc"),
+            "音节 span 必须携带全拼而非双拼按键: {:?}",
+            top.syllable_spans.iter().map(|s| s.pinyin.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    /// 双拼下提交候选时，用户词库必须按全拼编码记账（`ceshi`），不能写原始按键（`ceui`）。
+    #[test]
+    fn shuangpin_commit_records_full_pinyin_key() {
+        let mut session = new_test_session();
+        session.set_shuangpin(ShuangpinScheme::Xiaohe);
+        type_str(&mut session, "ceui");
+        let idx = session
+            .current_candidates
+            .iter()
+            .position(|c| c.text == "测试")
+            .expect("应能解出「测试」");
+        assert!(idx < session.page_size, "「测试」应在第一页");
+        session.select_visible_candidate(idx);
+        assert!(
+            session.core.user_dict.custom_words.contains_key("ceshi"),
+            "应按全拼编码 ceshi 记录: {:?}",
+            session.core.user_dict.custom_words.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !session.core.user_dict.custom_words.contains_key("ceui"),
+            "不能把双拼原始按键写进用户词库"
         );
     }
 }

@@ -422,43 +422,82 @@ fn nova_norm(text: &str) -> String {
         .collect()
 }
 
-/// 用词库把整句切成词块：与星语 `split_blocks` 一样「取词库里最长的词」，
-/// 但这里按词库代价做 DP，避免局部最长词把后面的切法带偏。
-/// 星语 split_blocks 的做法：从当前位置按词库最长匹配切词，最长 3 音节
-/// （`MAX_BLOCK_SYLLABLES`），找不到词就退成单字。这样整句不会被吞成一个大块，
-/// 「你在干嘛」会切成「你 / 在 / 干嘛」，词块才可逐块换词。
+/// 用词库把整句切成词块。星语 `split_blocks` 是「从当前位置取最长词」（最多 3 音节），
+/// 会为了局部最长把整句切歪：`服务人民` 的 `fu'wu'ren` 在词库里是个低频三字词「服务人」，
+/// 贪心就会切成「服务人 / 民」，而不是更自然的「服务 / 人民」。
+///
+/// 这里改成按词库代价做全局最优 DP：每个词块取该写法在词库里的最低代价（越常用越低），
+/// 单字额外加一笔拆分惩罚，整句总代价最小的切法胜出。这样常用二字词优先于低频长词，
+/// 也不会把「测试 / 打字」拆成「测 / 试 / 打字」。
 fn segment_nova_sentence(
     lexicon: &CompiledLexicon,
     syllables: &[String],
     chars: &[char],
 ) -> Vec<(usize, usize)> {
     const MAX_BLOCK_SYLLABLES: usize = 3;
+    /// 单字块额外代价：避免两个常用单字合起来的词库代价低于一个常用词时把词拆开。
+    const SINGLE_CHAR_PENALTY: f32 = 4.0;
+    /// 词库查不到单字时给一个偏高的默认代价。
+    const UNKNOWN_CHAR_COST: f32 = 9.0;
     let n = syllables.len().min(chars.len());
     if n == 0 {
         return Vec::new();
     }
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < n {
-        let mut len = 1usize;
-        // 从长到短试，命中词库里与生成文本完全一致的词条就切（照 split_blocks）。
-        for try_len in (2..=MAX_BLOCK_SYLLABLES.min(n - i)).rev() {
-            let key = syllables[i..i + try_len].join("'");
-            let word: String = chars[i..i + try_len].iter().collect();
-            let hit = lexicon
-                .syllable_trie()
-                .exact_lookup(&key)
-                .iter()
-                .any(|id| lexicon.entry(id).text() == word);
-            if hit {
-                len = try_len;
-                break;
+    let trie = lexicon.syllable_trie();
+    let word_cost = |i: usize, len: usize| -> Option<f32> {
+        let word: String = chars[i..i + len].iter().collect();
+        let mut best: Option<f32> = None;
+        if len == 1 {
+            for id in trie.exact_lookup(&syllables[i]).iter() {
+                let e = lexicon.entry(id);
+                if e.text() == word && e.syllable_count() == 1 {
+                    let c = e.cost();
+                    best = Some(best.map_or(c, |m: f32| m.min(c)));
+                }
+            }
+        } else {
+            let key = syllables[i..i + len].join("'");
+            for id in trie.exact_lookup(&key).iter() {
+                let e = lexicon.entry(id);
+                if e.text() == word && e.syllable_count() as usize == len {
+                    let c = e.cost();
+                    best = Some(best.map_or(c, |m: f32| m.min(c)));
+                }
             }
         }
-        out.push((i, i + len));
-        i += len;
+        best
+    };
+    // best[i]：切到第 i 个音节时的最小总代价；prev[i]：该最优切法最后一块的起点。
+    let mut best = vec![f32::INFINITY; n + 1];
+    let mut prev = vec![0usize; n + 1];
+    best[0] = 0.0;
+    for i in 0..n {
+        if !best[i].is_finite() {
+            continue;
+        }
+        for len in (1..=MAX_BLOCK_SYLLABLES.min(n - i)).rev() {
+            let cost = match word_cost(i, len) {
+                Some(c) if len >= 2 => c,
+                Some(c) => c + SINGLE_CHAR_PENALTY,
+                None if len == 1 => UNKNOWN_CHAR_COST + SINGLE_CHAR_PENALTY,
+                None => continue,
+            };
+            let total = best[i] + cost;
+            if total + 1e-4 < best[i + len] {
+                best[i + len] = total;
+                prev[i + len] = i;
+            }
+        }
     }
-    out
+    let mut spans = Vec::new();
+    let mut end = n;
+    while end > 0 {
+        let start = prev[end];
+        spans.push((start, end));
+        end = start;
+    }
+    spans.reverse();
+    spans
 }
 
 /// 星语 `span_weights` 的本地近似：同一段编码下按词库代价换算词频份额。
@@ -1785,5 +1824,29 @@ mod tests {
             "低 share 词块必须可标橙: {:?}",
             top.blocks
         );
+    }
+
+    /// 词块切分按词库代价做 DP：能成词的音节必须合并成一个词块，
+    /// 不能把「测试」「服务」「人民」这类词拆开，也不能把低频三字词（如「服务人」）拼得比
+    /// 「服务 + 人民」更优。
+    #[test]
+    fn segment_nova_sentence_prefers_lexicon_words() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(&root).unwrap();
+        for (text, syls, expected) in [
+            ("测试打字", vec!["ce", "shi", "da", "zi"], vec![(0usize, 2usize), (2, 4)]),
+            ("服务人民", vec!["fu", "wu", "ren", "min"], vec![(0, 2), (2, 4)]),
+            ("他的候选", vec!["ta", "de", "hou", "xuan"], vec![(0, 2), (2, 4)]),
+        ] {
+            let chars: Vec<char> = text.chars().collect();
+            let s: Vec<String> = syls.iter().map(|s| s.to_string()).collect();
+            let spans = segment_nova_sentence(&lexicon, &s, &chars);
+            assert_eq!(spans, expected, "{text} 词块切分不对");
+        }
     }
 }

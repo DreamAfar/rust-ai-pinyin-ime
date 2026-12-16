@@ -1222,6 +1222,10 @@ struct UiFonts {
     arrow: isize,
     status: isize,
     status_b: isize,
+    nova_body: isize,
+    nova_letter: isize,
+    nova_label: isize,
+    nova_share: isize,
 }
 
 /// 候选栏外观（来自配置文件，绘制与布局都读它）
@@ -1418,6 +1422,7 @@ fn ui_fonts() -> UiFonts {
 unsafe fn delete_ui_fonts(f: &UiFonts) {
     for h in [
         f.pinyin, f.small, f.small_b, f.num, f.cand, f.icon, f.arrow, f.status, f.status_b,
+        f.nova_body, f.nova_letter, f.nova_label, f.nova_share,
     ] {
         if h != 0 {
             DeleteObject(h);
@@ -1427,6 +1432,7 @@ unsafe fn delete_ui_fonts(f: &UiFonts) {
 
 /// 按外观设置创建一整套字体：候选词用 `font_size`，拼音行用 `preedit_font_size`，
 /// 其余（序号、提示、图标、状态栏）保持固定尺寸，只跟随字体族。
+/// 整句面板的 nova_* 四档字号按星语主题规则从 `font_size` 换算（见 `cand_ui::nova_font_sizes`）。
 unsafe fn build_ui_fonts(app: &CandidateAppearance) -> UiFonts {
     let family = if app.font_family.trim().is_empty() {
         "Microsoft YaHei UI".to_string()
@@ -1439,6 +1445,7 @@ unsafe fn build_ui_fonts(app: &CandidateAppearance) -> UiFonts {
     let mk = |h: i32, w: i32, face: &Vec<u16>| {
         CreateFontW(h, 0, 0, 0, w, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr())
     };
+    let (nb, nl, nlab, nsh) = crate::cand_ui::nova_font_sizes(app.font_size);
     UiFonts {
         pinyin: mk(-app.preedit_font_size, 400, &ui),
         small: mk(-12, 400, &ui),
@@ -1449,6 +1456,10 @@ unsafe fn build_ui_fonts(app: &CandidateAppearance) -> UiFonts {
         arrow: mk(-10, 400, &sym),
         status: mk(-14, 400, &ui),
         status_b: mk(-16, 700, &ui),
+        nova_body: mk(-nb, 400, &ui),
+        nova_letter: mk(-nl, 400, &ui),
+        nova_label: mk(-nlab, 400, &ui),
+        nova_share: mk(-nsh, 400, &ui),
     }
 }
 
@@ -1462,6 +1473,10 @@ fn cand_fonts_from_ui(f: UiFonts) -> CandFonts {
         cand: f.cand,
         icon: f.icon,
         arrow: f.arrow,
+        nova_body: f.nova_body,
+        nova_letter: f.nova_letter,
+        nova_label: f.nova_label,
+        nova_share: f.nova_share,
     }
 }
 
