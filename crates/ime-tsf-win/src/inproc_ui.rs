@@ -10,6 +10,10 @@
 
 #![cfg(target_os = "windows")]
 
+use crate::cand_theme::CandTheme;
+use crate::cand_ui::{
+    self, CandCandidate, CandFonts, CandLayout, CandSentence, CandSyllable, CandView, MeasureDc,
+};
 use crate::tsf_com::{TsfCandidateOverlay, TSF_IPC_PORT};
 use std::ffi::c_void;
 use std::mem::zeroed;
@@ -41,7 +45,6 @@ pub const WM_APP_TSF_OVERLAY_PUSH: u32 = 0x8000 + 0x7E;
 pub const WM_APP_TSF_OVERLAY_REGISTER: u32 = 0x8000 + 0x7F;
 
 const MONITOR_DEFAULTTONEAREST: u32 = 0x0000_0002;
-const DEFAULT_CHARSET: u8 = 134; // GB2312_CHARSET
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -75,24 +78,6 @@ struct CopyDataStruct {
     dw_data: usize,
     cb_data: u32,
     lp_data: *mut c_void,
-}
-
-#[repr(C)]
-struct LogFontW {
-    height: i32,
-    width: i32,
-    escapement: i32,
-    orientation: i32,
-    weight: i32,
-    italic: u8,
-    underline: u8,
-    strike_out: u8,
-    charset: u8,
-    out_precision: u8,
-    clip_precision: u8,
-    quality: u8,
-    pitch_and_family: u8,
-    face_name: [u16; 32],
 }
 
 #[repr(C)]
@@ -135,12 +120,6 @@ extern "system" {
     fn BeginPaint(hwnd: Hwnd, ps: *mut PaintStruct) -> isize;
     fn EndPaint(hwnd: Hwnd, ps: *const PaintStruct) -> i32;
     fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
-    fn FillRect(hdc: isize, rect: *const Rect, brush: isize) -> i32;
-    fn Rectangle(hdc: isize, left: i32, top: i32, right: i32, bottom: i32) -> i32;
-    fn SetTextColor(hdc: isize, color: u32) -> u32;
-    fn SetBkMode(hdc: isize, mode: i32) -> i32;
-    fn SelectObject(hdc: isize, obj: isize) -> isize;
-    fn TextOutW(hdc: isize, x: i32, y: i32, text: *const u16, len: i32) -> i32;
     fn GetStockObject(index: i32) -> isize;
     fn MonitorFromRect(rect: *const Rect, flags: u32) -> isize;
     fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
@@ -150,18 +129,14 @@ extern "system" {
     fn PostMessageW(hwnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
     fn IsWindowVisible(hwnd: Hwnd) -> i32;
+    fn GetWindowDpiAwarenessContext(hwnd: Hwnd) -> isize;
+    fn GetAwarenessFromDpiAwarenessContext(ctx: isize) -> i32;
+    fn SetThreadDpiAwarenessContext(ctx: isize) -> isize;
     // 用 `*mut i32`（4 个 i32 = left/top/right/bottom）而不是自定义 Rect：
     // tsf_com.rs 里也声明了同一个符号，两套结构体签名会触发
     // `clashing_extern_declarations` 警告。
     fn GetWindowRect(hwnd: Hwnd, rect: *mut i32) -> i32;
     fn DefWindowProcW(hwnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> isize;
-}
-
-#[link(name = "gdi32")]
-extern "system" {
-    fn CreateFontIndirectW(lplf: *const LogFontW) -> isize;
-    fn DeleteObject(obj: isize) -> i32;
-    fn CreateSolidBrush(color: u32) -> isize;
 }
 
 #[link(name = "kernel32")]
@@ -204,8 +179,16 @@ struct OverlayState {
     /// 本次组合已锁定锚点，后续按键不再重新定位（星语 `_inputRcSet` + `fixed`）
     anchor_locked: bool,
     overlay: TsfCandidateOverlay,
-    font: isize,
-    font_bold: isize,
+    /// 共享候选栏字体组合（拼音 / 候选 / 序号 / 整句标签 / 图标 / 箭头）。
+    fonts: CandFonts,
+    /// 当前字体对应的 (字体族, scale, 候选字号, 预编辑字号)；任一变化就重建字体。
+    font_key: (String, i32, i32, i32),
+    /// 当前窗口的 DPI 百分比（96 DPI = 100）。窗口尺寸按它放大，字体和所有
+    /// 绘制坐标也必须按它放大，否则高 DPI 下窗口巨大、内容却挤在左上角。
+    scale: i32,
+    /// 上次计算窗口尺寸时用的屏幕可用宽度（物理像素），paint 复用同一值保证
+    /// 尺寸与绘制/截断完全一致。
+    layout_max_w: i32,
 }
 
 impl Default for OverlayState {
@@ -218,10 +201,18 @@ impl Default for OverlayState {
             host_anchor_valid: false,
             anchor_locked: false,
             overlay: TsfCandidateOverlay::default(),
-            font: 0,
-            font_bold: 0,
+            fonts: CandFonts::default(),
+            font_key: (String::new(), 0, 0, 0),
+            scale: 100,
+            layout_max_w: 0,
         }
     }
+}
+
+/// 把 100% 基准像素按 DPI 百分比换算成物理像素。
+#[inline]
+fn px(v: i32, scale: i32) -> i32 {
+    v.saturating_mul(scale.max(1)) / 100
 }
 
 static OVERLAY: std::sync::LazyLock<Mutex<OverlayState>> =
@@ -266,17 +257,106 @@ pub(crate) fn debug_log_overlay(msg: &str) {
     }
 }
 
-fn make_font(bold: bool) -> isize {
-    let mut lf: LogFontW = unsafe { zeroed() };
-    lf.height = -16;
-    lf.weight = if bold { 700 } else { 400 };
-    lf.charset = DEFAULT_CHARSET;
-    lf.quality = 5; // CLEARTYPE_QUALITY
-    let face = wide(if bold { "Microsoft YaHei UI" } else { "Microsoft YaHei UI" });
-    for (dst, src) in lf.face_name.iter_mut().zip(face.iter()) {
-        *dst = *src;
+/// 把推送过来的候选数据转成共享渲染器的视图模型。服务推送的字段已经够画
+/// 完整的服务浮窗样式（拼音音节、整句分段、序号、注音、AI 标记、翻页箭头）。
+fn build_view(o: &TsfCandidateOverlay) -> CandView {
+    let app = cand_ui::normalize_app(&o.appearance);
+    let mut syllables = Vec::new();
+    if app.show_preedit {
+        if o.preedit_spans.is_empty() {
+            if !o.preedit.is_empty() {
+                syllables.push(CandSyllable {
+                    text: o.preedit.clone(),
+                    caret_chars: o.preedit_caret_chars.first().copied().flatten(),
+                    ..Default::default()
+                });
+            }
+        } else {
+            for (idx, (text, active)) in o.preedit_spans.iter().enumerate() {
+                // 光标位置与已锁定音节必须一起推过来，否则左右方向键在句中改拼音时
+                // 进程内候选窗看不到光标，也看不到哪些音节已经锁定。
+                syllables.push(CandSyllable {
+                    text: text.clone(),
+                    active: *active,
+                    pinned: o.preedit_pinned.get(idx).copied().unwrap_or(false),
+                    caret_chars: o.preedit_caret_chars.get(idx).copied().flatten(),
+                    hover: false,
+                });
+            }
+        }
     }
-    unsafe { CreateFontIndirectW(&lf) }
+    let sentence = if o.sentence.is_empty() && o.sentence_parts.is_empty() {
+        None
+    } else {
+        let parts = if o.sentence_parts.is_empty() {
+            vec![(o.sentence.clone(), false)]
+        } else {
+            o.sentence_parts.clone()
+        };
+        Some(CandSentence {
+            parts,
+            selected: o.sentence_selected,
+            hover: false,
+            active_syllable: o.sentence_active_syllable,
+        })
+    };
+    let candidates = o
+        .candidates
+        .iter()
+        .take(9)
+        .enumerate()
+        .map(|(i, text)| CandCandidate {
+            num: i as i32 + 1,
+            text: text.clone(),
+            hint: o.candidate_hints.get(i).cloned().flatten(),
+            selected: !o.sentence_selected && i == o.selected,
+            hover: false,
+            ai: o.candidate_ai.get(i).copied().unwrap_or(false),
+        })
+        .collect();
+    CandView {
+        appearance: app,
+        syllables,
+        sentence,
+        candidates,
+        ghost: None,
+        ghost_hover: false,
+        tool_hover: None,
+        prev_enabled: o.has_prev_page,
+        next_enabled: o.has_next_page,
+        prev_hover: false,
+        next_hover: false,
+    }
+}
+
+/// 若 DPI、字号、行距或字体族设置变化，重建整套字体。必须在持 OVERLAY 锁时调用。
+unsafe fn refresh_fonts(state: &mut OverlayState, scale: i32) {
+    let app = cand_ui::normalize_app(&state.overlay.appearance);
+    let key = (
+        app.font_family.clone(),
+        scale,
+        app.font_size,
+        app.preedit_font_size,
+    );
+    if state.font_key == key && state.fonts.cand != 0 {
+        return;
+    }
+    state.fonts.delete();
+    state.fonts = CandFonts::build(&app, scale);
+    state.font_key = key;
+    state.scale = scale;
+    debug_log_overlay(&format!(
+        "fonts rebuilt: family={} scale={} cand={} preedit={}",
+        app.font_family, scale, app.font_size, app.preedit_font_size
+    ));
+}
+
+/// 用当前字体实测候选栏尺寸与热区（布局算法与服务浮窗完全共用）。
+unsafe fn layout_state(state: &OverlayState, view: &CandView, max_w: i32) -> CandLayout {
+    let dc = MeasureDc::new(&state.fonts);
+    cand_ui::layout_cand(view, state.scale, max_w, &|kind, text| {
+        dc.width(&state.fonts, kind, text)
+    })
 }
 
 fn work_area_for(x: i32, y: i32) -> Rect {
@@ -309,82 +389,66 @@ fn work_area_for(x: i32, y: i32) -> Rect {
     r
 }
 
-fn overlay_size(overlay: &TsfCandidateOverlay, scale: i32) -> (i32, i32) {
-    let count = overlay.candidates.len().min(9).max(1) as i32;
-    let w = (168 + 22 * scale).min(440 * scale / 100);
-    let h = (34 + count * 32 + 8) * scale / 100;
-    (w, h)
-}
-
-/// 给定一侧可用高度，最多能完整显示几条候选。
-/// 窗口高度公式为 `(34 + count*32 + 8) * scale / 100`。
-fn max_candidates_for_height(scale: i32, available: i32) -> usize {
-    let s = scale.max(1);
-    let avail = available.saturating_mul(100) / s;
-    if avail < 42 {
-        return 1;
+/// 宿主窗口是 DPI 未感知（System DPI 虚拟化）时，把 TSF 的物理像素锚点换算成
+/// 该窗口使用的逻辑坐标，否则高缩放下候选窗会被 DWM 再放大一次（两倍偏移）。
+///
+/// 只有在宿主窗口确实处于 UNAWARE 上下文时才换算；PER_MONITOR / SYSTEM aware
+/// 宿主本来就使用物理坐标，直接返回原值。
+unsafe fn host_anchor_to_window_coords(owner: Hwnd, anchor: (i32, i32)) -> (i32, i32) {
+    if owner == 0 || anchor.0 <= 0 || anchor.1 <= 0 {
+        return anchor;
     }
-    ((avail - 42) / 32).clamp(1, 9) as usize
+    let ctx = GetWindowDpiAwarenessContext(owner);
+    if ctx == 0 {
+        return anchor;
+    }
+    // DPI_AWARENESS 枚举：0=INVALID、1=UNAWARE、2=SYSTEM_AWARE、3=PER_MONITOR_AWARE。
+    // 之前误写成 UNAWARE=0，导致所有有效窗口都在这里直接返回、换算从未生效。
+    let awareness = GetAwarenessFromDpiAwarenessContext(ctx);
+    if awareness != 1 {
+        return anchor;
+    }
+    let lw = GetSystemMetrics(0);
+    let lh = GetSystemMetrics(1);
+    let prev = SetThreadDpiAwarenessContext(-4 /* PER_MONITOR_AWARE_V2 */);
+    let pw = GetSystemMetrics(0);
+    let ph = GetSystemMetrics(1);
+    if prev != 0 {
+        SetThreadDpiAwarenessContext(prev);
+    }
+    if lw <= 0 || lh <= 0 || pw <= 0 || ph <= 0 || (pw == lw && ph == lh) {
+        return anchor;
+    }
+    let sx = lw as f64 / pw as f64;
+    let sy = lh as f64 / ph as f64;
+    if !(0.25..=1.0).contains(&sx) || !(0.25..=1.0).contains(&sy) {
+        return anchor;
+    }
+    let out = (
+        (anchor.0 as f64 * sx).round() as i32,
+        (anchor.1 as f64 * sy).round() as i32,
+    );
+    debug_log_overlay(&format!(
+        "host anchor aware={} logical={}x{} physical={}x{} ({},{})->({},{})",
+        awareness, lw, lh, pw, ph, anchor.0, anchor.1, out.0, out.1
+    ));
+    out
 }
 
-/// 让候选窗避开光标：优先放下，其次放上；两侧都放不下时选空间更大的一侧，
-/// 并把候选条数截到刚好能放下，保证窗口不会压住输入框本身。
-fn fit_overlay_to_anchor(
-    overlay: TsfCandidateOverlay,
-    scale: i32,
-    anchor: (i32, i32),
-) -> (TsfCandidateOverlay, i32) {
-    let wa = work_area_for(anchor.0, anchor.1);
-    let desired = overlay_size(&overlay, scale);
+/// 让候选窗避开光标：优先放下，其次放上；两侧都放不下时选空间更大的一侧。
+/// place_window 会做工作区收边，这里只决定上下。
+fn choose_overlay_y(wa: Rect, anchor: (i32, i32), height: i32) -> i32 {
     let below_space = wa.bottom - (anchor.1 + 10);
     let above_space = anchor.1 - 8 - wa.top;
-    let full_count = overlay.candidates.len().min(9).max(1);
-
-    let (count, start, y) = if below_space >= desired.1 {
-        (full_count, overlay.candidate_start, anchor.1 + 10)
-    } else if above_space >= desired.1 {
-        (
-            full_count,
-            overlay.candidate_start,
-            anchor.1 - desired.1 - 8,
-        )
+    if below_space >= height {
+        anchor.1 + 10
+    } else if above_space >= height {
+        anchor.1 - height - 8
+    } else if above_space >= below_space {
+        anchor.1 - height - 8
     } else {
-        let (space, above) = if above_space >= below_space {
-            (above_space, true)
-        } else {
-            (below_space, false)
-        };
-        let count = full_count.min(max_candidates_for_height(scale, space)).max(1);
-        // 保持当前选中项可见：窗口从选中项往前倒推 count 条开始显示。
-        let start = if overlay.selected + 1 > count {
-            overlay.selected + 1 - count
-        } else {
-            overlay.candidate_start
-        };
-        let start = start.min(overlay.candidates.len().saturating_sub(1));
-        let fitted_h = (42 + count as i32 * 32) * scale / 100;
-        let y = if above {
-            anchor.1 - fitted_h - 8
-        } else {
-            anchor.1 + 10
-        };
-        (count, start, y)
-    };
-
-    let mut fitted = overlay.clone();
-    fitted.candidate_start = start;
-    fitted.selected = overlay
-        .selected
-        .saturating_sub(start)
-        .min(count.saturating_sub(1));
-    fitted.candidates = overlay
-        .candidates
-        .iter()
-        .skip(start)
-        .take(count)
-        .cloned()
-        .collect();
-    (fitted, y)
+        anchor.1 + 10
+    }
 }
 
 fn place_window(hwnd: Hwnd, anchor: (i32, i32), y: i32, size: (i32, i32)) {
@@ -465,14 +529,9 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_DESTROY => {
             let dead_hwnd = OVERLAY.lock().map(|s| s.hwnd).unwrap_or(0);
             if let Ok(mut state) = OVERLAY.lock() {
-                if state.font != 0 {
-                    DeleteObject(state.font);
-                }
-                if state.font_bold != 0 {
-                    DeleteObject(state.font_bold);
-                }
-                state.font = 0;
-                state.font_bold = 0;
+                unsafe { state.fonts.delete() };
+                state.fonts = CandFonts::default();
+                state.font_key = (String::new(), 0, 0, 0);
                 state.hwnd = 0;
                 state.host_anchor_valid = false;
                 state.anchor_locked = false;
@@ -487,49 +546,33 @@ unsafe extern "system" fn overlay_wnd_proc(
     }
 }
 
-unsafe fn paint(hdc: isize, hwnd: Hwnd, state: &OverlayState) {
-    let mut rc: Rect = zeroed();
-    if GetClientRect(hwnd, &mut rc) == 0 {
+fn paint(hdc: isize, hwnd: Hwnd, state: &OverlayState) {
+    let mut rc: Rect = unsafe { zeroed() };
+    if unsafe { GetClientRect(hwnd, &mut rc) } == 0 {
         return;
     }
-    let w = (rc.right - rc.left).max(1);
-    let _h = (rc.bottom - rc.top).max(1);
-    let brush = CreateSolidBrush(0xF8FAFC); // RGB(248,250,253) 作为 COLORREF r|g<<8|b<<16
-    FillRect(hdc, &rc, brush);
-    DeleteObject(brush);
-    Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
-
-    SetBkMode(hdc, 1 /* TRANSPARENT */);
-    let old_font = SelectObject(hdc, state.font);
-    SetTextColor(hdc, 0x006050); // 暗青色预编辑
-    let pre = wide(&state.overlay.preedit);
-    TextOutW(hdc, 12, 8, pre.as_ptr(), pre.len() as i32);
-
-    let old_bold = SelectObject(hdc, state.font_bold);
-    for (i, cand) in state.overlay.candidates.iter().take(9).enumerate() {
-        let y = 38 + i as i32 * 32;
-        if i == state.overlay.selected {
-            let hi = Rect {
-                left: 6,
-                top: y - 3,
-                right: w - 6,
-                bottom: y + 27,
-            };
-            let hl = CreateSolidBrush(0xE4F3FA);
-            FillRect(hdc, &hi, hl);
-            DeleteObject(hl);
-            SetTextColor(hdc, 0x1A6B8A);
-        } else {
-            SetTextColor(hdc, 0x202020);
-        }
-        let num = wide(&format!("{}. {}", state.overlay.candidate_start + i + 1, cand));
-        TextOutW(hdc, 14, y, num.as_ptr(), num.len() as i32);
+    let view = build_view(&state.overlay);
+    let max_w = if state.layout_max_w > 0 {
+        state.layout_max_w
+    } else {
+        rc.right.max(1)
+    };
+    let layout = unsafe { layout_state(state, &view, max_w) };
+    let theme: &CandTheme = &view.appearance.theme;
+    unsafe {
+        cand_ui::paint_cand(
+            hdc,
+            &view,
+            &layout,
+            &state.fonts,
+            theme,
+            state.scale,
+            true,
+        );
     }
-    SelectObject(hdc, old_bold);
-    SelectObject(hdc, old_font);
 }
 
-fn ensure_window(owner: Hwnd, _scale: i32) -> Hwnd {
+fn ensure_window(owner: Hwnd, scale: i32) -> Hwnd {
     // 快路径：已有窗口且 owner 未变，直接复用。
     let stale = {
         let state = OVERLAY.lock().unwrap();
@@ -660,8 +703,9 @@ fn ensure_window(owner: Hwnd, _scale: i32) -> Hwnd {
     if let Ok(mut state) = OVERLAY.lock() {
         state.hwnd = hwnd;
         state.owner = owner;
-        state.font = make_font(false);
-        state.font_bold = make_font(true);
+        // 字体随窗口一起按 DPI/字号创建；refresh_fonts 内部按 key 去重，
+        // update_overlay 里还会再调一次，保证字号设置变化时也重建。
+        unsafe { refresh_fonts(&mut state, scale) };
     }
     hwnd
 }
@@ -1011,13 +1055,10 @@ pub fn update_overlay(
         return;
     }
     // 锚点优先级：宿主进程内 TSF 量到的真实插入符 > 服务跨进程推送的兜底坐标
-    let anchor = {
+    let (anchor, from_host) = {
         let mut state = OVERLAY.lock().unwrap();
-        let chosen = if prefer_host_anchor && state.host_anchor_valid {
-            state.anchor
-        } else {
-            anchor
-        };
+        let from_host = prefer_host_anchor && state.host_anchor_valid;
+        let chosen = if from_host { state.anchor } else { anchor };
         state.anchor = chosen;
         // 首次拿到有效锚点即锁定（星语 _inputRcSet）：之后同一组合内
         // 服务推送的兜底坐标与宿主重排产生的新坐标都不能再挪动窗口。
@@ -1025,14 +1066,41 @@ pub fn update_overlay(
             state.host_anchor_valid = true;
             state.anchor_locked = true;
         }
-        chosen
+        (chosen, from_host)
     };
-    // 光标贴着屏幕底部时，候选窗必须避让输入框，必要时减少显示条数。
-    let (fitted, y) = fit_overlay_to_anchor(overlay, scale, anchor);
-    let size = overlay_size(&fitted, scale);
-    if let Ok(mut state) = OVERLAY.lock() {
-        state.overlay = fitted;
-    }
+    // TSF 给的是物理像素；DPI 未感知宿主里的窗口坐标是逻辑像素，需要换算，
+    // 否则 200% 缩放下候选窗会落到光标的右下方两倍距离处。
+    let anchor = if from_host {
+        unsafe { host_anchor_to_window_coords(owner, anchor) }
+    } else {
+        anchor
+    };
+    // 光标贴着屏幕底部时，候选窗必须避让输入框。
+    // 尺寸必须用真实字体实测（不再用 est_text_w 估算），否则拼音音节多时窗口偏窄会裁字。
+    let wa = work_area_for(anchor.0, anchor.1);
+    let max_w = ((wa.right - wa.left) - px(24, scale)).max(px(160, scale));
+    let (size, y) = {
+        let mut state = OVERLAY.lock().unwrap();
+        state.overlay = overlay;
+        // 字号/字体族设置或 DPI 变化后重建字体（ensure_window 快路径不会处理这些）。
+        unsafe { refresh_fonts(&mut state, scale) };
+        let view = build_view(&state.overlay);
+        let layout = unsafe { layout_state(&state, &view, max_w) };
+        state.layout_max_w = max_w;
+        debug_log_overlay(&format!(
+            "layout scale={} max_w={} w={} h={} syls={} caret={:?} pinned={:?} cands={:?}",
+            scale,
+            max_w,
+            layout.w,
+            layout.h,
+            view.syllables.len(),
+            view.syllables.iter().map(|s| s.caret_chars).collect::<Vec<_>>(),
+            view.syllables.iter().map(|s| s.pinned).collect::<Vec<_>>(),
+            view.candidates.iter().map(|c| c.text.as_str()).collect::<Vec<_>>()
+        ));
+        let y = choose_overlay_y(wa, anchor, layout.h);
+        ((layout.w, layout.h), y)
+    };
     // 先把窗口定位到光标处并设好尺寸，最后才显示。
     // 旧顺序是 MoveWindow(hwnd,0,0,...) → ShowWindow → place_window，
     // 窗口会先在屏幕左上角以目标尺寸显示一帧，再被挪到光标处 —— 每敲一个键
@@ -1235,14 +1303,68 @@ pub const fn ipc_port() -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use super::max_candidates_for_height;
+    use super::{build_view, px, TsfCandidateOverlay};
 
     #[test]
-    fn candidate_count_shrinks_to_available_height() {
-        assert_eq!(max_candidates_for_height(100, 42), 1);
-        assert_eq!(max_candidates_for_height(100, 200), 4);
-        assert_eq!(max_candidates_for_height(100, 1000), 9);
-        // 200% 缩放下同样物理高度只能放一半条数
-        assert_eq!(max_candidates_for_height(200, 400), 4);
+    fn px_scales_linear_and_is_monotonic() {
+        assert_eq!(px(16, 100), 16);
+        assert_eq!(px(16, 200), 32);
+        assert_eq!(px(32, 150), 48);
+        assert!(px(12, 250) >= px(12, 200));
+    }
+
+    #[test]
+    fn build_view_maps_service_fields() {
+        let mut o = TsfCandidateOverlay::default();
+        o.preedit_spans = vec![("ni".into(), true), ("hao".into(), false)];
+        o.sentence = "你好".into();
+        o.sentence_parts = vec![("你好".into(), false)];
+        o.candidates = vec!["你好".into(), "拟好".into()];
+        o.candidate_hints = vec![None, Some("ni hao".into())];
+        o.candidate_ai = vec![false, true];
+        o.selected = 1;
+        o.has_prev_page = true;
+        let v = build_view(&o);
+        assert_eq!(v.syllables.len(), 2);
+        assert!(v.syllables[0].active);
+        assert_eq!(v.sentence.as_ref().unwrap().parts.len(), 1);
+        assert_eq!(v.candidates.len(), 2);
+        assert_eq!(v.candidates[1].num, 2);
+        assert!(v.candidates[1].selected);
+        assert!(v.candidates[1].ai);
+        assert_eq!(v.candidates[1].hint.as_deref(), Some("ni hao"));
+        assert!(v.prev_enabled);
+        assert!(!v.next_enabled);
+    }
+
+    #[test]
+    fn build_view_keeps_caret_and_pinned_state() {
+        let mut o = TsfCandidateOverlay::default();
+        o.preedit_spans = vec![("ni".into(), true), ("hao".into(), false)];
+        o.preedit_caret_chars = vec![Some(1), None];
+        o.preedit_pinned = vec![true, false];
+        let v = build_view(&o);
+        assert_eq!(v.syllables[0].caret_chars, Some(1));
+        assert!(v.syllables[0].pinned);
+        assert_eq!(v.syllables[1].caret_chars, None);
+        assert!(!v.syllables[1].pinned);
+    }
+
+    #[test]
+    fn old_overlay_without_caret_fields_still_renders() {
+        let mut o = TsfCandidateOverlay::default();
+        o.preedit_spans = vec![("ni".into(), true)];
+        let v = build_view(&o);
+        assert_eq!(v.syllables[0].caret_chars, None);
+        assert!(!v.syllables[0].pinned);
+    }
+
+    #[test]
+    fn hidden_preedit_drops_syllables() {
+        let mut o = TsfCandidateOverlay::default();
+        o.preedit_spans = vec![("ni".into(), true)];
+        o.appearance.show_preedit = false;
+        let v = build_view(&o);
+        assert!(v.syllables.is_empty());
     }
 }

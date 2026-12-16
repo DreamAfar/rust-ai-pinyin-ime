@@ -11,6 +11,8 @@
 pub mod inprocess;
 pub mod lm_text;
 pub mod local_engine;
+/// Nova 式拼音约束整句生成：词库整句候选 + 本机模型整句 logprob 重排（对齐星语 Nova）。
+pub mod nova;
 /// 内置 GGUF 下载 + `llama-server` 托管。只有桌面端能起子进程、放得下几百 MB 权重，
 /// 所以整模块由 `managed-llm` feature 控制；iOS 上它不参与编译，二进制里连符号都不存在。
 #[cfg(feature = "managed-llm")]
@@ -20,15 +22,20 @@ pub mod pinyin_mask;
 
 pub use inprocess::{
     choose_by_exact_scores, select_scoring_pool, CandidateScorer, ChooserCallback, ChooserDelivery, ChooserEvent,
-    ChooserHandle, ChooserRequest, HostChooser, ScoreError, SCORING_POOL_MAX, choose_with_user_priors, USER_PRIOR_WEIGHT,
-    EXPLICIT_CHOICE_PRIOR_FACTOR, UserMemory,
-    scores_are_usable,
+    ChooserHandle, ChooserRequest, HostChooser, NovaScoreSession, NovaScorer, ScoreError, SCORING_POOL_MAX,
+    choose_with_user_priors, USER_PRIOR_WEIGHT, EXPLICIT_CHOICE_PRIOR_FACTOR, UserMemory, scores_are_usable,
 };
 pub use local_engine::{AiRerankReport, CachedContextState, OnDeviceAiEngine};
+pub use nova::{NovaCandidate, NovaConfig, NovaEngine, NovaGenerator, NovaScheduler};
 #[cfg(feature = "managed-llm")]
-pub use managed_llm::{BuiltinModelTier, ManagedLocalLlm, MANAGED_LLM_BASE_URL, MANAGED_LLM_PORT};
+pub use managed_llm::{
+    BuiltinModelTier, ManagedLocalLlm, NovaModelTier, MANAGED_LLM_BASE_URL, MANAGED_LLM_PORT,
+    NOVA_GPT2_CHARMAP_FILE, NOVA_GPT2_MODEL_FILE, NOVA_GPT2_MODEL_ID,
+};
 pub use openai_client::{
-    is_loopback_http_url, parse_loopback_http_url, AiProvider, ChatCompletionRequest,
+    is_loopback_http_url, llama_next_token_top_logprobs, llama_next_token_top_logprobs_full,
+    llama_native_root_for, llama_tokenize_text, parse_loopback_http_url, AiProvider,
+    ChatCompletionRequest, LlamaTopLogprob,
     LocalEndpointStatus, OpenAiCompatibleClient, OpenAiCompatibleConfig, ProviderProfile,
 };
 pub use pinyin_mask::{PinyinLogitsMask, VocabTokenEntry};

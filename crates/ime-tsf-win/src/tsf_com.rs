@@ -65,6 +65,84 @@ pub struct TsfCandidateOverlay {
     /// 候选窗在上下空间不足时可能只显示当前页的一段；记录段首下标以保持序号正确。
     #[serde(default)]
     pub candidate_start: usize,
+    /// 进程内候选窗的外观（字号/行高/圆角）。老版本服务不推送这些字段，
+    /// serde default 回落到星语蓝色主题默认值，保持向后兼容。
+    #[serde(default)]
+    pub appearance: OverlayAppearance,
+    /// 预编辑区逐音节的显示文本，每项为 (显示文本, 是否活跃音节)。
+    /// 与服务浮窗第一行的拼音音节一一对应：活跃音节画浅蓝底蓝字。
+    #[serde(default)]
+    pub preedit_spans: Vec<(String, bool)>,
+    /// 每个音节内光标左侧的字符数（无光标为 None），与 `preedit_spans` 同下标。
+    /// 进程内候选窗必须拿到它才能在左右方向键改拼音时画出插入光标；
+    /// 老版本服务不推这个字段，serde default 回落为无光标。
+    #[serde(default)]
+    pub preedit_caret_chars: Vec<Option<usize>>,
+    /// 每个音节是否已被手动锁定，与 `preedit_spans` 同下标。
+    #[serde(default)]
+    pub preedit_pinned: Vec<bool>,
+    /// 整句预览分段：(片段文本, 是否为已手动锁定的词)。服务浮窗第 2 行用绿色标出锁定片段。
+    #[serde(default)]
+    pub sentence_parts: Vec<(String, bool)>,
+    /// 「整句」预览行当前是否被选中（按 ↑ 选中），选中时整行高亮。
+    #[serde(default)]
+    pub sentence_selected: bool,
+    /// 每条候选的注音提示（没有则为 None），与 `candidates` 同下标。
+    #[serde(default)]
+    pub candidate_hints: Vec<Option<String>>,
+    /// 每条候选是否带 AI 标记（与 `candidates` 同下标）。
+    #[serde(default)]
+    pub candidate_ai: Vec<bool>,
+    /// 当前页是否还有上一页 / 下一页（决定翻页箭头是否禁用）。
+    #[serde(default)]
+    pub has_prev_page: bool,
+    #[serde(default)]
+    pub has_next_page: bool,
+    /// 当前有活跃音节（整句行显示 "↑ 整句" 提示）。
+    #[serde(default)]
+    pub sentence_active_syllable: bool,
+}
+
+/// 宿主内候选窗外观。字段直接对应「候选与界面」页里用户已设置的值，
+/// 由服务随候选数据一起推给 DLL，让 in-process 候选窗和服务浮窗样式一致。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlayAppearance {
+    pub font_size: i32,
+    pub preedit_font_size: i32,
+    pub row_height: i32,
+    pub corner_radius: i32,
+    #[serde(default)]
+    pub show_preedit: bool,
+    /// 候选横排/竖排（对应设置里的「候选排列」）。默认横排。
+    #[serde(default)]
+    pub vertical: bool,
+    /// 候选/预编辑字体族（对应设置里的「字体」）。空串表示默认 Microsoft YaHei UI。
+    /// 之前没传这个字段，宿主内候选窗固定用雅黑，和服务浮窗设置的字体会不一致。
+    #[serde(default)]
+    pub font_family: String,
+    /// 候选行之间的间距（对应设置「候选与界面」的行距）。旧服务不传时为 0，
+    /// 共享布局按旧宿主内候选窗的 4px 兜底。
+    #[serde(default)]
+    pub row_spacing: i32,
+    /// 候选窗主题 token（服务解析一次推给 DLL，两边用同一套配色绘制）。
+    #[serde(default)]
+    pub theme: crate::cand_theme::CandTheme,
+}
+
+impl Default for OverlayAppearance {
+    fn default() -> Self {
+        Self {
+            font_size: 17,
+            preedit_font_size: 15,
+            row_height: 34,
+            corner_radius: 6,
+            show_preedit: true,
+            vertical: false,
+            font_family: "Microsoft YaHei UI".to_string(),
+            row_spacing: 4,
+            theme: crate::cand_theme::CandTheme::default(),
+        }
+    }
 }
 
 /// TSF 中央守护服务返回的响应包
@@ -767,6 +845,42 @@ static TIP_THIS: AtomicUsize = AtomicUsize::new(0);
 /// 最近一次光标坐标来自哪一级回退。只在排查时用（写进 `ime_inproc_debug.log`），
 /// 因为「同一台机器同一位置，有时对有时错」只能靠它区分是哪条分支在作怪。
 static LAST_CARET_SOURCE: AtomicU8 = AtomicU8::new(SRC_NONE);
+
+/// 用同一 GUI 线程的 Win32 插入符矩形校正 TSF `GetTextExt` 返回的矩形。
+///
+/// Windows 11 记事本（RichEdit）返回的 `GetTextExt` 矩形高度约是真实插入符高度的
+/// 1.8 倍（实测 71px vs Win32 插入符 39px）：有文字的行底边恰好对，换行后的空行
+/// 底边会多出约半行（候选窗显得低一行）；行内已有文字后又能对齐。
+/// Win32 插入符矩形（`GetGUIThreadInfo`）始终是真实行高与位置，因此仅当两者
+/// 横向对齐、Win32 矩形完全落在 TSF 矩形内且 TSF 高度明显偏大时才采用它，
+/// 不维护 Win32 caret 的宿主（Chromium/Electron 等）不受影响。
+unsafe fn refine_caret_rect_with_sys(rc: &mut [i32; 4]) -> bool {
+    let tsf_h = rc[3] - rc[1];
+    if tsf_h < 4 {
+        return false;
+    }
+    let Some(sc) = system_caret_screen_rect() else {
+        return false;
+    };
+    let sys_h = sc[3] - sc[1];
+    if sys_h < 4 || tsf_h <= sys_h * 3 / 2 {
+        return false;
+    }
+    let x_tol = (sys_h / 2).max(8);
+    if (sc[0] - rc[0]).abs() > x_tol {
+        return false;
+    }
+    if sc[1] < rc[1] - 8 || sc[3] > rc[3] + 8 {
+        return false;
+    }
+    debug_log_caret_rect(
+        &format!("sys_caret_override(sys_h={})", sys_h),
+        &sc,
+        true,
+    );
+    *rc = sc;
+    true
+}
 const SRC_NONE: u8 = 0;
 const SRC_TEXT_EXT_CARET: u8 = 1;
 const SRC_TEXT_EXT_SELECTION: u8 = 2;
@@ -1069,7 +1183,7 @@ unsafe extern "system" fn edit_session_release(this: *mut c_void) -> u32 {
 ///
 /// `MapWindowPoints` 一次搬运整个矩形（两个点），比只搬一个角更稳：
 /// 顺带把客户区原点和 DPI 缩放都算进去。
-unsafe fn system_caret_screen_point() -> Option<(i32, i32)> {
+unsafe fn system_caret_screen_rect() -> Option<[i32; 4]> {
     #[repr(C)]
     struct GuiThreadInfo {
         cb_size: u32,
@@ -1111,7 +1225,11 @@ unsafe fn system_caret_screen_point() -> Option<(i32, i32)> {
     if pts[3] <= pts[1] {
         return None;
     }
-    Some((pts[0], pts[3]))
+    Some(pts)
+}
+
+unsafe fn system_caret_screen_point() -> Option<(i32, i32)> {
+    system_caret_screen_rect().map(|pts| (pts[0], pts[3]))
 }
 
 /// 取当前文本上下文对应的宿主窗口（active view 的 GA_ROOT），用于 DPI 换算与坐标校验。
@@ -1136,6 +1254,21 @@ unsafe fn caret_ref_window(ctx: *mut ITfContext) -> isize {
     }
     let root = GetAncestor(wnd, 2 /* GA_ROOT */);
     if root != 0 { root } else { wnd }
+}
+
+/// 记录一次 `GetTextExt` 原始矩形，便于排查高 DPI / 换行后的锚点偏差。
+fn debug_log_caret_rect(src: &str, rc: &[i32; 4], clamped: bool) {
+    #[cfg(target_os = "windows")]
+    crate::inproc_ui::debug_log_overlay(&format!(
+        "caret rect src={} rc=({},{},{},{}) h={} clamped={}",
+        src,
+        rc[0],
+        rc[1],
+        rc[2],
+        rc[3],
+        rc[3] - rc[1],
+        clamped
+    ));
 }
 
 /// 星语式多级光标锚点查询（在宿主 GUI 线程的 edit session 内执行）。
@@ -1261,6 +1394,8 @@ unsafe fn query_caret_multilevel_raw(
         );
         if hr == S_OK && in_window(&rc) && !is_corner_point(&rc) {
             if rc[3] > rc[1] {
+                let adopted = refine_caret_rect_with_sys(&mut rc);
+                debug_log_caret_rect("text_ext_caret", &rc, adopted);
                 let p = (rc[0], rc[3]);
                 ((*(*sel.range).lp_vtbl).base.release)(sel.range as *mut c_void);
                 ((*(*view).lp_vtbl).base.release)(view as *mut c_void);
@@ -1296,6 +1431,8 @@ unsafe fn query_caret_multilevel_raw(
                     &mut clipped2,
                 );
                 if hr2 == S_OK && in_window(&rc2) && !is_corner_point(&rc2) && rc2[3] > rc2[1] {
+                    let adopted = refine_caret_rect_with_sys(&mut rc2);
+                    debug_log_caret_rect("text_ext_selection", &rc2, adopted);
                     rc = rc2;
                     let p = (rc[0], rc[3]);
                     ((*(*sel2.range).lp_vtbl).base.release)(sel2.range as *mut c_void);

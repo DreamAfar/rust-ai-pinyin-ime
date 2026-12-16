@@ -11,6 +11,9 @@ struct IMESettings: Codable, Equatable {
         case apple
         /// 本地开源模型（llama.cpp 在键盘进程内打分）：需要先在 App 里下载模型
         case local
+        /// 星语 Nova Lite（GPT-2 逐字 beam，进程内整句生成）：模型与 charmap 内置进键盘 bundle，
+        /// 自签 / 无 App Group 完全访问也能用；与 .local 互斥（Rust 层保证同一时刻只加载一个本地 backend）。
+        case nova
     }
 
     /// 双拼方案。`none` 是全拼，其余七个方案的键位表与 Windows 版同源

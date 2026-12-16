@@ -1,0 +1,1697 @@
+//! 候选栏共享布局 + 共享绘制（服务浮窗与宿主进程内候选窗共用同一套实现）。
+//!
+//! 背景：以前服务浮窗（`ime_global_service.rs`）和宿主内候选窗（`inproc_ui.rs`）
+//! 各写了一套布局和 GDI 绘制，导致两处样式/尺寸/截断行为不断漂移。这里把：
+//!   1. `CandView`：与平台无关的候选栏视图（音节 / 整句 / 候选 / 幽灵续写 / 悬停状态）；
+//!   2. `layout_cand`：唯一的布局算法（返回窗口尺寸 + 所有热区 + 行几何）；
+//!   3. `paint_cand`：唯一的绘制算法（只读 `CandTheme` token + `CandFonts`）；
+//! 抽成一份。两边只负责把各自的数据填成 `CandView`。
+//!
+//! 所有坐标/尺寸都用**物理像素**。服务进程候选窗是 DPI 未感知的（系统整体拉伸），
+//! 传入 `scale = 100` 即可与原逻辑坐标 1:1；宿主内候选窗是 DPI 感知的，按真实
+//! DPI 百分比传入 `scale`（如 200% → 200）。
+
+#![cfg(target_os = "windows")]
+
+use crate::cand_theme::CandTheme;
+use crate::tsf_com::OverlayAppearance;
+use std::ffi::c_void;
+use std::mem::zeroed;
+use std::ptr::null;
+
+use std::sync::OnceLock;
+
+type Hdc = isize;
+type Hfont = isize;
+
+const TRANSPARENT: i32 = 1;
+
+// DrawTextW 格式
+pub const T_LINE: u32 = 0x0000_0020 | 0x0000_0004 | 0x0000_8000; // SINGLELINE | VCENTER | END_ELLIPSIS
+pub const T_CENTER: u32 = 0x0000_0020 | 0x0000_0004 | 0x0000_0001; // SINGLELINE | VCENTER | CENTER
+pub const T_RIGHT: u32 = 0x0000_0002;
+
+const DT_NOPREFIX: u32 = 0x0000_0800;
+const DT_SINGLELINE: u32 = 0x0000_0020;
+const DT_VCENTER: u32 = 0x0000_0004;
+const DT_CALCRECT: u32 = 0x0000_1000;
+/// 不带省略号的行绘制：编码音节 / 分隔符 / 整句分段都很短，窗口宽度已按
+/// 完整文本计算过，绝不能因为 1~2px 的 GDI 舍入差就被画成 `...`。
+pub const T_LINE_FULL: u32 = DT_SINGLELINE | DT_VCENTER;
+
+/// 100% 基准下的布局常量（与旧服务浮窗完全一致）。
+pub const C_BASE_W: i32 = 420;
+pub const C_GHOST_H: i32 = 44;
+const C_ROW1_T: i32 = 6;
+const C_ROW1_B: i32 = 32;
+const C_ROW2_T: i32 = 33;
+const C_ROW2_B: i32 = 55;
+const C_DIVIDER_Y: i32 = 58;
+const C_ROW3_T: i32 = 62;
+const C_ARROW_W: i32 = 24;
+const V_FOOTER_H: i32 = 30;
+const V_CAND_MIN_W: i32 = 156;
+const CAND_MAX_W: i32 = 980;
+const CAND_MIN_SCREEN_W: i32 = 160;
+
+#[inline]
+pub fn px(v: i32, scale: i32) -> i32 {
+    v.saturating_mul(scale.max(1)) / 100
+}
+
+/// 把外观参数夹回合法区间（旧配置/跨版本推送可能越界）。
+pub fn normalize_app(app: &OverlayAppearance) -> OverlayAppearance {
+    let mut a = app.clone();
+    a.font_size = a.font_size.clamp(12, 26);
+    a.preedit_font_size = a.preedit_font_size.clamp(10, 22);
+    a.row_height = a.row_height.clamp(26, 52);
+    a.corner_radius = a.corner_radius.clamp(0, 20);
+    if a.row_spacing <= 0 {
+        a.row_spacing = 4;
+    }
+    a.row_spacing = a.row_spacing.clamp(0, 16);
+    if a.font_family.trim().is_empty() {
+        a.font_family = "Microsoft YaHei UI".to_string();
+    }
+    a
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl PRect {
+    pub const fn new(left: i32, top: i32, right: i32, bottom: i32) -> Self {
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+    pub fn width(&self) -> i32 {
+        self.right - self.left
+    }
+    pub fn height(&self) -> i32 {
+        self.bottom - self.top
+    }
+}
+
+/// 热区类型（与服务浮窗原有的 `CandHitZone` 一一对应）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpotKind {
+    PinyinSyllable(usize),
+    PinyinEnd,
+    PrevSyllable,
+    NextSyllable,
+    ClearPinyin,
+    Sentence,
+    Candidate(usize),
+    PrevPage,
+    NextPage,
+    AcceptGhost,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CandSpot {
+    pub kind: SpotKind,
+    pub rect: PRect,
+}
+
+/// 各行的纵向几何（物理像素）。
+#[derive(Clone, Copy, Debug)]
+pub struct RowGeom {
+    pub r1_t: i32,
+    pub r1_b: i32,
+    pub r2_t: i32,
+    pub r2_b: i32,
+    pub div_y: i32,
+    pub r3_t: i32,
+    pub row_h: i32,
+    pub row_pitch: i32,
+    pub total_h: i32,
+}
+
+/// 行布局：展开预编辑区时三行齐全；收起预编辑区时整句行顶到最上面。
+pub fn rows(app: &OverlayAppearance, scale: i32) -> RowGeom {
+    let row_h = px(app.row_height, scale);
+    let row_spacing = px(app.row_spacing.max(0), scale);
+    let row_pitch = row_h + row_spacing;
+    if app.show_preedit {
+        RowGeom {
+            r1_t: px(C_ROW1_T, scale),
+            r1_b: px(C_ROW1_B, scale),
+            r2_t: px(C_ROW2_T, scale),
+            r2_b: px(C_ROW2_B, scale),
+            div_y: px(C_DIVIDER_Y, scale),
+            r3_t: px(C_ROW3_T, scale),
+            row_h,
+            row_pitch,
+            total_h: px(C_ROW3_T + app.row_height + 8, scale),
+        }
+    } else {
+        RowGeom {
+            r1_t: 0,
+            r1_b: 0,
+            r2_t: px(6, scale),
+            r2_b: px(30, scale),
+            div_y: px(33, scale),
+            r3_t: px(37, scale),
+            row_h,
+            row_pitch,
+            total_h: px(37 + app.row_height + 8, scale),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 共享视图模型
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+pub struct CandSyllable {
+    pub text: String,
+    pub active: bool,
+    pub pinned: bool,
+    pub hover: bool,
+    /// 光标落在本音节内时，光标左侧前缀的**字符数**。
+    pub caret_chars: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CandSentence {
+    pub parts: Vec<(String, bool)>,
+    pub selected: bool,
+    pub hover: bool,
+    /// 当前有活跃音节（用于显示 "↑ 整句" 提示）。
+    pub active_syllable: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CandCandidate {
+    /// 显示的序号（1 起始）
+    pub num: i32,
+    pub text: String,
+    pub hint: Option<String>,
+    pub selected: bool,
+    pub hover: bool,
+    pub ai: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CandView {
+    pub appearance: OverlayAppearance,
+    pub syllables: Vec<CandSyllable>,
+    pub sentence: Option<CandSentence>,
+    pub candidates: Vec<CandCandidate>,
+    /// 幽灵续写文本（AI 续写提示）；存在时窗口只画一行采纳提示。
+    pub ghost: Option<String>,
+    pub ghost_hover: bool,
+    pub tool_hover: Option<SpotKind>,
+    pub prev_enabled: bool,
+    pub next_enabled: bool,
+    pub prev_hover: bool,
+    pub next_hover: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CandLayout {
+    pub w: i32,
+    pub h: i32,
+    pub geom: RowGeom,
+    pub spots: Vec<CandSpot>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontKind {
+    Pinyin,
+    Small,
+    SmallB,
+    Num,
+    Cand,
+    Icon,
+    Arrow,
+}
+
+/// 候选栏字体组合。服务用自己已有的字体句柄填充；宿主内候选窗用 `build` 创建。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CandFonts {
+    pub pinyin: Hfont,
+    pub small: Hfont,
+    pub small_b: Hfont,
+    pub num: Hfont,
+    pub cand: Hfont,
+    pub icon: Hfont,
+    pub arrow: Hfont,
+}
+
+impl CandFonts {
+    pub fn font(&self, kind: FontKind) -> Hfont {
+        match kind {
+            FontKind::Pinyin => self.pinyin,
+            FontKind::Small => self.small,
+            FontKind::SmallB => self.small_b,
+            FontKind::Num => self.num,
+            FontKind::Cand => self.cand,
+            FontKind::Icon => self.icon,
+            FontKind::Arrow => self.arrow,
+        }
+    }
+
+    /// 按外观设置 + DPI 比例创建整套物理像素字体（空串族名回落微软雅黑 UI）。
+    pub unsafe fn build(app: &OverlayAppearance, scale: i32) -> Self {
+        let a = normalize_app(app);
+        Self {
+            pinyin: make_font(&a.font_family, false, px(a.preedit_font_size, scale)),
+            small: make_font(&a.font_family, false, px(12, scale)),
+            small_b: make_font(&a.font_family, true, px(12, scale)),
+            num: make_font(&a.font_family, false, px(13, scale)),
+            cand: make_font(&a.font_family, false, px(a.font_size, scale)),
+            icon: make_font("Segoe MDL2 Assets", false, px(12, scale)),
+            arrow: make_font("Segoe UI Symbol", false, px(10, scale)),
+        }
+    }
+
+    pub unsafe fn delete(&self) {
+        for h in [
+            self.pinyin,
+            self.small,
+            self.small_b,
+            self.num,
+            self.cand,
+            self.icon,
+            self.arrow,
+        ] {
+            if h != 0 {
+                DeleteObject(h);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 布局
+// ---------------------------------------------------------------------------
+
+/// 唯一的候选栏布局算法：给定视图、DPI 比例、屏幕可用宽度和文本测量函数，
+/// 返回窗口尺寸、行几何和全部热区（物理像素）。
+pub fn layout_cand<F: Fn(FontKind, &str) -> i32>(
+    view: &CandView,
+    scale: i32,
+    max_w_raw: i32,
+    measure: &F,
+) -> CandLayout {
+    let s = scale.max(1);
+    let app = normalize_app(&view.appearance);
+    let vertical = app.vertical;
+    let geo = rows(&app, s);
+    let max_w = max_w_raw
+        .max(px(CAND_MIN_SCREEN_W, s))
+        .min(px(CAND_MAX_W, s))
+        .max(px(C_BASE_W, s).min(max_w_raw.max(px(CAND_MIN_SCREEN_W, s))));
+
+    let mk = |l: i32, t: i32, r: i32, b: i32, kind: SpotKind| CandSpot {
+        kind,
+        rect: PRect::new(l, t, r, b),
+    };
+
+    if let Some(g) = &view.ghost {
+        let tw = measure(FontKind::Cand, &ghost_label(g)).min(max_w - px(140, s));
+        let hint_w = measure(FontKind::Small, "Tab 采纳");
+        let w = (px(16, s) + tw + px(24, s) + hint_w + px(16, s))
+            .clamp(px(260, s).min(max_w), max_w);
+        let spots = vec![mk(
+            px(4, s),
+            px(4, s),
+            w - px(4, s),
+            px(C_GHOST_H, s) - px(4, s),
+            SpotKind::AcceptGhost,
+        )];
+        return CandLayout {
+            w,
+            h: px(C_GHOST_H, s),
+            geom: geo,
+            spots,
+        };
+    }
+
+    let sep_w = measure(FontKind::Pinyin, "'");
+
+    // 第 1 行：拼音音节（紧凑排布，音节之间用 `'` 分隔，尽量一行显示完整编码）
+    let mut syl_rects: Vec<(usize, i32, i32)> = Vec::new();
+    let mut x = px(8, s);
+    for (idx, syl) in view.syllables.iter().enumerate() {
+        if !app.show_preedit {
+            break;
+        }
+        let text_w = measure(FontKind::Pinyin, &syl.text);
+        let sw = text_w + px(2, s);
+        if x + sw > max_w - px(10, s) {
+            break;
+        }
+        syl_rects.push((idx, x, x + sw));
+        x += sw + sep_w + px(2, s);
+    }
+    let mut syl_end = syl_rects.last().map(|r| r.2).unwrap_or(px(8, s));
+
+    // 第 2 行：整句预览
+    let mut sx = px(8, s) + px(12, s);
+    let mut row2_need = 0;
+    if let Some(sent) = &view.sentence {
+        let label_w = measure(FontKind::SmallB, "整句");
+        sx += label_w + px(10, s);
+        for (part, pinned) in &sent.parts {
+            if part.is_empty() {
+                continue;
+            }
+            sx += measure(FontKind::Num, part) + if *pinned { px(10, s) } else { 0 };
+        }
+        let hint_w = if sent.selected {
+            measure(FontKind::Small, "空格上屏") + px(18, s)
+        } else if sent.active_syllable {
+            measure(FontKind::Small, "↑ 整句") + px(18, s)
+        } else {
+            0
+        };
+        row2_need = sx + hint_w + px(8, s) + px(8, s);
+    }
+
+    let push_common = |spots: &mut Vec<CandSpot>,
+                       syl_rects: &[(usize, i32, i32)],
+                       syl_end: i32,
+                       w: i32| {
+        for &(idx, l, r) in syl_rects {
+            spots.push(mk(l, geo.r1_t, r, geo.r1_b, SpotKind::PinyinSyllable(idx)));
+        }
+        let end_r = (syl_end + px(40, s)).min(w - px(8, s));
+        if end_r > syl_end {
+            spots.push(mk(
+                syl_end,
+                geo.r1_t,
+                end_r,
+                geo.r1_b,
+                SpotKind::PinyinEnd,
+            ));
+        }
+        if view.sentence.is_some() {
+            spots.push(mk(
+                px(8, s),
+                geo.r2_t,
+                w - px(8, s),
+                geo.r2_b,
+                SpotKind::Sentence,
+            ));
+        }
+    };
+
+    if vertical {
+        let mut cand_need = 0;
+        for cand in &view.candidates {
+            let hint_extra = cand
+                .hint
+                .as_deref()
+                .map(|h| px(5, s) + measure(FontKind::Small, h))
+                .unwrap_or(0);
+            // 这里必须与 paint_cand 的竖排候选几何严格对齐，否则窗口比绘制所需窄，
+            // DT_END_ELLIPSIS 会把完整候选画成「真机体验需要...」。
+            //
+            // paint_cand 中竖排候选的实际横向开销：
+            //   rc.left = 8s, rc.right = w - 8s
+            //   序号文本  = 16s + num_w + 2s
+            //   候选文本左 = rc.left + 16s + num_w + 12s = 36s + num_w
+            //   候选文本右 = rc.right - 10s = w - 18s
+            //   注音起点   = 候选文本左 + cw_txt + 5s，终点同为 w - 18s
+            // 因此 w >= 54s + num_w + cw_txt + (5s + hint_w)，再加 8s 余量。
+            // 旧公式只算 12s + 34s + 12s = 58s，漏掉 num_w，是候选被省略号截断的根因。
+            let num_w = measure(FontKind::Num, &format!("{}", cand.num));
+            cand_need = cand_need.max(
+                px(62, s)
+                    + num_w
+                    + measure(FontKind::Cand, &cand.text)
+                    + hint_extra,
+            );
+        }
+        let mut pinyin_need = px(10, s);
+        let mut acc = px(8, s);
+        for syl in &view.syllables {
+            let sw = measure(FontKind::Pinyin, &syl.text) + px(2, s);
+            acc += sw + sep_w + px(2, s);
+            pinyin_need = pinyin_need.max(acc + px(10, s));
+        }
+        let v_max = max_w;
+        let v_min = px(V_CAND_MIN_W, s).min(v_max);
+        let w = cand_need.max(pinyin_need).clamp(v_min, v_max.max(v_min));
+        let rows_n = view.candidates.len().max(1) as i32;
+        let h = geo.r3_t + rows_n * geo.row_pitch + px(V_FOOTER_H, s) + px(8, s);
+
+        // 按收窄后的实际宽度重排音节
+        syl_rects.clear();
+        let mut x2 = px(8, s);
+        for (idx, syl) in view.syllables.iter().enumerate() {
+            if !app.show_preedit {
+                break;
+            }
+            let sw = measure(FontKind::Pinyin, &syl.text) + px(2, s);
+            if x2 + sw > w - px(10, s) {
+                break;
+            }
+            syl_rects.push((idx, x2, x2 + sw));
+            x2 += sw + sep_w + px(2, s);
+        }
+        syl_end = syl_rects.last().map(|r| r.2).unwrap_or(px(8, s));
+
+        let mut spots = Vec::new();
+        push_common(&mut spots, &syl_rects, syl_end, w);
+        for idx in 0..view.candidates.len() {
+            let top = geo.r3_t + idx as i32 * geo.row_pitch;
+            spots.push(mk(
+                px(8, s),
+                top,
+                w - px(8, s),
+                top + geo.row_h - px(4, s),
+                SpotKind::Candidate(idx),
+            ));
+        }
+        let footer_y = geo.r3_t + rows_n * geo.row_pitch + px(2, s);
+        let ax = w - px(8, s) - 2 * px(C_ARROW_W, s);
+        spots.push(mk(
+            ax,
+            footer_y,
+            ax + px(C_ARROW_W, s),
+            footer_y + px(V_FOOTER_H, s) - px(8, s),
+            SpotKind::PrevPage,
+        ));
+        spots.push(mk(
+            ax + px(C_ARROW_W, s),
+            footer_y,
+            ax + 2 * px(C_ARROW_W, s),
+            footer_y + px(V_FOOTER_H, s) - px(8, s),
+            SpotKind::NextPage,
+        ));
+        return CandLayout { w, h, geom: geo, spots };
+    }
+
+    // 横排候选
+    let arrows_w = 2 * px(C_ARROW_W, s) + px(6, s);
+    let mut items: Vec<(usize, i32, i32)> = Vec::new();
+    let mut cx = px(8, s);
+    for (idx, cand) in view.candidates.iter().enumerate() {
+        let num_w = measure(FontKind::Num, &format!("{}", cand.num));
+        let fixed = px(14, s) + num_w + px(6, s) + px(12, s);
+        let remain = max_w - px(8, s) - arrows_w - px(4, s) - cx - fixed;
+        if remain < px(36, s) {
+            break;
+        }
+        let hint_extra = cand
+            .hint
+            .as_deref()
+            .map(|h| px(5, s) + measure(FontKind::Small, h))
+            .unwrap_or(0);
+        let tw = (measure(FontKind::Cand, &cand.text) + hint_extra).min(remain);
+        let iw = fixed + tw;
+        items.push((idx, cx, cx + iw));
+        cx += iw + px(2, s);
+    }
+    let row3_need = cx + px(4, s) + arrows_w + px(8, s);
+    let row1_need = if app.show_preedit {
+        syl_end + px(10, s)
+    } else {
+        0
+    };
+    let w = px(C_BASE_W, s)
+        .max(row1_need)
+        .max(row2_need)
+        .max(row3_need)
+        .min(max_w);
+
+    let mut spots = Vec::new();
+    push_common(&mut spots, &syl_rects, syl_end, w);
+    for (idx, l, r) in items {
+        spots.push(mk(l, geo.r3_t, r, geo.r3_t + geo.row_h, SpotKind::Candidate(idx)));
+    }
+    let ax = w - px(8, s) - 2 * px(C_ARROW_W, s);
+    spots.push(mk(
+        ax,
+        geo.r3_t + px(4, s),
+        ax + px(C_ARROW_W, s),
+        geo.r3_t + geo.row_h - px(4, s),
+        SpotKind::PrevPage,
+    ));
+    spots.push(mk(
+        ax + px(C_ARROW_W, s),
+        geo.r3_t + px(4, s),
+        ax + 2 * px(C_ARROW_W, s),
+        geo.r3_t + geo.row_h - px(4, s),
+        SpotKind::NextPage,
+    ));
+    CandLayout {
+        w,
+        h: geo.total_h,
+        geom: geo,
+        spots,
+    }
+}
+
+/// AI 续写提示的完整展示文本。
+pub fn ghost_label(ghost: &str) -> String {
+    format!("✨ AI 续写：{}", ghost)
+}
+
+// ---------------------------------------------------------------------------
+// GDI / GDI+ 绘制
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct LogFontW {
+    height: i32,
+    width: i32,
+    escapement: i32,
+    orientation: i32,
+    weight: i32,
+    italic: u8,
+    underline: u8,
+    strike_out: u8,
+    charset: u8,
+    out_precision: u8,
+    clip_precision: u8,
+    quality: u8,
+    pitch_and_family: u8,
+    face_name: [u16; 32],
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateFontIndirectW(lplf: *const LogFontW) -> Hfont;
+    fn DeleteObject(obj: isize) -> i32;
+    fn CreateCompatibleDC(hdc: isize) -> Hdc;
+    fn DeleteDC(hdc: Hdc) -> i32;
+    fn SelectObject(hdc: Hdc, obj: isize) -> isize;
+    fn CreateSolidBrush(color: u32) -> isize;
+    fn CreatePen(style: i32, width: i32, color: u32) -> isize;
+    fn SetTextColor(hdc: Hdc, color: u32) -> u32;
+    fn SetBkMode(hdc: Hdc, mode: i32) -> i32;
+    fn FillRect(hdc: Hdc, rect: *const PRect, brush: isize) -> i32;
+    fn DrawTextW(
+        hdc: Hdc,
+        text: *const u16,
+        len: i32,
+        rect: *mut PRect,
+        flags: u32,
+    ) -> i32;
+    fn GetTextExtentPoint32W(hdc: Hdc, text: *const u16, len: i32, size: *mut Size) -> i32;
+    fn RoundRect(hdc: Hdc, l: i32, t: i32, r: i32, b: i32, w: i32, h: i32) -> i32;
+    fn Ellipse(hdc: Hdc, l: i32, t: i32, r: i32, b: i32) -> i32;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Size {
+    cx: i32,
+    cy: i32,
+}
+
+#[inline]
+fn wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+unsafe fn make_font(family: &str, bold: bool, height_px: i32) -> Hfont {
+    let mut lf: LogFontW = zeroed();
+    lf.height = -height_px.max(1);
+    lf.weight = if bold { 700 } else { 400 };
+    lf.charset = 1; // DEFAULT_CHARSET
+    lf.quality = 5; // CLEARTYPE_QUALITY
+    let face = wide_nul(family);
+    for (dst, src) in lf.face_name.iter_mut().zip(face.iter()) {
+        *dst = *src;
+    }
+    CreateFontIndirectW(&lf)
+}
+
+/// 用已选字体的 HDC 量文本宽度；失败时返回 0。
+///
+/// 必须用 `DrawTextW(DT_CALCRECT)` 而不是 `GetTextExtentPoint32W`：布局阶段据此
+/// 决定窗口宽度，绘制阶段用同一个 `DrawTextW` 画字。两套 GDI 度量在 ClearType /
+/// 高 DPI 下相差几像素时，`DT_END_ELLIPSIS` 就会把本该放得下的候选画成 `...`。
+pub unsafe fn measure_text(hdc: Hdc, font: Hfont, text: &str) -> i32 {
+    if text.is_empty() || hdc == 0 || font == 0 {
+        return 0;
+    }
+    let w: Vec<u16> = text.encode_utf16().collect();
+    SelectObject(hdc, font);
+    let mut rc = PRect::new(0, 0, 0, 0);
+    if DrawTextW(
+        hdc,
+        w.as_ptr(),
+        w.len() as i32,
+        &mut rc,
+        DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+    ) != 0
+    {
+        return (rc.right - rc.left).max(0);
+    }
+    let mut sz: Size = zeroed();
+    if GetTextExtentPoint32W(hdc, w.as_ptr(), w.len() as i32, &mut sz) != 0 {
+        sz.cx
+    } else {
+        0
+    }
+}
+
+/// 用一组字体创建临时测量 DC 并返回所有字体宽度测量闭包所需数据。
+pub struct MeasureDc {
+    pub dc: Hdc,
+    old: isize,
+}
+
+impl MeasureDc {
+    pub unsafe fn new(fonts: &CandFonts) -> Self {
+        let dc = CreateCompatibleDC(0);
+        let old = if dc != 0 {
+            SelectObject(dc, fonts.pinyin)
+        } else {
+            0
+        };
+        Self { dc, old }
+    }
+    pub unsafe fn width(&self, fonts: &CandFonts, kind: FontKind, text: &str) -> i32 {
+        measure_text(self.dc, fonts.font(kind), text)
+    }
+}
+
+impl Drop for MeasureDc {
+    fn drop(&mut self) {
+        unsafe {
+            if self.dc != 0 {
+                SelectObject(self.dc, self.old);
+                DeleteDC(self.dc);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GDI+ 抗锯齿圆角/圆点（加载失败自动退回 GDI）
+// ---------------------------------------------------------------------------
+
+const GP_SMOOTHING_ANTIALIAS: i32 = 4;
+const GP_PIXEL_OFFSET_HALF: i32 = 4;
+const GP_UNIT_PIXEL: i32 = 2;
+const GP_FILL_ALTERNATE: i32 = 0;
+
+#[repr(C)]
+struct GdiplusStartupInput {
+    gdiplus_version: u32,
+    debug_event_callback: *const c_void,
+    debug_event_callback_user_data: *const c_void,
+    suppress_background_thread: i32,
+    suppress_external_codecs: i32,
+}
+
+struct GdiPlus {
+    startup: unsafe extern "system" fn(*mut usize, *const GdiplusStartupInput, *mut c_void) -> i32,
+    create_from_hdc: unsafe extern "system" fn(isize, *mut *mut c_void) -> i32,
+    delete_graphics: unsafe extern "system" fn(*mut c_void) -> i32,
+    set_smoothing_mode: unsafe extern "system" fn(*mut c_void, i32) -> i32,
+    set_pixel_offset_mode: unsafe extern "system" fn(*mut c_void, i32) -> i32,
+    create_path: unsafe extern "system" fn(i32, *mut *mut c_void) -> i32,
+    add_path_arc: unsafe extern "system" fn(*mut c_void, f32, f32, f32, f32, f32, f32) -> i32,
+    add_path_line: unsafe extern "system" fn(*mut c_void, f32, f32, f32, f32) -> i32,
+    close_path_figure: unsafe extern "system" fn(*mut c_void) -> i32,
+    delete_path: unsafe extern "system" fn(*mut c_void) -> i32,
+    create_solid_fill: unsafe extern "system" fn(u32, *mut *mut c_void) -> i32,
+    delete_brush: unsafe extern "system" fn(*mut c_void) -> i32,
+    fill_path: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32,
+    create_pen: unsafe extern "system" fn(u32, f32, i32, *mut *mut c_void) -> i32,
+    delete_pen: unsafe extern "system" fn(*mut c_void) -> i32,
+    draw_path: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32,
+    fill_ellipse: unsafe extern "system" fn(*mut c_void, *mut c_void, f32, f32, f32, f32) -> i32,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryW(name: *const u16) -> isize;
+    fn GetProcAddress(module: isize, name: *const u8) -> *const c_void;
+}
+
+const fn gp_argb(c: u32) -> u32 {
+    0xFF00_0000 | ((c & 0x0000_00FF) << 16) | (c & 0x0000_FF00) | ((c >> 16) & 0x0000_00FF)
+}
+
+unsafe fn gp_sym<T: Copy>(h: isize, name: &str) -> Option<T> {
+    let mut bytes = name.as_bytes().to_vec();
+    bytes.push(0);
+    let p = GetProcAddress(h, bytes.as_ptr());
+    if p.is_null() {
+        None
+    } else {
+        Some(std::mem::transmute_copy(&p))
+    }
+}
+
+fn gdiplus() -> Option<&'static GdiPlus> {
+    static API: OnceLock<Option<GdiPlus>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let dll = wide_nul("gdiplus.dll");
+        let h = LoadLibraryW(dll.as_ptr());
+        if h == 0 {
+            return None;
+        }
+        let api = GdiPlus {
+            startup: gp_sym(h, "GdiplusStartup")?,
+            create_from_hdc: gp_sym(h, "GdipCreateFromHDC")?,
+            delete_graphics: gp_sym(h, "GdipDeleteGraphics")?,
+            set_smoothing_mode: gp_sym(h, "GdipSetSmoothingMode")?,
+            set_pixel_offset_mode: gp_sym(h, "GdipSetPixelOffsetMode")?,
+            create_path: gp_sym(h, "GdipCreatePath")?,
+            add_path_arc: gp_sym(h, "GdipAddPathArc")?,
+            add_path_line: gp_sym(h, "GdipAddPathLine")?,
+            close_path_figure: gp_sym(h, "GdipClosePathFigure")?,
+            delete_path: gp_sym(h, "GdipDeletePath")?,
+            create_solid_fill: gp_sym(h, "GdipCreateSolidFill")?,
+            delete_brush: gp_sym(h, "GdipDeleteBrush")?,
+            fill_path: gp_sym(h, "GdipFillPath")?,
+            create_pen: gp_sym(h, "GdipCreatePen1")?,
+            delete_pen: gp_sym(h, "GdipDeletePen")?,
+            draw_path: gp_sym(h, "GdipDrawPath")?,
+            fill_ellipse: gp_sym(h, "GdipFillEllipse")?,
+        };
+        let input = GdiplusStartupInput {
+            gdiplus_version: 1,
+            debug_event_callback: null(),
+            debug_event_callback_user_data: null(),
+            suppress_background_thread: 0,
+            suppress_external_codecs: 0,
+        };
+        let mut token: usize = 0;
+        if (api.startup)(&mut token, &input, null::<c_void>() as *mut c_void) != 0 {
+            return None;
+        }
+        Some(api)
+    })
+    .as_ref()
+}
+
+unsafe fn gp_graphics(api: &GdiPlus, hdc: Hdc) -> Option<*mut c_void> {
+    let mut g: *mut c_void = null::<c_void>() as *mut c_void;
+    if (api.create_from_hdc)(hdc, &mut g) != 0 || g.is_null() {
+        return None;
+    }
+    (api.set_smoothing_mode)(g, GP_SMOOTHING_ANTIALIAS);
+    (api.set_pixel_offset_mode)(g, GP_PIXEL_OFFSET_HALF);
+    Some(g)
+}
+
+unsafe fn gp_round_rect_path(
+    api: &GdiPlus,
+    l: f32,
+    t: f32,
+    r: f32,
+    b: f32,
+    radius: f32,
+) -> *mut c_void {
+    let mut path: *mut c_void = null::<c_void>() as *mut c_void;
+    if (api.create_path)(GP_FILL_ALTERNATE, &mut path) != 0 || path.is_null() {
+        return null::<c_void>() as *mut c_void;
+    }
+    let w = r - l;
+    let h = b - t;
+    let mut rad = radius / 2.0;
+    if rad > w / 2.0 {
+        rad = w / 2.0;
+    }
+    if rad > h / 2.0 {
+        rad = h / 2.0;
+    }
+    if rad <= 0.5 {
+        (api.add_path_line)(path, l, t, r, t);
+        (api.add_path_line)(path, r, t, r, b);
+        (api.add_path_line)(path, r, b, l, b);
+        (api.add_path_line)(path, l, b, l, t);
+        (api.close_path_figure)(path);
+        return path;
+    }
+    let d = rad * 2.0;
+    (api.add_path_line)(path, l + rad, t, r - rad, t);
+    (api.add_path_arc)(path, r - d, t, d, d, -90.0, 90.0);
+    (api.add_path_line)(path, r, t + rad, r, b - rad);
+    (api.add_path_arc)(path, r - d, b - d, d, d, 0.0, 90.0);
+    (api.add_path_line)(path, r - rad, b, l + rad, b);
+    (api.add_path_arc)(path, l, b - d, d, d, 90.0, 90.0);
+    (api.add_path_line)(path, l, b - rad, l, t + rad);
+    (api.add_path_arc)(path, l, t, d, d, 180.0, 90.0);
+    (api.close_path_figure)(path);
+    path
+}
+
+/// 抗锯齿圆角矩形（填充 + 可选 1px 描边）。`radius` 沿用 GDI RoundRect 的直径语义。
+pub unsafe fn fill_round(
+    hdc: Hdc,
+    l: i32,
+    t: i32,
+    r: i32,
+    b: i32,
+    radius: i32,
+    fill: u32,
+    border: u32,
+) {
+    if r <= l || b <= t {
+        return;
+    }
+    if let Some(api) = gdiplus() {
+        if let Some(g) = gp_graphics(api, hdc) {
+            let path =
+                gp_round_rect_path(api, l as f32, t as f32, r as f32, b as f32, radius as f32);
+            if !path.is_null() {
+                let mut br: *mut c_void = null::<c_void>() as *mut c_void;
+                if (api.create_solid_fill)(gp_argb(fill), &mut br) == 0 && !br.is_null() {
+                    (api.fill_path)(g, br, path);
+                    (api.delete_brush)(br);
+                }
+                if border != fill {
+                    let mut pen: *mut c_void = null::<c_void>() as *mut c_void;
+                    if (api.create_pen)(gp_argb(border), 1.0, GP_UNIT_PIXEL, &mut pen) == 0
+                        && !pen.is_null()
+                    {
+                        (api.draw_path)(g, pen, path);
+                        (api.delete_pen)(pen);
+                    }
+                }
+                (api.delete_path)(path);
+            }
+            (api.delete_graphics)(g);
+            return;
+        }
+    }
+    let br = CreateSolidBrush(fill);
+    let pen = CreatePen(0, 1, border);
+    let ob = SelectObject(hdc, br);
+    let op = SelectObject(hdc, pen);
+    RoundRect(hdc, l, t, r, b, radius, radius);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    DeleteObject(br);
+    DeleteObject(pen);
+}
+
+unsafe fn fill_ellipse(hdc: Hdc, l: i32, t: i32, r: i32, b: i32, fill: u32) {
+    if let Some(api) = gdiplus() {
+        if let Some(g) = gp_graphics(api, hdc) {
+            let mut br: *mut c_void = null::<c_void>() as *mut c_void;
+            if (api.create_solid_fill)(gp_argb(fill), &mut br) == 0 && !br.is_null() {
+                (api.fill_ellipse)(
+                    g,
+                    br,
+                    l as f32,
+                    t as f32,
+                    (r - l) as f32,
+                    (b - t) as f32,
+                );
+                (api.delete_brush)(br);
+            }
+            (api.delete_graphics)(g);
+            return;
+        }
+    }
+    let br = CreateSolidBrush(fill);
+    let pen = CreatePen(0, 1, fill);
+    let ob = SelectObject(hdc, br);
+    let op = SelectObject(hdc, pen);
+    Ellipse(hdc, l, t, r, b);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    DeleteObject(br);
+    DeleteObject(pen);
+}
+
+unsafe fn fill_rect(hdc: Hdc, l: i32, t: i32, r: i32, b: i32, color: u32) {
+    if r <= l || b <= t {
+        return;
+    }
+    let br = CreateSolidBrush(color);
+    FillRect(hdc, &PRect::new(l, t, r, b), br);
+    DeleteObject(br);
+}
+
+unsafe fn draw_text(
+    hdc: Hdc,
+    font: Hfont,
+    color: u32,
+    r: PRect,
+    text: &str,
+    flags: u32,
+) {
+    if text.is_empty() || r.right <= r.left || r.bottom <= r.top {
+        return;
+    }
+    let old = SelectObject(hdc, font);
+    SetTextColor(hdc, color);
+    let w: Vec<u16> = text.encode_utf16().collect();
+    let mut rc = r;
+    DrawTextW(
+        hdc,
+        w.as_ptr(),
+        w.len() as i32,
+        &mut rc,
+        flags | DT_NOPREFIX,
+    );
+    SelectObject(hdc, old);
+}
+
+/// 共享绘制入口：按 `CandView` + `CandLayout` 画出整个候选面板。
+///
+/// * `chrome=true`：自绘圆角白底 + 描边（宿主内候选窗）；
+/// * `chrome=false`：不画面板底与外框（服务浮窗自己铺底，外框由 DWM / `draw_fallback_border` 负责）。
+pub unsafe fn paint_cand(
+    hdc: Hdc,
+    view: &CandView,
+    layout: &CandLayout,
+    fonts: &CandFonts,
+    theme: &CandTheme,
+    scale: i32,
+    chrome: bool,
+) {
+    let s = scale.max(1);
+    let app = normalize_app(&view.appearance);
+    let w = layout.w;
+    let h = layout.h;
+    let geo = layout.geom;
+    let radius_panel = px(app.corner_radius.max(4), s);
+
+    // 面板底：chrome=true 自绘圆角底 + 描边；chrome=false 由调用方先铺底并画外框
+    // （服务浮窗的 DWM 圆角 / fallback 边框画在共享绘制之外，这里不能再盖一次底）
+    if chrome {
+        fill_round(hdc, 0, 0, w, h, radius_panel, theme.bg, theme.border);
+    }
+    SetBkMode(hdc, TRANSPARENT);
+
+    let find = |kind: SpotKind| -> Option<PRect> {
+        layout
+            .spots
+            .iter()
+            .find(|sp| sp.kind == kind)
+            .map(|sp| sp.rect)
+    };
+
+    // 幽灵续写
+    if let Some(ghost) = &view.ghost {
+        if let Some(rc) = find(SpotKind::AcceptGhost) {
+            if view.ghost_hover {
+                fill_round(
+                    hdc,
+                    rc.left,
+                    rc.top,
+                    rc.right,
+                    rc.bottom,
+                    px(8, s),
+                    theme.hover,
+                    theme.hover,
+                );
+            }
+            draw_text(
+                hdc,
+                fonts.small,
+                theme.muted,
+                PRect::new(rc.left, rc.top, rc.right - px(12, s), rc.bottom),
+                "Tab 采纳",
+                T_LINE | T_RIGHT,
+            );
+            draw_text(
+                hdc,
+                fonts.cand,
+                theme.text,
+                PRect::new(rc.left + px(12, s), rc.top, rc.right - px(80, s), rc.bottom),
+                &ghost_label(ghost),
+                T_LINE,
+            );
+        }
+        return;
+    }
+
+    // 第 1 行：拼音音节
+    if app.show_preedit {
+        for sp in &layout.spots {
+            if let SpotKind::PinyinSyllable(idx) = sp.kind {
+                let Some(syl) = view.syllables.get(idx) else {
+                    continue;
+                };
+                let rc = sp.rect;
+                let (t, b) = (rc.top + px(2, s), rc.bottom - px(2, s));
+                if syl.active {
+                    fill_round(
+                        hdc,
+                        rc.left,
+                        t,
+                        rc.right,
+                        b,
+                        px(6, s),
+                        theme.accent_bg,
+                        theme.accent_bg,
+                    );
+                } else if syl.pinned {
+                    fill_round(
+                        hdc,
+                        rc.left,
+                        t,
+                        rc.right,
+                        b,
+                        px(6, s),
+                        theme.pinned_bg,
+                        theme.pinned_bg,
+                    );
+                } else if syl.hover {
+                    fill_round(
+                        hdc,
+                        rc.left,
+                        t,
+                        rc.right,
+                        b,
+                        px(6, s),
+                        theme.hover,
+                        theme.hover,
+                    );
+                }
+                let col = if syl.active {
+                    theme.accent
+                } else if syl.pinned {
+                    theme.pinned
+                } else {
+                    theme.text
+                };
+                let tx = rc.left + px(1, s);
+                // 编码必须逐键完整显示：短编码一旦被 GDI 舍入误判为放不下，
+                // T_LINE 的 DT_END_ELLIPSIS 就会把 `xu` 画成 `x...`。
+                draw_text(
+                    hdc,
+                    fonts.pinyin,
+                    col,
+                    PRect::new(tx, rc.top, rc.right + px(2, s), rc.bottom),
+                    &syl.text,
+                    T_LINE_FULL,
+                );
+                if let Some(chars) = syl.caret_chars {
+                    let prefix: String = syl.text.chars().take(chars).collect();
+                    let pw = measure_text(hdc, fonts.pinyin, &prefix);
+                    let cx = (tx + pw).min(rc.right - px(2, s));
+                    let cw = px(2, s).max(1);
+                    fill_rect(hdc, cx, t + px(2, s), cx + cw, b - px(2, s), theme.accent);
+                }
+                // 音节之间用 `'` 分隔，比原来的固定留白窄很多，一行能显示更多编码
+                let has_next = layout
+                    .spots
+                    .iter()
+                    .any(|s| matches!(s.kind, SpotKind::PinyinSyllable(i) if i == idx + 1));
+                if has_next {
+                    let sep_w = measure_text(hdc, fonts.pinyin, "'");
+                    let sep_x = rc.right + px(1, s);
+                    draw_text(
+                        hdc,
+                        fonts.pinyin,
+                        theme.muted,
+                        PRect::new(sep_x, rc.top, sep_x + sep_w + px(4, s), rc.bottom),
+                        "'",
+                        T_LINE_FULL,
+                    );
+                }
+            }
+        }
+    }
+
+    // 第 2 行：整句预览
+    if let Some(sent) = &view.sentence {
+        if let Some(rc) = find(SpotKind::Sentence) {
+            if sent.selected {
+                fill_round(
+                    hdc,
+                    rc.left,
+                    rc.top + px(1, s),
+                    rc.right,
+                    rc.bottom - px(1, s),
+                    px(6, s),
+                    theme.selected,
+                    theme.selected,
+                );
+                let mid = (rc.top + rc.bottom) / 2;
+                fill_round(
+                    hdc,
+                    rc.left + px(3, s),
+                    mid - px(7, s),
+                    rc.left + px(6, s),
+                    mid + px(7, s),
+                    px(3, s),
+                    theme.accent,
+                    theme.accent,
+                );
+            } else if sent.hover {
+                fill_round(
+                    hdc,
+                    rc.left,
+                    rc.top + px(1, s),
+                    rc.right,
+                    rc.bottom - px(1, s),
+                    px(6, s),
+                    theme.hover,
+                    theme.hover,
+                );
+            }
+            let label_w = measure_text(hdc, fonts.small_b, "整句");
+            let label_left = rc.left + px(12, s);
+            draw_text(
+                hdc,
+                fonts.small_b,
+                theme.accent,
+                PRect::new(label_left, rc.top, label_left + label_w + px(2, s), rc.bottom),
+                "整句",
+                T_LINE,
+            );
+            let hint_text = if sent.selected {
+                Some(("空格上屏", theme.accent))
+            } else if sent.active_syllable {
+                Some(("↑ 整句", theme.muted))
+            } else {
+                None
+            };
+            let right_reserved = if let Some((ht, _)) = hint_text {
+                measure_text(hdc, fonts.small, ht) + px(14, s)
+            } else {
+                px(4, s)
+            };
+            let mut cur_x = label_left + label_w + px(10, s);
+            let max_x = rc.right - right_reserved;
+            let unpinned_fg = if sent.selected { theme.text } else { theme.text_dim };
+            for (part, pinned) in &sent.parts {
+                if part.is_empty() || cur_x >= max_x {
+                    continue;
+                }
+                let pw = measure_text(hdc, fonts.num, part);
+                if *pinned {
+                    let r = (cur_x + pw + px(10, s)).min(max_x);
+                    fill_round(
+                        hdc,
+                        cur_x,
+                        rc.top + px(3, s),
+                        r,
+                        rc.bottom - px(3, s),
+                        px(6, s),
+                        theme.pinned_bg,
+                        theme.pinned_bg,
+                    );
+                    draw_text(
+                        hdc,
+                        fonts.num,
+                        theme.pinned,
+                        PRect::new(cur_x + px(5, s), rc.top, r, rc.bottom),
+                        part,
+                        T_LINE,
+                    );
+                    cur_x = r + px(2, s);
+                } else {
+                    let r = (cur_x + pw + px(2, s)).min(max_x);
+                    draw_text(
+                        hdc,
+                        fonts.num,
+                        unpinned_fg,
+                        PRect::new(cur_x, rc.top, r, rc.bottom),
+                        part,
+                        T_LINE,
+                    );
+                    cur_x += pw;
+                }
+            }
+            if let Some((ht, hcolor)) = hint_text {
+                let hw = measure_text(hdc, fonts.small, ht);
+                draw_text(
+                    hdc,
+                    fonts.small,
+                    hcolor,
+                    PRect::new(rc.right - hw - px(8, s), rc.top, rc.right - px(6, s), rc.bottom),
+                    ht,
+                    T_LINE,
+                );
+            }
+        }
+    }
+
+    // 分隔线
+    fill_rect(
+        hdc,
+        px(8, s),
+        geo.div_y,
+        w - px(8, s),
+        geo.div_y + px(1, s).max(1),
+        theme.divider,
+    );
+
+    // 第 3 行：候选
+    let vertical = app.vertical;
+    for sp in &layout.spots {
+        let SpotKind::Candidate(idx) = sp.kind else {
+            continue;
+        };
+        let Some(cand) = view.candidates.get(idx) else {
+            continue;
+        };
+        let rc = sp.rect;
+        let num = format!("{}", cand.num);
+        if vertical {
+            if cand.selected {
+                fill_round(
+                    hdc,
+                    rc.left + px(3, s),
+                    rc.top + px(1, s),
+                    rc.right - px(3, s),
+                    rc.bottom,
+                    px(8, s),
+                    theme.vert_sel_bg,
+                    theme.vert_sel_bg,
+                );
+            } else if cand.hover {
+                fill_round(
+                    hdc,
+                    rc.left + px(3, s),
+                    rc.top + px(1, s),
+                    rc.right - px(3, s),
+                    rc.bottom,
+                    px(8, s),
+                    theme.hover,
+                    theme.hover,
+                );
+            }
+            let num_col = if cand.selected { theme.bg } else { theme.text_dim };
+            let text_col = if cand.selected { theme.bg } else { theme.text };
+            let num_w = measure_text(hdc, fonts.num, &num);
+            draw_text(
+                hdc,
+                fonts.num,
+                num_col,
+                PRect::new(
+                    rc.left + px(16, s),
+                    rc.top,
+                    rc.left + px(16, s) + num_w + px(2, s),
+                    rc.bottom,
+                ),
+                &num,
+                T_LINE,
+            );
+            let text_l = rc.left + px(16, s) + num_w + px(12, s);
+            let hint_col = if cand.selected { theme.bg } else { theme.muted };
+            if let Some(hint) = &cand.hint {
+                let cw_txt = measure_text(hdc, fonts.cand, &cand.text);
+                // 多留 4s：GDI 的 GetTextExtentPoint32W 与 DrawText 在 ClearType 下
+                // 可能有 1~2px 舍入差，刚好卡住时会误画省略号。
+                let text_r = (text_l + cw_txt + px(6, s)).min(rc.right - px(10, s));
+                draw_text(
+                    hdc,
+                    fonts.cand,
+                    text_col,
+                    PRect::new(text_l, rc.top, text_r, rc.bottom),
+                    &cand.text,
+                    T_LINE,
+                );
+                let hint_l = text_l + cw_txt + px(5, s);
+                if hint_l < rc.right - px(12, s) {
+                    draw_text(
+                        hdc,
+                        fonts.small,
+                        hint_col,
+                        PRect::new(hint_l, rc.top + px(1, s), rc.right - px(10, s), rc.bottom),
+                        hint,
+                        T_LINE,
+                    );
+                }
+            } else {
+                draw_text(
+                    hdc,
+                    fonts.cand,
+                    text_col,
+                    PRect::new(text_l, rc.top, rc.right - px(10, s), rc.bottom),
+                    &cand.text,
+                    T_LINE,
+                );
+            }
+            if cand.ai {
+                fill_ellipse(
+                    hdc,
+                    rc.right - px(12, s),
+                    rc.top + px(10, s),
+                    rc.right - px(7, s),
+                    rc.top + px(15, s),
+                    theme.ai_dot,
+                );
+            }
+        } else {
+            let (t, b) = (rc.top + px(3, s), rc.bottom - px(3, s));
+            if cand.selected {
+                fill_round(
+                    hdc,
+                    rc.left,
+                    t,
+                    rc.right,
+                    b,
+                    px(6, s),
+                    theme.selected,
+                    theme.selected,
+                );
+                let mid = (t + b) / 2;
+                fill_round(
+                    hdc,
+                    rc.left + px(3, s),
+                    mid - px(8, s),
+                    rc.left + px(6, s),
+                    mid + px(8, s),
+                    px(3, s),
+                    theme.accent,
+                    theme.accent,
+                );
+            } else if cand.hover {
+                fill_round(
+                    hdc,
+                    rc.left,
+                    t,
+                    rc.right,
+                    b,
+                    px(6, s),
+                    theme.hover,
+                    theme.hover,
+                );
+            }
+            let num_w = measure_text(hdc, fonts.num, &num);
+            draw_text(
+                hdc,
+                fonts.num,
+                theme.text_dim,
+                PRect::new(
+                    rc.left + px(14, s),
+                    rc.top,
+                    rc.left + px(14, s) + num_w + px(2, s),
+                    rc.bottom,
+                ),
+                &num,
+                T_LINE,
+            );
+            let text_l = rc.left + px(14, s) + num_w + px(6, s);
+            if let Some(hint) = &cand.hint {
+                let cw_txt = measure_text(hdc, fonts.cand, &cand.text);
+                // 多留 4s：GDI 的 GetTextExtentPoint32W 与 DrawText 在 ClearType 下
+                // 可能有 1~2px 舍入差，刚好卡住时会误画省略号。
+                let text_r = (text_l + cw_txt + px(6, s)).min(rc.right - px(10, s));
+                draw_text(
+                    hdc,
+                    fonts.cand,
+                    theme.text,
+                    PRect::new(text_l, rc.top, text_r, rc.bottom),
+                    &cand.text,
+                    T_LINE,
+                );
+                let hint_l = text_l + cw_txt + px(5, s);
+                if hint_l < rc.right - px(12, s) {
+                    draw_text(
+                        hdc,
+                        fonts.small,
+                        theme.muted,
+                        PRect::new(hint_l, rc.top + px(1, s), rc.right - px(10, s), rc.bottom),
+                        hint,
+                        T_LINE,
+                    );
+                }
+            } else {
+                draw_text(
+                    hdc,
+                    fonts.cand,
+                    theme.text,
+                    PRect::new(text_l, rc.top, rc.right - px(10, s), rc.bottom),
+                    &cand.text,
+                    T_LINE,
+                );
+            }
+            if cand.ai {
+                fill_ellipse(
+                    hdc,
+                    rc.right - px(9, s),
+                    t + px(5, s),
+                    rc.right - px(4, s),
+                    t + px(10, s),
+                    theme.ai_dot,
+                );
+            }
+        }
+    }
+
+    // 翻页箭头
+    for (kind, glyph, enabled, hover) in [
+        (SpotKind::PrevPage, "◀", view.prev_enabled, view.prev_hover),
+        (SpotKind::NextPage, "▶", view.next_enabled, view.next_hover),
+    ] {
+        if let Some(rc) = find(kind) {
+            if enabled && hover {
+                fill_round(
+                    hdc,
+                    rc.left + px(1, s),
+                    rc.top,
+                    rc.right - px(1, s),
+                    rc.bottom,
+                    px(6, s),
+                    theme.hover,
+                    theme.hover,
+                );
+            }
+            draw_text(
+                hdc,
+                fonts.arrow,
+                if enabled { theme.text_dim } else { theme.disabled },
+                rc,
+                glyph,
+                T_CENTER,
+            );
+        }
+    }
+}
+
+// 避免未使用告警：供外部按需引用
+#[allow(dead_code)]
+fn _unused_flags() -> u32 {
+    DT_SINGLELINE | DT_VCENTER
+}
+
+/// 上层把 `FontKind` 转成字体区间测量闭包时用的小工具。
+pub struct LayoutMeasurer {
+    pub dc: MeasureDc,
+    pub fonts: CandFonts,
+}
+
+impl LayoutMeasurer {
+    pub unsafe fn new(fonts: &CandFonts) -> Self {
+        Self {
+            dc: MeasureDc::new(fonts),
+            fonts: *fonts,
+        }
+    }
+    pub fn measure(&self, kind: FontKind, text: &str) -> i32 {
+        unsafe { self.dc.width(&self.fonts, kind, text) }
+    }
+    pub fn layout(&self, view: &CandView, scale: i32, max_w: i32) -> CandLayout {
+        layout_cand(view, scale, max_w, &|k, t| self.measure(k, t))
+    }
+    pub fn paint(
+        &self,
+        hdc: Hdc,
+        view: &CandView,
+        layout: &CandLayout,
+        theme: &CandTheme,
+        scale: i32,
+        chrome: bool,
+    ) {
+        unsafe {
+            paint_cand(hdc, view, layout, &self.fonts, theme, scale, chrome);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tsf_com::OverlayAppearance;
+
+    fn view_with(candidates: usize) -> CandView {
+        CandView {
+            appearance: OverlayAppearance::default(),
+            candidates: (0..candidates)
+                .map(|i| CandCandidate {
+                    num: i as i32 + 1,
+                    text: "测试".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn est(kind: FontKind, s: &str) -> i32 {
+        let unit = match kind {
+            FontKind::Pinyin => 9,
+            FontKind::Small => 6,
+            FontKind::SmallB => 6,
+            FontKind::Num => 7,
+            FontKind::Cand => 17,
+            FontKind::Icon => 7,
+            FontKind::Arrow => 6,
+        };
+        s.chars().count() as i32 * unit
+    }
+
+    #[test]
+    fn horizontal_width_grows_with_candidates_and_scales() {
+        let v2 = view_with(2);
+        let v8 = view_with(8);
+        let l2 = layout_cand(&v2, 100, 1000, &est);
+        let l8 = layout_cand(&v8, 100, 1000, &est);
+        assert!(l8.w > l2.w, "{} vs {}", l8.w, l2.w);
+        let l2_200 = layout_cand(&v2, 200, 2000, &est);
+        assert_eq!(l2_200.w, l2.w * 2);
+        assert_eq!(l2_200.h, l2.h * 2);
+    }
+
+    #[test]
+    fn vertical_is_taller_and_wider_candidates_use_max_not_sum() {
+        let h = layout_cand(&view_with(5), 100, 1000, &est);
+        let mut vv = view_with(5);
+        vv.appearance.vertical = true;
+        let v = layout_cand(&vv, 100, 1000, &est);
+        assert!(v.h > h.h);
+        let spots_v: Vec<_> = v
+            .spots
+            .iter()
+            .filter(|s| matches!(s.kind, SpotKind::Candidate(_)))
+            .collect();
+        assert_eq!(spots_v.len(), 5);
+        // 竖排每条候选同一左边界
+        assert!(spots_v.iter().all(|s| s.rect.left == spots_v[0].rect.left));
+    }
+
+    #[test]
+    fn preedit_hidden_shifts_rows_up() {
+        let mut v = view_with(3);
+        v.syllables = vec![CandSyllable {
+            text: "ce".into(),
+            ..Default::default()
+        }];
+        let on = layout_cand(&v, 100, 1000, &est);
+        v.appearance.show_preedit = false;
+        let off = layout_cand(&v, 100, 1000, &est);
+        assert!(off.h < on.h);
+        assert!(off.geom.r3_t < on.geom.r3_t);
+        assert!(!off
+            .spots
+            .iter()
+            .any(|s| matches!(s.kind, SpotKind::PinyinSyllable(_))));
+    }
+
+    #[test]
+    fn many_syllables_widen_window_and_clamp_to_screen() {
+        let mut v = view_with(3);
+        v.syllables = (0..15)
+            .map(|_| CandSyllable {
+                text: "ce".into(),
+                ..Default::default()
+            })
+            .collect();
+        let l = layout_cand(&v, 100, 2000, &est);
+        // margin 8*2 + 15*(2*9+10) + caret/预留 → 至少容纳全部音节
+        let syl_spots: Vec<_> = l
+            .spots
+            .iter()
+            .filter(|s| matches!(s.kind, SpotKind::PinyinSyllable(_)))
+            .collect();
+        assert_eq!(syl_spots.len(), 15);
+        let clamped = layout_cand(&v, 100, 320, &est);
+        assert_eq!(clamped.w, 320);
+        // 超宽时截断到边界内，不会出现半截超出窗口的热区
+        assert!(clamped.spots.iter().all(|s| s.rect.right <= 320));
+    }
+
+    #[test]
+    fn vertical_long_sentence_adapts_width_beyond_old_cap() {
+        let mut v = view_with(1);
+        v.appearance.vertical = true;
+        v.candidates[0].text = "将柠檬洗净切片干净的容器中方一层白糖再把柠檬".into();
+        let l = layout_cand(&v, 100, 1000, &est);
+        // 22 字 × 17px + 固定列宽 ≈ 432，不能被旧上限 420 截断
+        assert!(l.w > 420, "w={}", l.w);
+        let c = l
+            .spots
+            .iter()
+            .find(|s| matches!(s.kind, SpotKind::Candidate(0)))
+            .unwrap();
+        assert!(c.rect.width() >= 22 * 17, "cand w={}", c.rect.width());
+    }
+
+    #[test]
+    fn syllable_row_is_compact_and_has_no_tool_buttons() {
+        let mut v = view_with(3);
+        v.syllables = (0..17)
+            .map(|_| CandSyllable {
+                text: "ce".into(),
+                ..Default::default()
+            })
+            .collect();
+        let l = layout_cand(&v, 100, 1000, &est);
+        assert!(l.spots.iter().all(|s| !matches!(
+            s.kind,
+            SpotKind::PrevSyllable | SpotKind::NextSyllable | SpotKind::ClearPinyin
+        )));
+        let syl: Vec<_> = l
+            .spots
+            .iter()
+            .filter(|s| matches!(s.kind, SpotKind::PinyinSyllable(_)))
+            .collect();
+        assert_eq!(syl.len(), 17);
+        // 紧凑排布：17 个两字母音节加上分隔符在 100% 缩放下应全部落在 600px 内
+        assert!(syl.last().unwrap().rect.right <= 600, "right={}", syl.last().unwrap().rect.right);
+    }
+
+    #[test]
+    fn vertical_width_covers_num_column_and_hint_without_ellipsis() {
+        // 复现用户截图：竖排长候选曾在末尾被 DT_END_ELLIPSIS 截成 "真机体验需要..."
+        let mut v = view_with(2);
+        v.appearance.vertical = true;
+        v.candidates[0].text = "真机体验需要时间才能确认是否合适".into();
+        v.candidates[1].text = "真机体验需要时".into();
+        v.candidates[0].hint = Some("拼音提示".into());
+        let l = layout_cand(&v, 100, 1200, &est);
+        let c0 = l
+            .spots
+            .iter()
+            .find(|s| matches!(s.kind, SpotKind::Candidate(0)))
+            .unwrap();
+        // 与 paint_cand 的竖排几何一致：
+        // 文本左 = 8 + 16 + num_w + 12，文本右 = w - 8 - 10
+        let num_w = est(FontKind::Num, "1");
+        let text_w = est(FontKind::Cand, &v.candidates[0].text);
+        let hint_w = est(FontKind::Small, v.candidates[0].hint.as_deref().unwrap());
+        let text_l = 8 + 16 + num_w + 12;
+        let hint_l = text_l + text_w + 5;
+        assert!(
+            hint_l + hint_w <= l.w - 8 - 10,
+            "窗口 {} 太窄，hint 右端 {} > {}",
+            l.w,
+            hint_l + hint_w,
+            l.w - 18
+        );
+        assert!(c0.rect.width() > est(FontKind::Cand, "真机体验需要时"));
+    }
+
+    #[test]
+    fn theme_json_partial_override() {
+        let t = CandTheme::from_json(r##"{"selected":"#112233"}"##).unwrap();
+        assert_eq!(t.selected, (0x11) | (0x22 << 8) | (0x33 << 16));
+        assert_eq!(t.bg, CandTheme::default().bg);
+    }
+}

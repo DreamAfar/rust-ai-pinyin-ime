@@ -31,7 +31,7 @@ extern "C" {
 //    正在输入时整句上屏一定上屏、光标键不再 pass；load_llm 先卸载已有模型；拼音串有长度上限
 // 3：新增 ime_engine_voice_vocabulary、ime_engine_correct_voice_text
 // 4：新增 ime_engine_forget_candidate、ime_engine_clear_user_dict（删除个人记忆）
-#define IME_FFI_ABI_VERSION 4
+#define IME_FFI_ABI_VERSION 5
 
 typedef struct ime_engine ime_engine;
 
@@ -179,6 +179,20 @@ int32_t ime_engine_load_llm(ime_engine *engine, const char *model_path, int32_t 
 // 反复加载 / 卸载几轮后稳定在约 41–46 MiB；留下的内存下次加载会复用，不会无限增长。
 void ime_engine_unload_llm(ime_engine *engine);
 bool ime_engine_llm_loaded(const ime_engine *engine);
+
+// 星语式进程内 Nova 整句生成：逐字 beam + 全词表精确 logprob + 读音先验，不依赖 llama-server。
+// 与本地模型打分（LlmScorer）互斥占用同一本地模型槽位（iOS 内存放不下两个 backend）：
+// 加载 Nova 会先卸掉 LlmScorer，加载 LlmScorer 也会先卸掉 Nova；二者不会同时驻留。
+// 需要 libs 编译时启用 llama / llama-dlopen 特性，否则 ime_llm_supported() 为 false，加载返回错误。
+//   model_path    GPT-2 / Nova GGUF（如内置 nova-1-gpt2.gguf）
+//   charmap_path  双拼码→汉字表（nova-gpt2-v1-charmap.tsv）
+//   beam_width    束宽，0 用默认 20，范围 1..32
+// 与 load_llm 一样在调用线程上完成、期间不占引擎锁，不要在主线程调用。
+// 成功返回 0；失败返回 -1，*error_out（可为 NULL）得到说明，用 ime_string_free 释放。
+int32_t ime_engine_load_nova(ime_engine *engine, const char *model_path, const char *charmap_path,
+                             int32_t beam_width, char **error_out);
+void ime_engine_unload_nova(ime_engine *engine);
+bool ime_engine_nova_loaded(const ime_engine *engine);
 
 // 宿主选词器。request_json 非 NULL 时是一次请求：
 //     {"id":7,"context":"上文","pinyin":"shiyan","candidates":["实验","誓言"]}

@@ -24,6 +24,7 @@ path = "src/bin/ime_installer.rs"
 ime-lexicon = { path = "../ime-lexicon" }
 ime-core = { path = "../ime-core" }
 ime-ai = { path = "../ime-ai", features = ["managed-llm"] }
+ime-llm = { path = "../ime-llm", features = ["llama-dlopen"] }
 ime-session = { path = "../ime-session" }
 serde.workspace = true
 serde_json.workspace = true

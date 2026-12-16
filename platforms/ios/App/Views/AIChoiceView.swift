@@ -30,6 +30,19 @@ struct AIChoiceView: View {
                 AppleModelSection()
             case .local:
                 LocalModelSection()
+            case .nova:
+                Section {
+                    Text("星语 Nova Lite 的模型与读音表随键盘内置，无需下载、无需联网，也不需要「允许完全访问」。约 66 MB，整句准确率高于本地 Qwen 模型；与「本地模型」互斥，同一时刻只运行一个。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    if !NovaModel.lite.isReady {
+                        Label("当前构建没有内置 Nova 模型文件。需要用 NOVA_LITE_MODEL 指定模型重新构建键盘。", systemImage: "exclamationmark.triangle")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
+                } header: {
+                    Text("星语 Nova Lite")
+                }
             }
         }
         .navigationTitle("AI 选词")
@@ -62,6 +75,7 @@ struct AIChoiceView: View {
         case .off: return "关闭"
         case .apple: return "Apple 端侧模型"
         case .local: return "本地模型"
+        case .nova: return "星语 Nova（内置）"
         }
     }
 
@@ -70,6 +84,7 @@ struct AIChoiceView: View {
         case .off: return "只按规则选词，不使用任何模型。"
         case .apple: return "用系统自带的 Apple 智能模型。不用下载，几乎不占键盘内存；需要支持 Apple 智能的设备。实测选词不如本地模型准，每次约等半秒。"
         case .local: return "下载一个开源小模型，在键盘里运行。要下载约 400–500 MB，键盘运行时多占 50–80 MB 内存；实测选词更准，约 0.1 秒出结果。"
+        case .nova: return "星语 Nova Lite 直接内置在键盘里，无需下载和联网，自签也能用。逐字 beam 整句生成，准确率比本地 Qwen 更高。"
         }
     }
 }

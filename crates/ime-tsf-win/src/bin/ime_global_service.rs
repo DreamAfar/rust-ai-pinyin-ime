@@ -14,18 +14,23 @@
 
 use ime_ai::{
     AiPolicy, AiProvider, BuiltinModelTier, DualModeAiOrchestrator, ManagedLocalLlm,
-    OpenAiCompatibleClient, MANAGED_LLM_BASE_URL,
+    NovaConfig, NovaEngine, NovaGenerator, NovaModelTier, OpenAiCompatibleClient, MANAGED_LLM_BASE_URL,
 };
+use ime_llm::NovaLlmScorer;
 use ime_core::{AppScene, ImeCoreEngine, ShuangpinScheme};
 use ime_lexicon::CompiledLexicon;
 use ime_tsf_win::{
-    activate_tsf_profile_for_current_user, ensure_appcontainer_dir_acl,
+    activate_tsf_profile_for_current_user, cand_ui, ensure_appcontainer_dir_acl,
     invalidate_tsf_active_cache, is_shell_appcontainer_host, is_tsf_com_registered,
     registered_tip_dll_path, registered_tip_dll_path_x86, send_tsf_ipc,
-    CandidateAppearance, CandidateLayout, CandidateWindowViewModel, ImePersistentConfig, KeyAction,
-    PreeditMode, TsfCandidateOverlay, TsfIpcRequest, TsfIpcResponse, TsfKeySession, VirtualKey,
-    TSF_IPC_PORT, OverlayPush, WM_APP_TSF_CANCEL_COMPOSITION, WM_APP_TSF_OVERLAY_ANCHOR,
-    WM_APP_TSF_OVERLAY_REGISTER, WM_APP_TSF_SHIFT_ARMED, WM_APP_TSF_TIP_STATE,
+    CandTheme, CandidateAppearance, CandidateLayout, CandidateWindowViewModel, ImePersistentConfig,
+    KeyAction, LocalModelMode, OverlayAppearance, PreeditMode, TsfCandidateOverlay, TsfIpcRequest, TsfIpcResponse,
+    TsfKeySession, VirtualKey, TSF_IPC_PORT, OverlayPush, WM_APP_TSF_CANCEL_COMPOSITION,
+    WM_APP_TSF_OVERLAY_ANCHOR, WM_APP_TSF_OVERLAY_REGISTER, WM_APP_TSF_SHIFT_ARMED,
+    WM_APP_TSF_TIP_STATE,
+};
+use ime_tsf_win::cand_ui::{
+    CandCandidate, CandFonts, CandLayout, CandSentence, CandSyllable, CandView, SpotKind,
 };
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
@@ -39,6 +44,8 @@ use std::time::Duration;
 
 static DOWNLOAD_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static TSF_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// 当前 Nova 是否真正走进程内前缀树打分（false 时仍走 llama-server HTTP 回退）。
+static NOVA_INPROC_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// 宿主进程内 TSF 候选窗注册信息（照抄星语 in-process UI 路线）。
 /// 老版本 DLL 不会注册，服务继续画跨进程 topmost 浮窗，保持向后兼容。
 static INPROC_CAND_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -1032,12 +1039,6 @@ extern "system" {
     fn SetTextColor(hdc: isize, color: u32) -> u32;
     #[allow(dead_code)]
     fn TextOutW(hdc: isize, x: i32, y: i32, lp_string: *const u16, c: i32) -> i32;
-    fn GetTextExtentPoint32W(
-        hdc: isize,
-        lp_string: *const u16,
-        c: i32,
-        psizl: *mut POINT,
-    ) -> i32;
     fn CreateFontW(
         c_height: i32,
         c_width: i32,
@@ -1145,7 +1146,6 @@ const SRCCOPY: u32 = 0x00CC0020;
 const CAND_H: i32 = 104;
 /// 候选框的最小 / 默认宽度（实际宽度由 [`compute_cand_layout`] 根据内容计算）
 const CAND_W: i32 = 420;
-const CAND_GHOST_H: i32 = 44;
 const STATUS_W_TSF: i32 = 160;
 const STATUS_W_HOOK: i32 = 192;
 const STATUS_H: i32 = 34;
@@ -1196,17 +1196,9 @@ const UI_BG: u32 = rgb(255, 255, 255);
 const UI_TEXT: u32 = rgb(26, 26, 26);
 const UI_TEXT2: u32 = rgb(96, 96, 96);
 const UI_MUTED: u32 = rgb(150, 150, 150);
-const UI_DISABLED: u32 = rgb(205, 205, 205);
 const UI_ACCENT: u32 = rgb(0, 103, 192);
-const UI_ACCENT_BG: u32 = rgb(230, 240, 251);
 const UI_HOVER: u32 = rgb(243, 243, 243);
-const UI_SELECTED: u32 = rgb(237, 241, 247);
-const UI_DIVIDER: u32 = rgb(236, 236, 236);
 const UI_BORDER: u32 = rgb(214, 214, 214);
-const UI_PINNED: u32 = rgb(16, 124, 65);
-const UI_PINNED_BG: u32 = rgb(231, 245, 236);
-/// 竖列候选的选中行（参考主流输入法：绿色实底 + 白字）
-const UI_VERT_SEL_BG: u32 = rgb(35, 133, 84);
 
 #[derive(Clone, Copy)]
 struct UiFonts {
@@ -1240,6 +1232,103 @@ fn cand_app() -> CandidateAppearance {
         .ok()
         .and_then(|g| g.clone())
         .unwrap_or_default()
+}
+
+/// 把用户设置的候选栏外观转给宿主进程内的候选窗，让它和服务浮窗字号/行高一致。
+/// `vertical` 来自「候选排列」设置，决定横排/竖列两种绘制与布局。
+fn overlay_appearance_from(app: &CandidateAppearance, vertical: bool) -> OverlayAppearance {
+    OverlayAppearance {
+        font_size: app.font_size,
+        preedit_font_size: app.preedit_font_size,
+        row_height: app.row_height,
+        corner_radius: app.corner_radius,
+        show_preedit: app.show_preedit,
+        vertical,
+        font_family: app.font_family.clone(),
+        row_spacing: app.row_spacing,
+        theme: cand_theme(),
+    }
+}
+
+/// 候选窗主题：读取配置目录下的 `ime_theme.json`（可选），没有就用默认 token。
+/// 按文件修改时间缓存，用户编辑主题文件后下一次重绘自动生效。
+fn cand_theme() -> CandTheme {
+    static CACHE: Mutex<Option<(String, u64, CandTheme)>> = Mutex::new(None);
+    let path = ImePersistentConfig::default_config_path()
+        .with_file_name("ime_theme.json");
+    let meta = std::fs::metadata(&path).ok();
+    let sig = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let pstr = path.to_string_lossy().to_string();
+    if let Ok(g) = CACHE.lock() {
+        if let Some((p, s, t)) = g.as_ref() {
+            if *p == pstr && *s == sig {
+                return t.clone();
+            }
+        }
+    }
+    let theme = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|txt| CandTheme::from_json(&txt).ok())
+        .unwrap_or_default();
+    if let Ok(mut g) = CACHE.lock() {
+        *g = Some((pstr, sig, theme.clone()));
+    }
+    theme
+}
+
+/// 每条候选的注音提示（与 `candidates` 同下标）。
+fn overlay_candidate_hints(vm: &CandidateWindowViewModel) -> Vec<Option<String>> {
+    vm.visible_candidates
+        .iter()
+        .map(|c| c.pronunciation_hint.clone())
+        .collect()
+}
+
+/// 每条候选是否带 AI 标记。
+fn overlay_candidate_ai(vm: &CandidateWindowViewModel) -> Vec<bool> {
+    vm.visible_candidates
+        .iter()
+        .map(|c| c.tag.contains("AI"))
+        .collect()
+}
+
+/// 当前页是否还有上一页 / 下一页。
+fn overlay_page_flags(vm: &CandidateWindowViewModel) -> (bool, bool) {
+    let has_prev = vm.page_index > 0;
+    let has_next = (vm.page_index + 1) * vm.page_size.max(1) < vm.total_candidates;
+    (has_prev, has_next)
+}
+
+/// 整句预览分段：(片段文本, 是否为手动锁定的词)。服务浮窗第 2 行用绿色标出锁定片段。
+fn overlay_sentence_parts(vm: &CandidateWindowViewModel) -> Vec<(String, bool)> {
+    vm.full_sentence_parts.clone()
+}
+
+/// 预编辑区逐音节显示串 + 是否活跃音节。DLL 据此给活跃音节画下划线，
+/// 与服务浮窗第一行的拼音高亮保持一致；`preedit_mode` 决定显示按键还是拼音。
+fn overlay_preedit_spans(
+    vm: &CandidateWindowViewModel,
+    app: &CandidateAppearance,
+) -> Vec<(String, bool)> {
+    if !app.show_preedit {
+        return Vec::new();
+    }
+    let show_pinyin = app.preedit_mode == PreeditMode::Pinyin;
+    vm.syllable_spans
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            (
+                s.display_text(show_pinyin).to_string(),
+                vm.active_syllable_index == Some(i),
+            )
+        })
+        .collect()
 }
 
 /// 换一份外观设置；字体键变了会让字体缓存失效，由 `ui_fonts` 下次重建
@@ -1317,6 +1406,19 @@ unsafe fn build_ui_fonts(app: &CandidateAppearance) -> UiFonts {
     }
 }
 
+/// 从服务的 UiFonts 里取出共享渲染器需要的候选栏字体组合。
+fn cand_fonts_from_ui(f: UiFonts) -> CandFonts {
+    CandFonts {
+        pinyin: f.pinyin,
+        small: f.small,
+        small_b: f.small_b,
+        num: f.num,
+        cand: f.cand,
+        icon: f.icon,
+        arrow: f.arrow,
+    }
+}
+
 /// 用临时内存 DC 测量文本像素宽度（与绘制使用同一字体，保证热区与绘制严格一致）
 struct TextMeasurer {
     dc: isize,
@@ -1330,8 +1432,9 @@ impl TextMeasurer {
         Self { dc, old }
     }
     unsafe fn width(&self, font: isize, s: &str) -> i32 {
-        SelectObject(self.dc, font);
-        measure_text_width(self.dc, s)
+        // 必须和共享绘制器用同一套 GDI 度量（DrawTextW + DT_CALCRECT），
+        // 否则 GetTextExtentPoint32W 的几像素差会让 DT_END_ELLIPSIS 提前生效。
+        crate::cand_ui::measure_text(self.dc, font, s)
     }
 }
 
@@ -1519,24 +1622,28 @@ unsafe fn primary_physical_size() -> Option<(i32, i32)> {
 
 /// 把 TSF 上报的物理像素坐标换算成中央服务当前使用的坐标空间。
 ///
-/// 只有当原始坐标明显落在“虚拟化屏幕”之外、但又位于真实物理屏幕之内时才换算，
-/// 避免 TSF 本来就在低 DPI/100% 缩放下报逻辑坐标时被重复缩小。
+/// TSF 的 `GetTextExt` / 插入符坐标始终是**物理像素**（即使宿主进程是 DPI 未感知的，
+/// Windows 11 记事本实测也是物理坐标），而本服务清单声明为 DPI unaware + gdiScaling，
+/// 窗口坐标是逻辑像素。旧实现只在坐标“超出逻辑屏幕”时才换算：200% 缩放下，
+/// 位于屏幕左上方（逻辑宽高以内）的光标不会触发换算，候选窗被直接放到物理坐标上，
+/// 再被 DWM 放大一次，表现为候选栏跑到光标右下方很远的地方（两倍坐标）。
+///
+/// 因此只要物理屏幕大于逻辑屏幕（缩放 > 100%）就统一换算；100% 缩放下比值为 1，
+/// 结果是原值。非主屏/负坐标由调用方的显示器校验兜底。
 unsafe fn tsf_point_to_service_coords(x: i32, y: i32) -> (i32, i32) {
     let vw = GetSystemMetrics(SM_CXSCREEN);
     let vh = GetSystemMetrics(SM_CYSCREEN);
     let Some((pw, ph)) = primary_physical_size() else {
         return (x, y);
     };
+    scale_physical_point(x, y, vw, vh, pw, ph)
+}
+
+/// 纯函数：把物理像素坐标按「逻辑屏 / 物理屏」比例换算到 DPI 未感知服务的逻辑坐标。
+fn scale_physical_point(x: i32, y: i32, vw: i32, vh: i32, pw: i32, ph: i32) -> (i32, i32) {
     if vw <= 0 || vh <= 0 || pw <= 0 || ph <= 0 {
         return (x, y);
     }
-
-    let outside_virtual = x < 0 || y < 0 || x >= vw || y >= vh;
-    let inside_physical = x >= 0 && y >= 0 && x < pw && y < ph;
-    if !outside_virtual || !inside_physical {
-        return (x, y);
-    }
-
     let sx = vw as f64 / pw as f64;
     let sy = vh as f64 / ph as f64;
     // 只接受合理的 DPI 缩放（例如 200% 对应 0.5），防止异常显示模式误伤。
@@ -1667,6 +1774,14 @@ const ID_BTN_PROBE_LOCAL: isize = 1006;
 const ID_BTN_TEST_CONN: isize = 1007;
 const ID_BTN_PRESET_QWEN15B: isize = 1010;
 const ID_BTN_PRESET_QWEN05B: isize = 1011;
+const ID_BTN_LOCAL_OFF: isize = 1012;
+const ID_BTN_LOCAL_QWEN: isize = 1013;
+const ID_BTN_LOCAL_GPT2: isize = 1014;
+const ID_BTN_PRESET_NOVA_GPT2: isize = 1015;
+const ID_BTN_IMPORT_NOVA_GPT2: isize = 1016;
+const ID_BTN_PRESET_NOVA_LARGE: isize = 1017;
+const ID_BTN_PRESET_NOVA_ULTRA: isize = 1018;
+const ID_BTN_PRESET_NOVA_V1: isize = 1019;
 const ID_CHK_Z_ZH: isize = 1020;
 const ID_CHK_AN_ANG: isize = 1021;
 const ID_CHK_TYPO: isize = 1022;
@@ -1769,7 +1884,9 @@ struct CandCtrls {
 
 #[derive(Default, Clone, Copy)]
 struct SettingsControls {
-    chk_ai_enabled: isize,
+    btn_local_off: isize,
+    btn_local_qwen: isize,
+    btn_local_gpt2: isize,
     edt_api_base: isize,
     edt_model: isize,
     chk_z_zh: isize,
@@ -1821,6 +1938,8 @@ struct CandHotspot {
 
 struct GlobalImeState {
     session: TsfKeySession,
+    /// 与 `session.core` 共享同一份词库映射；设置页切换 GPT-2 模式时用它重建生成器。
+    lexicon: CompiledLexicon,
     persistent_cfg: ImePersistentConfig,
     chinese_punct_mode: bool,
     shift_tap_armed: bool,
@@ -1869,19 +1988,6 @@ unsafe fn draw_text(hdc: isize, x: i32, y: i32, text: &str, color: u32) {
     SetTextColor(hdc, color);
     let wide: Vec<u16> = OsStr::new(text).encode_wide().collect();
     TextOutW(hdc, x, y, wide.as_ptr(), wide.len() as i32);
-}
-
-unsafe fn measure_text_width(hdc: isize, text: &str) -> i32 {
-    if text.is_empty() {
-        return 0;
-    }
-    let wide: Vec<u16> = OsStr::new(text).encode_wide().collect();
-    let mut sz = POINT { x: 0, y: 0 };
-    if GetTextExtentPoint32W(hdc, wide.as_ptr(), wide.len() as i32, &mut sz) != 0 {
-        sz.x
-    } else {
-        (text.chars().count() as i32) * 14
-    }
 }
 
 unsafe fn fill_rect_color(hdc: isize, left: i32, top: i32, right: i32, bottom: i32, color: u32) {
@@ -2702,320 +2808,186 @@ fn map_chinese_punctuation(vk: u32, shift: bool) -> Option<&'static str> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 候选框布局（Win11 微软拼音风格横排候选条，宽度随内容自适应）
-//
-//   第 1 行 (y 6..32)   ：拼音音节（可点击定位光标）……………………… ‹  ›  ✕
-//   第 2 行 (y 33..55)  ：整句  我来测试一下（已锁定部分绿色）—— 点击整句上屏
-//   ─────────────────────────────────────────────────────────────
-//   第 3 行 (y 62..98)  ：▍1 如图   2 入土   3 乳突   4 如   5 入          ◀ ▶
-// ---------------------------------------------------------------------------
-const C_ROW1_T: i32 = 6;
-const C_ROW1_B: i32 = 32;
-const C_ROW2_T: i32 = 33;
-const C_ROW2_B: i32 = 55;
-const C_DIVIDER_Y: i32 = 58;
-const C_ROW3_T: i32 = 62;
-const C_ROW3_B: i32 = 98;
-const C_TOOL_W: i32 = 26;
-const C_ARROW_W: i32 = 24;
-const C_CAND_TEXT_MAX: i32 = 320;
-/// 竖列候选：每条候选行高、底部翻页栏高度
-const V_CAND_ROW_H: i32 = 38;
-const V_FOOTER_H: i32 = 30;
-/// 竖列候选窗宽度：默认收窄到只包裹候选文本，随最长候选增长，并受上下限约束
-const V_CAND_MIN_W: i32 = 156;
-const V_CAND_MAX_W: i32 = 420;
-
 /// 最近一次计算出的候选框热区（由 `sync_ui_windows` 计算，`WM_PAINT` 与鼠标命中测试共用）
 static CAND_LAYOUT: Mutex<Vec<CandHotspot>> = Mutex::new(Vec::new());
 
-/// 候选框各行的纵向位置。行高、行距、是否显示预编辑都会影响它，
-/// 所以不再用一组固定常量，而是每次按当前外观设置算出来。
-#[derive(Clone, Copy)]
-struct CandRows {
-    /// 第 1 行：拼音音节（收起预编辑时为空区间）
-    r1_t: i32,
-    r1_b: i32,
-    /// 第 2 行：整句预览
-    r2_t: i32,
-    r2_b: i32,
-    /// 分隔线
-    div_y: i32,
-    /// 第 3 行（横排候选 / 竖列首条候选）顶部
-    r3_t: i32,
-    /// 单条候选行高
-    row_h: i32,
-    /// 单条候选占用的纵向步进（行高 + 行距）
-    row_pitch: i32,
-    /// 横排时的窗口高度
-    total_h: i32,
-}
-
-fn cand_rows() -> CandRows {
-    let app = cand_app();
-    let row_h = app.row_height;
-    let row_pitch = app.row_pitch();
-    if app.show_preedit {
-        CandRows {
-            r1_t: C_ROW1_T,
-            r1_b: C_ROW1_B,
-            r2_t: C_ROW2_T,
-            r2_b: C_ROW2_B,
-            div_y: C_DIVIDER_Y,
-            r3_t: C_ROW3_T,
-            row_h,
-            row_pitch,
-            total_h: C_ROW3_T + row_h + 8,
-        }
-    } else {
-        // 收起拼音行：整句行顶到最上面
-        CandRows {
-            r1_t: 0,
-            r1_b: 0,
-            r2_t: 6,
-            r2_b: 30,
-            div_y: 33,
-            r3_t: 37,
-            row_h,
-            row_pitch,
-            total_h: 37 + row_h + 8,
-        }
+/// 预编辑区光标落在哪个音节、光标左侧有多少字符。
+///
+/// 这份数据同时供服务浮窗 `build_cand_view` 和进程内候选窗（`TsfCandidateOverlay`
+/// 的 `preedit_caret_chars`）使用，避免两边各算一套导致左右方向键改拼音时
+/// 「服务浮窗有光标、宿主内候选窗没有光标」。
+fn overlay_preedit_caret_chars(vm: &CandidateWindowViewModel) -> Vec<Option<usize>> {
+    let total_syls = vm.syllable_spans.len();
+    if total_syls == 0 {
+        return Vec::new();
     }
+    let caret_syl_idx = vm
+        .active_syllable_index
+        .filter(|&i| {
+            vm.syllable_spans
+                .get(i)
+                .is_some_and(|s| vm.cursor_byte_pos >= s.start && vm.cursor_byte_pos <= s.end)
+        })
+        .or_else(|| {
+            if vm.cursor_byte_pos == 0 {
+                Some(0)
+            } else {
+                vm.syllable_spans
+                    .iter()
+                    .position(|s| vm.cursor_byte_pos <= s.end)
+                    .or_else(|| total_syls.checked_sub(1))
+            }
+        });
+    vm.syllable_spans
+        .iter()
+        .enumerate()
+        .map(|(idx, syl)| {
+            if caret_syl_idx != Some(idx) {
+                return None;
+            }
+            let text = syl.code_key.as_str();
+            let rel = vm.cursor_byte_pos.saturating_sub(syl.start).min(text.len());
+            let prefix = if text.is_char_boundary(rel) {
+                &text[..rel]
+            } else {
+                text
+            };
+            Some(prefix.chars().count())
+        })
+        .collect()
 }
 
-fn ghost_label(ghost: &str) -> String {
-    format!("✨ AI 续写：{}", ghost)
+/// 哪些音节已被手动锁定（与 `preedit_spans` 同下标）。
+fn overlay_preedit_pinned(st: &GlobalImeState, vm: &CandidateWindowViewModel) -> Vec<bool> {
+    vm.syllable_spans
+        .iter()
+        .map(|syl| {
+            st.session
+                .pinned_segments
+                .iter()
+                .any(|(&s, &(e, _))| syl.start >= s && syl.end <= e)
+        })
+        .collect()
 }
 
-/// 根据当前视图模型计算候选框尺寸与全部可点击热区
-unsafe fn compute_cand_layout(
+/// 把服务侧视图模型 + 会话状态填成共享渲染器的 `CandView`。
+/// 布局与绘制都用它，保证服务浮窗和宿主内候选窗的样式来自同一份数据模型。
+fn build_cand_view(
+    st: &GlobalImeState,
     vm: &CandidateWindowViewModel,
     ghost: Option<&str>,
-    layout: CandidateLayout,
-) -> (i32, i32, Vec<CandHotspot>) {
-    let f = ui_fonts();
-    let m = TextMeasurer::new();
-    let geo = cand_rows();
-    let show_pinyin = cand_app().preedit_mode == PreeditMode::Pinyin;
-    let wa = get_work_area();
-    let max_w = ((wa.right - wa.left) - 24).clamp(CAND_W, 980);
-    let mut spots = Vec::new();
-    let mk = |l: i32, t: i32, r: i32, b: i32, zone: CandHitZone| CandHotspot {
-        rect: RECT {
-            left: l,
-            top: t,
-            right: r,
-            bottom: b,
-        },
-        zone,
-    };
+    hover: CandHitZone,
+    vertical: bool,
+) -> CandView {
+    let app_cfg = &st.persistent_cfg.candidate_appearance;
+    let appearance = overlay_appearance_from(app_cfg, vertical);
+    let show_pinyin = app_cfg.preedit_mode == PreeditMode::Pinyin;
 
-    if let Some(g) = ghost {
-        let tw = m.width(f.cand, &ghost_label(g)).min(max_w - 140);
-        let hint_w = m.width(f.small, "Tab 采纳");
-        let w = (16 + tw + 24 + hint_w + 16).clamp(260, max_w);
-        spots.push(mk(4, 4, w - 4, CAND_GHOST_H - 4, CandHitZone::AcceptGhostBtn));
-        return (w, CAND_GHOST_H, spots);
-    }
-
-    // 第 1 行：拼音音节
-    let tools_w = 3 * C_TOOL_W + 8;
-    let mut syl_rects = Vec::new();
-    let mut x = 10;
-    for (idx, syl) in vm.syllable_spans.iter().enumerate() {
-        let w = m.width(f.pinyin, syl.display_text(show_pinyin)) + 10;
-        if x + w > max_w - tools_w - 40 {
-            break;
-        }
-        syl_rects.push((idx, x, x + w));
-        x += w;
-    }
-    let syl_end = x;
-    let row1_need = syl_end + 40 + tools_w;
-
-    // 第 2 行：整句预览
-    let label_w = m.width(f.small_b, "整句");
-    let mut sx = 8 + 12 + label_w + 10;
-    for (part, pinned) in &vm.full_sentence_parts {
-        if part.is_empty() {
-            continue;
-        }
-        sx += m.width(f.num, part) + if *pinned { 10 } else { 0 };
-    }
-    let hint_w = if vm.full_sentence_selected {
-        m.width(f.small, "空格上屏") + 18
-    } else if vm.active_syllable_index.is_some() {
-        m.width(f.small, "↑ 整句") + 18
-    } else {
-        0
-    };
-    let row2_need = sx + hint_w + 8 + 8;
-
-    if layout == CandidateLayout::Vertical {
-        // 竖列宽度只由候选文本决定：不再强制沿用横排的 420px 宽条，
-        // 短候选收窄成紧凑竖列，长候选按最长一条增长，并受最小 / 最大宽度约束。
-        let mut cand_need = 0;
-        for cand in &vm.visible_candidates {
-            let hint_extra = cand
-                .pronunciation_hint
-                .as_deref()
-                .map(|h| 5 + m.width(f.small, h))
-                .unwrap_or(0);
-            cand_need = cand_need.max(
-                12 + 34 + m.width(f.cand, &cand.text).min(C_CAND_TEXT_MAX) + hint_extra + 12,
-            );
-        }
-        // 拼音行（含右侧三个工具按钮）必须完整可见，因此窗口宽度取「候选宽度」与「拼音行宽度」的较大者
-        let mut pinyin_need = 10 + tools_w + 40;
-        let mut acc = 10;
-        for syl in &vm.syllable_spans {
-            acc += m.width(f.pinyin, syl.display_text(show_pinyin)) + 10;
-            pinyin_need = pinyin_need.max(acc + tools_w + 40);
-        }
-        let v_max = V_CAND_MAX_W.min(max_w);
-        let w = cand_need.max(pinyin_need).clamp(V_CAND_MIN_W, v_max);
-        let rows = vm.visible_candidates.len().max(1);
-        let h = geo.r3_t + rows as i32 * geo.row_pitch + V_FOOTER_H + 8;
-
-        // 拼音音节按收窄后的实际宽度重新排布，放不下的音节不绘制（右侧保留工具按钮）
-        let mut syl_rects = Vec::new();
-        let mut x = 10;
+    let mut syllables = Vec::new();
+    if app_cfg.show_preedit {
+        let caret_chars = overlay_preedit_caret_chars(vm);
+        let pinned = overlay_preedit_pinned(st, vm);
         for (idx, syl) in vm.syllable_spans.iter().enumerate() {
-            let sw = m.width(f.pinyin, syl.display_text(show_pinyin)) + 10;
-            if x + sw > w - tools_w - 40 {
-                break;
-            }
-            syl_rects.push((idx, x, x + sw));
-            x += sw;
+            let syl_text = syl.display_text(show_pinyin);
+            syllables.push(CandSyllable {
+                text: syl_text.to_string(),
+                active: vm.active_syllable_index == Some(idx),
+                pinned: pinned.get(idx).copied().unwrap_or(false),
+                hover: hover == CandHitZone::PinyinSyllable(idx),
+                caret_chars: caret_chars.get(idx).copied().flatten(),
+            });
         }
-        let syl_end = x;
+    }
 
-        for (idx, l, r) in syl_rects {
-            spots.push(mk(l, geo.r1_t, r, geo.r1_b, CandHitZone::PinyinSyllable(idx)));
-        }
-        let tx0 = w - 8 - 3 * C_TOOL_W;
-        let end_r = (syl_end + 40).min(tx0 - 4);
-        if end_r > syl_end {
-            spots.push(mk(syl_end, geo.r1_t, end_r, geo.r1_b, CandHitZone::PinyinEndZone));
-        }
-        for (i, zone) in [
-            CandHitZone::PrevSyllableBtn,
-            CandHitZone::NextSyllableBtn,
-            CandHitZone::ClearPinyinBtn,
-        ]
-        .into_iter()
+    let sentence = if !vm.full_sentence_parts.is_empty() {
+        Some(CandSentence {
+            parts: vm.full_sentence_parts.clone(),
+            selected: vm.full_sentence_selected,
+            hover: hover == CandHitZone::CommitFullSentenceBtn,
+            active_syllable: vm.active_syllable_index.is_some(),
+        })
+    } else {
+        None
+    };
+
+    let candidates = vm
+        .visible_candidates
+        .iter()
         .enumerate()
-        {
-            let l = tx0 + i as i32 * C_TOOL_W;
-            spots.push(mk(l, geo.r1_t + 1, l + C_TOOL_W, geo.r1_b - 1, zone));
-        }
-        if !vm.full_sentence_parts.is_empty() {
-            spots.push(mk(
-                8,
-                geo.r2_t,
-                w - 8,
-                geo.r2_b,
-                CandHitZone::CommitFullSentenceBtn,
-            ));
-        }
-        for idx in 0..vm.visible_candidates.len() {
-            let top = geo.r3_t + idx as i32 * geo.row_pitch;
-            spots.push(mk(
-                8,
-                top,
-                w - 8,
-                top + geo.row_h - 4,
-                CandHitZone::CandidateRow(idx),
-            ));
-        }
-        let footer_y = geo.r3_t + rows as i32 * geo.row_pitch + 2;
-        let ax = w - 8 - 2 * C_ARROW_W;
-        spots.push(mk(
-            ax,
-            footer_y,
-            ax + C_ARROW_W,
-            footer_y + V_FOOTER_H - 8,
-            CandHitZone::PrevPageBtn,
-        ));
-        spots.push(mk(
-            ax + C_ARROW_W,
-            footer_y,
-            ax + 2 * C_ARROW_W,
-            footer_y + V_FOOTER_H - 8,
-            CandHitZone::NextPageBtn,
-        ));
-        return (w, h, spots);
-    }
+        .map(|(idx, cand)| CandCandidate {
+            num: idx as i32 + 1,
+            text: cand.text.clone(),
+            hint: cand.pronunciation_hint.clone(),
+            selected: !vm.full_sentence_selected && idx == vm.selected_candidate_index,
+            hover: hover == CandHitZone::CandidateRow(idx),
+            ai: cand.tag.contains("AI"),
+        })
+        .collect();
 
-    // 第 3 行：横排候选
-    let arrows_w = 2 * C_ARROW_W + 6;
-    let mut items = Vec::new();
-    let mut cx = 8;
-    for (idx, cand) in vm.visible_candidates.iter().enumerate() {
-        let num_w = m.width(f.num, &format!("{}", idx + 1));
-        let fixed = 14 + num_w + 6 + 12;
-        let remain = max_w - 8 - arrows_w - 4 - cx - fixed;
-        if remain < 36 {
-            break;
+    let tool_hover = match hover {
+        CandHitZone::PrevSyllableBtn => Some(SpotKind::PrevSyllable),
+        CandHitZone::NextSyllableBtn => Some(SpotKind::NextSyllable),
+        CandHitZone::ClearPinyinBtn => Some(SpotKind::ClearPinyin),
+        _ => None,
+    };
+
+    CandView {
+        appearance,
+        syllables,
+        sentence,
+        candidates,
+        ghost: ghost.map(|g| g.to_string()),
+        ghost_hover: hover == CandHitZone::AcceptGhostBtn,
+        tool_hover,
+        prev_enabled: vm.page_index > 0,
+        next_enabled: (vm.page_index + 1) * vm.page_size.max(1) < vm.total_candidates,
+        prev_hover: hover == CandHitZone::PrevPageBtn,
+        next_hover: hover == CandHitZone::NextPageBtn,
+    }
+}
+
+/// 用共享布局算法计算服务浮窗尺寸与热区（`scale = 100`：服务进程候选窗是
+/// DPI 未感知坐标，系统统一拉伸）。
+unsafe fn layout_cand_view(view: &CandView) -> CandLayout {
+    let f = ui_fonts();
+    let cf = cand_fonts_from_ui(f);
+    let m = TextMeasurer::new();
+    let wa = get_work_area();
+    let max_w = (wa.right - wa.left) - 24;
+    cand_ui::layout_cand(view, 100, max_w, &|kind, text| m.width(cf.font(kind), text))
+}
+
+/// 根据视图计算候选框尺寸与全部可点击热区。
+unsafe fn compute_cand_layout(view: &CandView) -> (i32, i32, Vec<CandHotspot>) {
+    let l = layout_cand_view(view);
+    let to_zone = |k: SpotKind| -> CandHitZone {
+        match k {
+            SpotKind::PinyinSyllable(i) => CandHitZone::PinyinSyllable(i),
+            SpotKind::PinyinEnd => CandHitZone::PinyinEndZone,
+            SpotKind::PrevSyllable => CandHitZone::PrevSyllableBtn,
+            SpotKind::NextSyllable => CandHitZone::NextSyllableBtn,
+            SpotKind::ClearPinyin => CandHitZone::ClearPinyinBtn,
+            SpotKind::Sentence => CandHitZone::CommitFullSentenceBtn,
+            SpotKind::Candidate(i) => CandHitZone::CandidateRow(i),
+            SpotKind::PrevPage => CandHitZone::PrevPageBtn,
+            SpotKind::NextPage => CandHitZone::NextPageBtn,
+            SpotKind::AcceptGhost => CandHitZone::AcceptGhostBtn,
         }
-        let hint_extra = cand
-            .pronunciation_hint
-            .as_deref()
-            .map(|h| 5 + m.width(f.small, h))
-            .unwrap_or(0);
-        let tw = (m.width(f.cand, &cand.text) + hint_extra)
-            .min(C_CAND_TEXT_MAX)
-            .min(remain);
-        let iw = fixed + tw;
-        items.push((idx, cx, cx + iw));
-        cx += iw + 2;
-    }
-    let row3_need = cx + 4 + arrows_w + 8;
-
-    let w = row1_need.max(row2_need).max(row3_need).max(CAND_W).min(max_w);
-
-    for (idx, l, r) in syl_rects {
-        spots.push(mk(l, geo.r1_t, r, geo.r1_b, CandHitZone::PinyinSyllable(idx)));
-    }
-    let tx0 = w - 8 - 3 * C_TOOL_W;
-    let end_r = (syl_end + 40).min(tx0 - 4);
-    if end_r > syl_end {
-        spots.push(mk(syl_end, geo.r1_t, end_r, geo.r1_b, CandHitZone::PinyinEndZone));
-    }
-    for (i, zone) in [
-        CandHitZone::PrevSyllableBtn,
-        CandHitZone::NextSyllableBtn,
-        CandHitZone::ClearPinyinBtn,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let l = tx0 + i as i32 * C_TOOL_W;
-        spots.push(mk(l, geo.r1_t + 1, l + C_TOOL_W, geo.r1_b - 1, zone));
-    }
-    if !vm.full_sentence_parts.is_empty() {
-        spots.push(mk(
-            8,
-            geo.r2_t,
-            w - 8,
-            geo.r2_b,
-            CandHitZone::CommitFullSentenceBtn,
-        ));
-    }
-    for (idx, l, r) in items {
-        spots.push(mk(l, geo.r3_t, r, geo.r3_t + geo.row_h, CandHitZone::CandidateRow(idx)));
-    }
-    let ax = w - 8 - 2 * C_ARROW_W;
-    spots.push(mk(ax, geo.r3_t + 4, ax + C_ARROW_W, geo.r3_t + geo.row_h - 4, CandHitZone::PrevPageBtn));
-    spots.push(mk(
-        ax + C_ARROW_W,
-        geo.r3_t + 4,
-        ax + 2 * C_ARROW_W,
-        geo.r3_t + geo.row_h - 4,
-        CandHitZone::NextPageBtn,
-    ));
-    (w, geo.total_h, spots)
+    };
+    let spots = l
+        .spots
+        .iter()
+        .map(|sp| CandHotspot {
+            rect: RECT {
+                left: sp.rect.left,
+                top: sp.rect.top,
+                right: sp.rect.right,
+                bottom: sp.rect.bottom,
+            },
+            zone: to_zone(sp.kind),
+        })
+        .collect();
+    (l.w, l.h, spots)
 }
 
 /// 命中测试：落在热区外但仍在窗口内的空白区域均可用于拖动候选框
@@ -3196,11 +3168,10 @@ unsafe fn sync_ui_windows() {
                 } else {
                     None
                 };
-                let (w, h, spots) = compute_cand_layout(
-                    &vm,
-                    ghost.as_deref(),
-                    st.persistent_cfg.candidate_layout,
-                );
+                let vertical =
+                    st.persistent_cfg.candidate_layout == CandidateLayout::Vertical;
+                let view = build_cand_view(st, &vm, ghost.as_deref(), CandHitZone::None, vertical);
+                let (w, h, spots) = compute_cand_layout(&view);
                 if let Ok(mut g) = CAND_LAYOUT.lock() {
                     *g = spots;
                 }
@@ -3576,6 +3547,17 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
             // 跨进程 topmost 浮窗在 Win11 Immersive 层（开始菜单/搜索）永远压不过宿主面板。
             if resp.commit_text.is_empty() && st.session.is_composing() {
                 let vm = st.session.build_view_model();
+                let app = &st.persistent_cfg.candidate_appearance;
+                let vertical = st.persistent_cfg.candidate_layout == CandidateLayout::Vertical;
+                let appearance = overlay_appearance_from(app, vertical);
+                let preedit_spans = overlay_preedit_spans(&vm, app);
+                let sentence_parts = overlay_sentence_parts(&vm);
+                let sentence_selected = vm.full_sentence_selected;
+                let candidate_hints = overlay_candidate_hints(&vm);
+                let candidate_ai = overlay_candidate_ai(&vm);
+                let (has_prev_page, has_next_page) = overlay_page_flags(&vm);
+                let preedit_caret_chars = overlay_preedit_caret_chars(&vm);
+                let preedit_pinned = overlay_preedit_pinned(st, &vm);
                 resp.overlay = Some(TsfCandidateOverlay {
                     visible: true,
                     preedit: vm.preedit_text,
@@ -3587,6 +3569,17 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                     selected: vm.selected_candidate_index,
                     sentence: vm.composed_full_sentence,
                     candidate_start: 0,
+                    appearance,
+                    preedit_spans,
+                    preedit_caret_chars,
+                    preedit_pinned,
+                    sentence_parts,
+                    sentence_selected,
+                    candidate_hints,
+                    candidate_ai,
+                    has_prev_page,
+                    has_next_page,
+                    sentence_active_syllable: vm.active_syllable_index.is_some(),
                 });
                 need_ui_sync = true;
             }
@@ -4142,6 +4135,17 @@ unsafe fn push_overlay_to_inproc_ui() {
             }
         } else {
             let vm = st.session.build_view_model();
+            let app = &st.persistent_cfg.candidate_appearance;
+            let vertical = st.persistent_cfg.candidate_layout == CandidateLayout::Vertical;
+            let appearance = overlay_appearance_from(app, vertical);
+            let preedit_spans = overlay_preedit_spans(&vm, app);
+            let sentence_parts = overlay_sentence_parts(&vm);
+            let sentence_selected = vm.full_sentence_selected;
+            let candidate_hints = overlay_candidate_hints(&vm);
+            let candidate_ai = overlay_candidate_ai(&vm);
+            let (has_prev_page, has_next_page) = overlay_page_flags(&vm);
+            let preedit_caret_chars = overlay_preedit_caret_chars(&vm);
+            let preedit_pinned = overlay_preedit_pinned(st, &vm);
             OverlayPush {
                 overlay: Some(TsfCandidateOverlay {
                     visible: true,
@@ -4150,6 +4154,17 @@ unsafe fn push_overlay_to_inproc_ui() {
                     selected: vm.selected_candidate_index,
                     sentence: vm.composed_full_sentence,
                     candidate_start: 0,
+                    appearance,
+                    preedit_spans,
+                    preedit_caret_chars,
+                    preedit_pinned,
+                    sentence_parts,
+                    sentence_selected,
+                    candidate_hints,
+                    candidate_ai,
+                    has_prev_page,
+                    has_next_page,
+                    sentence_active_syllable: vm.active_syllable_index.is_some(),
                 }),
                 anchor_x: st.cand_pos.0,
                 anchor_y: st.cand_pos.1,
@@ -4438,8 +4453,8 @@ unsafe extern "system" fn wnd_proc_cand(
                             let inner_offset = if let (Some(rc), Some(span)) =
                                 (rect_opt, st.session.last_syllable_spans.get(syl_idx))
                             {
-                                let w = (rc.right - rc.left - 10).max(1);
-                                let rel_x = (x - rc.left - 5).clamp(0, w);
+                                let w = (rc.right - rc.left).max(1);
+                                let rel_x = (x - rc.left).clamp(0, w);
                                 let len = span.end.saturating_sub(span.start).max(1);
                                 let char_off = ((rel_x * len as i32 + w / 2) / w) as usize;
                                 Some(char_off.clamp(1, len))
@@ -4515,284 +4530,24 @@ unsafe extern "system" fn wnd_proc_cand(
             fill_rect_color(hdc, 0, 0, cw, ch, UI_BG);
             draw_fallback_border(hdc, cw, ch);
 
-            let spots: Vec<CandHotspot> = CAND_LAYOUT
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
-            let find = |z: CandHitZone| spots.iter().find(|h| h.zone == z).map(|h| h.rect);
-
             if let Ok(guard) = GLOBAL_STATE.lock() {
                 if let Some(st) = guard.as_ref() {
                     let session = &st.session;
                     let hover = st.cand_hover;
                     let vm = session.build_view_model();
                     let vertical = st.persistent_cfg.candidate_layout == CandidateLayout::Vertical;
-                    let show_pinyin =
-                        st.persistent_cfg.candidate_appearance.preedit_mode == PreeditMode::Pinyin;
-                    let show_preedit = st.persistent_cfg.candidate_appearance.show_preedit;
                     let ghost = if session.input_buffer.is_empty() {
                         session.pending_ghost_text.as_deref()
                     } else {
                         None
                     };
-
-                    if let Some(g) = ghost {
-                        if let Some(rc) = find(CandHitZone::AcceptGhostBtn) {
-                            if hover == CandHitZone::AcceptGhostBtn {
-                                s_round(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, UI_HOVER, UI_HOVER);
-                            }
-                            s_text(hdc, f.small, UI_MUTED, rc.left, rc.top, rc.right - 12, rc.bottom, "Tab 采纳", T_LINE | DT_RIGHT);
-                            s_text(hdc, f.cand, UI_TEXT, rc.left + 12, rc.top, rc.right - 80, rc.bottom, &ghost_label(g), T_LINE);
-                        }
-                    } else if vm.visible {
-                        // 第 1 行：拼音音节（焦点音节浅蓝底 + 蓝字，已锁定音节绿色，光标为 2px 蓝色竖线）
-                        // 「显示预编辑区」关掉时整行（含右侧工具按钮）都不画
-                        let total_syls = vm.syllable_spans.len();
-                        let caret_syl_idx = vm
-                            .active_syllable_index
-                            .filter(|&i| {
-                                vm.syllable_spans
-                                    .get(i)
-                                    .is_some_and(|s| vm.cursor_byte_pos >= s.start && vm.cursor_byte_pos <= s.end)
-                            })
-                            .or_else(|| {
-                                if vm.cursor_byte_pos == 0 {
-                                    Some(0)
-                                } else {
-                                    vm.syllable_spans
-                                        .iter()
-                                        .position(|s| vm.cursor_byte_pos <= s.end)
-                                        .or_else(|| total_syls.checked_sub(1))
-                                }
-                            });
-                        for (idx, syl) in vm.syllable_spans.iter().enumerate() {
-                            if !show_preedit {
-                                break;
-                            }
-                            let Some(rc) = find(CandHitZone::PinyinSyllable(idx)) else {
-                                continue;
-                            };
-                            let is_active = vm.active_syllable_index == Some(idx);
-                            let has_caret = caret_syl_idx == Some(idx);
-                            let is_hover = hover == CandHitZone::PinyinSyllable(idx);
-                            let is_pinned = session
-                                .pinned_segments
-                                .iter()
-                                .any(|(&s, &(e, _))| syl.start >= s && syl.end <= e);
-                            let (t, b) = (rc.top + 2, rc.bottom - 2);
-                            if is_active {
-                                s_round(hdc, rc.left, t, rc.right, b, 6, UI_ACCENT_BG, UI_ACCENT_BG);
-                            } else if is_pinned {
-                                s_round(hdc, rc.left, t, rc.right, b, 6, UI_PINNED_BG, UI_PINNED_BG);
-                            } else if is_hover {
-                                s_round(hdc, rc.left, t, rc.right, b, 6, UI_HOVER, UI_HOVER);
-                            }
-                            let col = if is_active {
-                                UI_ACCENT
-                            } else if is_pinned {
-                                UI_PINNED
-                            } else {
-                                UI_TEXT
-                            };
-                            let tx = rc.left + 5;
-                            // 预编辑区可以显示原始按键，也可以显示对应的拼音编码
-                            let syl_text = syl.display_text(show_pinyin);
-                            s_text(hdc, f.pinyin, col, tx, rc.top, rc.right + 2, rc.bottom, syl_text, T_LINE);
-                            if has_caret {
-                                SelectObject(hdc, f.pinyin);
-                                let rel = vm
-                                    .cursor_byte_pos
-                                    .saturating_sub(syl.start)
-                                    .min(syl_text.len());
-                                let prefix = if syl_text.is_char_boundary(rel) {
-                                    &syl_text[..rel]
-                                } else {
-                                    syl_text
-                                };
-                                let cx = (tx + measure_text_width(hdc, prefix)).min(rc.right - 2);
-                                fill_rect_color(hdc, cx, t + 2, cx + 2, b - 2, UI_ACCENT);
-                            }
-                        }
-                        // 「显示预编辑区」关掉时，行 1 的三个工具按钮一起隐藏
-                        for (zone, glyph) in [
-                            (CandHitZone::PrevSyllableBtn, "\u{E76B}"),
-                            (CandHitZone::NextSyllableBtn, "\u{E76C}"),
-                            (CandHitZone::ClearPinyinBtn, "\u{E711}"),
-                        ] {
-                            if let Some(rc) = find(zone).filter(|_| show_preedit) {
-                                if hover == zone {
-                                    s_round(hdc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1, 6, UI_HOVER, UI_HOVER);
-                                }
-                                s_text(hdc, f.icon, UI_TEXT2, rc.left, rc.top, rc.right, rc.bottom, glyph, T_CENTER);
-                            }
-                        }
-
-                        // 第 2 行：整句预览（点击整句上屏，或按 ↑ 键选中后按空格上屏），手动锁定的词以绿色标出
-                        if let Some(rc) = find(CandHitZone::CommitFullSentenceBtn) {
-                            if vm.full_sentence_selected {
-                                s_round(hdc, rc.left, rc.top + 1, rc.right, rc.bottom - 1, 6, UI_SELECTED, UI_SELECTED);
-                                let mid = (rc.top + rc.bottom) / 2;
-                                s_round(hdc, rc.left + 3, mid - 7, rc.left + 6, mid + 7, 3, UI_ACCENT, UI_ACCENT);
-                            } else if hover == CandHitZone::CommitFullSentenceBtn {
-                                s_round(hdc, rc.left, rc.top + 1, rc.right, rc.bottom - 1, 6, UI_HOVER, UI_HOVER);
-                            }
-                            SelectObject(hdc, f.small_b);
-                            let label_w = measure_text_width(hdc, "整句");
-                            let label_left = rc.left + 12;
-                            s_text(hdc, f.small_b, UI_ACCENT, label_left, rc.top, label_left + label_w + 2, rc.bottom, "整句", T_LINE);
-                            let hint_text = if vm.full_sentence_selected {
-                                Some(("空格上屏", UI_ACCENT))
-                            } else if vm.active_syllable_index.is_some() {
-                                Some(("↑ 整句", UI_MUTED))
-                            } else {
-                                None
-                            };
-                            let right_reserved = if let Some((ht, _)) = hint_text {
-                                SelectObject(hdc, f.small);
-                                measure_text_width(hdc, ht) + 14
-                            } else {
-                                4
-                            };
-                            let mut cur_x = label_left + label_w + 10;
-                            let max_x = rc.right - right_reserved;
-                            let unpinned_fg = if vm.full_sentence_selected { UI_TEXT } else { UI_TEXT2 };
-                            for (part, pinned) in &vm.full_sentence_parts {
-                                if part.is_empty() || cur_x >= max_x {
-                                    continue;
-                                }
-                                SelectObject(hdc, f.num);
-                                let w = measure_text_width(hdc, part);
-                                if *pinned {
-                                    let r = (cur_x + w + 10).min(max_x);
-                                    s_round(hdc, cur_x, rc.top + 3, r, rc.bottom - 3, 6, UI_PINNED_BG, UI_PINNED_BG);
-                                    s_text(hdc, f.num, UI_PINNED, cur_x + 5, rc.top, r, rc.bottom, part, T_LINE);
-                                    cur_x = r + 2;
-                                } else {
-                                    let r = (cur_x + w + 2).min(max_x);
-                                    s_text(hdc, f.num, unpinned_fg, cur_x, rc.top, r, rc.bottom, part, T_LINE);
-                                    cur_x += w;
-                                }
-                            }
-                            if let Some((ht, hcolor)) = hint_text {
-                                SelectObject(hdc, f.small);
-                                let hw = measure_text_width(hdc, ht);
-                                s_text(hdc, f.small, hcolor, rc.right - hw - 8, rc.top, rc.right - 6, rc.bottom, ht, T_LINE);
-                            }
-                        }
-
-                        let geo = cand_rows();
-                        fill_rect_color(hdc, 8, geo.div_y, cw - 8, geo.div_y + 1, UI_DIVIDER);
-
-                        if vertical {
-                            // 竖列候选（选中项绿色实底白字，参考主流手机/桌面输入法）
-                            for (idx, cand) in vm.visible_candidates.iter().enumerate() {
-                                let Some(rc) = find(CandHitZone::CandidateRow(idx)) else {
-                                    continue;
-                                };
-                                let is_sel = !vm.full_sentence_selected
-                                    && idx == vm.selected_candidate_index;
-                                let is_hover = hover == CandHitZone::CandidateRow(idx);
-                                if is_sel {
-                                    s_round(
-                                        hdc,
-                                        rc.left + 3,
-                                        rc.top + 1,
-                                        rc.right - 3,
-                                        rc.bottom,
-                                        8,
-                                        UI_VERT_SEL_BG,
-                                        UI_VERT_SEL_BG,
-                                    );
-                                } else if is_hover {
-                                    s_round(hdc, rc.left + 3, rc.top + 1, rc.right - 3, rc.bottom, 8, UI_HOVER, UI_HOVER);
-                                }
-                                let num = format!("{}", idx + 1);
-                                let num_col = if is_sel { UI_BG } else { UI_TEXT2 };
-                                let text_col = if is_sel { UI_BG } else { UI_TEXT };
-                                SelectObject(hdc, f.num);
-                                let num_w = measure_text_width(hdc, &num);
-                                s_text(
-                                    hdc,
-                                    f.num,
-                                    num_col,
-                                    rc.left + 16,
-                                    rc.top,
-                                    rc.left + 16 + num_w + 2,
-                                    rc.bottom,
-                                    &num,
-                                    T_LINE,
-                                );
-                                let text_l = rc.left + 16 + num_w + 12;
-                                let hint_col = if is_sel { UI_BG } else { UI_MUTED };
-                                if let Some(ref hint) = cand.pronunciation_hint {
-                                    SelectObject(hdc, f.cand);
-                                    let cw_txt = measure_text_width(hdc, &cand.text);
-                                    let text_r = (text_l + cw_txt + 2).min(rc.right - 10);
-                                    s_text(hdc, f.cand, text_col, text_l, rc.top, text_r, rc.bottom, &cand.text, T_LINE);
-                                    let hint_l = text_l + cw_txt + 5;
-                                    if hint_l < rc.right - 12 {
-                                        s_text(hdc, f.small, hint_col, hint_l, rc.top + 1, rc.right - 10, rc.bottom, hint, T_LINE);
-                                    }
-                                } else {
-                                    s_text(hdc, f.cand, text_col, text_l, rc.top, rc.right - 10, rc.bottom, &cand.text, T_LINE);
-                                }
-                                if cand.tag.contains("AI") {
-                                    s_ellipse(hdc, rc.right - 12, rc.top + 10, rc.right - 7, rc.top + 15, rgb(124, 58, 237));
-                                }
-                            }
-                        } else {
-                            // 横排候选（选中项浅灰蓝底 + 左侧蓝色竖条）
-                            for (idx, cand) in vm.visible_candidates.iter().enumerate() {
-                                let Some(rc) = find(CandHitZone::CandidateRow(idx)) else {
-                                    continue;
-                                };
-                                let is_sel = !vm.full_sentence_selected
-                                    && idx == vm.selected_candidate_index;
-                                let is_hover = hover == CandHitZone::CandidateRow(idx);
-                                let (t, b) = (rc.top + 3, rc.bottom - 3);
-                                if is_sel {
-                                    s_round(hdc, rc.left, t, rc.right, b, 6, UI_SELECTED, UI_SELECTED);
-                                    let mid = (t + b) / 2;
-                                    s_round(hdc, rc.left + 3, mid - 8, rc.left + 6, mid + 8, 3, UI_ACCENT, UI_ACCENT);
-                                } else if is_hover {
-                                    s_round(hdc, rc.left, t, rc.right, b, 6, UI_HOVER, UI_HOVER);
-                                }
-                                let num = format!("{}", idx + 1);
-                                SelectObject(hdc, f.num);
-                                let num_w = measure_text_width(hdc, &num);
-                                s_text(hdc, f.num, UI_TEXT2, rc.left + 14, rc.top, rc.left + 14 + num_w + 2, rc.bottom, &num, T_LINE);
-                                let text_l = rc.left + 14 + num_w + 6;
-                                if let Some(ref hint) = cand.pronunciation_hint {
-                                    SelectObject(hdc, f.cand);
-                                    let cw_txt = measure_text_width(hdc, &cand.text);
-                                    let text_r = (text_l + cw_txt + 2).min(rc.right - 10);
-                                    s_text(hdc, f.cand, UI_TEXT, text_l, rc.top, text_r, rc.bottom, &cand.text, T_LINE);
-                                    let hint_l = text_l + cw_txt + 5;
-                                    if hint_l < rc.right - 12 {
-                                        s_text(hdc, f.small, UI_MUTED, hint_l, rc.top + 1, rc.right - 10, rc.bottom, hint, T_LINE);
-                                    }
-                                } else {
-                                    s_text(hdc, f.cand, UI_TEXT, text_l, rc.top, rc.right - 10, rc.bottom, &cand.text, T_LINE);
-                                }
-                                if cand.tag.contains("AI") {
-                                    s_ellipse(hdc, rc.right - 9, t + 5, rc.right - 4, t + 10, rgb(124, 58, 237));
-                                }
-                            }
-                        }
-
-                        let has_prev = vm.page_index > 0;
-                        let has_next = (vm.page_index + 1) * vm.page_size.max(1) < vm.total_candidates;
-                        for (zone, glyph, enabled) in [
-                            (CandHitZone::PrevPageBtn, "◀", has_prev),
-                            (CandHitZone::NextPageBtn, "▶", has_next),
-                        ] {
-                            if let Some(rc) = find(zone) {
-                                if enabled && hover == zone {
-                                    s_round(hdc, rc.left + 1, rc.top, rc.right - 1, rc.bottom, 6, UI_HOVER, UI_HOVER);
-                                }
-                                s_text(hdc, f.arrow, if enabled { UI_TEXT2 } else { UI_DISABLED }, rc.left, rc.top, rc.right, rc.bottom, glyph, T_CENTER);
-                            }
-                        }
+                    if ghost.is_some() || vm.visible {
+                        let view = build_cand_view(st, &vm, ghost, hover, vertical);
+                        let layout = layout_cand_view(&view);
+                        let theme = cand_theme();
+                        let cf = cand_fonts_from_ui(f);
+                        // chrome=false：外框由 DWM 圆角 / draw_fallback_border 负责
+                        cand_ui::paint_cand(hdc, &view, &layout, &cf, &theme, 100, false);
                     }
                 }
             }
@@ -4810,7 +4565,6 @@ unsafe extern "system" fn wnd_proc_cand(
 }
 
 const WM_CAPTURECHANGED: u32 = 0x0215;
-const DT_RIGHT: u32 = 0x0002;
 
 /// 请求在鼠标离开窗口时收到 `WM_MOUSELEAVE`，以便清除悬停高亮
 unsafe fn track_mouse_leave(hwnd: isize) {
@@ -5321,6 +5075,69 @@ extern "system" {
     fn IsDialogMessageW(h_dlg: isize, lp_msg: *mut MSG) -> i32;
 }
 
+#[repr(C)]
+struct OpenFileNameW {
+    l_struct_size: u32,
+    hwnd_owner: isize,
+    h_instance: isize,
+    lpstr_filter: *const u16,
+    lpstr_custom_filter: *mut u16,
+    n_max_cust_filter: u32,
+    n_filter_index: u32,
+    lpstr_file: *mut u16,
+    n_max_file: u32,
+    lpstr_file_title: *mut u16,
+    n_max_file_title: u32,
+    lpstr_initial_dir: *const u16,
+    lpstr_title: *const u16,
+    flags: u32,
+    n_file_offset: u16,
+    n_file_extension: u16,
+    lpstr_def_ext: *const u16,
+    l_cust_data: isize,
+    lpfn_hook: isize,
+    lp_template_name: *const u16,
+    pv_reserved: *mut std::ffi::c_void,
+    dw_reserved: u32,
+    flags_ex: u32,
+}
+
+#[link(name = "comdlg32")]
+extern "system" {
+    fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+}
+
+/// 弹出系统文件选择框，挑选星语本地模型（.novaplugin 或 .gguf，按文件名/体积自动识别 Lite/Large/Ultra）。
+unsafe fn pick_nova_model_file(owner: isize) -> Option<PathBuf> {
+    let mut buf = vec![0u16; 4096];
+    let filter: Vec<u16> =
+        "星语模型 (*.novaplugin;*.gguf)\0*.novaplugin;*.gguf\0所有文件 (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+    let title: Vec<u16> = "选择星语模型文件（Nova 内置 / Lite / Large / Ultra）"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut ofn: OpenFileNameW = std::mem::zeroed();
+    ofn.l_struct_size = std::mem::size_of::<OpenFileNameW>() as u32;
+    ofn.hwnd_owner = owner;
+    ofn.lpstr_filter = filter.as_ptr();
+    ofn.n_filter_index = 1;
+    ofn.lpstr_file = buf.as_mut_ptr();
+    ofn.n_max_file = buf.len() as u32;
+    ofn.lpstr_title = title.as_ptr();
+    // OFN_HIDEREADONLY | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_EXPLORER
+    ofn.flags = 0x0000_0004 | 0x0000_0008 | 0x0000_0800 | 0x0000_1000 | 0x0008_0000;
+    if GetOpenFileNameW(&mut ofn) == 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    if len == 0 {
+        return None;
+    }
+    Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+}
+
 #[link(name = "gdi32")]
 extern "system" {
     fn CreatePen(i_style: i32, c_width: i32, color: u32) -> isize;
@@ -5484,8 +5301,45 @@ static SETTINGS_HAND_CTRLS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 // 内置模型卡片状态（0 = 无，1 = 0.5B，2 = 1.5B）。绘制时只读原子量，避免在 WM_DRAWITEM 中争用 GLOBAL_STATE 锁
 static ACTIVE_BUILTIN_TIER: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_BUILTIN_ENABLED: AtomicBool = AtomicBool::new(false);
+static ACTIVE_LOCAL_MODE: AtomicUsize = AtomicUsize::new(0);
 static DOWNLOADING_TIER: AtomicUsize = AtomicUsize::new(0);
-static MODEL_TILE_HWNDS: [AtomicIsize; 2] = [AtomicIsize::new(0), AtomicIsize::new(0)];
+static DOWNLOADING_NOVA_TIER: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_NOVA_TIER: AtomicUsize = AtomicUsize::new(0);
+static MODEL_TILE_HWNDS: [AtomicIsize; 6] = [
+    AtomicIsize::new(0),
+    AtomicIsize::new(0),
+    AtomicIsize::new(0),
+    AtomicIsize::new(0),
+    AtomicIsize::new(0),
+    AtomicIsize::new(0),
+];
+
+fn local_mode_slot(mode: LocalModelMode) -> usize {
+    match mode {
+        LocalModelMode::Off => 0,
+        LocalModelMode::QwenRerank => 1,
+        LocalModelMode::NovaGpt2 => 2,
+    }
+}
+
+fn nova_tier_slot(tier: NovaModelTier) -> usize {
+    match tier {
+        NovaModelTier::Gpt2V1 => 1,
+        NovaModelTier::Gpt2Lite => 2,
+        NovaModelTier::Qwen3Large => 3,
+        NovaModelTier::Qwen3Ultra => 4,
+    }
+}
+
+fn nova_tile_tier(id: isize) -> Option<NovaModelTier> {
+    match id {
+        ID_BTN_PRESET_NOVA_V1 => Some(NovaModelTier::Gpt2V1),
+        ID_BTN_PRESET_NOVA_GPT2 => Some(NovaModelTier::Gpt2Lite),
+        ID_BTN_PRESET_NOVA_LARGE => Some(NovaModelTier::Qwen3Large),
+        ID_BTN_PRESET_NOVA_ULTRA => Some(NovaModelTier::Qwen3Ultra),
+        _ => None,
+    }
+}
 
 fn tier_slot(t: BuiltinModelTier) -> usize {
     match t {
@@ -5513,15 +5367,133 @@ unsafe fn invalidate_model_tiles() {
 
 /// 根据当前配置刷新「内置本地模型」卡片的选中态
 unsafe fn refresh_builtin_tier_state(cfg: &ImePersistentConfig) {
+    ACTIVE_LOCAL_MODE.store(local_mode_slot(cfg.local_model_mode), Ordering::Relaxed);
     let ai = &cfg.ai_config;
-    let slot = if ai.provider == AiProvider::LocalQwen && ai.api_base.contains("18434") {
+    let qwen_active = cfg.local_model_mode == LocalModelMode::QwenRerank;
+    let slot = if qwen_active && ai.provider == AiProvider::LocalQwen && ai.api_base.contains("18434") {
         BuiltinModelTier::from_model_id(&ai.model).map(tier_slot).unwrap_or(0)
     } else {
         0
     };
     ACTIVE_BUILTIN_TIER.store(slot, Ordering::Relaxed);
-    ACTIVE_BUILTIN_ENABLED.store(ai.enabled, Ordering::Relaxed);
+    ACTIVE_BUILTIN_ENABLED.store(qwen_active && ai.enabled, Ordering::Relaxed);
+    let nova_slot = if cfg.local_model_mode == LocalModelMode::NovaGpt2 {
+        ManagedLocalLlm::nova_tier_for_config(&cfg.nova_config)
+            .map(nova_tier_slot)
+            .unwrap_or(1)
+    } else {
+        0
+    };
+    ACTIVE_NOVA_TIER.store(nova_slot, Ordering::Relaxed);
     invalidate_model_tiles();
+}
+
+unsafe fn apply_local_mode_ui(ctrls: &SettingsControls, mode: LocalModelMode) {
+    set_toggle(ctrls.btn_local_off, mode == LocalModelMode::Off);
+    set_toggle(ctrls.btn_local_qwen, mode == LocalModelMode::QwenRerank);
+    set_toggle(ctrls.btn_local_gpt2, mode == LocalModelMode::NovaGpt2);
+}
+
+/// 构造 Nova 生成器：GPT-2 charmap 路线优先安装进程内前缀树打分器。
+/// 本地垫片 / DLL 不可用时保留原 HTTP 回退，不让输入法整体失效。
+fn build_nova_generator(config: &NovaConfig, lexicon: &CompiledLexicon) -> Result<NovaGenerator, String> {
+    let mut generator = NovaGenerator::new(config.clone(), lexicon)?;
+    NOVA_INPROC_ACTIVE.store(false, Ordering::Relaxed);
+
+    if config.engine != NovaEngine::Gpt2Charmap || !NovaLlmScorer::is_supported() {
+        return Ok(generator);
+    }
+    let Some(model_path) = ManagedLocalLlm::nova_model_path(config) else {
+        return Ok(generator);
+    };
+    match NovaLlmScorer::load_for_nova(&model_path, config.beam_width) {
+        Ok(scorer) => {
+            generator.set_scorer(Some(Arc::new(scorer) as Arc<dyn ime_ai::NovaScorer>));
+            NOVA_INPROC_ACTIVE.store(true, Ordering::Relaxed);
+        }
+        Err(e) => {
+            // 进程内后端初始化失败（例如旧安装包未带 ime_llm_shim.dll）：退回 HTTP。
+            NOVA_INPROC_ACTIVE.store(false, Ordering::Relaxed);
+            eprintln!("[nova] in-process scorer unavailable, fallback to HTTP: {e}");
+        }
+    }
+    Ok(generator)
+}
+
+/// 当前是否正在使用进程内 Nova（设置页诊断用）。
+fn nova_inproc_active() -> bool {
+    NOVA_INPROC_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// 模式切换后重建 Nova 调度器；Qwen / 关闭模式下彻底卸载。
+unsafe fn sync_nova_generator(st: &mut GlobalImeState) -> Result<(), String> {
+    if st.persistent_cfg.local_model_mode != LocalModelMode::NovaGpt2 {
+        st.session.set_nova_generator(None);
+        NOVA_INPROC_ACTIVE.store(false, Ordering::Relaxed);
+        return Ok(());
+    }
+    let tier = ManagedLocalLlm::nova_tier_for_config(&st.persistent_cfg.nova_config)
+        .unwrap_or(NovaModelTier::Gpt2V1);
+    ManagedLocalLlm::apply_nova_tier_config(&mut st.persistent_cfg.nova_config, tier)?;
+    match build_nova_generator(&st.persistent_cfg.nova_config, &st.lexicon) {
+        Ok(generator) => {
+            st.session.set_nova_generator(Some(generator));
+            Ok(())
+        }
+        Err(e) => {
+            st.session.set_nova_generator(None);
+            Err(e)
+        }
+    }
+}
+
+/// 后台下载并启动指定档位的星语模型；返回 false 表示已有下载/启动任务在跑。
+unsafe fn start_nova_tier_download(tier: NovaModelTier, lbl: isize) -> bool {
+    if DOWNLOAD_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+        set_ctrl_text(lbl, "内置模型正在后台下载或启动，请稍候…");
+        return false;
+    }
+    DOWNLOADING_NOVA_TIER.store(nova_tier_slot(tier), Ordering::Relaxed);
+    invalidate_model_tiles();
+    std::thread::spawn(move || {
+        let mut nova_cfg = GLOBAL_STATE
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|st| st.persistent_cfg.nova_config.clone()))
+            .unwrap_or_default();
+        let res = ManagedLocalLlm::download_and_start_nova_tier(&mut nova_cfg, tier, |m| unsafe {
+            set_ctrl_text(lbl, m);
+        });
+        DOWNLOADING_NOVA_TIER.store(0, Ordering::Relaxed);
+        DOWNLOAD_IN_PROGRESS.store(false, Ordering::SeqCst);
+        unsafe {
+            match res {
+                Ok(()) => {
+                    let mut generator_ok = true;
+                    if let Ok(mut guard) = GLOBAL_STATE.lock() {
+                        if let Some(st) = guard.as_mut() {
+                            st.persistent_cfg.local_model_mode = LocalModelMode::NovaGpt2;
+                            st.persistent_cfg.nova_config = nova_cfg;
+                            st.persistent_cfg.normalize_model_mode();
+                            st.session.apply_persistent_config(&st.persistent_cfg);
+                            if let Err(e) = sync_nova_generator(st) {
+                                generator_ok = false;
+                                set_ctrl_text(lbl, &format!("模型已下载，但生成器加载失败：{e}"));
+                            }
+                            let _ = st.persistent_cfg.save();
+                        }
+                    }
+                    refresh_builtin_tier_state(&ImePersistentConfig::load_or_default());
+                    sync_ui_windows();
+                    if generator_ok {
+                        set_ctrl_text(lbl, &format!("已启用 {}。", tier.display_name()));
+                    }
+                }
+                Err(e) => set_ctrl_text(lbl, &format!("{} 下载或启动失败：{e}", tier.display_name())),
+            }
+        }
+    });
+    true
 }
 
 fn sres() -> SettingsRes {
@@ -5958,8 +5930,9 @@ unsafe fn paint_settings(hwnd: isize) {
 }
 
 unsafe fn paint_page_ai(hdc: isize, r: &SettingsRes) {
-    // 卡片 1：总开关（开关控件铺满卡片内部）
-    s_card(hdc, 78, 134);
+    // 卡片 1：本地模型模式，三选一
+    s_card(hdc, 78, 138);
+    s_text(hdc, r.f_heading, C_TEXT, IN_L, 90, IN_L + 122, 118, "本地模型模式", T_LINE);
 
     // 卡片 2：内置本地模型（一键下载并运行于 127.0.0.1:18434）
     s_card(hdc, 146, 270);
@@ -5974,7 +5947,7 @@ unsafe fn paint_page_ai(hdc: isize, r: &SettingsRes) {
         184,
         IN_R,
         202,
-        "自动下载 llama.cpp（Vulkan GPU 加速）与 Qwen2.5 GGUF 模型，后台运行于 127.0.0.1:18434",
+        "Qwen 走候选重排；星语 Nova 内置/Lite/Large/Ultra 走整句重选。同一时刻只运行一个模型，共用 127.0.0.1:18434",
         T_LINE,
     );
 
@@ -6014,7 +5987,7 @@ unsafe fn paint_page_ai(hdc: isize, r: &SettingsRes) {
         463,
         IN_R - 8,
         479,
-        "推荐本地模型 · 内置 Qwen2.5-1.5B（首选）/ Ollama qwen2.5:1.5b 或 qwen3:1.7b",
+        "星语模式推荐 Nova-1 Large/Ultra（Qwen3），Lite 为轻量 GPT-2；各模型互斥，同一时刻只运行一个",
         T_LINE,
     );
     s_text(
@@ -6633,8 +6606,16 @@ unsafe fn settings_draw_item_inner(dis: &DRAWITEMSTRUCT, rc: &RECT) {
     }
 
     // 候选与界面：横排/纵向、字体、预编辑显示方式（统一的可选卡片，支持两行说明）
-    if matches!(id, ID_BTN_LAYOUT_H | ID_BTN_LAYOUT_V | ID_BTN_PREEDIT_RAW | ID_BTN_PREEDIT_PINYIN)
-        || (ID_BTN_FONT_BASE..ID_BTN_FONT_BASE + 4).contains(&id)
+    if matches!(
+        id,
+        ID_BTN_LAYOUT_H
+            | ID_BTN_LAYOUT_V
+            | ID_BTN_PREEDIT_RAW
+            | ID_BTN_PREEDIT_PINYIN
+            | ID_BTN_LOCAL_OFF
+            | ID_BTN_LOCAL_QWEN
+            | ID_BTN_LOCAL_GPT2
+    ) || (ID_BTN_FONT_BASE..ID_BTN_FONT_BASE + 4).contains(&id)
     {
         let on = get_toggle(dis.hwnd_item);
         let (fill, border, fg) = if on {
@@ -6699,6 +6680,44 @@ unsafe fn settings_draw_item_inner(dis: &DRAWITEMSTRUCT, rc: &RECT) {
         };
         s_round(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, fill, border);
         s_text(hdc, r.f_body_bold, C_TEXT, rc.left, rc.top, rc.right, rc.bottom, &text, T_CENTER);
+        return;
+    }
+
+    if let Some(tier) = nova_tile_tier(id) {
+        let slot = nova_tier_slot(tier);
+        let mode_selected =
+            ACTIVE_LOCAL_MODE.load(Ordering::Relaxed) == local_mode_slot(LocalModelMode::NovaGpt2);
+        let downloading = DOWNLOADING_NOVA_TIER.load(Ordering::Relaxed) == slot;
+        let downloaded = ManagedLocalLlm::is_nova_tier_downloaded(tier);
+        let active = mode_selected && ACTIVE_NOVA_TIER.load(Ordering::Relaxed) == slot && downloaded;
+        let (fill, border, title_col, title_font) = if active || downloading {
+            (C_ACCENT_SOFT, C_ACCENT, C_ACCENT, r.f_body_bold)
+        } else if pressed {
+            (C_PRESSED, C_INPUT_BORDER, C_TEXT, r.f_body_bold)
+        } else {
+            (C_CARD, C_INPUT_BORDER, C_TEXT, r.f_body_bold)
+        };
+        s_round(hdc, rc.left, rc.top, rc.right, rc.bottom, 10, fill, border);
+        if active || downloading {
+            s_round(hdc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1, 9, fill, border);
+        }
+        let (sub, sub_col) = if downloading {
+            ("下载中…".to_string(), C_ACCENT)
+        } else if active {
+            ("使用中".to_string(), C_GREEN)
+        } else if downloaded {
+            ("已下载 · 切换".to_string(), C_MUTED)
+        } else {
+            (format!("下载 {}", tier.approx_size()), C_MUTED)
+        };
+        s_text(hdc, title_font, title_col, rc.left + 8, rc.top + 5, rc.right - 6, rc.top + 24, &text, T_LINE);
+        s_text(hdc, r.f_small, sub_col, rc.left + 8, rc.top + 24, rc.right - 6, rc.bottom - 5, &sub, T_LINE);
+        if active {
+            let cy = rc.top + 14;
+            let cx = rc.right - 14;
+            s_ellipse(hdc, cx - 7, cy - 7, cx + 7, cy + 7, C_ACCENT);
+            s_text(hdc, r.f_small, C_CARD, cx - 7, cy - 7, cx + 7, cy + 7, "✓", T_CENTER);
+        }
         return;
     }
 
@@ -6780,9 +6799,23 @@ unsafe fn settings_draw_item_inner(dis: &DRAWITEMSTRUCT, rc: &RECT) {
 
 unsafe fn populate_settings_controls(ctrls: &SettingsControls, cfg: &ImePersistentConfig) {
     refresh_builtin_tier_state(cfg);
-    set_toggle(ctrls.chk_ai_enabled, cfg.ai_config.enabled);
+    apply_local_mode_ui(ctrls, cfg.local_model_mode);
     set_ctrl_text(ctrls.edt_api_base, &cfg.ai_config.api_base);
-    set_ctrl_text(ctrls.edt_model, &cfg.ai_config.model);
+    // 星语模式下的模型名称由当前 Nova 档位决定，不能继续显示 Qwen 的内置模型名
+    let model_text = if cfg.local_model_mode == LocalModelMode::NovaGpt2 {
+        let base = ManagedLocalLlm::nova_tier_for_config(&cfg.nova_config)
+            .unwrap_or(NovaModelTier::Gpt2V1)
+            .model_id()
+            .to_string();
+        if nova_inproc_active() {
+            format!("{base}（进程内）")
+        } else {
+            base
+        }
+    } else {
+        cfg.ai_config.model.clone()
+    };
+    set_ctrl_text(ctrls.edt_model, &model_text);
 
     let f = &cfg.fuzzy_config;
     set_toggle(ctrls.chk_z_zh, f.z_zh && f.c_ch && f.s_sh);
@@ -6810,10 +6843,20 @@ unsafe fn populate_settings_controls(ctrls: &SettingsControls, cfg: &ImePersiste
 }
 
 unsafe fn read_settings_controls_into_cfg(ctrls: &SettingsControls, cfg: &mut ImePersistentConfig) {
-    cfg.ai_config.enabled = get_toggle(ctrls.chk_ai_enabled);
+    cfg.local_model_mode = if get_toggle(ctrls.btn_local_gpt2) {
+        LocalModelMode::NovaGpt2
+    } else if get_toggle(ctrls.btn_local_qwen) {
+        LocalModelMode::QwenRerank
+    } else {
+        LocalModelMode::Off
+    };
+    cfg.normalize_model_mode();
     cfg.ai_config.provider = AiProvider::LocalQwen;
     cfg.ai_config.api_base = get_ctrl_text(ctrls.edt_api_base);
-    cfg.ai_config.model = get_ctrl_text(ctrls.edt_model);
+    // 星语模式下「模型名称」只是当前档位的展示值，不覆盖 Qwen 侧的配置，切回 Qwen 时仍保留原模型名
+    if cfg.local_model_mode != LocalModelMode::NovaGpt2 {
+        cfg.ai_config.model = get_ctrl_text(ctrls.edt_model);
+    }
 
     let z_zh = get_toggle(ctrls.chk_z_zh);
     let an_ang = get_toggle(ctrls.chk_an_ang);
@@ -7662,19 +7705,51 @@ unsafe extern "system" fn wnd_proc_settings(
             let _btn_open_lex_dir = btn("打开词库目录", IN_R - 128, 396, 128, 32, ID_BTN_OPEN_LEX_DIR, PAGE_LIB);
 
             // ---- 第 4 页：智能选词 ----
-            let chk_ai_enabled = btn(
-                "启用本地大模型智能选词重排\n纯本机离线异步运行，绝不联网上传；关闭时仍由端侧轻量模型辅助选词",
-                IN_L,
-                84,
-                IN_R - IN_L,
-                44,
-                ID_CHK_AI_ENABLED,
+            let mode_left = IN_L + 130;
+            let mode_w = (IN_R - mode_left - 16) / 3;
+            let btn_local_off = btn("关闭", mode_left, 90, mode_w, 36, ID_BTN_LOCAL_OFF, PAGE_AI);
+            let btn_local_qwen = btn(
+                "Qwen 重排",
+                mode_left + mode_w + 8,
+                90,
+                mode_w,
+                36,
+                ID_BTN_LOCAL_QWEN,
                 PAGE_AI,
             );
-            let tile_05 = btn("Qwen2.5-0.5B · 极速版", IN_L, 210, 264, 46, ID_BTN_PRESET_QWEN05B, PAGE_AI);
-            let tile_15 = btn("Qwen2.5-1.5B · 推荐", IN_L + 276, 210, 264, 46, ID_BTN_PRESET_QWEN15B, PAGE_AI);
+            let btn_local_gpt2 = btn(
+                "星语模型",
+                mode_left + (mode_w + 8) * 2,
+                90,
+                mode_w,
+                36,
+                ID_BTN_LOCAL_GPT2,
+                PAGE_AI,
+            );
+            let tile_gap = 5;
+            let tile_w = (IN_R - IN_L - tile_gap * 5) / 6;
+            let tile_x = |i: i32| IN_L + (tile_w + tile_gap) * i;
+            let tile_05 = btn("Qwen 0.5B", tile_x(0), 210, tile_w, 46, ID_BTN_PRESET_QWEN05B, PAGE_AI);
+            let tile_15 = btn("Qwen 1.5B", tile_x(1), 210, tile_w, 46, ID_BTN_PRESET_QWEN15B, PAGE_AI);
+            let tile_nova_v1 = btn("Nova 内置", tile_x(2), 210, tile_w, 46, ID_BTN_PRESET_NOVA_V1, PAGE_AI);
+            let tile_nova_lite = btn("Nova Lite", tile_x(3), 210, tile_w, 46, ID_BTN_PRESET_NOVA_GPT2, PAGE_AI);
+            let tile_nova_large = btn("Nova Large", tile_x(4), 210, tile_w, 46, ID_BTN_PRESET_NOVA_LARGE, PAGE_AI);
+            let tile_nova_ultra = btn("Nova Ultra", tile_x(5), 210, tile_w, 46, ID_BTN_PRESET_NOVA_ULTRA, PAGE_AI);
             MODEL_TILE_HWNDS[0].store(tile_05, Ordering::Relaxed);
             MODEL_TILE_HWNDS[1].store(tile_15, Ordering::Relaxed);
+            MODEL_TILE_HWNDS[2].store(tile_nova_v1, Ordering::Relaxed);
+            MODEL_TILE_HWNDS[3].store(tile_nova_lite, Ordering::Relaxed);
+            MODEL_TILE_HWNDS[4].store(tile_nova_large, Ordering::Relaxed);
+            MODEL_TILE_HWNDS[5].store(tile_nova_ultra, Ordering::Relaxed);
+            btn(
+                "本地导入…",
+                IN_R - 112,
+                155,
+                112,
+                28,
+                ID_BTN_IMPORT_NOVA_GPT2,
+                PAGE_AI,
+            );
             let edt_api_base = edit(EDIT_ROWS[0].1, ID_EDT_API_BASE, PAGE_AI);
             let edt_model = edit(EDIT_ROWS[1].1, ID_EDT_MODEL, PAGE_AI);
             btn("探测本机服务", FIELD_L, ACT_Y, 128, 30, ID_BTN_PROBE_LOCAL, PAGE_AI);
@@ -7702,7 +7777,9 @@ unsafe extern "system" fn wnd_proc_settings(
             btn("保存设置", CARD_R - 96, FOOTER_Y + 14, 96, 32, ID_BTN_SAVE, PAGE_ALWAYS);
 
             let ctrls = SettingsControls {
-                chk_ai_enabled,
+                btn_local_off,
+                btn_local_qwen,
+                btn_local_gpt2,
                 edt_api_base,
                 edt_model,
                 chk_z_zh: fuzzy_hwnds[0],
@@ -8003,6 +8080,116 @@ unsafe extern "system" fn wnd_proc_settings(
                 ID_BTN_PREEDIT_SIZE_INC => bump_pending_app(&ctrls.cand, |a| {
                     a.preedit_font_size = a.preedit_font_size.saturating_add(1)
                 }),
+                ID_BTN_LOCAL_OFF => apply_local_mode_ui(&ctrls, LocalModelMode::Off),
+                ID_BTN_LOCAL_QWEN => {
+                    apply_local_mode_ui(&ctrls, LocalModelMode::QwenRerank);
+                    let model = GLOBAL_STATE
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|st| st.persistent_cfg.ai_config.model.clone()))
+                        .unwrap_or_default();
+                    if !model.trim().is_empty() {
+                        set_ctrl_text(ctrls.edt_model, &model);
+                    }
+                }
+                ID_BTN_LOCAL_GPT2 => {
+                    apply_local_mode_ui(&ctrls, LocalModelMode::NovaGpt2);
+                    let tier = GLOBAL_STATE
+                        .lock()
+                        .ok()
+                        .and_then(|g| {
+                            g.as_ref()
+                                .and_then(|st| ManagedLocalLlm::nova_tier_for_config(&st.persistent_cfg.nova_config))
+                        })
+                        .unwrap_or(NovaModelTier::Gpt2V1);
+                    set_ctrl_text(ctrls.edt_api_base, MANAGED_LLM_BASE_URL);
+                    set_ctrl_text(ctrls.edt_model, tier.model_id());
+                }
+                ID_BTN_PRESET_NOVA_V1
+                | ID_BTN_PRESET_NOVA_GPT2
+                | ID_BTN_PRESET_NOVA_LARGE
+                | ID_BTN_PRESET_NOVA_ULTRA => {
+                    let tier = nova_tile_tier(id).unwrap_or(NovaModelTier::Gpt2V1);
+                    apply_local_mode_ui(&ctrls, LocalModelMode::NovaGpt2);
+                    set_ctrl_text(ctrls.edt_api_base, MANAGED_LLM_BASE_URL);
+                    set_ctrl_text(ctrls.edt_model, tier.model_id());
+                    if ACTIVE_LOCAL_MODE.load(Ordering::Relaxed) == local_mode_slot(LocalModelMode::NovaGpt2)
+                        && ACTIVE_NOVA_TIER.load(Ordering::Relaxed) == nova_tier_slot(tier)
+                        && ManagedLocalLlm::is_server_running()
+                    {
+                        set_ctrl_text(
+                            ctrls.lbl_status,
+                            &format!("{} 已启用，无需重复下载。", tier.display_name()),
+                        );
+                        return 0;
+                    }
+                    start_nova_tier_download(tier, ctrls.lbl_status);
+                }
+                ID_BTN_IMPORT_NOVA_GPT2 => {
+                    let Some(path) = pick_nova_model_file(hwnd) else {
+                        return 0;
+                    };
+                    if DOWNLOAD_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+                        set_ctrl_text(ctrls.lbl_status, "内置模型正在后台下载或启动，请稍候…");
+                        return 0;
+                    }
+                    let tier = ManagedLocalLlm::detect_nova_tier_from_name(&path)
+                        .unwrap_or(NovaModelTier::Gpt2V1);
+                    DOWNLOADING_NOVA_TIER.store(nova_tier_slot(tier), Ordering::Relaxed);
+                    invalidate_model_tiles();
+                    apply_local_mode_ui(&ctrls, LocalModelMode::NovaGpt2);
+                    let lbl = ctrls.lbl_status;
+                    set_ctrl_text(lbl, &format!("正在导入本地星语模型（{}）…", tier.display_name()));
+                    std::thread::spawn(move || {
+                        let mut nova_cfg = GLOBAL_STATE
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|st| st.persistent_cfg.nova_config.clone()))
+                            .unwrap_or_default();
+                        let res = (|| -> Result<(), String> {
+                            ManagedLocalLlm::import_nova_model_local(&path, tier)?;
+                            ManagedLocalLlm::apply_nova_tier_config(&mut nova_cfg, tier)?;
+                            unsafe {
+                                set_ctrl_text(lbl, "正在启动星语整句模型…");
+                            }
+                            ManagedLocalLlm::start_server_for_nova(&nova_cfg)
+                        })();
+                        DOWNLOADING_NOVA_TIER.store(0, Ordering::Relaxed);
+                        DOWNLOAD_IN_PROGRESS.store(false, Ordering::SeqCst);
+                        unsafe {
+                            match res {
+                                Ok(()) => {
+                                    let mut generator_ok = true;
+                                    if let Ok(mut guard) = GLOBAL_STATE.lock() {
+                                        if let Some(st) = guard.as_mut() {
+                                            st.persistent_cfg.local_model_mode = LocalModelMode::NovaGpt2;
+                                            st.persistent_cfg.nova_config = nova_cfg;
+                                            st.persistent_cfg.normalize_model_mode();
+                                            st.session.apply_persistent_config(&st.persistent_cfg);
+                                            if let Err(e) = sync_nova_generator(st) {
+                                                generator_ok = false;
+                                                set_ctrl_text(
+                                                    lbl,
+                                                    &format!("模型已导入，但生成器加载失败：{e}"),
+                                                );
+                                            }
+                                            let _ = st.persistent_cfg.save();
+                                        }
+                                    }
+                                    refresh_builtin_tier_state(&ImePersistentConfig::load_or_default());
+                                    sync_ui_windows();
+                                    if generator_ok {
+                                        set_ctrl_text(
+                                            lbl,
+                                            &format!("已从本地导入并启用 {}。", tier.display_name()),
+                                        );
+                                    }
+                                }
+                                Err(e) => set_ctrl_text(lbl, &format!("本地导入失败：{e}")),
+                            }
+                        }
+                    });
+                }
                 ID_BTN_PRESET_QWEN15B | ID_BTN_PRESET_QWEN05B => {
                     let tier = if id == ID_BTN_PRESET_QWEN15B {
                         BuiltinModelTier::Qwen15B
@@ -8027,7 +8214,7 @@ unsafe extern "system" fn wnd_proc_settings(
                     invalidate_model_tiles();
                     set_ctrl_text(ctrls.edt_api_base, MANAGED_LLM_BASE_URL);
                     set_ctrl_text(ctrls.edt_model, tier.model_id());
-                    set_toggle(ctrls.chk_ai_enabled, true);
+                    apply_local_mode_ui(&ctrls, LocalModelMode::QwenRerank);
 
                     let lbl = ctrls.lbl_status;
                     std::thread::spawn(move || {
@@ -8041,10 +8228,11 @@ unsafe extern "system" fn wnd_proc_settings(
                                 Ok(()) => {
                                     if let Ok(mut guard) = GLOBAL_STATE.lock() {
                                         if let Some(st) = guard.as_mut() {
+                                            st.persistent_cfg.local_model_mode = LocalModelMode::QwenRerank;
                                             st.persistent_cfg.ai_config.provider = AiProvider::LocalQwen;
                                             st.persistent_cfg.ai_config.api_base = MANAGED_LLM_BASE_URL.to_string();
                                             st.persistent_cfg.ai_config.model = tier.model_id().to_string();
-                                            st.persistent_cfg.ai_config.enabled = true;
+                                            st.persistent_cfg.normalize_model_mode();
                                             st.session.apply_persistent_config(&st.persistent_cfg);
                                             let _ = st.persistent_cfg.save();
                                         }
@@ -8080,7 +8268,7 @@ unsafe extern "system" fn wnd_proc_settings(
                         }
                         if let Some(url) = found_url {
                             set_ctrl_text(ctrls.edt_api_base, &url);
-                            set_toggle(ctrls.chk_ai_enabled, true);
+                            apply_local_mode_ui(&ctrls, LocalModelMode::QwenRerank);
                         }
                         set_ctrl_text(ctrls.lbl_status, &summary.join("  ·  "));
                     });
@@ -8198,40 +8386,86 @@ unsafe extern "system" fn wnd_proc_settings(
                         return 0;
                     }
                     updated_cfg.ai_config.sanitize_local_only();
-                    let next_enabled = updated_cfg.ai_config.enabled;
+                    let next_mode = updated_cfg.local_model_mode;
                     let next_api_base = updated_cfg.ai_config.api_base.clone();
                     let next_model = updated_cfg.ai_config.model.clone();
+                    let next_nova_tier = ManagedLocalLlm::nova_tier_for_config(&updated_cfg.nova_config)
+                        .unwrap_or(NovaModelTier::Gpt2V1);
+                    let need_nova_download = next_mode == LocalModelMode::NovaGpt2
+                        && !ManagedLocalLlm::is_nova_tier_downloaded(next_nova_tier);
                     let mut saved_msg = None;
                     if let Ok(mut guard) = GLOBAL_STATE.lock() {
                         if let Some(st) = guard.as_mut() {
                             st.persistent_cfg = updated_cfg;
+                            if next_mode == LocalModelMode::NovaGpt2 {
+                                let _ = ManagedLocalLlm::apply_nova_tier_config(
+                                    &mut st.persistent_cfg.nova_config,
+                                    next_nova_tier,
+                                );
+                            }
                             st.session.apply_persistent_config(&st.persistent_cfg);
+                            if need_nova_download {
+                                st.session.set_nova_generator(None);
+                            } else if let Err(e) = sync_nova_generator(st) {
+                                saved_msg = Some(format!("本地模型模式已保存，但 Nova 生成器加载失败：{e}"));
+                            }
                             set_cand_appearance(&st.persistent_cfg.candidate_appearance);
                             apply_cand_window_style(st.hwnd_cand, &st.persistent_cfg.candidate_appearance);
                             refresh_builtin_tier_state(&st.persistent_cfg);
                             let ok = st.persistent_cfg.save().is_ok();
-                            saved_msg = Some(if ok {
-                                format!(
-                                    "设置已保存并生效。当前：{} · {}，本地大模型重排{}。",
-                                    st.persistent_cfg.ai_config.provider.short_tag(),
-                                    st.persistent_cfg.ai_config.model,
-                                    if st.persistent_cfg.ai_config.enabled { "已开启" } else { "已关闭" }
-                                )
-                            } else {
-                                "设置已生效，但写入 ime_config.json 失败，请检查磁盘权限。".to_string()
-                            });
+                            if saved_msg.is_none() {
+                                saved_msg = Some(if ok {
+                                    if need_nova_download {
+                                        format!(
+                                            "设置已保存。本地模型模式：星语模型（{}），正在下载模型…",
+                                            next_nova_tier.display_name()
+                                        )
+                                    } else {
+                                        format!(
+                                            "设置已保存并生效。本地模型模式：{}。",
+                                            st.persistent_cfg.local_model_mode.label()
+                                        )
+                                    }
+                                } else {
+                                    "设置已生效，但写入 ime_config.json 失败，请检查磁盘权限。".to_string()
+                                });
+                            }
                         }
                     }
-                    if next_enabled && next_api_base.contains("18434") {
-                        ManagedLocalLlm::auto_start_if_configured(&next_api_base, &next_model, true);
-                    } else if (!next_enabled || !next_api_base.contains("18434"))
-                        && !DOWNLOAD_IN_PROGRESS.load(Ordering::SeqCst)
-                    {
-                        std::thread::spawn(|| {
-                            if ManagedLocalLlm::is_server_running() {
-                                ManagedLocalLlm::stop_server();
+                    match next_mode {
+                        LocalModelMode::QwenRerank if next_api_base.contains("18434") => {
+                            ManagedLocalLlm::auto_start_if_configured(&next_api_base, &next_model, true);
+                        }
+                        LocalModelMode::NovaGpt2 if need_nova_download => {
+                            if !start_nova_tier_download(next_nova_tier, ctrls.lbl_status) {
+                                saved_msg = Some(
+                                    "已保存星语模式，但当前有其它内置模型任务在运行，请稍后点击模型卡片下载。"
+                                        .to_string(),
+                                );
                             }
-                        });
+                        }
+                        LocalModelMode::NovaGpt2 => {
+                            if !DOWNLOAD_IN_PROGRESS.load(Ordering::SeqCst) {
+                                ManagedLocalLlm::stop_server();
+                                let cfg = GLOBAL_STATE
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.as_ref().map(|st| st.persistent_cfg.nova_config.clone()))
+                                    .unwrap_or_default();
+                                std::thread::spawn(move || {
+                                    let _ = ManagedLocalLlm::start_server_for_nova(&cfg);
+                                });
+                            }
+                        }
+                        _ => {
+                            if !DOWNLOAD_IN_PROGRESS.load(Ordering::SeqCst) {
+                                std::thread::spawn(|| {
+                                    if ManagedLocalLlm::is_server_running() {
+                                        ManagedLocalLlm::stop_server();
+                                    }
+                                });
+                            }
+                        }
                     }
                     if let Some(m) = saved_msg {
                         set_ctrl_text(ctrls.lbl_status, &m);
@@ -8327,25 +8561,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let lexicon = CompiledLexicon::load_or_build_default(&fallback_root)?;
     let entry_count = lexicon.entry_count();
     LEXICON_ENTRY_COUNT.store(entry_count, Ordering::Relaxed);
-    let persistent_cfg = ImePersistentConfig::load_or_default();
+    let mut persistent_cfg = ImePersistentConfig::load_or_default();
     // 候选栏外观（字体、行高、不透明度、预编辑显示）在绘制前就要就位
     set_cand_appearance(&persistent_cfg.candidate_appearance);
-    let mut core = ImeCoreEngine::new(lexicon);
+    // Nova 整句生成器按配置显式安装；配置关闭或词库/服务异常时静默回退到原有路径。
+    let nova_generator = if persistent_cfg.local_model_mode == LocalModelMode::NovaGpt2 {
+        let tier = ManagedLocalLlm::nova_tier_for_config(&persistent_cfg.nova_config)
+            .unwrap_or(NovaModelTier::Gpt2V1);
+        let _ = ManagedLocalLlm::apply_nova_tier_config(&mut persistent_cfg.nova_config, tier);
+        build_nova_generator(&persistent_cfg.nova_config, &lexicon).ok()
+    } else {
+        None
+    };
+    let mut core = ImeCoreEngine::new(lexicon.clone());
     core.fuzzy_config = persistent_cfg.fuzzy_config.clone();
     core.set_shuangpin(persistent_cfg.shuangpin);
     let ai = DualModeAiOrchestrator::new(persistent_cfg.ai_config.clone(), AiPolicy::desktop());
     if !is_self_test {
         // 仅真实运行的全局服务读写个人记忆词库，并在已配置内置本地模型时自动拉起后台推理引擎
         core.enable_persistence(ime_core::UserDict::default_storage_path());
-        ManagedLocalLlm::auto_start_if_configured(
-            &persistent_cfg.ai_config.api_base,
-            &persistent_cfg.ai_config.model,
-            persistent_cfg.ai_config.enabled,
-        );
+        if nova_inproc_active() {
+            // 进程内 Nova 已加载，不需要 llama-server；避免多占一份 KV/权重内存。
+        } else if persistent_cfg.nova_config.enabled {
+            ManagedLocalLlm::auto_start_nova_if_configured(&persistent_cfg.nova_config);
+        } else {
+            ManagedLocalLlm::auto_start_if_configured(
+                &persistent_cfg.ai_config.api_base,
+                &persistent_cfg.ai_config.model,
+                persistent_cfg.ai_config.enabled,
+            );
+        }
     }
     let mut session = TsfKeySession::new(core, ai);
     // 全局版关闭演示用的 Ghost Text 续写，避免在真实应用里劫持 Tab 键（表单切换、代码缩进等）
     session.ghost_text_enabled = false;
+    session.set_nova_generator(nova_generator);
 
     if is_self_test {
         println!("=== [ime-global-service Self-Test] ===");
@@ -8398,6 +8648,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         *GLOBAL_STATE.lock().unwrap() = Some(GlobalImeState {
             session,
+            lexicon,
             persistent_cfg,
             chinese_punct_mode: true,
             shift_tap_armed: false,
@@ -8586,6 +8837,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 st.hwnd_settings = hwnd_settings;
                 st.session.ai.set_async_notify_callback(Arc::new(move || {
                     PostMessageW(hwnd_cand, WM_APP_AI_READY, 0, 0);
+                }));
+                // Nova 整句生成同样异步完成；复用 WM_APP_AI_READY 触发候选窗重算。
+                let hwnd_nova = hwnd_cand;
+                st.session.set_nova_notify_callback(Arc::new(move || {
+                    PostMessageW(hwnd_nova, WM_APP_AI_READY, 0, 0);
                 }));
             }
         }

@@ -1,0 +1,1371 @@
+//! Nova 式拼音约束整句生成。
+//!
+//! 先沿词库音节 Trie 做词级 beam 搜索，生成若干条覆盖全部音节的整句候选（与星语
+//! `nova_sentences.lua` 的整句读法一致）；再让本机模型给每条整句打整句对数概率，重排出首选：
+//! - `Gpt2Charmap`（Nova-1 Lite / 星语内置 GPT-2）：词表走 `charmap.tsv` 逐字 token，逐 token 取
+//!   top-logprobs 累加 logprob；
+//! - `PinyinGeneration`（Nova-1 Large / Ultra 等 Qwen3）：按模型 BPE 分词后逐 token 累加 logprob，
+//!   prompt 带 `prompt_prefix` 与最近 30 字上文。
+//!
+//! 分数 = 整句平均每字 logprob − 微小词库代价先验。词级候选为空时回退到旧的逐字对齐 beam。
+//! 当前实现走 HTTP 原生 `/tokenize` + `/completion`，可以直接复用已下载的 Qwen / Nova GGUF，
+//! 不需要在 Windows 上另编 llama.cpp 静态库。默认关闭；`KeySession::set_nova_generator` 显式安装后才工作。
+
+use crate::inprocess::NovaScorer;
+use crate::openai_client::{
+    llama_next_token_top_logprobs_batch, llama_native_root_for, llama_tokenize_text, AiProvider,
+};
+use ime_core::ShuangpinScheme;
+use ime_lexicon::CompiledLexicon;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+
+/// Nova 生成器的两条路线。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NovaEngine {
+    /// 用 Qwen3 / Nova Large / Ultra 给词库整句候选逐 token 打整句 logprob 重排。
+    #[default]
+    PinyinGeneration,
+    /// 星语 v1 路线：读 GPT-2 GGUF 词表 + charmap.tsv，逐字 token 给整句候选打分重排
+    /// （词库整句候选为空时回退逐字对齐束搜索）。
+    Gpt2Charmap,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NovaConfig {
+    pub enabled: bool,
+    /// 本机 llama-server 地址，必须是回环 HTTP。
+    pub api_base: String,
+    /// 模型名仅用于展示/缓存键；真正加载哪个 GGUF 由 `model_path` 或 llama-server 启动参数决定。
+    pub model: String,
+    /// 自定义 GGUF 绝对路径。留空时使用 `nova-1-lite/large/ultra` 的内置文件名约定。
+    pub model_path: String,
+    pub timeout_ms: u64,
+    /// 引导续写的固定前缀。Nova/Qwen3 基础模型也需要一个非空 prompt 才能取到 top logprobs。
+    pub prompt_prefix: String,
+    pub beam_width: usize,
+    /// 每个音节最多考虑多少个词库高频字。
+    pub top_chars_per_syllable: usize,
+    /// 少于该音节数不做整句生成，避免短输入被拖慢。
+    pub min_syllables: usize,
+    pub max_syllables: usize,
+    /// 词库字频对分数的权重（词库 cost 越小越常用）。
+    pub char_prior_weight: f32,
+    /// 整句重排路线：默认 `PinyinGeneration`（Qwen3 / Nova Large/Ultra），
+    /// `Gpt2Charmap` 用于星语 v1 内置 GPT-2 / Nova Lite。
+    #[serde(default)]
+    pub engine: NovaEngine,
+    /// `charmap.tsv` 路径。留空时从内置本地模型目录读取星语 v1 charmap。
+    #[serde(default)]
+    pub charmap_path: String,
+    /// 每步向 llama-server 请求的 Top-K logprob 数量。K 越小响应体越小、延迟越低；
+    /// 需保证 charmap 允许的汉字大概率落在 Top-K 内。默认 256。
+    #[serde(default = "default_logprob_top_k")]
+    pub logprob_top_k: usize,
+}
+
+fn default_logprob_top_k() -> usize {
+    256
+}
+
+/// 读音权重：与星语 `reading_w_` 默认值一致（`nova_lm.cc` 里 `float reading_w = 0.5f`）。
+const READING_WEIGHT: f64 = 0.5;
+
+/// 解析星语 `nova_rare.txt`：`code \t 字 \t share`（share 为该读音占该字词频的比例）。
+/// 表缺失时返回空表——读音先验只是增益，不影响正确性。
+fn load_reading_prior() -> HashMap<(String, char), f64> {
+    let mut map = HashMap::new();
+    for line in include_str!("../assets/nova-rare.tsv").lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("rare_share") {
+            continue;
+        }
+        let mut parts = line.split('\t');
+        let (Some(code), Some(ch), Some(share)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let mut chars = ch.chars();
+        let (Some(c), None) = (chars.next(), chars.next()) else {
+            continue;
+        };
+        if let Ok(share) = share.parse::<f64>() {
+            if share > 0.0 && share.is_finite() {
+                map.insert((code.to_string(), c), share.ln());
+            }
+        }
+    }
+    map
+}
+
+impl Default for NovaConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            api_base: "http://127.0.0.1:18434/v1".to_string(),
+            model: "nova-1-large".to_string(),
+            model_path: String::new(),
+            timeout_ms: 900,
+            prompt_prefix: "下面是一句通顺的中文：".to_string(),
+            // 星语 v1 活跃敲键用 20、停顿重排用 32；默认取 20。
+            beam_width: 20,
+            top_chars_per_syllable: 24,
+            min_syllables: 3,
+            max_syllables: 24,
+            char_prior_weight: 0.12,
+            engine: NovaEngine::PinyinGeneration,
+            charmap_path: String::new(),
+            logprob_top_k: default_logprob_top_k(),
+        }
+    }
+}
+
+impl NovaConfig {
+    pub fn clamp(&mut self) {
+        self.beam_width = self.beam_width.clamp(1, 32);
+        self.logprob_top_k = self.logprob_top_k.clamp(1, 256);
+        self.top_chars_per_syllable = self.top_chars_per_syllable.clamp(1, 256);
+        self.min_syllables = self.min_syllables.clamp(1, 64);
+        self.max_syllables = self.max_syllables.clamp(self.min_syllables, 128);
+        self.timeout_ms = self.timeout_ms.clamp(100, 10_000);
+        if self.model.trim().is_empty() {
+            self.model = "nova-1-large".to_string();
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NovaCandidate {
+    pub text: String,
+    /// 平均每个汉字的对数概率，越大越好。
+    pub score: f64,
+    pub syllables: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct Beam {
+    tokens: Vec<i64>,
+    text: String,
+    /// 已经覆盖了多少个拼音音节（一个 token 可以覆盖多个）。
+    syllable_index: usize,
+    score: f64,
+}
+
+/// 内置本地模型目录（与 `managed_llm::ManagedLocalLlm::root_dir()` 保持一致）。
+fn builtin_model_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("RustAiPinyinIME").join("local_llm").join("models")
+}
+
+fn resolve_nova_model_path(config: &NovaConfig) -> Option<PathBuf> {
+    if !config.model_path.trim().is_empty() {
+        let path = PathBuf::from(config.model_path.trim());
+        return path.exists().then_some(path);
+    }
+    let filename = match config.model.trim() {
+        "nova-gpt2-v1" | "nova-1-gpt2" => "nova-gpt2-v1.gguf",
+        "nova-1-lite" => "nova-1-lite.gguf",
+        "nova-1-large" => "nova-1-large.gguf",
+        "nova-1-ultra" => "nova-1-ultra.gguf",
+        _ => return None,
+    };
+    let path = builtin_model_dir().join(filename);
+    path.exists().then_some(path)
+}
+
+fn load_charmap(path: &Path) -> Result<HashMap<String, HashSet<char>>, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("读取 charmap.tsv 失败 ({}): {e}", path.display()))?;
+    let mut out: HashMap<String, HashSet<char>> = HashMap::new();
+    for line in content.lines() {
+        let line = line.trim_start_matches('\u{feff}').trim_end();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((code, chars)) = line.split_once('\t') else {
+            continue;
+        };
+        let code = code.trim().to_ascii_lowercase();
+        if code.is_empty() {
+            continue;
+        }
+        out.entry(code)
+            .or_default()
+            .extend(chars.trim().chars().filter(|c| !c.is_whitespace()));
+    }
+    if out.is_empty() {
+        return Err(format!("charmap.tsv 没有可用条目: {}", path.display()));
+    }
+    Ok(out)
+}
+
+struct GgufReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> GgufReader<'a> {
+    fn new(data: &'a [u8]) -> Result<Self, String> {
+        if data.len() < 24 || &data[..4] != b"GGUF" {
+            return Err("不是有效的 GGUF 文件".to_string());
+        }
+        Ok(Self { data, pos: 4 })
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| "GGUF 读取长度溢出".to_string())?;
+        let slice = self
+            .data
+            .get(self.pos..end)
+            .ok_or_else(|| "GGUF 文件被截断".to_string())?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        let bytes = self.take(4)?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn u64(&mut self) -> Result<u64, String> {
+        let bytes = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]))
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        let len = usize::try_from(self.u64()?)
+            .map_err(|_| "GGUF 字符串长度溢出".to_string())?;
+        let bytes = self.take(len)?;
+        String::from_utf8(bytes.to_vec()).map_err(|e| format!("GGUF 字符串不是 UTF-8: {e}"))
+    }
+
+    fn skip_value(&mut self, kind: u32) -> Result<(), String> {
+        match kind {
+            0 | 1 | 7 => {
+                self.take(1)?;
+            }
+            2 | 3 => {
+                self.take(2)?;
+            }
+            4 | 5 | 6 => {
+                self.take(4)?;
+            }
+            8 => {
+                self.string()?;
+            }
+            10 | 11 | 12 => {
+                self.take(8)?;
+            }
+            other => return Err(format!("不支持的 GGUF 值类型: {other}")),
+        }
+        Ok(())
+    }
+}
+
+/// 只读取 `tokenizer.ggml.tokens` 元数据，不加载权重；这是星语 `MixedTokenizer` 必需的最小能力。
+fn read_gguf_tokens(path: &Path) -> Result<Vec<String>, String> {
+    const ARRAY: u32 = 9;
+    const STRING: u32 = 8;
+    let data = std::fs::read(path)
+        .map_err(|e| format!("读取 GGUF 失败 ({}): {e}", path.display()))?;
+    let mut r = GgufReader::new(&data)?;
+    let _version = r.u32()?;
+    let tensor_count = r.u64()?;
+    let kv_count = r.u64()?;
+    // GGUF 顺序：header -> metadata KV -> tensor info -> tensor data。
+    let mut tokens = None;
+    for _ in 0..kv_count {
+        let key = r.string()?;
+        let kind = r.u32()?;
+        if kind == ARRAY {
+            let item_kind = r.u32()?;
+            let count = usize::try_from(r.u64()?)
+                .map_err(|_| "GGUF 数组长度溢出".to_string())?;
+            if key == "tokenizer.ggml.tokens" && item_kind == STRING {
+                let mut vals = Vec::with_capacity(count.min(200_000));
+                for _ in 0..count {
+                    vals.push(r.string()?);
+                }
+                tokens = Some(vals);
+            } else {
+                for _ in 0..count {
+                    r.skip_value(item_kind)?;
+                }
+            }
+        } else {
+            r.skip_value(kind)?;
+        }
+    }
+    // 读 tokenizer 只需要元数据，tensor info 直接跳过；调用方只解析词表，不加载权重。
+    for _ in 0..tensor_count {
+        r.string()?;
+        let dims = usize::try_from(r.u32()?).map_err(|_| "GGUF 张量维度溢出".to_string())?;
+        r.take(dims.saturating_mul(8))?;
+        r.u32()?;
+        r.u64()?;
+    }
+    tokens.ok_or_else(|| "GGUF 缺少 tokenizer.ggml.tokens".to_string())
+}
+
+fn build_gpt2_vocab(tokens: Vec<String>) -> (HashMap<i64, String>, HashMap<char, Vec<i64>>, Option<i64>) {
+    let mut vocab = HashMap::with_capacity(tokens.len());
+    let mut char_tokens: HashMap<char, Vec<i64>> = HashMap::new();
+    let mut bos_token = None;
+    for (id, token) in tokens.into_iter().enumerate() {
+        let id = id as i64;
+        if matches!(token.as_str(), "[CLS]" | "<s>" | "<|startoftext|>") {
+            bos_token = Some(id);
+        }
+        let is_word_start = !token.starts_with("##");
+        let normalized = token
+            .strip_prefix("##")
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| token.clone());
+        let mut chars = normalized.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            if !ch.is_control() {
+                // 星语 `MixedTokenizer` 的单字表只收 BERT 词表里不带 `##` 的单字 token（`vocab.emplace` 取首个），
+                // 这里保持一致，避免用 `##字` 抬高某些字的概率导致整句打分偏离星语。
+                if is_word_start {
+                    let entry = char_tokens.entry(ch).or_default();
+                    entry.insert(0, id);
+                } else {
+                    let entry = char_tokens.entry(ch).or_default();
+                    if entry.is_empty() {
+                        entry.push(id);
+                    }
+                }
+            }
+        }
+        vocab.insert(id, normalized);
+    }
+    (vocab, char_tokens, bos_token)
+}
+
+/// 整句候选池里最多保留多少条词级整句（按词库代价取前 N 条交给模型打分）。
+const WORD_SENTENCE_CANDIDATES: usize = 24;
+/// 每个音节跨度最多取多少个词库词（按词频/代价排序）。
+const WORDS_PER_SPAN: usize = 16;
+/// 词级整句搜索每个位置保留的路径数。
+const WORD_BEAM: usize = 32;
+/// 词级整句搜索一次最多覆盖的音节数（与星语 `MAX_WORD_SYLLABLES` 一致）。
+const MAX_WORD_SYLLABLES: usize = 6;
+/// 词库解码代价作为先验的权重：模型分数（logprob）减 `权重 * (代价 - 最低代价)`。
+const DECODER_PRIOR_WEIGHT: f64 = 0.15;
+/// 逐字词库先验的权重：候选里每个字若比该音节最常用单字冷僻（单字 cost 更高），按差值扣分。
+/// 主要压制「苯基」这类词库里成词但用字冷僻的整句候选。
+const CHAR_PRIOR_WEIGHT: f64 = 0.12;
+/// 星语上下文窗口：只取最近 30 个字作为 GPT-2 / Qwen3 的左侧上文。
+const CONTEXT_CHARS: usize = 30;
+
+/// 前缀 → 下一 token 的 Top-256 对数概率缓存。整句重选与字级 beam 共用；
+/// 用 `Arc` 包一层，让命中缓存时只复制一个指针，而不是复制两万多个 `(id, logprob)`。
+type LogprobCache = HashMap<Vec<i64>, Arc<Vec<(i64, f64)>>>;
+
+pub struct NovaGenerator {
+    config: NovaConfig,
+    root: String,
+    /// 词级整句候选来自内置词库的音节 Trie（`CompiledLexicon::clone` 只增加引用计数）。
+    lexicon: CompiledLexicon,
+    /// GPT-2 字对齐路线：自然码双拼码 -> 允许汉字。
+    charmap: HashMap<String, HashSet<char>>,
+    /// GPT-2 GGUF 词表：`token_id -> 归一化后的 token 文本`。
+    vocab: HashMap<i64, String>,
+    /// 汉字 -> token id 列表（BERT 风格 `字` 与 `##字` 都可能是同一个字的合法 token）。
+    char_tokens: HashMap<char, Vec<i64>>,
+    /// `[CLS]` / `<s>` 之类的句首 token id。
+    bos_token: Option<i64>,
+    /// 进程内打分后端（星语式前缀树）。`Some` 时字对齐 beam 走它，不再经 HTTP；
+    /// `None` 时保持原有 HTTP 路径。由宿主显式安装（`with_scorer` / `set_scorer`）。
+    scorer: Option<Arc<dyn NovaScorer>>,
+    /// 读音先验：`(双拼码, 汉字) -> ln(该读音占该字词频的比例)`，来自星语 `nova_rare.txt`。
+    /// 多音字的冷僻读音在这里被压低，是星语准确率的重要来源。
+    reading: HashMap<(String, char), f64>,
+}
+
+impl NovaGenerator {
+    pub fn new(mut config: NovaConfig, lexicon: &CompiledLexicon) -> Result<Self, String> {
+        config.clamp();
+        let root = llama_native_root_for(&config.api_base, AiProvider::LocalQwen)
+            .ok_or_else(|| "Nova 只支持本机回环 llama.cpp 服务（如 http://127.0.0.1:18434/v1）".to_string())?;
+
+        let (charmap, vocab, char_tokens, bos_token) = if config.engine == NovaEngine::Gpt2Charmap {
+            let model_path = resolve_nova_model_path(&config)
+                .ok_or_else(|| format!("未找到星语 GPT-2 模型 (model = {})", config.model))?;
+            let tokens = read_gguf_tokens(&model_path)?;
+            let (vocab, char_tokens, bos_token) = build_gpt2_vocab(tokens);
+            if char_tokens.is_empty() {
+                return Err("GPT-2 GGUF 词表没有可用汉字 token".to_string());
+            }
+            let charmap_path = if config.charmap_path.trim().is_empty() {
+                builtin_model_dir().join("nova-gpt2-v1-charmap.tsv")
+            } else {
+                PathBuf::from(config.charmap_path.trim())
+            };
+            let charmap = load_charmap(&charmap_path)?;
+            (charmap, vocab, char_tokens, bos_token)
+        } else {
+            (HashMap::new(), HashMap::new(), HashMap::new(), None)
+        };
+
+        Ok(Self {
+            config,
+            root,
+            lexicon: lexicon.clone(),
+            charmap,
+            vocab,
+            char_tokens,
+            bos_token,
+            scorer: None,
+            reading: load_reading_prior(),
+        })
+    }
+
+    /// 安装进程内打分后端（星语式前缀树）。安装后 `Gpt2Charmap` 的字对齐 beam 走它，
+    /// 不再经 HTTP，`api_base` 仅保留作兼容展示。
+    pub fn with_scorer(mut self, scorer: Arc<dyn NovaScorer>) -> Self {
+        self.scorer = Some(scorer);
+        self
+    }
+
+    /// 在已构造的生成器上替换/移除打分后端。
+    pub fn set_scorer(&mut self, scorer: Option<Arc<dyn NovaScorer>>) {
+        self.scorer = scorer;
+    }
+
+    /// 是否安装了进程内打分后端。
+    pub fn has_scorer(&self) -> bool {
+        self.scorer.is_some()
+    }
+
+    pub fn config(&self) -> &NovaConfig {
+        &self.config
+    }
+
+    /// 当前词库能否提供某个音节的候选字（用于启动自检）。
+    pub fn syllable_ready(&self, syllable: &str) -> bool {
+        !self.lexicon.syllable_trie().exact_lookup(syllable).is_empty()
+    }
+
+    /// 按词库音节 Trie 做词级整句搜索，返回 `(整句文本, 词库总代价)`，按代价升序取前 N 条。
+    ///
+    /// 对应星语 `nova_sentences.lua` 的「每个音节位置查词、用词频做 beam search」：所有候选整句都是
+    /// 词库词（含单字词）拼出来的，模型只在这些整句里做重选（`repick`），因此不会凭空拼出生造散字。
+    fn word_sentence_candidates(&self, syllables: &[String]) -> Vec<(String, f32)> {
+        let n = syllables.len();
+        if n == 0 || n > 64 {
+            return Vec::new();
+        }
+        let trie = self.lexicon.syllable_trie();
+        // spans[i][len - 1] = 从第 i 个音节起、覆盖 len 个音节的词库词（按代价升序）。
+        let mut spans: Vec<Vec<Vec<(String, f32)>>> = Vec::with_capacity(n);
+        for i in 0..n {
+            let max_len = MAX_WORD_SYLLABLES.min(n - i);
+            let mut per_len: Vec<Vec<(String, f32)>> = Vec::with_capacity(max_len);
+            let mut key = String::new();
+            for len in 1..=max_len {
+                if len > 1 {
+                    key.push('\'');
+                }
+                key.push_str(&syllables[i + len - 1]);
+                let mut words: Vec<(String, f32)> = trie
+                    .exact_lookup(&key)
+                    .iter()
+                    .filter_map(|id| {
+                        let entry = self.lexicon.get_entry(id)?;
+                        if entry.is_english() {
+                            return None;
+                        }
+                        let text = entry.text();
+                        if text.chars().count() != len {
+                            return None;
+                        }
+                        Some((text.to_string(), entry.cost()))
+                    })
+                    .collect();
+                words.sort_by(|a, b| a.1.total_cmp(&b.1));
+                words.dedup_by(|a, b| a.0 == b.0);
+                words.truncate(WORDS_PER_SPAN);
+                per_len.push(words);
+            }
+            spans.push(per_len);
+        }
+
+        // states[pos] = 恰好覆盖前 pos 个音节的路径（文本、累计代价）。
+        let mut states: Vec<Vec<(String, f32)>> = vec![Vec::new(); n + 1];
+        states[0].push((String::new(), 0.0));
+        for i in 0..n {
+            if states[i].is_empty() {
+                continue;
+            }
+            states[i].sort_by(|a, b| a.1.total_cmp(&b.1));
+            states[i].truncate(WORD_BEAM);
+            let active = std::mem::take(&mut states[i]);
+            for (len_idx, words) in spans[i].iter().enumerate() {
+                if words.is_empty() {
+                    continue;
+                }
+                let target = i + len_idx + 1;
+                for (word, wcost) in words {
+                    for (prefix, pcost) in &active {
+                        let mut text = String::with_capacity(prefix.len() + word.len());
+                        text.push_str(prefix);
+                        text.push_str(word);
+                        states[target].push((text, pcost + wcost));
+                    }
+                }
+            }
+        }
+        let mut out = std::mem::take(&mut states[n]);
+        out.sort_by(|a, b| a.1.total_cmp(&b.1));
+        // 同一整句可能由不同切分得到，只保留代价最低的一条。
+        let mut seen = HashSet::new();
+        out.retain(|(text, _)| seen.insert(text.clone()));
+        out.truncate(WORD_SENTENCE_CANDIDATES);
+        out
+    }
+
+    /// GPT-2 的左侧前缀：`[CLS]` + 可选 `prompt_prefix` 引导串 + 最近 30 个上文汉字（逐字 token）。
+    fn gpt2_prefix_tokens(&self, context: &str) -> Vec<i64> {
+        let mut prompt = Vec::new();
+        if let Some(bos) = self.bos_token {
+            prompt.push(bos);
+        }
+        for ch in self.config.prompt_prefix.trim().chars() {
+            if let Some(id) = self.char_tokens.get(&ch).and_then(|ids| ids.first()) {
+                prompt.push(*id);
+            }
+        }
+        let tail: Vec<char> = context
+            .trim()
+            .chars()
+            .rev()
+            .take(CONTEXT_CHARS)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        for ch in tail {
+            if let Some(id) = self.char_tokens.get(&ch).and_then(|ids| ids.first()) {
+                prompt.push(*id);
+            }
+        }
+        prompt
+    }
+
+    /// 把整句文本逐字换成 GPT-2 单字 token；有词表里没有的字时返回 `None`。
+    fn gpt2_text_tokens(&self, text: &str) -> Option<Vec<i64>> {
+        let mut ids = Vec::with_capacity(text.chars().count());
+        for ch in text.chars() {
+            let id = self.char_tokens.get(&ch).and_then(|ids| ids.first())?;
+            ids.push(*id);
+        }
+        Some(ids)
+    }
+
+    /// 批量预取一组前缀的 Top-256 对数概率（已缓存的跳过），并发发给本机 llama-server。
+    /// 束搜索每层、候选打分每批各调用一次，把「每个 token 一次串行 HTTP」变成「一层一次并发」。
+    fn prefill_logprobs(&self, prompts: &[Vec<i64>], cache: &mut LogprobCache) {
+        let missing: Vec<Vec<i64>> = prompts
+            .iter()
+            .filter(|p| !cache.contains_key(*p))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        // 保持调用方给出的顺序（beam 逐层的前缀连续，llama-server 的 cache_prompt 命中率最高）；
+        // 字典序排序会打乱逐层连续性，实测反而更慢。
+        let tops = llama_next_token_top_logprobs_batch(
+            &self.root,
+            &missing,
+            self.config.logprob_top_k,
+            self.config.timeout_ms,
+        );
+        for (prompt, tops) in missing.into_iter().zip(tops) {
+            cache.insert(prompt, tops);
+        }
+    }
+
+    /// 取某个 token 前缀之后的 Top-256 对数概率；按前缀缓存，词级候选与字级 beam 共用。
+    fn top_logprobs_cached(
+        &self,
+        prompt: &[i64],
+        cache: &mut LogprobCache,
+    ) -> Arc<Vec<(i64, f64)>> {
+        if let Some(tops) = cache.get(prompt) {
+            return Arc::clone(tops);
+        }
+        let tops = llama_next_token_top_logprobs_batch(
+            &self.root,
+            std::slice::from_ref(&prompt.to_vec()),
+            self.config.logprob_top_k,
+            self.config.timeout_ms,
+        )
+        .pop()
+        .unwrap_or_else(|| Arc::new(Vec::new()));
+        cache.insert(prompt.to_vec(), Arc::clone(&tops));
+        tops
+    }
+
+    /// 逐 token 累计整句对数概率：每一步只请求该前缀之后的 Top-256，按前缀缓存避免重复请求。
+    fn sentence_logprob(
+        &self,
+        prefix: &[i64],
+        tokens: &[i64],
+        cache: &mut LogprobCache,
+    ) -> f64 {
+        let mut total = 0.0;
+        let mut prompt = prefix.to_vec();
+        for &target in tokens {
+            let tops = self.top_logprobs_cached(&prompt, cache);
+            if tops.is_empty() {
+                return f64::NEG_INFINITY;
+            }
+            let lp = tops
+                .iter()
+                .find(|(id, _)| *id == target)
+                .map(|(_, lp)| *lp)
+                .unwrap_or_else(|| {
+                    tops.iter().map(|(_, lp)| *lp).fold(f64::INFINITY, f64::min) - 1.5
+                });
+            total += lp;
+            prompt.push(target);
+        }
+        total
+    }
+
+    /// 把词级整句候选按模型整句对数概率重排（减去词库代价先验与逐字冷僻度先验）。
+    fn rank_word_candidates(
+        &self,
+        prefix: &[i64],
+        candidates: Vec<(String, f32)>,
+        syllables: &[String],
+        tokenize: impl Fn(&str) -> Option<Vec<i64>>,
+        length_ok: impl Fn(&[i64], &str) -> bool,
+        mut cache: &mut LogprobCache,
+    ) -> Vec<NovaCandidate> {
+        let min_cost = candidates
+            .iter()
+            .map(|c| c.1)
+            .fold(f32::INFINITY, f32::min);
+        // 每个音节：最常用单字的 cost + 该音节全部单字 cost 表
+        let char_tables: Vec<(f32, HashMap<char, f32>)> = syllables
+            .iter()
+            .map(|syllable| {
+                let mut min = f32::INFINITY;
+                let mut map: HashMap<char, f32> = HashMap::new();
+                for id in self.lexicon.syllable_trie().exact_lookup(syllable).iter() {
+                    let Some(entry) = self.lexicon.get_entry(id) else { continue };
+                    if entry.is_english() || entry.text().chars().count() != 1 {
+                        continue;
+                    }
+                    let Some(ch) = entry.text().chars().next() else { continue };
+                    let cost = entry.cost();
+                    if cost < min {
+                        min = cost;
+                    }
+                    map.entry(ch).or_insert(cost);
+                }
+                (min, map)
+            })
+            .collect();
+        // 先收集所有候选需要的前缀，一批并发预取；sentence_logprob 内部只查缓存。
+        let mut tokenized: Vec<(String, f32, Vec<i64>)> = Vec::new();
+        let mut prompts: Vec<Vec<i64>> = Vec::new();
+        for (text, cost) in candidates.iter() {
+            let Some(ids) = tokenize(text) else { continue };
+            if ids.is_empty() || !length_ok(&ids, text) {
+                continue;
+            }
+            let mut p = prefix.to_vec();
+            for &id in &ids {
+                prompts.push(p.clone());
+                p.push(id);
+            }
+            tokenized.push((text.clone(), *cost, ids));
+        }
+        self.prefill_logprobs(&prompts, &mut cache);
+
+        let mut scored: Vec<(String, f64, f64)> = Vec::new();
+        for (text, cost, ids) in tokenized {
+            let total = self.sentence_logprob(prefix, &ids, &mut cache);
+            if !total.is_finite() {
+                continue;
+            }
+            let char_excess: f64 = text
+                .chars()
+                .zip(char_tables.iter())
+                .filter_map(|(ch, (min, map))| {
+                    map.get(&ch)
+                        .filter(|_| min.is_finite())
+                        .map(|c| (c - min) as f64)
+                })
+                .sum();
+            let rank = total
+                - DECODER_PRIOR_WEIGHT * (cost - min_cost) as f64
+                - CHAR_PRIOR_WEIGHT * char_excess;
+            let avg = total / text.chars().count().max(1) as f64;
+            scored.push((text, rank, avg));
+        }
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scored
+            .into_iter()
+            .map(|(text, _, score)| NovaCandidate {
+                text,
+                score,
+                syllables: Vec::new(),
+            })
+            .collect()
+    }
+
+    /// 按拼音音节生成整句候选。失败时返回空列表，调用方应回退到规则候选。
+    pub fn generate(&self, context: &str, syllables: &[String]) -> Vec<NovaCandidate> {
+        if self.config.engine == NovaEngine::Gpt2Charmap {
+            return self.generate_gpt2_charmap(context, syllables);
+        }
+        self.generate_llm_sentences(context, syllables)
+    }
+
+    /// Nova-1 Large / Ultra（Qwen3 BPE）路线：词库整句候选 + 模型整句对数概率重选。
+    fn generate_llm_sentences(&self, context: &str, syllables: &[String]) -> Vec<NovaCandidate> {
+        if syllables.len() < self.config.min_syllables || syllables.len() > self.config.max_syllables {
+            return Vec::new();
+        }
+        let candidates = self.word_sentence_candidates(syllables);
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let mut prefix_text = self.config.prompt_prefix.clone();
+        let tail: String = context
+            .trim()
+            .chars()
+            .rev()
+            .take(CONTEXT_CHARS)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        prefix_text.push_str(&tail);
+        let mut prefix =
+            match llama_tokenize_text(&self.root, &prefix_text, self.config.timeout_ms) {
+                Ok(ids) => ids,
+                Err(_) => return Vec::new(),
+            };
+        if prefix.is_empty() {
+            prefix = match llama_tokenize_text(&self.root, " ", self.config.timeout_ms) {
+                Ok(ids) if !ids.is_empty() => ids,
+                _ => return Vec::new(),
+            };
+        }
+        let mut cache: LogprobCache = HashMap::new();
+        let mut out = self.rank_word_candidates(
+            &prefix,
+            candidates,
+            syllables,
+            |text| llama_tokenize_text(&self.root, text, self.config.timeout_ms).ok(),
+            |_ids, text| text.chars().count() == syllables.len(),
+            &mut cache,
+        );
+        for item in &mut out {
+            item.syllables = syllables.to_vec();
+        }
+        out
+    }
+
+    /// 星语式 GPT-2 路线：charmap 约束的逐字 beam 为主路径，词库整句候选作为补充，统一按整句 logprob 重选。
+    fn generate_gpt2_charmap(&self, context: &str, syllables: &[String]) -> Vec<NovaCandidate> {
+        if syllables.len() < self.config.min_syllables || syllables.len() > self.config.max_syllables {
+            return Vec::new();
+        }
+        // 进程内前缀树路径（星语式）：不依赖 llama-server，整句 beam 一次会话内完成。
+        if let Some(scorer) = &self.scorer {
+            return self.char_beam_inprocess(scorer, context, syllables);
+        }
+        let prefix = self.gpt2_prefix_tokens(context);
+        // 词级候选与字级 beam 共用同一份 Top-256 前缀缓存，避免重复 HTTP 请求。
+        let mut cache: LogprobCache = HashMap::new();
+        let mut out = self.char_beam_candidates(&prefix, syllables, &mut cache);
+
+        let word_candidates = self.word_sentence_candidates(syllables);
+        let mut word_out = self.rank_word_candidates(
+            &prefix,
+            word_candidates,
+            syllables,
+            |text| self.gpt2_text_tokens(text),
+            |ids, _text| ids.len() == syllables.len(),
+            &mut cache,
+        );
+        for item in &mut word_out {
+            item.syllables = syllables.to_vec();
+        }
+        out.append(&mut word_out);
+        out.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let mut seen = HashSet::new();
+        out.retain(|c| seen.insert(c.text.clone()));
+        out.truncate(WORD_SENTENCE_CANDIDATES.max(self.config.beam_width));
+        out
+    }
+
+    /// 词库里该音节最高频的一批单字（charmap 缺失时的兜底）。
+    fn syllable_chars(&self, syllable: &str) -> HashSet<char> {
+        let mut chars: Vec<(char, f32)> = self
+            .lexicon
+            .syllable_trie()
+            .exact_lookup(syllable)
+            .iter()
+            .filter_map(|id| {
+                let entry = self.lexicon.get_entry(id)?;
+                if entry.is_english() || entry.text().chars().count() != 1 {
+                    return None;
+                }
+                entry.text().chars().next().map(|ch| (ch, entry.cost()))
+            })
+            .collect();
+        chars.sort_by(|a, b| a.1.total_cmp(&b.1));
+        chars.truncate(self.config.top_chars_per_syllable);
+        chars.into_iter().map(|(ch, _)| ch).collect()
+    }
+
+    /// 星语式字对齐束搜索（主路径）：charmap 决定每个双拼码能选哪些字，GPT-2 的 top logprobs 决定句子概率。
+    fn char_beam_candidates(
+        &self,
+        prefix: &[i64],
+        syllables: &[String],
+        cache: &mut LogprobCache,
+    ) -> Vec<NovaCandidate> {
+        if syllables.len() < self.config.min_syllables || syllables.len() > self.config.max_syllables {
+            return Vec::new();
+        }
+        let zrm = ShuangpinScheme::Ziranma.scheme();
+        let codes: Vec<String> = syllables
+            .iter()
+            .map(|s| {
+                zrm.and_then(|sc| sc.encode(s))
+                    .map(|[a, b]| String::from_utf8_lossy(&[a, b]).to_string())
+                    .unwrap_or_else(|| s.clone())
+            })
+            .collect();
+        // 每个音节允许的单字 token 只算一次；charmap 缺失时退回词库该音节的高频单字。
+        let allowed: Vec<HashSet<i64>> = codes
+            .iter()
+            .zip(syllables.iter())
+            .map(|(code, syllable)| {
+                let chars: HashSet<char> = self
+                    .charmap
+                    .get(code.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| self.syllable_chars(syllable));
+                chars
+                    .iter()
+                    .filter_map(|ch| self.char_tokens.get(ch).and_then(|ids| ids.first()).copied())
+                    .collect()
+            })
+            .collect();
+
+        let mut beams = vec![Beam {
+            tokens: Vec::new(),
+            text: String::new(),
+            syllable_index: 0,
+            score: 0.0,
+        }];
+        while beams.iter().any(|b| b.syllable_index < syllables.len()) {
+            // 一层内所有 beam 的前缀一次性并发预取（服务端需 -np 4 以上）。
+            let prompts: Vec<Vec<i64>> = beams
+                .iter()
+                .filter(|b| b.syllable_index < syllables.len())
+                .map(|b| {
+                    let mut p = prefix.to_vec();
+                    p.extend_from_slice(&b.tokens);
+                    p
+                })
+                .collect();
+            self.prefill_logprobs(&prompts, cache);
+            let mut next = Vec::with_capacity(beams.len() * 32);
+            for beam in &beams {
+                if beam.syllable_index >= syllables.len() {
+                    next.push(beam.clone());
+                    continue;
+                }
+                let allowed_ids = &allowed[beam.syllable_index];
+                if allowed_ids.is_empty() {
+                    return Vec::new();
+                }
+                let mut full_prompt = prefix.to_vec();
+                full_prompt.extend_from_slice(&beam.tokens);
+                let tops = self.top_logprobs_cached(&full_prompt, cache);
+                if tops.is_empty() {
+                    return Vec::new();
+                }
+                for &(id, lp) in tops.iter() {
+                    if !allowed_ids.contains(&id) || !lp.is_finite() {
+                        continue;
+                    }
+                    let Some(ch) = self.vocab.get(&id).and_then(|s| s.chars().next()) else {
+                        continue;
+                    };
+                    let mut tokens = beam.tokens.clone();
+                    tokens.push(id);
+                    let mut text = beam.text.clone();
+                    text.push(ch);
+                    next.push(Beam {
+                        tokens,
+                        text,
+                        syllable_index: beam.syllable_index + 1,
+                        score: beam.score + lp,
+                    });
+                }
+            }
+            if next.is_empty() {
+                return Vec::new();
+            }
+            next.sort_by(|a, b| b.score.total_cmp(&a.score));
+            next.truncate(self.config.beam_width);
+            beams = next;
+        }
+
+        let mut out: Vec<NovaCandidate> = beams
+            .into_iter()
+            .filter(|b| b.syllable_index == syllables.len())
+            .map(|b| NovaCandidate {
+                score: b.score / syllables.len() as f64,
+                text: b.text,
+                syllables: syllables.to_vec(),
+            })
+            .collect();
+        out.sort_by(|a, b| b.score.total_cmp(&a.score));
+        out.dedup_by(|a, b| a.text == b.text);
+        out
+    }
+
+    /// 进程内前缀树字对齐束搜索（方案 A 产品路径，与星语 `nova_lm` 对齐）。
+    ///
+    /// 与 HTTP 版的差别：
+    /// - 每个前缀只前向一次并保留 KV（前缀树），不做 Top-256 截断——全词表精确 logprob；
+    /// - 叠加读音先验 `0.5 * ln P(读音 | 字)`（星语 `reading_weight`）；
+    /// - 一层内所有扩展合成一次 `append`，紧接着读完每个新节点的 logprob，再进入下一层。
+    ///
+    /// 这是 PC 原型 eval1 全量 v1 81.67% / Lite 78.68% 的直接产品化实现。
+    fn char_beam_inprocess(
+        &self,
+        scorer: &Arc<dyn NovaScorer>,
+        context: &str,
+        syllables: &[String],
+    ) -> Vec<NovaCandidate> {
+        if syllables.is_empty() {
+            return Vec::new();
+        }
+        let base = self.gpt2_prefix_tokens(context);
+        let mut session = match scorer.begin(&base) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[nova] 进程内打分会话创建失败: {e}");
+                return Vec::new();
+            }
+        };
+
+        let zrm = ShuangpinScheme::Ziranma.scheme();
+        // 每个音节的允许字：token id + 字；读音先验按双拼码查表。
+        let steps: Vec<(String, Vec<(i64, char, f64)>)> = syllables
+            .iter()
+            .map(|syllable| {
+                let code = zrm
+                    .and_then(|sc| sc.encode(syllable))
+                    .map(|[a, b]| String::from_utf8_lossy(&[a, b]).to_string())
+                    .unwrap_or_else(|| syllable.clone());
+                let chars: HashSet<char> = self
+                    .charmap
+                    .get(&code)
+                    .cloned()
+                    .unwrap_or_else(|| self.syllable_chars(syllable));
+                let mut opts: Vec<(i64, char, f64)> = chars
+                    .into_iter()
+                    .filter_map(|ch| {
+                        let id = *self.char_tokens.get(&ch)?.first()?;
+                        let prior = self.reading.get(&(code.clone(), ch)).copied().unwrap_or(0.0);
+                        Some((id, ch, prior))
+                    })
+                    .collect();
+                opts.sort_by_key(|(id, _, _)| *id);
+                (code, opts)
+            })
+            .collect();
+
+        // beam 状态：(会话节点句柄, 已生成文本, 累计分数)。初始只有 root（句柄 0，空文本）。
+        let mut beams: Vec<(usize, String, f64)> = vec![(0, String::new(), 0.0)];
+
+        for (_, opts) in steps.iter() {
+            if opts.is_empty() {
+                return Vec::new();
+            }
+            let targets: Vec<i64> = opts.iter().map(|(id, _, _)| *id).collect();
+
+            // 1) 逐节点读该行 logits 对当前音节所有候选字的精确 logprob。
+            //    此时最近一次前向产生的正是这些节点（root 或上一层 append），行号有效。
+            let mut per_node_lp: Vec<Vec<f64>> = Vec::with_capacity(beams.len());
+            for (node, _, _) in &beams {
+                match session.logprob(*node, &targets) {
+                    Ok(v) => per_node_lp.push(v),
+                    Err(e) => {
+                        eprintln!("[nova] 进程内 logprob 失败: {e}");
+                        return Vec::new();
+                    }
+                }
+            }
+
+            // 2) 汇总所有 (父 beam, 候选字) 分数 = 累计分 + logprob + 读音先验。
+            //    候选元组：(分数, 父 beam 下标, 候选字下标)。
+            let mut candidates: Vec<(f64, usize, usize)> = Vec::new();
+            for (bi, (_, _, score)) in beams.iter().enumerate() {
+                let lprow = &per_node_lp[bi];
+                for (oi, &(_, _, prior)) in opts.iter().enumerate() {
+                    let lp = lprow[oi];
+                    if !lp.is_finite() {
+                        continue;
+                    }
+                    candidates.push((*score + lp + READING_WEIGHT * prior, bi, oi));
+                }
+            }
+            if candidates.is_empty() {
+                return Vec::new();
+            }
+            candidates.sort_by(|a, b| a.0.total_cmp(&b.0).reverse());
+            candidates.truncate(self.config.beam_width);
+
+            // 3) 批量 append：一次前向出这一批新节点。
+            let append_items: Vec<(usize, i64)> = candidates
+                .iter()
+                .map(|(_, bi, oi)| (beams[*bi].0, opts[*oi].0))
+                .collect();
+            let new_nodes = match session.append(&append_items) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("[nova] 进程内扩展失败: {e}");
+                    return Vec::new();
+                }
+            };
+
+            // 4) 生成新 beam；未被继承的旧节点释放，避免 seq 泄漏。
+            let old_nodes: Vec<usize> = beams.iter().map(|(n, _, _)| *n).collect();
+            let mut incoming: HashSet<usize> = HashSet::new();
+            let mut next_beams: Vec<(usize, String, f64)> = Vec::with_capacity(candidates.len());
+            for ((score, bi, oi), new_node) in candidates.into_iter().zip(new_nodes) {
+                incoming.insert(bi);
+                let ch = opts[oi].1;
+                let mut text = beams[bi].1.clone();
+                text.push(ch);
+                next_beams.push((new_node, text, score));
+            }
+            for (i, node) in old_nodes.into_iter().enumerate() {
+                if !incoming.contains(&i) {
+                    session.release(node);
+                }
+            }
+            beams = next_beams;
+        }
+
+        let mut out: Vec<NovaCandidate> = beams
+            .into_iter()
+            .map(|(_, text, score)| NovaCandidate {
+                score: score / syllables.len() as f64,
+                text,
+                syllables: syllables.to_vec(),
+            })
+            .collect();
+        out.sort_by(|a, b| b.score.total_cmp(&a.score));
+        out.dedup_by(|a, b| a.text == b.text);
+        out
+    }
+}
+
+/// Nova 异步调度器：击键线程只提交请求，整句打分在后台线程执行，结果写缓存后通过回调唤醒候选刷新。
+///
+/// 与 HTTP 重排一样，迟到的旧结果会被丢弃；`result_pending()` 供宿主决定是否等待刷新。
+pub struct NovaScheduler {
+    inner: Arc<NovaInner>,
+}
+
+struct NovaJob {
+    gen_id: u64,
+    cache_key: String,
+    context: String,
+    syllables: Vec<String>,
+}
+
+enum NovaMessage {
+    Job(NovaJob),
+    Cancel,
+}
+
+struct NovaInner {
+    generator: Arc<NovaGenerator>,
+    generation: AtomicU64,
+    pending: Mutex<Option<u64>>,
+    cache: Mutex<HashMap<String, Vec<NovaCandidate>>>,
+    notify: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    tx: mpsc::Sender<NovaMessage>,
+}
+
+impl NovaScheduler {
+    pub fn new(generator: NovaGenerator) -> Self {
+        let (tx, rx) = mpsc::channel::<NovaMessage>();
+        let inner = Arc::new(NovaInner {
+            generator: Arc::new(generator),
+            generation: AtomicU64::new(0),
+            pending: Mutex::new(None),
+            cache: Mutex::new(HashMap::new()),
+            notify: Mutex::new(None),
+            tx,
+        });
+        let worker_inner = Arc::clone(&inner);
+        std::thread::spawn(move || {
+            while let Ok(message) = rx.recv() {
+                let NovaMessage::Job(job) = message else {
+                    if let Ok(mut pending) = worker_inner.pending.lock() {
+                        pending.take();
+                    }
+                    continue;
+                };
+                // 用户连续打字时只保留最后一帧，避免在慢模型上堆积请求。
+                let mut job = job;
+                while let Ok(newer) = rx.try_recv() {
+                    match newer {
+                        NovaMessage::Job(next) => job = next,
+                        NovaMessage::Cancel => {
+                            if let Ok(mut pending) = worker_inner.pending.lock() {
+                                pending.take();
+                            }
+                        }
+                    }
+                }
+                if worker_inner.generation.load(Ordering::SeqCst) != job.gen_id {
+                    continue;
+                }
+                let result = worker_inner
+                    .generator
+                    .generate(&job.context, &job.syllables);
+                if worker_inner.generation.load(Ordering::SeqCst) != job.gen_id {
+                    continue;
+                }
+                if let Ok(mut cache) = worker_inner.cache.lock() {
+                    if cache.len() > 128 {
+                        cache.clear();
+                    }
+                    cache.insert(job.cache_key.clone(), result);
+                }
+                if let Ok(mut pending) = worker_inner.pending.lock() {
+                    if pending.as_ref() == Some(&job.gen_id) {
+                        pending.take();
+                    }
+                }
+                let callback = worker_inner
+                    .notify
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.clone());
+                if let Some(callback) = callback {
+                    callback();
+                }
+            }
+        });
+        Self { inner }
+    }
+
+    pub fn config(&self) -> &NovaConfig {
+        self.inner.generator.config()
+    }
+
+    /// 结果写缓存后调用的 UI 唤醒回调（Windows TSF 复用 WM_APP_AI_READY）。
+    pub fn set_notify_callback(&self, callback: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut guard) = self.inner.notify.lock() {
+            *guard = Some(callback);
+        }
+    }
+
+    pub fn result_pending(&self) -> bool {
+        self.inner
+            .pending
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    pub fn cancel_pending(&self) {
+        self.inner.generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut pending) = self.inner.pending.lock() {
+            pending.take();
+        }
+        let _ = self.inner.tx.send(NovaMessage::Cancel);
+    }
+
+    pub fn clear_cache(&self) {
+        self.inner.generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut cache) = self.inner.cache.lock() {
+            cache.clear();
+        }
+        if let Ok(mut pending) = self.inner.pending.lock() {
+            pending.take();
+        }
+        let _ = self.inner.tx.send(NovaMessage::Cancel);
+    }
+
+    /// 提交一次整句生成；命中缓存时直接返回结果，否则返回 `None` 并在后台计算。
+    pub fn request(&self, context: &str, syllables: &[String]) -> Option<Vec<NovaCandidate>> {
+        let cache_key = format!("{}\t{}", context, syllables.join("'"));
+        if let Some(hit) = self
+            .inner
+            .cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&cache_key).cloned())
+        {
+            if let Ok(mut pending) = self.inner.pending.lock() {
+                pending.take();
+            }
+            return Some(hit);
+        }
+        let gen_id = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut pending) = self.inner.pending.lock() {
+            *pending = Some(gen_id);
+        }
+        let _ = self.inner.tx.send(NovaMessage::Job(NovaJob {
+            gen_id,
+            cache_key,
+            context: context.to_string(),
+            syllables: syllables.to_vec(),
+        }));
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nova_config_clamps_beam_and_syllable_limits() {
+        let mut config = NovaConfig {
+            beam_width: 0,
+            top_chars_per_syllable: 999,
+            min_syllables: 0,
+            max_syllables: 2,
+            timeout_ms: 0,
+            ..NovaConfig::default()
+        };
+        config.clamp();
+        assert_eq!(config.beam_width, 1);
+        assert_eq!(config.top_chars_per_syllable, 256);
+        assert_eq!(config.min_syllables, 1);
+        assert_eq!(config.max_syllables, 2);
+        assert_eq!(config.timeout_ms, 100);
+    }
+
+    #[test]
+    fn reading_prior_table_parses_nova_rare() {
+        let table = load_reading_prior();
+        assert!(!table.is_empty(), "nova-rare.tsv 应解析出读音先验");
+        // 表头与注释不应被解析成条目
+        assert!(!table.contains_key(&("rare_share".to_string(), '\0')));
+        // 取一个已知条目做符号检查：ln(share) 必须 <= 0
+        assert!(table.values().all(|v| *v <= 0.0 && v.is_finite()));
+    }
+
+    #[test]
+    fn nova_only_accepts_loopback_llama_server() {
+        assert_eq!(
+            llama_native_root_for("http://127.0.0.1:18434/v1", AiProvider::LocalQwen),
+            Some("127.0.0.1:18434".to_string())
+        );
+        assert_eq!(
+            llama_native_root_for("https://api.openai.com/v1", AiProvider::OpenAiChatGpt),
+            None
+        );
+    }
+
+    /// 需要本机探针 llama-server 在线：
+    /// `cargo test -p ime-ai live_nova_sentence_choice -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_nova_sentence_choice() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(root).unwrap();
+        let syllables: Vec<String> = "ben ji yi you mo xing shi ying gai hui zhi jie xie chu"
+            .split(' ')
+            .map(|s| s.to_string())
+            .collect();
+        // 星语内置 v1、Nova-1 Lite（配「输入法整句：」引导串）、Large / Ultra 都应选中目标句。
+        let cases = [
+            (
+                "http://127.0.0.1:19436/v1",
+                NovaEngine::Gpt2Charmap,
+                "D:/tmp/nova_models/nova-1-lite.gguf",
+                "D:/WorkSpace/nova-model/charmap.tsv",
+                "输入法整句：",
+            ),
+            (
+                "http://127.0.0.1:19437/v1",
+                NovaEngine::Gpt2Charmap,
+                "D:/tmp/rust_stripped.gguf",
+                "D:/WorkSpace/nova-model/charmap.tsv",
+                "",
+            ),
+            (
+                "http://127.0.0.1:19438/v1",
+                NovaEngine::PinyinGeneration,
+                "D:/tmp/nova_models/nova-1-large.gguf",
+                "",
+                "下面是一句通顺的中文：",
+            ),
+            (
+                "http://127.0.0.1:19439/v1",
+                NovaEngine::PinyinGeneration,
+                "D:/tmp/ultra_extract/model.gguf",
+                "",
+                "下面是一句通顺的中文：",
+            ),
+        ];
+        let mut bad: Vec<(String, Option<String>)> = Vec::new();
+        for (api_base, engine, model_path, charmap_path, prompt_prefix) in cases {
+            let cfg = NovaConfig {
+                enabled: true,
+                api_base: api_base.to_string(),
+                engine,
+                model_path: model_path.to_string(),
+                charmap_path: charmap_path.to_string(),
+                prompt_prefix: prompt_prefix.to_string(),
+                ..NovaConfig::default()
+            };
+            let gen = NovaGenerator::new(cfg, &lexicon).unwrap();
+            let started = std::time::Instant::now();
+            let out = gen.generate("", &syllables);
+            println!(
+                "== {api_base} {:?} ({} ms) -> {} 条",
+                engine,
+                started.elapsed().as_millis(),
+                out.len()
+            );
+            for (i, c) in out.iter().take(4).enumerate() {
+                println!("  {}. {} ({:.3})", i + 1, c.text, c.score);
+            }
+            if out.first().map(|c| c.text.as_str()) != Some("本机已有模型是应该会直接写出") {
+                bad.push((api_base.to_string(), out.first().map(|c| c.text.clone())));
+            }
+        }
+        assert!(bad.is_empty(), "首选偏离目标句: {bad:?}");
+    }
+}

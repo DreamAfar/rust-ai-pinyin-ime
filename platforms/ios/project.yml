@@ -128,6 +128,14 @@ targets:
       # 由 scripts/build-fallback-lexicon.sh 生成（scripts/build-rust.sh 也会生成），不进版本库
       - path: Resources/fallback_lexicon.bin
         buildPhase: resources
+      # 星语 Nova Lite 进程内整句生成：charmap 由 build-rust.sh 拷入（必需，24KB）。
+      # 模型 gguf 约 66MB，用 NOVA_LITE_MODEL 指定时才会拷入；optional 保证不内置模型时也能出工程。
+      - path: Resources/nova-gpt2-v1-charmap.tsv
+        optional: true
+        buildPhase: resources
+      - path: Resources/nova-1-lite.gguf
+        optional: true
+        buildPhase: resources
     preBuildScripts:
       # 两样都由 scripts/build-rust.sh 生成。缺了给一句看得懂的错误，而不是链接或拷贝资源时的报错
       - name: 检查 Rust 引擎和词库

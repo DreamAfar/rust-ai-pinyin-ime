@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// AI 模型服务商类型
@@ -130,6 +131,108 @@ pub struct LocalEndpointStatus {
     pub name: &'static str,
     pub base_url: &'static str,
     pub online: bool,
+}
+
+/// 从 API Base URL 解析 llama.cpp 原生接口根地址（`127.0.0.1:port`）。
+///
+/// 供 Nova 字对齐束搜索等需要 `/tokenize` 与 `/completion` top logprobs 的调用方使用；
+/// Ollama / LM Studio 不提供这些原生接口，返回 `None`。
+pub fn llama_native_root_for(api_base: &str, provider: AiProvider) -> Option<String> {
+    if !matches!(provider, AiProvider::LocalQwen | AiProvider::CustomCloud) {
+        return None;
+    }
+    let base = api_base.trim().trim_end_matches('/');
+    let rest = base.strip_prefix("http://")?;
+    if !(rest.starts_with("127.0.0.1") || rest.starts_with("localhost")) {
+        return None;
+    }
+    if rest.contains(":11434") || rest.contains(":1234") {
+        return None;
+    }
+    Some(rest.split('/').next()?.to_string())
+}
+
+/// 查询前缀之后概率最高的 N 个 token（含解码文本）的自由函数封装。
+pub fn llama_next_token_top_logprobs_full(
+    root: &str,
+    prompt: &[i64],
+    top_k: usize,
+    timeout_ms: u64,
+) -> Result<Vec<LlamaTopLogprob>, String> {
+    OpenAiCompatibleClient::llama_next_token_top_logprobs_full(root, prompt, top_k, timeout_ms)
+}
+
+/// 顺序查询多个 token 前缀之后的 Top-K 对数概率，返回顺序与 `prompts` 一致。
+///
+/// 调用方应先把 `prompts` 按 token 序列字典序排列：llama-server 的 `cache_prompt` 会挑选
+/// 最长公共前缀命中的 slot，相邻请求共享前缀时 prefill 可被复用，显著低于并发分散请求。
+/// 实测并发（即使 -np 4）会让请求落到不同 slot、从头 prefill，反而比串行更慢。
+pub fn llama_next_token_top_logprobs_batch(
+    root: &str,
+    prompts: &[Vec<i64>],
+    top_k: usize,
+    timeout_ms: u64,
+) -> Vec<Arc<Vec<(i64, f64)>>> {
+    prompts
+        .iter()
+        .map(|prompt| {
+            Arc::new(
+                llama_next_token_top_logprobs_full(root, prompt, top_k, timeout_ms)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|t| (t.id, t.logprob))
+                .collect(),
+            )
+        })
+        .collect()
+}
+
+/// 用本机 llama-server 的原生 `/tokenize` 把文本切成 token id。
+pub fn llama_tokenize_text(
+    root: &str,
+    text: &str,
+    timeout_ms: u64,
+) -> Result<Vec<i64>, String> {
+    OpenAiCompatibleClient::llama_tokenize(root, text, timeout_ms)
+}
+
+/// 查询前缀之后下一个 token 的 Top-K 对数概率，按概率降序返回 `(token_id, logprob)`。
+///
+/// Nova 式束搜索用它把每一步限制在当前拼音音节允许的汉字 token 上。
+pub fn llama_next_token_top_logprobs(
+    root: &str,
+    prompt_tokens: &[i64],
+    top_k: usize,
+    timeout_ms: u64,
+) -> Result<Vec<(i64, f64)>, String> {
+    let n_probs = top_k.clamp(1, 256) as u64;
+    let body = serde_json::json!({
+        "prompt": prompt_tokens,
+        "n_predict": 1,
+        "n_probs": n_probs,
+        "temperature": 0.0,
+        "cache_prompt": true,
+    })
+    .to_string();
+    let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+    let resp = http_post_local_tcp(&format!("{root}/completion"), &headers, &body, timeout_ms)?;
+    let v: serde_json::Value =
+        serde_json::from_str(resp.trim()).map_err(|e| format!("completion 响应解析失败: {e}"))?;
+    let tops = v["completion_probabilities"][0]["top_logprobs"]
+        .as_array()
+        .ok_or_else(|| "completion 响应缺少 top_logprobs".to_string())?;
+    let mut out: Vec<(i64, f64)> = tops
+        .iter()
+        .filter_map(|t| {
+            Some((
+                t["id"].as_i64()?,
+                t["logprob"].as_f64().unwrap_or(-30.0),
+            ))
+        })
+        .collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1));
+    out.truncate(top_k);
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -300,6 +403,15 @@ pub struct ChatCompletionRequest {
     pub messages: Vec<ChatMessage>,
     pub temperature: f32,
     pub max_tokens: u32,
+}
+
+/// llama-server 返回的单个候选 token 及其对数概率。
+#[derive(Debug, Clone)]
+pub struct LlamaTopLogprob {
+    pub id: i64,
+    /// token 解码后的文本；Qwen/Nova 的中文 token 可能是单字，也可能是「我们」这样的多字词。
+    pub token: String,
+    pub logprob: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -568,20 +680,7 @@ impl OpenAiCompatibleClient {
     /// 若当前配置指向本机 llama.cpp 兼容服务（内置 18434 / llama-server 8080 / 其他本地端口），
     /// 返回其原生接口根地址（不含 `http://` 与 `/v1`），例如 `127.0.0.1:18434`
     fn llama_native_root(&self) -> Option<String> {
-        if !matches!(self.config.provider, AiProvider::LocalQwen | AiProvider::CustomCloud) {
-            return None;
-        }
-        let base = self.config.api_base.trim().trim_end_matches('/');
-        let rest = base.strip_prefix("http://")?;
-        if !(rest.starts_with("127.0.0.1") || rest.starts_with("localhost")) {
-            return None;
-        }
-        // Ollama (11434) / LM Studio (1234) 不提供 llama.cpp 原生 /tokenize 与 /completion 概率接口
-        if rest.contains(":11434") || rest.contains(":1234") {
-            return None;
-        }
-        let host_port = rest.split('/').next()?.to_string();
-        Some(host_port)
+        llama_native_root_for(&self.config.api_base, self.config.provider)
     }
 
     fn llama_tokenize(root: &str, text: &str, timeout_ms: u64) -> Result<Vec<i64>, String> {
@@ -596,6 +695,39 @@ impl OpenAiCompatibleClient {
         Ok(arr
             .iter()
             .filter_map(|t| t.as_i64().or_else(|| t["id"].as_i64()))
+            .collect())
+    }
+
+    /// 查询给定 token 前缀之后概率最高的 N 个 token（含解码文本）。
+    pub fn llama_next_token_top_logprobs_full(
+        root: &str,
+        prompt: &[i64],
+        top_k: usize,
+        timeout_ms: u64,
+    ) -> Result<Vec<LlamaTopLogprob>, String> {
+        let n_probs = top_k.clamp(1, 256);
+        let body = serde_json::json!({
+            "prompt": prompt,
+            "n_predict": 1,
+            "n_probs": n_probs,
+            "temperature": 0.0,
+            "cache_prompt": true,
+        })
+        .to_string();
+        let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+        let resp = http_post_local_tcp(&format!("{root}/completion"), &headers, &body, timeout_ms)?;
+        let v: serde_json::Value =
+            serde_json::from_str(resp.trim()).map_err(|e| format!("completion 响应解析失败: {e}"))?;
+        let tops = v["completion_probabilities"][0]["top_logprobs"]
+            .as_array()
+            .ok_or_else(|| "completion 响应缺少 top_logprobs".to_string())?;
+        Ok(tops
+            .iter()
+            .map(|t| LlamaTopLogprob {
+                id: t["id"].as_i64().unwrap_or(-1),
+                token: t["token"].as_str().unwrap_or_default().to_string(),
+                logprob: t["logprob"].as_f64().unwrap_or(-30.0),
+            })
             .collect())
     }
 

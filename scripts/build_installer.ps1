@@ -122,10 +122,16 @@ try {
         }
     }
 
+    # ---------- 2.5 进程内 Nova 垫片 ----------
+    Write-Step "编译进程内 Nova Windows 垫片"
+    & (Join-Path $PSScriptRoot "build_windows_nova_shim.ps1") -OutDir @($Bin)
+    if (-not (Test-Path (Join-Path $Bin "ime_llm_shim.dll"))) { throw "Nova 垫片 DLL 未生成" }
+
     # ---------- 3. 组装 ----------
     Write-Step "组装安装包目录"
     Remove-Item $Stage -Recurse -Force -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force -Path (Join-Path $Stage "data\compiled") | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $Stage "local_llm") | Out-Null
 
     $required = @(
         @{ Src = "ime-global-service.exe"; Dst = "RustAI拼音输入法.exe" },
@@ -141,6 +147,9 @@ try {
     if ($x86Ok) {
         Copy-Item $x86Dll (Join-Path $Stage "ime_tsf_win_x86.dll")
     }
+    # 进程内 Nova 垫片：主程序同目录一份（默认加载路径），local_llm 再放一份兜底
+    Copy-Item (Join-Path $Bin "ime_llm_shim.dll") (Join-Path $Stage "ime_llm_shim.dll") -ErrorAction Stop
+    Copy-Item (Join-Path $Bin "ime_llm_shim.dll") (Join-Path $Stage "local_llm\ime_llm_shim.dll") -ErrorAction Stop
     Copy-Item $Lexicon (Join-Path $Stage "data\compiled\merged_lexicon.bin")
     Copy-Item (Join-Path $RootDir "LICENSE") $Stage
     Copy-Item (Join-Path $RootDir "README.md") $Stage

@@ -38,6 +38,9 @@ final class AIController {
     private var applyGeneration: UInt64 = 0
     private var probeTask: Task<Void, Never>?
     private var deferredLocalLoadWorkItem: DispatchWorkItem?
+    /// Nova 加载状态（.nova 模式）：与实际引擎是否驻留模型同步。
+    private enum NovaLoadState { case idle, loading, loaded, failed, missing }
+    private var novaState: NovaLoadState = .idle
     /// `apply(..., deferColdLocalLoad: true)` 在引擎尚未创建前调用时暂存，等紧随其后的 `attach(_:)` 生效
     private var pendingDeferColdLocalLoad = false
     /// 冷启动或从后台重载本地模型时，等待键盘滑入动画与 InputUI 握手完成后再启动加载（秒）
@@ -96,6 +99,10 @@ final class AIController {
         deferredLocalLoadWorkItem?.cancel()
         deferredLocalLoadWorkItem = nil
         chooser.reset()
+        if let engine, engine.isNovaLoaded {
+            engine.unloadNovaModel()
+        }
+        novaState = .idle
         localLoader.engineReplaced(old: engine)
         engine = nil
     }
@@ -146,13 +153,22 @@ final class AIController {
         pendingDeferColdLocalLoad = false
         switch newSettings.aiMode {
         case .apple:
+            unloadNova(into: engine)
             wireAppleRoute(into: engine, deferColdLocalLoad: deferColdLocalLoad)
         case .local:
+            unloadNova(into: engine)
             engine.onChoiceRequest = nil
             chooser.cancel()
             localLoader.keyboardWillAppear()
             scheduleLocalLoad(localModelURL(newSettings), into: engine, deferIfCold: deferColdLocalLoad)
+        case .nova:
+            // Nova 与 Apple 宿主选词器互斥；整句生成走的逐字 beam 不用候选重排回调。
+            engine.onChoiceRequest = nil
+            chooser.cancel()
+            localLoader.unload(into: engine)
+            scheduleNovaLoad(into: engine, deferIfCold: deferColdLocalLoad)
         case .off:
+            unloadNova(into: engine)
             engine.onChoiceRequest = nil
             chooser.cancel()
             localLoader.unload(into: engine)
@@ -178,6 +194,58 @@ final class AIController {
         }
         deferredLocalLoadWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + coldLocalLoadDelay, execute: item)
+    }
+
+    // MARK: - 星语 Nova Lite（进程内逐字 beam）
+
+    private func scheduleNovaLoad(into engine: IMEEngine, deferIfCold: Bool) {
+        guard let model = NovaModel.lite.resolvedModelURL(),
+              let charmap = NovaModel.lite.resolvedCharmapURL(),
+              FileManager.default.fileExists(atPath: model.path),
+              FileManager.default.fileExists(atPath: charmap.path) else {
+            novaState = .missing
+            statusChanged()
+            return
+        }
+        if engine.isNovaLoaded {
+            novaState = .loaded
+            statusChanged()
+            return
+        }
+        novaState = .loading
+        statusChanged()
+        let generation = applyGeneration
+        // 加载可能耗时数百毫秒：延迟一拍再做，避免刚呼出键盘就抢占主线程 / 内存余量。
+        let delay = deferIfCold ? coldLocalLoadDelay : 0
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay) { [weak self, weak engine] in
+            guard let self, let engine else { return }
+            do {
+                try engine.loadNovaModel(model: model, charmap: charmap, beamWidth: 0)
+                let ok = engine.isNovaLoaded
+                DispatchQueue.main.async {
+                    guard self.applyGeneration == generation, self.settings.aiMode == .nova else {
+                        // 期间用户切了模式：不要留下多余 backend
+                        if ok { engine.unloadNovaModel() }
+                        return
+                    }
+                    self.novaState = ok ? .loaded : .failed
+                    self.statusChanged()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    guard self.applyGeneration == generation else { return }
+                    self.novaState = .failed
+                    self.statusChanged()
+                }
+            }
+        }
+    }
+
+    private func unloadNova(into engine: IMEEngine) {
+        if novaState != .idle || engine.isNovaLoaded {
+            engine.unloadNovaModel()
+            novaState = .idle
+        }
     }
 
     private func wireAppleRoute(into engine: IMEEngine, deferColdLocalLoad: Bool) {
@@ -209,6 +277,8 @@ final class AIController {
             if case .localFallback(let url) = appleRoute {
                 localLoader.load(url, into: engine)
             }
+        case .nova:
+            scheduleNovaLoad(into: engine, deferIfCold: false)
         case .off:
             break
         }
@@ -220,6 +290,11 @@ final class AIController {
         deferredLocalLoadWorkItem?.cancel()
         deferredLocalLoadWorkItem = nil
         chooser.cancel()
+        if let engine, engine.isNovaLoaded {
+            // 键盘收起时释放 Nova 的 KV / 计算缓冲（模型权重仍 mmap 保留，进程级缓存复用）。
+            engine.unloadNovaModel()
+            novaState = .idle
+        }
     }
 
     func didReceiveMemoryWarning() {
@@ -227,6 +302,11 @@ final class AIController {
         deferredLocalLoadWorkItem?.cancel()
         deferredLocalLoadWorkItem = nil
         localLoader.didReceiveMemoryWarning(engine: engine)
+        if let engine, engine.isNovaLoaded {
+            engine.unloadNovaModel()
+            novaState = .idle
+            statusChanged()
+        }
     }
 
     /// 给用户看的一句话状态。Apple 模式按 apply() 时定下的路线写，不实时读 Apple 端侧模型的可用性
@@ -262,6 +342,14 @@ final class AIController {
             case .unloadedForMemory: return "内存紧张，本地模型已卸载"
             case .idle:
                 return deferredLocalLoadWorkItem != nil ? "正在加载本地模型…" : "本地模型未加载"
+            }
+        case .nova:
+            switch novaState {
+            case .loaded: return "AI 选词 · 星语 Nova（进程内）"
+            case .loading: return "正在加载星语 Nova…"
+            case .missing: return "星语 Nova 模型未内置"
+            case .failed: return "星语 Nova 加载失败"
+            case .idle: return "星语 Nova 未加载"
             }
         }
     }

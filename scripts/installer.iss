@@ -24,7 +24,7 @@
 #define MyTipDir "RustAIPinyin"
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.7"
+  #define MyAppVersion "0.2.12"
 #endif
 
 ; build_installer.ps1 会把组装好的目录绝对路径传进来
@@ -89,6 +89,9 @@ Name: "autostart"; Description: "开机自动启动输入法服务"; GroupDescri
 
 [Files]
 Source: "{#MySourceDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+; 进程内 Nova 垫片：随主程序放一份，llama 运行时目录再放一份兜底
+Source: "{#MySourceDir}\ime_llm_shim.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#MySourceDir}\local_llm\ime_llm_shim.dll"; DestDir: "{localappdata}\RustAiPinyinIME\local_llm"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#MySourceDir}\AI拼音输入法桌面体验台.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#MySourceDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MySourceDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion

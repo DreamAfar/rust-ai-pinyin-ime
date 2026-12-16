@@ -57,6 +57,21 @@ mv -f "$IOS_DIR/Resources/merged_lexicon.bin.tmp" "$IOS_DIR/Resources/merged_lex
 echo "== 2/4 基础词库"
 zsh "$IOS_DIR/scripts/build-fallback-lexicon.sh"
 
+echo "== 2.5/4 星语 Nova 内置资源（charmap 必需；模型可选，自签无 App Group 时用）"
+# charmap 是仓库自带的星语 v1 表（24KB），拷成 Rust NOVA_GPT2_CHARMAP_FILE 期望的名字。
+cp "$ROOT/crates/ime-ai/assets/nova-gpt2-charmap.tsv" "$IOS_DIR/Resources/nova-gpt2-v1-charmap.tsv.tmp"
+mv -f "$IOS_DIR/Resources/nova-gpt2-v1-charmap.tsv.tmp" "$IOS_DIR/Resources/nova-gpt2-v1-charmap.tsv"
+# nova-1-lite.gguf 无法进版本库（约 66MB，只能从星语模型仓库取）。
+# 设置 NOVA_LITE_MODEL=<路径> 后随键盘 bundle 内置；不设则跳过，键盘侧改走 App Group 下载目录。
+NOVA_LITE_MODEL="${NOVA_LITE_MODEL:-}"
+if [[ -n "$NOVA_LITE_MODEL" && -f "$NOVA_LITE_MODEL" ]]; then
+    cp "$NOVA_LITE_MODEL" "$IOS_DIR/Resources/nova-1-lite.gguf.tmp"
+    mv -f "$IOS_DIR/Resources/nova-1-lite.gguf.tmp" "$IOS_DIR/Resources/nova-1-lite.gguf"
+    echo "  已内置 nova-1-lite.gguf ($(du -h "$IOS_DIR/Resources/nova-1-lite.gguf" | cut -f1))"
+else
+    echo "  跳过 nova-1-lite.gguf（设置 NOVA_LITE_MODEL=<gguf 路径> 可内置进 bundle）"
+fi
+
 echo "== 3/4 构建静态库（iOS $IPHONEOS_DEPLOYMENT_TARGET，${FEATURES[*]:-不含 llama}）"
 for target in aarch64-apple-ios aarch64-apple-ios-sim; do
     cargo build --manifest-path "$ROOT/Cargo.toml" --release -p ime-ffi --target "$target" "${FEATURES[@]}"
@@ -70,5 +85,5 @@ xcodebuild -create-xcframework \
     -library "$ROOT/target/aarch64-apple-ios-sim/release/libime_ffi.a" -headers "$ROOT/crates/ime-ffi/include" \
     -output "$IOS_DIR/Frameworks/ImeFFI.xcframework" >/dev/null
 
-du -sh "$IOS_DIR/Frameworks/ImeFFI.xcframework" "$IOS_DIR/Resources/merged_lexicon.bin" "$IOS_DIR/Resources/fallback_lexicon.bin"
+du -sh "$IOS_DIR/Frameworks/ImeFFI.xcframework" "$IOS_DIR/Resources/merged_lexicon.bin" "$IOS_DIR/Resources/fallback_lexicon.bin" "$IOS_DIR/Resources/nova-gpt2-v1-charmap.tsv"
 echo "完成。接下来：cd platforms/ios && xcodegen generate，再构建 AIPinyin。"

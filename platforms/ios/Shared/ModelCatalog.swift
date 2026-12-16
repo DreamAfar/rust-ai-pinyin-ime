@@ -62,3 +62,51 @@ enum ModelCatalog {
 
     static func find(_ id: String?) -> LocalModel? { all.first { $0.id == id } }
 }
+
+/// 星语式进程内 Nova 整句生成模型（逐字 beam，不依赖 llama-server）。
+///
+/// 与 `LocalModel`（Qwen 整句重排）互斥：两者都是本地 GGUF backend，iOS 内存放不下两个，
+/// Rust 层 `ime_engine_load_nova` / `ime_engine_load_llm` 已保证互斥卸载。
+///
+/// 自签 / 无 App Group 键盘共享权限时，模型和 charmap 直接内置进键盘 bundle：
+/// `bundleURL` 只依赖 `Bundle.main`，不需要 App Group（见 `resolvedModelURL`）。
+struct NovaModel {
+    let id: String
+    let title: String
+    let modelFileName: String
+    let charmapFileName: String
+    /// GPT-2 Lite 66 MB，跑分见 eval1：官方 76.66%，本引擎进程内路径 78.68%。
+    let residentMiB: Int = 66
+    let note: String
+
+    /// 内置资源在键盘 bundle 中的 URL（自签场景唯一可靠来源）。
+    func bundleURL(for fileName: String) -> URL? {
+        Bundle.main.url(forResource: fileName, withExtension: nil)
+            ?? Bundle.main.resourceURL?.appendingPathComponent(fileName)
+    }
+
+    /// 优先用键盘 bundle 内置文件；没有则从 App Group 下载目录取（有共享权限时）。
+    func resolvedModelURL() -> URL? {
+        bundleURL(for: modelFileName)
+            ?? AppGroup.modelsDirectory?.appendingPathComponent(modelFileName)
+    }
+
+    func resolvedCharmapURL() -> URL? {
+        bundleURL(for: charmapFileName)
+            ?? AppGroup.modelsDirectory?.appendingPathComponent(charmapFileName)
+    }
+
+    var isReady: Bool {
+        guard let model = resolvedModelURL(), let charmap = resolvedCharmapURL() else { return false }
+        return FileManager.default.fileExists(atPath: model.path)
+            && FileManager.default.fileExists(atPath: charmap.path)
+    }
+
+    static let lite = NovaModel(
+        id: "nova-1-lite",
+        title: "星语 · Nova Lite",
+        modelFileName: "nova-1-lite.gguf",
+        charmapFileName: "nova-gpt2-v1-charmap.tsv",
+        note: "逐字 beam，整句准确率高于 Qwen，66 MB，可内置进键盘 bundle"
+    )
+}

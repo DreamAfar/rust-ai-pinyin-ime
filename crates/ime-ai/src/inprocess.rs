@@ -990,6 +990,51 @@ impl ChooserHandle {
     }
 }
 
+/// Nova 前缀树打分会话：每个节点对应一份已经 decode 过的前缀状态。
+///
+/// `node` 是后端私有句柄：进程内 llama.cpp 实现对应 `llama_seq_id`，HTTP 实现对应前缀 token 列表的 id。
+/// 会话的一次生命周期等于一次整句 beam，beam 扩展时先 `append` 所有候选，再 `release` 父节点，
+/// 这样前缀相同的分支只前向一次（与星语 `tree_lm::flush` 的语义一致）。
+pub trait NovaScoreSession: Send {
+    /// 在若干父节点之后各追加一个 token，**一次前向**完成，返回与 `items` 等长的新节点句柄。
+    ///
+    /// 根节点（base = `[CLS]` + 引导串 + 上文）在 `NovaScorer::begin` 时已经建好，句柄为 0。
+    /// 批量是关键：进程内后端只能读「最近一次前向」产生的 logits 行，一批 decode 出 K 行，
+    /// 调用方紧接着把 K 行的 logprob 全部读完（见 [`Self::logprob`]），再进入下一层。
+    fn append(&mut self, items: &[(usize, i64)]) -> Result<Vec<usize>, ScoreError>;
+
+    /// 求 `node` 节点之后任意一组 target token 的**精确** logprob（按整个词表归一化）。
+    ///
+    /// `node` 必须来自最近一次 [`Self::append`] 或 [`NovaScorer::begin`]，否则实现可能拒绝。
+    /// 不能只返回 Top-K：`nova-eval eval1` 中大量句首字的 logprob 排名在 256 之外，
+    /// 截断会直接丢掉正确候选。进程内实现用 `llama_get_logits_ith` + 整行 logsumexp，
+    /// 与星语 `tree_lm::logp(node, tok)` 等价。
+    fn logprob(&mut self, node: usize, targets: &[i64]) -> Result<Vec<f64>, ScoreError>;
+
+    /// 释放节点及其前缀状态（KV 序列回到空闲池）；同一节点只能释放一次。
+    fn release(&mut self, node: usize);
+}
+
+/// Nova 整句生成的打分后端。
+///
+/// 依赖方向保持 `ime-llm → ime-ai`：`ime-ai` 只定义接口，具体实现由 `ime-llm`（进程内 llama.cpp）
+/// 或宿主提供；`NovaGenerator` 持有 `Arc<dyn NovaScorer>`，会话层与 UI 层接口不变。
+pub trait NovaScorer: Send + Sync {
+    /// 模型标识（GGUF 文件名等），参与结果缓存键。
+    fn model_id(&self) -> String;
+
+    /// 采纳结果时显示在候选标签里的简称。
+    fn short_tag(&self) -> String {
+        "星语AI".to_string()
+    }
+
+    /// 击键变化时中断在途打分。
+    fn cancel(&self) {}
+
+    /// 以 `base_tokens` 为根开启一次前缀树会话（根节点的 KV 在本调用内完成前向）。
+    fn begin(&self, base_tokens: &[i64]) -> Result<Box<dyn NovaScoreSession>, ScoreError>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

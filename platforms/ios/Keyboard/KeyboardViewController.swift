@@ -1632,6 +1632,14 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
                 panelNotice = "当前设备或系统设置未启用 Apple 智能"
             }
 
+        case .nova:
+            guard NovaModel.lite.isReady else {
+                panelNotice = "当前构建未内置星语 Nova 模型"
+                render()
+                return
+            }
+            settings.aiMode = .nova
+
         case .off:
             settings.aiMode = .off
         }

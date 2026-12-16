@@ -251,6 +251,31 @@ final class RustEngine: IMEEngine {
 
     var isLocalModelLoaded: Bool { ime_engine_llm_loaded(handle) }
 
+    // MARK: - 星语式进程内 Nova 整句生成
+
+    /// 加载 Nova 整句模型（逐字 beam + 全词表精确 logprob + 读音先验）。
+    /// 与 `loadLocalModel` 互斥：加载 Nova 会先卸掉整句重排模型，反之亦然（iOS 内存限制）。
+    /// 在调用线程上完成，调用方放到后台队列。`beamWidth` 传 0 用默认 20。
+    func loadNovaModel(model modelURL: URL, charmap charmapURL: URL, beamWidth: Int32 = 0) throws {
+        var errorMessage: UnsafeMutablePointer<CChar>?
+        let status = modelURL.path.withCString { modelPath in
+            charmapURL.path.withCString { charmapPath in
+                ime_engine_load_nova(handle, modelPath, charmapPath, beamWidth, &errorMessage)
+            }
+        }
+        guard status == 0 else {
+            let message = errorMessage.map { String(cString: $0) } ?? "未知错误"
+            ime_string_free(errorMessage)
+            throw Failure.localModelFailed(message)
+        }
+    }
+
+    func unloadNovaModel() {
+        ime_engine_unload_nova(handle)
+    }
+
+    var isNovaLoaded: Bool { ime_engine_nova_loaded(handle) }
+
     /// 最近一次按键是否还在等本地模型 / 宿主选词的结果。结果被采纳（随即 onAsyncUpdate）、本地模型打分失败、
     /// 宿主答复 nil 或答复不在候选里、请求作废（新的按键不需要结果、reset、上屏、加载 / 卸载模型；
     /// 等的是宿主选词时，装卸选词器也算）之后变回 false；宿主选词请求发出后超过 4 秒还没有答复也变回 false。

@@ -8,7 +8,10 @@
 //! 3. **候选框视图模型 (`CandidateWindowViewModel`)**：分页候选、Preedit 拼音串与 AI 语境提示标签。
 //! 4. **触屏键盘入口**：按下标选词、设置页大小、由宿主注入光标前文本、直接设置场景、取消组合与查询组合状态。
 
-use ime_ai::{DualModeAiOrchestrator, OpenAiCompatibleConfig, UserMemory};
+use ime_ai::{
+    DualModeAiOrchestrator, NovaConfig, NovaGenerator, NovaScheduler, OpenAiCompatibleConfig,
+    UserMemory,
+};
 
 pub mod emoji;
 use ime_core::user_dict::UserWordRecord;
@@ -16,6 +19,7 @@ use ime_core::{AppScene, Candidate, FuzzyPinyinConfig, ImeCoreEngine, SegmentSpa
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// 候选栏排列样式（默认横排；旧配置文件缺少该字段时自动按横排处理）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -136,11 +140,39 @@ impl CandidateAppearance {
     }
 }
 
+/// 内置本地模型工作模式。
+///
+/// 同一时刻只允许一条模型路径参与选词：`QwenRerank` 是现有 Qwen/llama.cpp 候选重排，
+/// `NovaGpt2` 是星语式 GPT-2 字对齐模式。`Off` 保留端侧轻量规则/微模型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LocalModelMode {
+    #[default]
+    Off,
+    QwenRerank,
+    NovaGpt2,
+}
+
+impl LocalModelMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "关闭",
+            Self::QwenRerank => "Qwen 重排",
+            Self::NovaGpt2 => "星语模型",
+        }
+    }
+}
+
 /// 输入法全局持久化设置（保存于 `%LOCALAPPDATA%\RustAiPinyinIME\ime_config.json`）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImePersistentConfig {
+    /// 设置页选择的本地模型模式；旧配置会按 `ai_config.enabled` / `nova_config.enabled` 迁移。
+    #[serde(default)]
+    pub local_model_mode: LocalModelMode,
     #[serde(default)]
     pub ai_config: OpenAiCompatibleConfig,
+    /// Nova 式拼音约束整句生成（默认关闭；显式安装生成器后才参与候选）。
+    #[serde(default)]
+    pub nova_config: NovaConfig,
     #[serde(default)]
     pub fuzzy_config: FuzzyPinyinConfig,
     /// 双拼方案。旧配置没有这个字段时按全拼处理（`serde(default)`）
@@ -180,13 +212,47 @@ impl ImePersistentConfig {
     /// 由宿主传入 App Group 容器内的路径
     pub fn load_from(path: &std::path::Path) -> Self {
         if let Ok(content) = std::fs::read_to_string(path) {
-            if let Ok(mut cfg) = serde_json::from_str::<Self>(&content) {
-                cfg.ai_config.sanitize_local_only();
-                cfg.candidate_appearance.clamp();
-                return cfg;
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) {
+                if let Ok(mut cfg) = serde_json::from_value::<Self>(value.clone()) {
+                    // 老配置没有 local_model_mode：按原先两个开关判断用户真正启用了哪条模型路径。
+                    if value.get("local_model_mode").is_none() {
+                        cfg.local_model_mode = if cfg.nova_config.enabled {
+                            LocalModelMode::NovaGpt2
+                        } else if cfg.ai_config.enabled
+                            && ime_ai::is_loopback_http_url(&cfg.ai_config.api_base)
+                        {
+                            LocalModelMode::QwenRerank
+                        } else {
+                            LocalModelMode::Off
+                        };
+                    }
+                    cfg.ai_config.sanitize_local_only();
+                    cfg.nova_config.clamp();
+                    cfg.candidate_appearance.clamp();
+                    cfg.normalize_model_mode();
+                    return cfg;
+                }
             }
         }
         Self::default()
+    }
+
+    /// 保证模式字段与两条旧开关始终一致：任一时刻最多一条本地模型路径生效。
+    pub fn normalize_model_mode(&mut self) {
+        match self.local_model_mode {
+            LocalModelMode::Off => {
+                self.ai_config.enabled = false;
+                self.nova_config.enabled = false;
+            }
+            LocalModelMode::QwenRerank => {
+                self.ai_config.enabled = true;
+                self.nova_config.enabled = false;
+            }
+            LocalModelMode::NovaGpt2 => {
+                self.ai_config.enabled = false;
+                self.nova_config.enabled = true;
+            }
+        }
     }
 
     /// 原子地保存配置到指定路径（先写临时文件再改名，自动创建上级目录）
@@ -194,7 +260,9 @@ impl ImePersistentConfig {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let json = serde_json::to_string_pretty(self)?;
+        let mut normalized = self.clone();
+        normalized.normalize_model_mode();
+        let json = serde_json::to_string_pretty(&normalized)?;
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, json)?;
         std::fs::rename(&tmp, path)
@@ -436,6 +504,10 @@ fn strip_whitespace(text: &str) -> String {
 pub struct KeySession {
     pub core: ImeCoreEngine,
     pub ai: DualModeAiOrchestrator,
+    /// Nova 式整句异步调度器；`None` 时完全保持原有规则 + 大模型重排路径。
+    pub nova: Option<NovaScheduler>,
+    /// 当前生效的内置本地模型模式（设置保存后由 `apply_persistent_config` 同步）。
+    pub local_model_mode: LocalModelMode,
     pub english_passthrough_mode: bool,
     pub input_buffer: String,
     /// 当前拼音光标在 `input_buffer` 中的字节位置 (`0..=input_buffer.len()`)
@@ -498,6 +570,8 @@ impl KeySession {
         Self {
             core,
             ai,
+            nova: None,
+            local_model_mode: LocalModelMode::Off,
             english_passthrough_mode: false,
             input_buffer: String::new(),
             cursor_pos: 0,
@@ -525,6 +599,28 @@ impl KeySession {
             emoji_candidates_enabled: false,
             touch_syllable_editing: false,
             touch_edit_range: None,
+        }
+    }
+
+    /// 安装 Nova 式拼音约束整句生成器（自动改为异步调度）。未安装时不改变任何现有行为。
+    pub fn set_nova_generator(&mut self, generator: Option<NovaGenerator>) {
+        self.nova = generator.map(NovaScheduler::new);
+    }
+
+    /// 直接安装已经配置好通知回调的 Nova 调度器。
+    pub fn set_nova_scheduler(&mut self, scheduler: Option<NovaScheduler>) {
+        self.nova = scheduler;
+    }
+
+    /// Nova 整句结果是否仍在后台计算。
+    pub fn nova_result_pending(&self) -> bool {
+        self.nova.as_ref().is_some_and(|n| n.result_pending())
+    }
+
+    /// 注册 Nova 结果就绪后的 UI 唤醒回调。
+    pub fn set_nova_notify_callback(&self, callback: Arc<dyn Fn() + Send + Sync>) {
+        if let Some(nova) = self.nova.as_ref() {
+            nova.set_notify_callback(callback);
         }
     }
 
@@ -1559,9 +1655,90 @@ impl KeySession {
             context,
             &self.pinned_segments,
         );
+        // Nova 整句生成需要的逐音节信息直接取自规则首选：双拼下 `code_key` 是按键、`pinyin` 是全拼。
+        // 只在整句刚好覆盖全部输入、且每个音节都有全拼信息时才生成，避免半音节/英文混输被误约束。
+        let nova_spans = self.nova.as_ref().and_then(|_| {
+            l1.candidates.first().and_then(|c| {
+                if c.consumed_len != self.input_buffer.len()
+                    || c.syllable_spans.is_empty()
+                    || c.syllable_spans.iter().any(|s| s.pinyin.is_empty())
+                {
+                    return None;
+                }
+                Some(c.syllable_spans.clone())
+            })
+        });
+        // 缓存命中时把 Nova 候选并入 L1 池，让后续 Qwen 重排一起裁决；未命中时只提交后台请求。
+        let nova_hit = self.nova.as_ref().and_then(|nova| {
+            nova_spans.as_ref().and_then(|spans| {
+                let syllables: Vec<String> = spans.iter().map(|s| s.pinyin.clone()).collect();
+                nova.request(context, &syllables)
+            })
+        });
         let user_dict = &self.core.user_dict;
         let code = self.input_buffer.as_str();
         let mut l1_candidates = l1.candidates;
+        let mut nova_promoted: Option<String> = None;
+        if let (Some(hits), Some(spans)) = (nova_hit, nova_spans.as_ref()) {
+            let base_cost = l1_candidates
+                .first()
+                .map(|c| c.l1_cost)
+                .unwrap_or(0.0);
+            let nova_gpt2_mode = self.local_model_mode == LocalModelMode::NovaGpt2;
+            for (rank, generated) in hits.into_iter().take(4).enumerate() {
+                if generated.text.chars().count() != spans.len() || !generated.score.is_finite() {
+                    continue;
+                }
+                if nova_gpt2_mode && nova_promoted.is_none() {
+                    nova_promoted = Some(generated.text.clone());
+                }
+                let mut byte = 0usize;
+                let mut new_spans = Vec::with_capacity(spans.len());
+                for (ch, src) in generated.text.chars().zip(spans.iter()) {
+                    let start = byte;
+                    byte += ch.len_utf8();
+                    new_spans.push(SegmentSpan::with_pinyin(
+                        start,
+                        byte,
+                        ch.to_string(),
+                        src.code_key.clone(),
+                        src.pinyin.clone(),
+                    ));
+                }
+                let segments = generated
+                    .text
+                    .chars()
+                    .map(|ch| ch.to_string())
+                    .collect::<Vec<_>>();
+                l1_candidates.insert(
+                    rank,
+                    Candidate {
+                        text: generated.text,
+                        preedit: code.to_string(),
+                        consumed_len: self.input_buffer.len(),
+                        // Qwen 重排模式下 Nova 只作为补充候选；星语 GPT-2 模式下生成结果应优先参与首选。
+                        l1_cost: if nova_gpt2_mode {
+                            base_cost - 1.0 + rank as f32 * 0.1
+                        } else {
+                            base_cost + 1.0 + rank as f32 * 0.1
+                        },
+                        final_score: 0.0,
+                        ai_boosted: false,
+                        tag: format!(
+                            "[Nova {}]",
+                            self.nova
+                                .as_ref()
+                                .map(|n| n.config().model.as_str())
+                                .unwrap_or("")
+                        ),
+                        pronunciation_hint: None,
+                        segments,
+                        segment_spans: new_spans.clone(),
+                        syllable_spans: new_spans,
+                    },
+                );
+            }
+        }
         if self.context_memory_enabled && self.pinned_segments.is_empty() {
             // 用户曾在同样的上文末尾为这串拼音改选过：直接把那个词放到首位
             if let Some(chosen) = user_dict.context_choice(context, code) {
@@ -1590,13 +1767,24 @@ impl KeySession {
             });
             user_memory(user_dict, code, text, recalled)
         };
-        let l2 = self.ai.rerank_with_user_priors(
+        let report = self.ai.rerank_with_user_priors(
             code,
             context,
             self.active_scene,
             l1_candidates,
             &memory,
         );
+
+        let mut l2 = report;
+        // 星语 GPT-2 模式：字对齐束搜索的首选即模型给出的整句首选，不被端侧规则重排压回后面。
+        if let Some(top_text) = nova_promoted {
+            if let Some(pos) = l2.candidates.iter().position(|c| c.text == top_text) {
+                if pos > 0 {
+                    let item = l2.candidates.remove(pos);
+                    l2.candidates.insert(0, item);
+                }
+            }
+        }
         if let Some(first) = l2.candidates.first() {
             self.last_full_sentence = first.text.clone();
             self.last_full_segments = first.segment_spans.clone();
@@ -1913,11 +2101,22 @@ impl KeySession {
         self.build_view_model()
     }
 
-    /// 动态应用并保存 AI 模型与模糊音配置
+    /// 动态应用并保存本地模型模式、AI 配置与模糊音配置。
     pub fn apply_persistent_config(&mut self, cfg: &ImePersistentConfig) {
         self.core.fuzzy_config = cfg.fuzzy_config.clone();
         self.core.set_shuangpin(cfg.shuangpin);
         self.set_page_size(cfg.candidate_appearance.page_size.max(1));
+
+        let mut cfg = cfg.clone();
+        cfg.normalize_model_mode();
+        self.local_model_mode = cfg.local_model_mode;
+        if cfg.local_model_mode != LocalModelMode::NovaGpt2 {
+            // 切到 Qwen / 关闭时，彻底卸载 Nova 调度器，避免旧后台结果与缓存继续改候选。
+            if let Some(nova) = self.nova.take() {
+                nova.cancel_pending();
+                nova.clear_cache();
+            }
+        }
         let mut llm_cfg = cfg.ai_config.clone();
         self.ai.policy.sanitize(&mut llm_cfg);
         self.ai.llm_client.config = llm_cfg;
@@ -4432,12 +4631,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ime_session_cfg_{}", std::process::id()));
         let path = dir.join("nested").join("ime_config.json");
         let mut cfg = ImePersistentConfig::default();
-        cfg.ai_config.enabled = !cfg.ai_config.enabled;
+        cfg.local_model_mode = LocalModelMode::QwenRerank;
+        cfg.normalize_model_mode();
         cfg.shuangpin = ShuangpinScheme::Xiaohe;
         cfg.candidate_layout = CandidateLayout::Vertical;
         cfg.save_to(&path).unwrap();
         let loaded = ImePersistentConfig::load_from(&path);
-        assert_eq!(loaded.ai_config.enabled, cfg.ai_config.enabled);
+        assert_eq!(loaded.local_model_mode, LocalModelMode::QwenRerank);
+        assert!(loaded.ai_config.enabled);
         assert_eq!(loaded.shuangpin, ShuangpinScheme::Xiaohe);
         assert_eq!(loaded.candidate_layout, CandidateLayout::Vertical);
         // 旧配置（无 shuangpin / candidate_layout 字段）应回退到全拼 + 横排
@@ -4449,6 +4650,45 @@ mod tests {
             ImePersistentConfig::load_from(&dir.join("missing.json")).ai_config.enabled,
             ImePersistentConfig::default().ai_config.enabled
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_local_model_mode_migrates_legacy_switches_and_keeps_exclusive() {
+        let dir = std::env::temp_dir().join(format!("ime_session_mode_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("ime_config.json");
+
+        // 旧 Qwen 本地配置：没有 local_model_mode，但 ai_config.enabled=true 且指向本机 → QwenRerank
+        let mut legacy = serde_json::to_value(ImePersistentConfig::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("local_model_mode");
+        legacy["ai_config"]["enabled"] = serde_json::json!(true);
+        legacy["ai_config"]["api_base"] = serde_json::json!("http://127.0.0.1:18434/v1");
+        legacy["ai_config"]["model"] = serde_json::json!("qwen2.5-1.5b-builtin");
+        std::fs::write(&path, legacy.to_string()).unwrap();
+        let loaded = ImePersistentConfig::load_from(&path);
+        assert_eq!(loaded.local_model_mode, LocalModelMode::QwenRerank);
+        assert!(loaded.ai_config.enabled);
+        assert!(!loaded.nova_config.enabled);
+
+        // 旧 Nova 配置优先于 Qwen
+        legacy["nova_config"]["enabled"] = serde_json::json!(true);
+        std::fs::write(&path, legacy.to_string()).unwrap();
+        let loaded = ImePersistentConfig::load_from(&path);
+        assert_eq!(loaded.local_model_mode, LocalModelMode::NovaGpt2);
+        assert!(!loaded.ai_config.enabled);
+        assert!(loaded.nova_config.enabled);
+
+        // 新模式显式保存为 Off 时，不再被旧开关误迁移回模型模式
+        let mut cfg = ImePersistentConfig::default();
+        cfg.ai_config.enabled = true;
+        cfg.nova_config.enabled = true;
+        cfg.save_to(&path).unwrap();
+        let loaded = ImePersistentConfig::load_from(&path);
+        assert_eq!(loaded.local_model_mode, LocalModelMode::Off);
+        assert!(!loaded.ai_config.enabled);
+        assert!(!loaded.nova_config.enabled);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5113,5 +5353,88 @@ mod tests {
             !cleared.visible_candidates.is_empty(),
             "清空记忆不影响系统词库，候选仍应正常"
         );
+    }
+
+    /// 端到端：星语 Nova 模型模式下，输入小鹤双拼「本机已有模型是应该会直接写出」，
+    /// 后台模型重排完成后首选应为目标句。需要本机探针 llama-server 在线（见
+    /// `ime-ai/src/nova.rs` 的 `live_nova_sentence_choice`）：
+    /// `cargo test -p ime-session live_nova_sentence_choice_end_to_end -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_nova_sentence_choice_end_to_end() {
+        use ime_ai::{NovaConfig, NovaEngine, NovaGenerator};
+        use std::time::{Duration, Instant};
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(root).unwrap();
+        let cases = [
+            (
+                "http://127.0.0.1:19436/v1",
+                NovaEngine::Gpt2Charmap,
+                "D:/tmp/nova_models/nova-1-lite.gguf",
+                "D:/WorkSpace/nova-model/charmap.tsv",
+                "输入法整句：",
+            ),
+            (
+                "http://127.0.0.1:19437/v1",
+                NovaEngine::Gpt2Charmap,
+                "D:/tmp/rust_stripped.gguf",
+                "D:/WorkSpace/nova-model/charmap.tsv",
+                "",
+            ),
+            (
+                "http://127.0.0.1:19438/v1",
+                NovaEngine::PinyinGeneration,
+                "D:/tmp/nova_models/nova-1-large.gguf",
+                "",
+                "下面是一句通顺的中文：",
+            ),
+            (
+                "http://127.0.0.1:19439/v1",
+                NovaEngine::PinyinGeneration,
+                "D:/tmp/ultra_extract/model.gguf",
+                "",
+                "下面是一句通顺的中文：",
+            ),
+        ];
+        for (api_base, engine, model_path, charmap_path, prompt_prefix) in cases {
+            let cfg = NovaConfig {
+                enabled: true,
+                api_base: api_base.to_string(),
+                engine,
+                model_path: model_path.to_string(),
+                charmap_path: charmap_path.to_string(),
+                prompt_prefix: prompt_prefix.to_string(),
+                ..NovaConfig::default()
+            };
+            let gen = NovaGenerator::new(cfg, &lexicon).unwrap();
+            let mut session = KeySession::new(
+                ImeCoreEngine::new(lexicon.clone()),
+                DualModeAiOrchestrator::default(),
+            );
+            session.local_model_mode = LocalModelMode::NovaGpt2;
+            session.set_nova_generator(Some(gen));
+            session.set_shuangpin(ime_core::ShuangpinScheme::Xiaohe);
+            // 小鹤双拼：本(bf) 机(ji) 已(yi) 有(yz) 模(mo) 型(xk) 是(ui) 应(yk) 该(gd) 会(hv) 直(vi) 接(jp) 写(xp) 出(iu)
+            type_str(&mut session, "bfjiyiyzmoxkuiykgdhvvijpxpiu");
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while session.nova_result_pending() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!session.nova_result_pending(), "{api_base} 超时未返回 Nova 结果");
+            session.refresh_candidates_after_ai();
+            let top = session.current_candidates.first().map(|c| c.text.clone());
+            println!("== {api_base} {:?} -> 首选 {top:?}", engine);
+            assert_eq!(
+                top.as_deref(),
+                Some("本机已有模型是应该会直接写出"),
+                "api_base={api_base}"
+            );
+        }
     }
 }

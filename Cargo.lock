@@ -20,7 +20,7 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
 name = "ime-ai"
-version = "0.2.7"
+version = "0.2.12"
 dependencies = [
  "ime-core",
  "ime-lexicon",
@@ -31,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "ime-core"
-version = "0.2.7"
+version = "0.2.12"
 dependencies = [
  "ime-lexicon",
  "serde",
@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "ime-ffi"
-version = "0.2.7"
+version = "0.2.12"
 dependencies = [
  "ime-ai",
  "ime-core",
@@ -53,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "ime-lexicon"
-version = "0.2.7"
+version = "0.2.12"
 dependencies = [
  "memmap2",
  "serde",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "ime-llm"
-version = "0.2.7"
+version = "0.2.12"
 dependencies = [
  "cc",
  "ime-ai",
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "ime-playground"
-version = "0.2.7"
+version = "0.2.12"
 dependencies = [
  "ime-ai",
  "ime-core",
@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "ime-session"
-version = "0.2.7"
+version = "0.2.12"
 dependencies = [
  "ime-ai",
  "ime-core",
@@ -94,11 +94,12 @@ dependencies = [
 
 [[package]]
 name = "ime-tsf-win"
-version = "0.2.7"
+version = "0.2.12"
 dependencies = [
  "ime-ai",
  "ime-core",
  "ime-lexicon",
+ "ime-llm",
  "ime-session",
  "serde",
  "serde_json",

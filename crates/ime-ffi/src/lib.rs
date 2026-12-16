@@ -35,11 +35,12 @@ mod view;
 
 use ime_ai::{
     AiPolicy, ChooserDelivery, ChooserEvent, ChooserHandle, ChooserMemoryPolicy,
-    DualModeAiOrchestrator, HostChooser, OpenAiCompatibleConfig,
+    DualModeAiOrchestrator, HostChooser, NovaConfig, NovaEngine, NovaGenerator,
+    OpenAiCompatibleConfig,
 };
 use ime_core::{AppScene, ImeCoreEngine, ShuangpinScheme};
 use ime_lexicon::CompiledLexicon;
-use ime_llm::{LlmOptions, LlmScorer};
+use ime_llm::{LlmOptions, LlmScorer, NovaLlmScorer};
 use ime_session::{CompositionSnapshot, KeyAction, KeySession, VirtualKey};
 use serde::Deserialize;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -54,7 +55,9 @@ use std::time::{Duration, Instant, SystemTime};
 /// 「什么也没做」或 pass；`ime_engine_load_llm` 先卸载已有模型；拼音串有长度上限
 /// 3：新增 `ime_engine_voice_vocabulary`、`ime_engine_correct_voice_text`
 /// 4：新增 `ime_engine_forget_candidate`、`ime_engine_clear_user_dict`（删除个人记忆）
-pub const IME_FFI_ABI_VERSION: i32 = 4;
+/// 5：新增星语式进程内整句生成 `ime_engine_load_nova` / `ime_engine_unload_nova` /
+/// `ime_engine_nova_loaded`。Nova 与 LlmScorer 互斥占用同一本地模型槽位（iOS 内存限制）
+pub const IME_FFI_ABI_VERSION: i32 = 5;
 
 pub const IME_KEY_CHAR: i32 = 0;
 pub const IME_KEY_SPACE: i32 = 1;
@@ -194,11 +197,15 @@ pub struct ImeEngine {
     /// 安装时先装后端再置标志，卸载时先清标志（并关掉大模型开关）再动调度器，
     /// 所以中途无论在哪里 panic，都不会出现「开关开着却没有后端」
     llm_loaded: AtomicBool,
+    /// 是否装了星语式进程内 Nova 整句生成（与 `llm_loaded` 互斥：iOS 内存放不下两个 backend）
+    nova_loaded: AtomicBool,
     chooser_installed: AtomicBool,
     /// 已安装的本地模型，与交给调度器的是同一个 `Arc`。这里留一份，是为了卸载 / 替换时
     /// 最后一个引用在 `session` 的锁之外释放（释放模型要几到十几毫秒，不能让按键等它）
     llm: Mutex<Option<Arc<LlmScorer>>>,
-    /// 同一时刻只让一个 `load_llm` 进行，免得两个线程各自载入一份模型
+    /// 已安装的 Nova 打分器，与 NovaGenerator 里的是同一个 `Arc`（卸载时最后一个引用在此释放）
+    nova: Mutex<Option<Arc<NovaLlmScorer>>>,
+    /// 同一时刻只让一个 `load_llm` / `load_nova` 进行，免得两个线程各自载入一份模型
     llm_loading: Mutex<()>,
 }
 
@@ -226,11 +233,34 @@ struct CachedLlm {
 /// - 当收到系统内存警告、切换 AI 模式（调用 `unload_llm`）或更换其他模型文件时，立即清空释放，不留双份驻留。
 static SHARED_LLM: Mutex<Option<CachedLlm>> = Mutex::new(None);
 
+struct CachedNova {
+    model_path: PathBuf,
+    model_len: u64,
+    model_modified: Option<SystemTime>,
+    charmap_path: PathBuf,
+    charmap_len: u64,
+    charmap_modified: Option<SystemTime>,
+    beam_width: usize,
+    scorer: Arc<NovaLlmScorer>,
+}
+
+/// 进程内的 Nova 打分器共享缓存（与 `SHARED_LLM` 互斥驻留）：切换宿主应用时复用，
+/// 显式卸载 / 切换 AI 模式 / 收到内存警告时清空。Nova 与 LlmScorer 不会同时进缓存。
+static SHARED_NOVA: Mutex<Option<CachedNova>> = Mutex::new(None);
+
 /// 当前进程内挂载着本地模型的活跃 `ImeEngine` 数量（用于判断 `unload_llm` 是否应一并释放 `SHARED_LLM`）
+/// Nova 也计入：它与 LlmScorer 共用这一计数，保证两者不会被不同引擎同时持有。
 static ACTIVE_LLM_ENGINES: AtomicUsize = AtomicUsize::new(0);
 
 /// 进程级 `load_llm` 串行锁：防止同一进程里两个引擎并发加载模型瞬间翻倍超过 iOS 177MB 内存上限
 static LLM_LOAD_LOCK: Mutex<()> = Mutex::new(());
+
+/// 文件身份键：(规范路径, 长度, 修改时间)。用于判断共享缓存里的模型 / charmap 是否仍是同一份。
+fn file_meta_key(path: &Path) -> Option<(PathBuf, u64, Option<SystemTime>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Some((canon, meta.len(), meta.modified().ok()))
+}
 
 fn load_or_reuse_lexicon(lexicon_path: &Path) -> Result<CompiledLexicon, String> {
     if let Ok(meta) = std::fs::metadata(lexicon_path) {
@@ -311,8 +341,10 @@ impl ImeEngine {
             composing: AtomicBool::new(false),
             english: AtomicBool::new(false),
             llm_loaded: AtomicBool::new(false),
+            nova_loaded: AtomicBool::new(false),
             chooser_installed: AtomicBool::new(false),
             llm: Mutex::new(None),
+            nova: Mutex::new(None),
             llm_loading: Mutex::new(()),
         })
     }
@@ -685,7 +717,9 @@ impl ImeEngine {
     // ------------------------------------------------------------------
 
     fn llm_backend_active(&self) -> bool {
-        self.llm_loaded.load(Ordering::Acquire) || self.chooser_installed.load(Ordering::Acquire)
+        self.llm_loaded.load(Ordering::Acquire)
+            || self.nova_loaded.load(Ordering::Acquire)
+            || self.chooser_installed.load(Ordering::Acquire)
     }
 
     /// 调度器只在「大模型重排」开关打开时才用打分器 / 选词器；两者都没装时必须关掉，
@@ -710,6 +744,9 @@ impl ImeEngine {
     pub fn load_llm(&self, model_path: &Path, threads: u32) -> Result<(), String> {
         let _process_loading = lock_ignoring_poison(&LLM_LOAD_LOCK);
         let _loading = lock_ignoring_poison(&self.llm_loading);
+
+        // Nova 与 LlmScorer 互斥：加载 LlmScorer 前先摘掉 Nova，绝不让两个 backend 同时驻留。
+        self.detach_nova();
 
         let file_key = std::fs::metadata(model_path).ok().map(|meta| {
             let canon = std::fs::canonicalize(model_path)
@@ -844,6 +881,158 @@ impl ImeEngine {
         self.llm_loaded.load(Ordering::Acquire)
     }
 
+    // ------------------------------------------------------------------
+    // 星语式进程内 Nova 整句生成（与 LlmScorer 互斥占用本地模型槽位）
+    // ------------------------------------------------------------------
+
+    /// 这个构建是否包含进程内 Nova 支持（与 `llm_supported` 同一条件）
+    pub fn nova_supported() -> bool {
+        NovaLlmScorer::is_supported()
+    }
+
+    /// 加载星语式进程内 Nova 整句生成：模型走前缀树逐字 beam（全词表精确 logprob + 读音先验），
+    /// 不依赖 llama-server。`model_path` 为 GPT-2 GGUF，`charmap_path` 为双拼码→字表，
+    /// `beam_width` 为束宽（星语默认 20，传 0 时用默认值）。
+    ///
+    /// 与 `load_llm` 互斥：加载 Nova 前先摘掉 LlmScorer；两份 backend 不会同时驻留。
+    /// 需要进程内模型支持（`llama` / `llama-dlopen` 特性），否则返回错误。
+    pub fn load_nova(
+        &self,
+        model_path: &Path,
+        charmap_path: &Path,
+        beam_width: usize,
+    ) -> Result<(), String> {
+        // 与 load_llm 共用进程级串行锁与实例锁，避免两个后端同时载入
+        let _process_loading = lock_ignoring_poison(&LLM_LOAD_LOCK);
+        let _loading = lock_ignoring_poison(&self.llm_loading);
+
+        if !Self::nova_supported() {
+            return Err("当前构建未包含进程内 Nova 支持".to_string());
+        }
+        let width = if beam_width == 0 { 20 } else { beam_width.clamp(1, 32) };
+
+        // 先卸掉互斥的 LlmScorer，再摘掉可能已有的 Nova。
+        self.detach_llm();
+        self.detach_nova();
+
+        let model_key = file_meta_key(model_path);
+        let charmap_key = file_meta_key(charmap_path);
+        let reusable = match (&model_key, &charmap_key) {
+            (Some((mp, mlen, mmod)), Some((cp, clen, cmod))) => {
+                let guard = lock_ignoring_poison(&SHARED_NOVA);
+                guard.as_ref().and_then(|cached| {
+                    (cached.model_path == *mp
+                        && cached.model_len == *mlen
+                        && cached.model_modified == *mmod
+                        && cached.charmap_path == *cp
+                        && cached.charmap_len == *clen
+                        && cached.charmap_modified == *cmod
+                        && cached.beam_width == width)
+                        .then(|| Arc::clone(&cached.scorer))
+                })
+            }
+            _ => None,
+        };
+
+        let scorer = match reusable {
+            Some(reused) => reused,
+            None => {
+                // 换装了另一个模型 / 本实例是最后一个持有者时，先清掉进程缓存，绝不留两份。
+                let installed_here = self.nova_loaded.load(Ordering::Acquire)
+                    || lock_ignoring_poison(&self.nova).is_some();
+                if model_key.is_some()
+                    || (installed_here && ACTIVE_LLM_ENGINES.load(Ordering::Acquire) <= 1)
+                {
+                    *lock_ignoring_poison(&SHARED_NOVA) = None;
+                }
+                let loaded = Arc::new(
+                    NovaLlmScorer::load_for_nova(model_path, width).map_err(|e| e.to_string())?,
+                );
+                if let (Some((mp, mlen, mmod)), Some((cp, clen, cmod))) = (&model_key, &charmap_key) {
+                    *lock_ignoring_poison(&SHARED_NOVA) = Some(CachedNova {
+                        model_path: mp.clone(),
+                        model_len: *mlen,
+                        model_modified: *mmod,
+                        charmap_path: cp.clone(),
+                        charmap_len: *clen,
+                        charmap_modified: *cmod,
+                        beam_width: width,
+                        scorer: Arc::clone(&loaded),
+                    });
+                }
+                loaded
+            }
+        };
+
+        let mut config = NovaConfig::default();
+        config.enabled = true;
+        config.engine = NovaEngine::Gpt2Charmap;
+        config.model_path = model_path.to_string_lossy().into_owned();
+        config.charmap_path = charmap_path.to_string_lossy().into_owned();
+        config.beam_width = width;
+
+        let generator = NovaGenerator::new(config, &self.lexicon_snapshot()?)
+            .map_err(|e| format!("创建 Nova 生成器失败: {e}"))?
+            .with_scorer(Arc::clone(&scorer) as Arc<dyn ime_ai::NovaScorer>);
+
+        let mut session = self.session();
+        session.set_nova_generator(Some(generator));
+        *lock_ignoring_poison(&self.nova) = Some(Arc::clone(&scorer));
+        self.nova_loaded.store(true, Ordering::Release);
+        ACTIVE_LLM_ENGINES.fetch_add(1, Ordering::AcqRel);
+        self.sync_llm_switch(&mut session);
+        Ok(())
+    }
+
+    /// 把 Nova 从调度器里摘掉（在途 beam 被取消），返回这里留着的引用供调用方在锁外释放。
+    fn detach_nova(&self) -> Option<Arc<NovaLlmScorer>> {
+        let mut session = self.session();
+        self.nova_loaded.store(false, Ordering::Release);
+        self.sync_llm_switch(&mut session);
+        let detached = lock_ignoring_poison(&self.nova).take();
+        if detached.is_some() {
+            ACTIVE_LLM_ENGINES.fetch_sub(1, Ordering::AcqRel);
+        }
+        session.set_nova_generator(None);
+        detached
+    }
+
+    /// 卸载 Nova（在途 beam 被取消），并在最后一个活跃引擎放手时清空共享缓存、归还堆页。
+    pub fn unload_nova(&self) {
+        let Some(detached) = self.detach_nova() else {
+            return;
+        };
+        let last_active = ACTIVE_LLM_ENGINES.load(Ordering::Acquire) == 0;
+        let dropped_shared = if last_active {
+            lock_ignoring_poison(&SHARED_NOVA).take()
+        } else {
+            None
+        };
+        if last_active {
+            detached.cancel();
+            let owned_refs = 1 + usize::from(dropped_shared.is_some());
+            let deadline = Instant::now() + Duration::from_millis(200);
+            while Arc::strong_count(&detached) > owned_refs && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        drop(detached);
+        drop(dropped_shared);
+        if last_active {
+            release_allocator_pressure();
+        }
+    }
+
+    pub fn is_nova_loaded(&self) -> bool {
+        self.nova_loaded.load(Ordering::Acquire)
+    }
+
+    /// 取当前会话使用的词库快照（NovaGenerator 的词级候选补充路径需要它）。
+    fn lexicon_snapshot(&self) -> Result<CompiledLexicon, String> {
+        let session = self.session();
+        Ok(session.core.lexicon.clone())
+    }
+
     /// 最近一次按键是否还在等本地模型 / 宿主选词的结果。结果被采纳（随即通知）、打分失败、宿主答复没有结果
     /// 或答复不在候选里、请求作废（新的按键不需要结果、输入结束、装卸模型；等的是宿主选词时装卸选词器也算）
     /// 之后变回 `false`；宿主选词请求超过等待时限（4 秒）还没有答复时也变回 `false`。同一输入之后再重排
@@ -915,32 +1104,47 @@ impl Drop for ImeEngine {
                 scorer.cancel();
             }
         }
+        if self.nova_loaded.load(Ordering::Acquire) || lock_ignoring_poison(&self.nova).is_some() {
+            // Nova 与 LlmScorer 同理：只摘本引擎引用、取消在途 beam，保留 SHARED_NOVA 供下次复用。
+            if let Some(scorer) = self.detach_nova() {
+                scorer.cancel();
+            }
+        }
     }
 }
 
 /// 查询进程级 `SHARED_LLM` 是否当前驻留着指定（或任意）本地模型
 pub fn is_local_model_cached(model_path: Option<&Path>) -> bool {
-    let snapshot = {
-        let guard = lock_ignoring_poison(&SHARED_LLM);
-        let Some(cached) = guard.as_ref() else {
+    let matches = |cached_path: &Path, cached_len: u64, cached_modified: Option<SystemTime>| {
+        let Some(target) = model_path else {
+            return true;
+        };
+        let Ok(meta) = std::fs::metadata(target) else {
             return false;
         };
-        if model_path.is_none() {
-            return true;
+        if meta.len() != cached_len || meta.modified().ok() != cached_modified {
+            return false;
         }
-        (cached.path.clone(), cached.len, cached.modified)
+        let canon = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        canon == cached_path
     };
-    let Some(target) = model_path else {
-        return true;
-    };
-    let Ok(meta) = std::fs::metadata(target) else {
-        return false;
-    };
-    if meta.len() != snapshot.1 || meta.modified().ok() != snapshot.2 {
-        return false;
+    {
+        let guard = lock_ignoring_poison(&SHARED_LLM);
+        if let Some(cached) = guard.as_ref() {
+            if matches(&cached.path, cached.len, cached.modified) {
+                return true;
+            }
+        }
     }
-    let canon = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
-    canon == snapshot.0
+    {
+        let guard = lock_ignoring_poison(&SHARED_NOVA);
+        if let Some(cached) = guard.as_ref() {
+            if matches(&cached.model_path, cached.model_len, cached.model_modified) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// 主动向系统归还 libsystem_malloc 的空闲脏页（iOS 键盘扩展防 Jetsam 关键步骤）
@@ -969,6 +1173,14 @@ pub fn release_memory_caches() {
             }
             drop(cached);
         }
+        if let Some(cached) = lock_ignoring_poison(&SHARED_NOVA).take() {
+            cached.scorer.cancel();
+            let deadline = Instant::now() + Duration::from_millis(200);
+            while Arc::strong_count(&cached.scorer) > 1 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            drop(cached);
+        }
     }
     release_allocator_pressure();
 }
@@ -981,6 +1193,12 @@ pub fn trim_local_model_context() {
         .map(|cached| Arc::clone(&cached.scorer));
     if let Some(scorer) = scorer {
         scorer.release_context();
+    }
+    let nova = lock_ignoring_poison(&SHARED_NOVA)
+        .as_ref()
+        .map(|cached| Arc::clone(&cached.scorer));
+    if let Some(nova) = nova {
+        nova.release_context();
     }
     release_allocator_pressure();
 }
@@ -1603,6 +1821,65 @@ pub unsafe extern "C" fn ime_engine_unload_llm(engine: *mut ime_engine) {
 pub unsafe extern "C" fn ime_engine_llm_loaded(engine: *const ime_engine) -> bool {
     // SAFETY: 调用方保证指针有效
     unsafe { engine.as_ref() }.is_some_and(ImeEngine::is_llm_loaded)
+}
+
+/// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针；`model_path`/`charmap_path` 必须是以 NUL 结尾的 UTF-8 路径；
+/// `error_out` 可为 NULL，否则必须可写
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_load_nova(
+    engine: *mut ime_engine,
+    model_path: *const c_char,
+    charmap_path: *const c_char,
+    beam_width: i32,
+    error_out: *mut *mut c_char,
+) -> i32 {
+    if !error_out.is_null() {
+        // SAFETY: 调用方保证 error_out 可写
+        unsafe { *error_out = std::ptr::null_mut() };
+    }
+    let result = match (
+        unsafe { engine.as_ref() },
+        unsafe { borrow_str(model_path) },
+        unsafe { borrow_str(charmap_path) },
+    ) {
+        (Some(engine), Some(model), Some(charmap)) => catch_unwind(AssertUnwindSafe(|| {
+            engine.load_nova(
+                Path::new(model),
+                Path::new(charmap),
+                beam_width.max(0) as usize,
+            )
+        }))
+        .unwrap_or_else(|_| Err("加载 Nova 时发生内部错误".to_string())),
+        _ => Err("engine / model_path / charmap_path 为空".to_string()),
+    };
+    match result {
+        Ok(()) => 0,
+        Err(message) => {
+            if !error_out.is_null() {
+                // SAFETY: 同上
+                unsafe { *error_out = into_c_string(message) };
+            }
+            -1
+        }
+    }
+}
+
+/// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_unload_nova(engine: *mut ime_engine) {
+    let Some(engine) = (unsafe { engine.as_ref() }) else {
+        return;
+    };
+    let _ = catch_unwind(AssertUnwindSafe(|| engine.unload_nova()));
+}
+
+/// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_nova_loaded(engine: *const ime_engine) -> bool {
+    unsafe { engine.as_ref() }.is_some_and(ImeEngine::is_nova_loaded)
 }
 
 #[no_mangle]

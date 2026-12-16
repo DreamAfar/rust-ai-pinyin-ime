@@ -210,6 +210,10 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
                   isOn: s.aiMode == .local && newState.hasDownloadedLocalModel,
                   dimmed: !newState.hasDownloadedLocalModel, compact: compact,
                   emphasized: s.aiMode == .local && newState.hasDownloadedLocalModel)
+        let novaReady = NovaModel.lite.isReady
+        configure(.mode(.nova), icon: "sparkles.rectangle.stack", title: "星语 Nova",
+                  isOn: s.aiMode == .nova, dimmed: !novaReady, compact: compact,
+                  emphasized: s.aiMode == .nova)
         configure(.mode(.off), icon: "bolt.slash", title: "关闭 AI",
                   isOn: s.aiMode == .off, dimmed: false, compact: compact, emphasized: s.aiMode == .off)
 
@@ -377,7 +381,7 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
     /// 当前要显示的项（顺序就是平铺顺序）。分离键盘开关始终显示：
     /// 展开内屏与横屏直接切换当前键盘布局，竖屏用来预设横屏默认是整排还是分离
     private func currentItems() -> [Item] {
-        var items: [Item] = [.mode(.apple), .mode(.local), .mode(.off), .scheme, .toggle(.splitKeyboard)]
+        var items: [Item] = [.mode(.apple), .mode(.local), .mode(.nova), .mode(.off), .scheme, .toggle(.splitKeyboard)]
         items.append(contentsOf: [
             .toggle(.emoji), .toggle(.typoCorrection), .toggle(.keyClickSound),
             .toggle(.haptics), .toggle(.syllablePinyin), .toggle(.spaceArcFan),
