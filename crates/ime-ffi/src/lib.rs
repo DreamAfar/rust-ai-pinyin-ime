@@ -41,7 +41,7 @@ use ime_ai::{
 use ime_core::{AppScene, ImeCoreEngine, ShuangpinScheme};
 use ime_lexicon::CompiledLexicon;
 use ime_llm::{LlmOptions, LlmScorer, NovaLlmScorer};
-use ime_session::{CompositionSnapshot, KeyAction, KeySession, VirtualKey};
+use ime_session::{CompositionSnapshot, KeyAction, KeySession, LocalModelMode, VirtualKey};
 use serde::Deserialize;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -996,6 +996,10 @@ impl ImeEngine {
             .with_scorer(Arc::clone(&scorer) as Arc<dyn ime_ai::NovaScorer>);
 
         let mut session = self.session();
+        // 必须把会话切到 NovaGpt2 模式：Nova 候选的排位依赖此标志决定提到首位还是追加到末尾。
+        // 不设置的话 local_model_mode 保持默认 Off，Nova 候选被当成「补充候选」用
+        // base_cost + 1.0 排到规则候选后面 —— 表现就是紫色星标的正确候选排在第 N 位。
+        session.local_model_mode = LocalModelMode::NovaGpt2;
         session.set_nova_generator(Some(generator));
         *lock_ignoring_poison(&self.nova) = Some(Arc::clone(&scorer));
         self.nova_loaded.store(true, Ordering::Release);
@@ -1008,6 +1012,8 @@ impl ImeEngine {
     fn detach_nova(&self) -> Option<Arc<NovaLlmScorer>> {
         let mut session = self.session();
         self.nova_loaded.store(false, Ordering::Release);
+        // 与 load_nova 对称：卸载后会话不再是 NovaGpt2 模式，避免遗留标志影响后续规则候选。
+        session.local_model_mode = LocalModelMode::Off;
         self.sync_llm_switch(&mut session);
         let detached = lock_ignoring_poison(&self.nova).take();
         if detached.is_some() {
