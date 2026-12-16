@@ -273,11 +273,20 @@ impl<'a> GgufReader<'a> {
 }
 
 /// 只读取 `tokenizer.ggml.tokens` 元数据，不加载权重；这是星语 `MixedTokenizer` 必需的最小能力。
+///
+/// 只读 mmap，绝不 `std::fs::read` 整份文件：Nova Lite 的 GGUF 约 66MB，若把权重也拷进
+/// 匿名堆，iOS 键盘扩展会在「切到 Nova」瞬间多出 66MB phys_footprint，直接顶破 Jetsam 上限
+/// 被系统切走输入法。mmap 的文件页可随时丢弃、不计入进程内存配额，与词库 / 模型权重的
+/// 加载方式一致。返回的是剥离出来的 `Vec<String>`（owned），map 生命周期只在本函数内。
 fn read_gguf_tokens(path: &Path) -> Result<Vec<String>, String> {
     const ARRAY: u32 = 9;
     const STRING: u32 = 8;
-    let data = std::fs::read(path)
-        .map_err(|e| format!("读取 GGUF 失败 ({}): {e}", path.display()))?;
+    let file = std::fs::File::open(path)
+        .map_err(|e| format!("打开 GGUF 失败 ({}): {e}", path.display()))?;
+    // SAFETY: 文件以只读方式打开，映射期间没有其他进程写它（模型是随 App 分发的只读资源 /
+    // 用户下载的只读文件）；我们只读不写映射区，drop 后不再持有其引用。
+    let data = unsafe { memmap2::MmapOptions::new().map(&file) }
+        .map_err(|e| format!("mmap GGUF 失败 ({}): {e}", path.display()))?;
     let mut r = GgufReader::new(&data)?;
     let _version = r.u32()?;
     let tensor_count = r.u64()?;
@@ -1251,6 +1260,44 @@ impl NovaScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mmap 读词表必须与整份读入得到同一份 token（回归「切 Nova 被系统切走输入法」的修复：
+    /// 词表从 66MB 匿名堆改成只读 mmap）。设 IME_LLM_NOVA_MODEL=<gguf> 时验证真实模型，
+    /// 否则用一个内存里拼出的最小 GGUF 验证 mmap 解析路径本身。
+    #[test]
+    fn read_gguf_tokens_via_mmap() {
+        // 1) 无外部模型时，用最小 GGUF 验证解析（header + 1 个 KV：tokenizer.ggml.tokens）。
+        //    GGUF v3: magic + version(u32) + tensor_count(u64) + kv_count(u64) + KV...
+        let mut gguf = Vec::new();
+        gguf.extend_from_slice(b"GGUF");
+        gguf.extend_from_slice(&3u32.to_le_bytes());
+        gguf.extend_from_slice(&0u64.to_le_bytes()); // tensor_count
+        gguf.extend_from_slice(&1u64.to_le_bytes()); // kv_count
+        let key = b"tokenizer.ggml.tokens";
+        gguf.extend_from_slice(&(key.len() as u64).to_le_bytes()); // GGUF string: u64 len + bytes
+        gguf.extend_from_slice(key);
+        gguf.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+        gguf.extend_from_slice(&8u32.to_le_bytes()); // STRING items
+        gguf.extend_from_slice(&3u64.to_le_bytes()); // count
+        for tok in ["[CLS]", "你", "好"] {
+            gguf.extend_from_slice(&(tok.len() as u64).to_le_bytes());
+            gguf.extend_from_slice(tok.as_bytes());
+        }
+        let dir = std::env::temp_dir().join(format!("nova_mmap_test_{}.gguf", std::process::id()));
+        std::fs::write(&dir, &gguf).unwrap();
+        let tokens = read_gguf_tokens(&dir).unwrap();
+        assert_eq!(tokens, vec!["[CLS]", "你", "好"]);
+        let _ = std::fs::remove_file(&dir);
+
+        // 2) 有真实模型时顺便验证条数（lite 词表应上万，且能建出汉字 token 表）。
+        if let Some(path) = std::env::var_os("IME_LLM_NOVA_MODEL") {
+            let tokens = read_gguf_tokens(Path::new(&path)).unwrap();
+            assert!(tokens.len() > 10_000, "GGUF 词表条数异常: {}", tokens.len());
+            let (_, char_tokens, bos) = build_gpt2_vocab(tokens);
+            assert!(!char_tokens.is_empty(), "汉字 token 表为空");
+            assert!(bos.is_some(), "缺少 BOS token");
+        }
+    }
 
     #[test]
     fn nova_config_clamps_beam_and_syllable_limits() {

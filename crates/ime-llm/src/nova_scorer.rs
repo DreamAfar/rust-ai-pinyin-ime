@@ -61,9 +61,19 @@ impl NovaLlmScorer {
     /// `beam_width` 传 `NovaConfig::beam_width`（星语默认 20）。前缀树在每层扩展后释放父序列，
     /// 因此序列数取 `beam_width + 4` 留一点复用余量。
     pub fn load_for_nova(model_path: impl AsRef<Path>, beam_width: usize) -> Result<Self, LlmError> {
+        // iOS 键盘扩展内存上限很低（实测 ~177MB），beam=20/48 条序列时 logits 输出缓冲
+        // （n_outputs_max × n_vocab × 4）与 KV 都会放大加载峰值，切模型瞬间容易被 Jetsam 杀掉
+        // 而被系统切走输入法。Swift 侧已按平台传更小的 beam_width，这里再按平台收紧上限兜底。
+        #[cfg(target_os = "ios")]
+        let width = beam_width.clamp(1, 12);
+        #[cfg(not(target_os = "ios"))]
         let width = beam_width.clamp(1, 32);
         // 前缀树每层同时活跃：旧的 beam 条 + 新 append 的 beam 条（父节点在下一层才释放），
-        // 再加 root。因此 seq 池至少要 2*beam+2；与 PC 原型（n_seq_max=64）一致取不小 32。
+        // 再加 root。因此 seq 池至少要 2*beam+2；桌面与 PC 原型（n_seq_max=64）一致取不小 32。
+        // iOS 保持 2*beam+4 的紧凑值（beam=8 → 20 条），够用且显著低于桌面的 48 条。
+        #[cfg(target_os = "ios")]
+        let slots = (width.saturating_mul(2) + 4).max(16);
+        #[cfg(not(target_os = "ios"))]
         let slots = (width.saturating_mul(2) + 8).max(32);
         let opts = crate::LlmOptions {
             context_size: 256,

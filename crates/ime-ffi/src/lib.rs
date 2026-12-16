@@ -909,7 +909,17 @@ impl ImeEngine {
         if !Self::nova_supported() {
             return Err("当前构建未包含进程内 Nova 支持".to_string());
         }
-        let width = if beam_width == 0 { 20 } else { beam_width.clamp(1, 32) };
+        // beam_width=0 表示平台默认：iOS 键盘扩展内存吃紧，用小 beam 降低加载 / 推理峰值；
+        // 桌面用星语默认的 20。iOS 上即便调用方传了更大的值，load_for_nova 也会再收紧到 12。
+        #[cfg(target_os = "ios")]
+        let default_beam = 8;
+        #[cfg(not(target_os = "ios"))]
+        let default_beam = 20;
+        let width = if beam_width == 0 {
+            default_beam
+        } else {
+            beam_width.clamp(1, 32)
+        };
 
         // 先卸掉互斥的 LlmScorer，再摘掉可能已有的 Nova。
         self.detach_llm();

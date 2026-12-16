@@ -13,6 +13,7 @@ managed-llm = []
 [dependencies]
 ime-lexicon = { path = "../ime-lexicon" }
 ime-core = { path = "../ime-core" }
+memmap2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
