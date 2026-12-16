@@ -38,66 +38,26 @@ final class AIPinyinAppDelegate: NSObject, NSApplicationDelegate {
 
 // MARK: - 命令行辅助入口（--register / --select / --preferences）与标准 IMKServer 主循环
 
-private func inputSourceID(_ source: TISInputSource) -> String? {
-    guard let raw = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else {
-        return nil
-    }
-    return Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
-}
-
-private func inputSourceBool(_ source: TISInputSource, _ key: CFString) -> Bool {
-    guard let raw = TISGetInputSourceProperty(source, key) else {
-        return false
-    }
-    return Unmanaged<CFBoolean>.fromOpaque(raw).takeUnretainedValue() == kCFBooleanTrue
-}
-
 private func selectAIPinyinInputSource(delaySeconds: Double) -> Bool {
     if delaySeconds > 0 {
         Thread.sleep(forTimeInterval: delaySeconds)
     }
 
-    let bundleID = Bundle.main.bundleIdentifier ?? "com.zengji.inputmethod.AIPinyin"
-    let modeID = "\(bundleID).Pinyin"
-    let bundleURL = Bundle.main.bundleURL as CFURL
+    let bundleID = InputSourceManager.defaultBundleID
+    let modeID = InputSourceManager.defaultModeID
 
     for attempt in 1...6 {
-        _ = TISRegisterInputSource(bundleURL)
-
-        let rawList = TISCreateInputSourceList(nil, true)?.takeRetainedValue() as? [TISInputSource] ?? []
-        var parentSource: TISInputSource?
-        var modeSource: TISInputSource?
-        for src in rawList {
-            guard let id = inputSourceID(src) else { continue }
-            if id == bundleID {
-                parentSource = src
-            } else if id == modeID {
-                modeSource = src
-            }
-        }
-
-        if let parent = parentSource, !inputSourceBool(parent, kTISPropertyInputSourceIsEnabled) {
-            _ = TISEnableInputSource(parent)
-        }
-        if let mode = modeSource {
-            if !inputSourceBool(mode, kTISPropertyInputSourceIsEnabled) {
-                _ = TISEnableInputSource(mode)
-            }
-            _ = TISSelectInputSource(mode)
-        }
+        _ = InputSourceManager.enableAndSelectAIPinyinOnce(bundleID: bundleID, modeID: modeID)
 
         // 稍微驱动 RunLoop，确保 Carbon/HIToolbox 异步通知刷新到 TextInputSwitcher
         RunLoop.current.run(until: Date().addingTimeInterval(0.35))
 
-        if let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
-           inputSourceID(current) == modeID {
+        if InputSourceManager.currentInputSourceID() == modeID {
             // 登录阶段若系统在稍晚时间才完成初始化并把输入法拉回 ABC，再复核一次确保稳稳停留在 AI 拼音
             if delaySeconds > 0 {
                 Thread.sleep(forTimeInterval: 2.5)
-                if let later = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
-                   inputSourceID(later) != modeID,
-                   let mode = modeSource {
-                    _ = TISSelectInputSource(mode)
+                if InputSourceManager.currentInputSourceID() != modeID {
+                    _ = InputSourceManager.enableAndSelectAIPinyinOnce(bundleID: bundleID, modeID: modeID)
                     RunLoop.current.run(until: Date().addingTimeInterval(0.35))
                 }
             }

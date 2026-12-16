@@ -1,10 +1,20 @@
 import AppKit
+import Carbon
 import Foundation
 
 /// 进程级单例运行时：所有 IMKInputController 会话共享同一份 mmap 词库引擎、下载管理器、AI 控制器与悬浮窗。
 @MainActor
 final class IMEAppRuntime: ObservableObject {
     static let shared = IMEAppRuntime()
+
+    /// 锁屏、屏保、授权弹窗等系统临时覆盖层 Bundle ID：绝不记录其英文状态，也不作为宿主状态污染普通应用。
+    static let transientSystemBundleIDs: Set<String> = [
+        "com.apple.loginwindow",
+        "com.apple.ScreenSaver.Engine",
+        "com.apple.SecurityAgent",
+        "com.apple.UserNotificationCenter",
+        "com.apple.systemuiserver",
+    ]
 
     let paths: AppPaths
     let settingsStore: MacSettingsStore
@@ -25,6 +35,8 @@ final class IMEAppRuntime: ObservableObject {
     private var perAppEnglishState: [String: Bool] = [:]
     private var currentScene: MacAppScene = .general
     private var preferencesController: PreferencesWindowController?
+    private var wakeGuard = WakeInputSourceGuard()
+    private var pendingWakeRestoreWorkItems: [DispatchWorkItem] = []
 
     init(paths: AppPaths = .shared) {
         self.paths = paths
@@ -35,7 +47,9 @@ final class IMEAppRuntime: ObservableObject {
         self.candidatePanel = CandidatePanelController()
         self.modeHUD = ModeHUDPanel()
 
+        wakeGuard.noteInitialInputSource(InputSourceManager.currentInputSourceID())
         wireCallbacks()
+        installSleepWakeAndInputSourceObservers()
         loadBestEngine()
         downloader.ensureLatestLexiconIfNeeded()
     }
@@ -55,8 +69,11 @@ final class IMEAppRuntime: ObservableObject {
     }
 
     func resolveEnglishModeForClient(bundleIdentifier: String?) -> Bool {
-        guard let bundleID = bundleIdentifier, !bundleID.isEmpty else {
-            return engine?.isEnglish ?? false
+        // 无法识别宿主 Bundle ID 或处于锁屏/系统授权覆盖层时，绝不继承之前终端/聚焦搜索遗留的英文态，统一回到中文默认
+        guard let bundleID = bundleIdentifier,
+              !bundleID.isEmpty,
+              !Self.transientSystemBundleIDs.contains(bundleID) else {
+            return false
         }
         if settings.input.perAppEnglishMemory, let remembered = perAppEnglishState[bundleID] {
             return remembered
@@ -71,8 +88,18 @@ final class IMEAppRuntime: ObservableObject {
         isEnglishMode = english
         guard settings.input.perAppEnglishMemory,
               let bundleID = bundleIdentifier,
-              !bundleID.isEmpty else { return }
+              !bundleID.isEmpty,
+              !Self.transientSystemBundleIDs.contains(bundleID) else { return }
         perAppEnglishState[bundleID] = english
+    }
+
+    func noteAIPinyinActivated() {
+        wakeGuard.noteAIPinyinActivated()
+        cancelPendingWakeRestore()
+    }
+
+    func shouldSuppressShiftTapNow() -> Bool {
+        wakeGuard.shouldSuppressShiftTap()
     }
 
     func updateScene(for bundleIdentifier: String?) {
@@ -145,6 +172,183 @@ final class IMEAppRuntime: ObservableObject {
         }
         candidatePanel.callbacks.onPageDown = { [weak self] in
             self?.activeController?.handlePanelPageDown()
+        }
+    }
+
+    private func installSleepWakeAndInputSourceObservers() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        wsCenter.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleDisplayOrSystemSleep()
+            }
+        }
+        wsCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleDisplayOrSystemSleep()
+            }
+        }
+        wsCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleDisplayOrSystemWake()
+            }
+        }
+        wsCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleDisplayOrSystemWake()
+            }
+        }
+        wsCenter.addObserver(
+            forName: NSWorkspace.sessionDidResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleScreenLockedOrSessionResigned()
+            }
+        }
+        wsCenter.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleScreenUnlockedOrSessionActive()
+            }
+        }
+
+        let distCenter = DistributedNotificationCenter.default()
+        distCenter.addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleScreenLockedOrSessionResigned()
+            }
+        }
+        distCenter.addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleScreenUnlockedOrSessionActive()
+            }
+        }
+        distCenter.addObserver(
+            forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSelectedInputSourceChanged()
+            }
+        }
+    }
+
+    private func handleSelectedInputSourceChanged() {
+        let current = InputSourceManager.currentInputSourceID()
+        wakeGuard.noteInputSourceChanged(currentSourceID: current)
+        if !wakeGuard.shouldRestoreAIPinyinOnWake {
+            cancelPendingWakeRestore()
+        }
+    }
+
+    private func handleDisplayOrSystemSleep() {
+        cancelPendingWakeRestore()
+        activeController?.resetTransientInputStateForSleepWake()
+        wakeGuard.noteDisplayOrSystemSleep(currentSourceID: InputSourceManager.currentInputSourceID())
+    }
+
+    private func handleScreenLockedOrSessionResigned() {
+        cancelPendingWakeRestore()
+        activeController?.resetTransientInputStateForSleepWake()
+        wakeGuard.noteScreenLockedOrSessionResigned(currentSourceID: InputSourceManager.currentInputSourceID())
+    }
+
+    private func handleDisplayOrSystemWake() {
+        activeController?.resetTransientInputStateForSleepWake()
+        if wakeGuard.noteDisplayOrSystemWake() {
+            scheduleWakeInputSourceRestore()
+        }
+        syncEnglishStateWithFrontmostAppAfterWake()
+    }
+
+    private func handleScreenUnlockedOrSessionActive() {
+        activeController?.resetTransientInputStateForSleepWake()
+        if wakeGuard.noteScreenUnlockedOrSessionActive() {
+            scheduleWakeInputSourceRestore()
+        }
+        syncEnglishStateWithFrontmostAppAfterWake()
+    }
+
+    private func cancelPendingWakeRestore() {
+        for item in pendingWakeRestoreWorkItems {
+            item.cancel()
+        }
+        pendingWakeRestoreWorkItems.removeAll()
+    }
+
+    private func scheduleWakeInputSourceRestore() {
+        cancelPendingWakeRestore()
+        let delays: [TimeInterval] = [0.35, 1.2, 2.5]
+        for (idx, delay) in delays.enumerated() {
+            let isLast = (idx == delays.count - 1)
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                let decision = self.wakeGuard.evaluateRestoreDecision(
+                    currentSourceID: InputSourceManager.currentInputSourceID(),
+                    isSecureInputEnabled: IsSecureEventInputEnabled()
+                )
+                switch decision {
+                case .none:
+                    self.cancelPendingWakeRestore()
+                case .deferRetry:
+                    if isLast {
+                        self.wakeGuard.finishRestoreCycle()
+                        self.pendingWakeRestoreWorkItems.removeAll()
+                    }
+                case .selectAIPinyin:
+                    let selected = InputSourceManager.enableAndSelectAIPinyinOnce()
+                    if selected {
+                        self.wakeGuard.noteRestoreSucceeded()
+                        self.cancelPendingWakeRestore()
+                    } else if isLast {
+                        self.wakeGuard.finishRestoreCycle()
+                        self.pendingWakeRestoreWorkItems.removeAll()
+                    }
+                }
+            }
+            pendingWakeRestoreWorkItems.append(work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    /// 唤醒后若宿主应用未触发新的 `activateServer`（例如仅显示器休眠未锁屏），同步一次前台应用的预期中英状态，
+    /// 防止引擎残留在英文模式。
+    private func syncEnglishStateWithFrontmostAppAfterWake() {
+        guard let engine, !engine.isComposing else { return }
+        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let desired = resolveEnglishModeForClient(bundleIdentifier: frontBundle)
+        if engine.isEnglish != desired {
+            _ = engine.setEnglish(desired)
+            refreshStats()
         }
     }
 

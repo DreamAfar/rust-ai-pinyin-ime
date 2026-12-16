@@ -74,8 +74,9 @@ if (( SEED_LEXICON == 1 )); then
     fi
 fi
 
-echo "== 4/4 注册输入法源"
+echo "== 4/4 注册并启用输入法源"
 "$DEST_APP/Contents/MacOS/AIPinyin" --register || true
+"$DEST_APP/Contents/MacOS/AIPinyin" --select || true
 
 du -sh "$DEST_APP"
 echo

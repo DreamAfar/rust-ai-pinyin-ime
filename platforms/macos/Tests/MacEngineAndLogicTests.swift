@@ -465,4 +465,82 @@ final class MacEngineAndLogicTests: XCTestCase {
         XCTAssertFalse(snap.ranOnMainThread, "Apple 智能可用性探测绝不能在主线程同步执行")
         XCTAssertGreaterThanOrEqual(snap.probeCount, 3)
     }
+
+    func testWakeInputSourceGuardSuppressesWakeShiftAndRestoresAfterDisplaySleepOrLock() {
+        let modeID = "com.zengji.inputmethod.AIPinyin.Pinyin"
+        let abcID = "com.apple.keylayout.ABC"
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+        // 场景 1：仅显示器节能黑屏 → 敲 Shift 唤醒黑屏期间禁止误切英文；系统回退 ABC 时自动恢复 AI 拼音
+        var guard1 = WakeInputSourceGuard(targetModeID: modeID, shiftToggleSuppressionWindow: 1.0)
+        guard1.noteInitialInputSource(modeID)
+        XCTAssertFalse(guard1.shouldSuppressShiftTap(now: t0))
+
+        guard1.noteDisplayOrSystemSleep(currentSourceID: modeID, now: t0.addingTimeInterval(600))
+        XCTAssertTrue(guard1.shouldSuppressShiftTap(now: t0.addingTimeInterval(605)), "黑屏期间单击 Shift 必须被抑制")
+
+        let shouldSchedule1 = guard1.noteDisplayOrSystemWake(now: t0.addingTimeInterval(610))
+        XCTAssertTrue(shouldSchedule1)
+        XCTAssertTrue(guard1.shouldSuppressShiftTap(now: t0.addingTimeInterval(610.3)), "唤醒后 1s 内必须抑制唤醒键尾音")
+        XCTAssertFalse(guard1.shouldSuppressShiftTap(now: t0.addingTimeInterval(611.2)), "超过 1s 后正常恢复单击 Shift 切中英")
+        XCTAssertEqual(
+            guard1.evaluateRestoreDecision(currentSourceID: abcID, isSecureInputEnabled: false, now: t0.addingTimeInterval(610.4)),
+            .selectAIPinyin
+        )
+        guard1.noteRestoreSucceeded()
+        XCTAssertEqual(
+            guard1.evaluateRestoreDecision(currentSourceID: abcID, isSecureInputEnabled: false, now: t0.addingTimeInterval(611.2)),
+            .none,
+            "恢复完成后若用户手动切去 ABC 不应再抢回"
+        )
+
+        // 场景 2：锁屏瞬间系统提前 0.3s 切至 ABC，再发 screenIsLocked；唤醒停在密码框（SecureInput=true）时延迟，解锁后恢复 AI 拼音
+        var guard2 = WakeInputSourceGuard(targetModeID: modeID, shiftToggleSuppressionWindow: 1.0, preLockSystemSwitchGraceWindow: 2.5)
+        guard2.noteInitialInputSource(modeID)
+        guard2.noteInputSourceChanged(currentSourceID: abcID, now: t0.addingTimeInterval(100.0))
+        guard2.noteScreenLockedOrSessionResigned(currentSourceID: abcID, now: t0.addingTimeInterval(100.3))
+        XCTAssertTrue(guard2.shouldRestoreAIPinyinOnWake, "锁屏前 0.3s 被系统切去 ABC 仍应记住唤醒后恢复 AI 拼音")
+        XCTAssertFalse(guard2.noteDisplayOrSystemWake(now: t0.addingTimeInterval(200.0)), "屏幕尚在锁屏状态，暂不抢占输入法")
+        XCTAssertEqual(
+            guard2.evaluateRestoreDecision(currentSourceID: abcID, isSecureInputEnabled: true, now: t0.addingTimeInterval(200.3)),
+            .deferRetry
+        )
+        XCTAssertTrue(guard2.noteScreenUnlockedOrSessionActive(now: t0.addingTimeInterval(205.0)))
+        XCTAssertTrue(guard2.shouldSuppressShiftTap(now: t0.addingTimeInterval(205.4)), "刚输完密码解锁后 1s 内抑制残留 Shift")
+        XCTAssertEqual(
+            guard2.evaluateRestoreDecision(currentSourceID: abcID, isSecureInputEnabled: true, now: t0.addingTimeInterval(205.35)),
+            .deferRetry,
+            "安全输入未退出时绝不强制切回"
+        )
+        XCTAssertEqual(
+            guard2.evaluateRestoreDecision(currentSourceID: abcID, isSecureInputEnabled: false, now: t0.addingTimeInterval(206.2)),
+            .selectAIPinyin
+        )
+        guard2.noteRestoreSucceeded()
+
+        // 场景 3：用户在息屏前 30 秒主动切到 ABC，唤醒后绝不强行抢回 AI 拼音
+        var guard3 = WakeInputSourceGuard(targetModeID: modeID)
+        guard3.noteInitialInputSource(modeID)
+        guard3.noteInputSourceChanged(currentSourceID: abcID, now: t0.addingTimeInterval(10.0))
+        guard3.noteDisplayOrSystemSleep(currentSourceID: abcID, now: t0.addingTimeInterval(40.0))
+        XCTAssertFalse(guard3.shouldRestoreAIPinyinOnWake)
+        XCTAssertFalse(guard3.noteDisplayOrSystemWake(now: t0.addingTimeInterval(100.0)))
+        XCTAssertEqual(
+            guard3.evaluateRestoreDecision(currentSourceID: abcID, isSecureInputEnabled: false, now: t0.addingTimeInterval(100.4)),
+            .none
+        )
+
+        // 场景 4：唤醒后用户刚恢复又主动切回 ABC，立刻停止后续重试
+        var guard4 = WakeInputSourceGuard(targetModeID: modeID)
+        guard4.noteInitialInputSource(modeID)
+        guard4.noteDisplayOrSystemSleep(currentSourceID: modeID, now: t0.addingTimeInterval(10.0))
+        XCTAssertTrue(guard4.noteDisplayOrSystemWake(now: t0.addingTimeInterval(20.0)))
+        guard4.noteInputSourceChanged(currentSourceID: modeID, now: t0.addingTimeInterval(20.2))
+        guard4.noteInputSourceChanged(currentSourceID: abcID, now: t0.addingTimeInterval(20.8))
+        XCTAssertFalse(guard4.shouldRestoreAIPinyinOnWake)
+        XCTAssertEqual(
+            guard4.evaluateRestoreDecision(currentSourceID: abcID, isSecureInputEnabled: false, now: t0.addingTimeInterval(21.2)),
+            .none
+        )
+    }
 }

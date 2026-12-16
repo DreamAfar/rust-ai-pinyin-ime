@@ -24,9 +24,10 @@ final class AIPinyinInputController: IMKInputController {
         MainActor.assumeIsolated {
             let rt = IMEAppRuntime.shared
             rt.activeController = self
+            rt.noteAIPinyinActivated()
             rt.settingsStore.reloadFromDiskIfNeeded()
 
-            let bundleID = client?.bundleIdentifier()
+            let bundleID = effectiveBundleIdentifier(for: client)
             rt.updateScene(for: bundleID)
 
             guard let engine = rt.engine else { return }
@@ -213,9 +214,22 @@ final class AIPinyinInputController: IMKInputController {
         render(view: engine.currentView(), client: activeClient)
     }
 
+    @MainActor
+    func resetTransientInputStateForSleepWake() {
+        shiftDetector.reset()
+        pendingRetroactiveDot = false
+    }
+
     // MARK: - 键盘事件核心处理
 
     private func handleFlagsChanged(_ event: NSEvent, client: (any IMKTextInput & NSObjectProtocol)?) -> Bool {
+        let suppress = MainActor.assumeIsolated {
+            IMEAppRuntime.shared.shouldSuppressShiftTapNow()
+        }
+        if suppress {
+            shiftDetector.reset()
+            return false
+        }
         let toggled = shiftDetector.handleFlagsChanged(
             modifierFlags: event.modifierFlags,
             keyCode: event.keyCode,
@@ -443,7 +457,7 @@ final class AIPinyinInputController: IMKInputController {
             clearMarkedText(in: client)
         }
         rt.candidatePanel.hide()
-        rt.recordEnglishMode(engine.isEnglish, for: client?.bundleIdentifier())
+        rt.recordEnglishMode(engine.isEnglish, for: effectiveBundleIdentifier(for: client))
         pendingRetroactiveDot = false
 
         if showHUD && rt.settings.appearance.showModeHUD, let client {
@@ -521,6 +535,13 @@ final class AIPinyinInputController: IMKInputController {
         let empty = NSRange(location: 0, length: 0)
         let notFound = NSRange(location: NSNotFound, length: NSNotFound)
         client.setMarkedText("", selectionRange: empty, replacementRange: notFound)
+    }
+
+    private func effectiveBundleIdentifier(for client: (any IMKTextInput & NSObjectProtocol)?) -> String? {
+        if let raw = client?.bundleIdentifier(), !raw.isEmpty {
+            return raw
+        }
+        return NSWorkspace.shared.frontmostApplication?.bundleIdentifier
     }
 
     private func caretRect(for client: any IMKTextInput & NSObjectProtocol) -> NSRect {
