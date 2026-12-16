@@ -2470,3 +2470,1397 @@ fn desktop_keys_and_set_english_c_abi() {
     assert_eq!(after_edit["action"], "commit");
     assert_eq!(after_edit["text"], "nhao");
 }
+
+#[test]
+fn t9_mode_decoding_syllable_lock_and_idle_predictions() {
+    let engine = engine();
+    assert_eq!(ime_ffi_abi_version(), 6);
+
+    // 1) 全键盘模式下数字键原样 pass，不影响原有行为
+    assert_eq!(json(&engine.key(IME_KEY_CHAR, '6' as u32))["action"], "pass");
+
+    // 2) 开启 T9 九宫格模式：输入 64426 -> 你好，视图自带可读 preedit 与 t9_syllables
+    engine.configure(r#"{"t9_mode":true}"#).unwrap();
+    let mut last = Value::Null;
+    for ch in "64426".chars() {
+        last = json(&engine.key(IME_KEY_CHAR, ch as u32));
+    }
+    assert_eq!(last["action"], "update");
+    assert_eq!(top_text(&last), "你好");
+    assert_eq!(last["view"]["preedit_text"], "ni'hao");
+    let syls = last["view"]["t9_syllables"].as_array().unwrap();
+    assert!(syls.iter().any(|s| s["syllable"] == "ni" && s["start"] == 0 && s["end"] == 2));
+    assert!(syls.iter().any(|s| s["syllable"] == "mi" && s["start"] == 0 && s["end"] == 2));
+
+    // 3) 音节筛选栏锁定 "mi" 后，首选不能再以「你」开头，且筛选栏推进到 2..5
+    let locked = json(&engine.select_t9_syllable("mi", 0, 2));
+    assert_eq!(locked["action"], "update");
+    assert!(!top_text(&locked).starts_with('你'));
+    let next_syls = locked["view"]["t9_syllables"].as_array().unwrap();
+    assert!(next_syls.iter().any(|s| s["start"] == 2 && s["syllable"] == "hao"));
+
+    // 再次点选 "mi" 解锁恢复「你好」
+    let unlocked = json(&engine.select_t9_syllable("mi", 0, 2));
+    assert_eq!(top_text(&unlocked), "你好");
+
+    // 4) T9 模式下回车直接上屏当前中文整句（而非原始数字 "64426"）
+    let committed = json(&engine.key(IME_KEY_ENTER, 0));
+    assert_eq!(committed["action"], "commit");
+    assert_eq!(committed["text"], "你好");
+    assert!(!engine.is_composing());
+
+    // 5) 空闲上下文联想：空上文给出高频起手词，设置上文后给出 Bigram 联想
+    engine.set_context(Some(""));
+    let empty_pred = json(&engine.predict_next(12));
+    let empty_arr = empty_pred.as_array().unwrap();
+    assert_eq!(empty_arr.len(), 12);
+    assert_eq!(empty_arr[0], "我");
+
+    engine.set_context(Some("今天"));
+    let ctx_pred = json(&engine.predict_next(12));
+    assert_eq!(ctx_pred.as_array().unwrap().len(), 12);
+
+    // 6) 切回全键盘模式清空组合且恢复数字 pass
+    let _ = engine.key(IME_KEY_CHAR, '6' as u32);
+    assert!(engine.is_composing());
+    engine.configure(r#"{"t9_mode":false}"#).unwrap();
+    assert!(!engine.is_composing());
+    assert_eq!(json(&engine.key(IME_KEY_CHAR, '6' as u32))["action"], "pass");
+
+    // 7) P1 · 01 回归：声母筛选锁（9->w->6、7->s、976->w）绝不提交数字
+    engine.configure(r#"{"t9_mode":true}"#).unwrap();
+    let _ = engine.key(IME_KEY_CHAR, '9' as u32);
+    let _ = engine.select_t9_syllable("w", 0, 1);
+    let _ = engine.key(IME_KEY_CHAR, '6' as u32);
+    let commit_wo = json(&engine.key(IME_KEY_ENTER, 0));
+    assert_eq!(commit_wo["action"], "commit");
+    assert_eq!(commit_wo["text"], "我");
+
+    let _ = engine.key(IME_KEY_CHAR, '7' as u32);
+    let _ = engine.select_t9_syllable("s", 0, 1);
+    let commit_s = json(&engine.key(IME_KEY_ENTER, 0));
+    assert_eq!(commit_s["action"], "commit");
+    assert!(!commit_s["text"].as_str().unwrap().bytes().any(|b| b.is_ascii_digit()));
+
+    for ch in "976".chars() {
+        let _ = engine.key(IME_KEY_CHAR, ch as u32);
+    }
+    let locked_wsm = json(&engine.select_t9_syllable("w", 0, 1));
+    assert_eq!(top_text(&locked_wsm), "为什么");
+    engine.reset();
+
+    // 8) P1 · 03 回归：跨布局快照隔离（T9 快照不能在全键盘恢复，全键盘快照不能在 T9 恢复；同布局恢复保留锁定）
+    for ch in "64426".chars() {
+        let _ = engine.key(IME_KEY_CHAR, ch as u32);
+    }
+    let _ = engine.select_t9_syllable("mi", 0, 2);
+    let t9_snap = engine.snapshot().expect("t9 snapshot");
+    assert!(t9_snap.contains("\"t9_mode\":true"), "{t9_snap}");
+
+    engine.configure(r#"{"t9_mode":false}"#).unwrap();
+    assert_eq!(json(&engine.restore_snapshot(&t9_snap))["action"], "pass");
+    assert!(!engine.is_composing());
+
+    // 在全键盘拍快照，切回 T9 后同样拒绝恢复
+    let _ = type_letters(&engine, "nihao");
+    let qwerty_snap = engine.snapshot().expect("qwerty snapshot");
+    assert!(qwerty_snap.contains("\"t9_mode\":false"), "{qwerty_snap}");
+
+    engine.configure(r#"{"t9_mode":true}"#).unwrap();
+    assert_eq!(json(&engine.restore_snapshot(&qwerty_snap))["action"], "pass");
+    assert!(!engine.is_composing());
+
+    // 同为 T9 恢复 T9 快照：完整保留锁定状态 "mi"
+    let restored_t9 = json(&engine.restore_snapshot(&t9_snap));
+    assert_eq!(restored_t9["action"], "update");
+    assert!(!top_text(&restored_t9).starts_with('你'));
+    engine.reset();
+}
+
+/// 等待后台写盘线程把 `needle` 写入 `path`
+fn wait_for_user_dict_contains(path: &std::path::Path, needle: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            if content.contains(needle) {
+                return;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {} to contain {:?}",
+            path.display(),
+            needle
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn find_candidate_index(engine: &ImeEngine, target: &str) -> Option<usize> {
+    let page = json(&engine.candidates(0, 120));
+    page["candidates"]
+        .as_array()?
+        .iter()
+        .position(|c| c["text"].as_str() == Some(target))
+}
+
+/// 复审 A 回归：在完整词库与内置回退词库上，686(nun)、句中 64+686 及 fallback 下的 583(lve)/683(nve)/782(rua)
+/// 均不可被锁定或经由 Enter/Space/Shift 吐出原始数字编码（如 `"6 8 6"` / `"你 6 8 6"`）。
+#[test]
+fn t9_audit_a_no_raw_digit_commit_across_both_lexicons() {
+    let fallback = repo_root().join("platforms/ios/Resources/fallback_lexicon.bin");
+    let mut paths = vec![("full", lexicon_path())];
+    if fallback.exists() {
+        paths.push(("fallback", fallback));
+    }
+    for (name, lex_path) in paths {
+        let eng = ImeEngine::open(&lex_path, None).expect("open");
+        eng.configure(r#"{"t9_mode":true,"ai_enabled":false}"#).unwrap();
+
+        // 1) 686：侧栏不含 nun；直接通过 FFI 尝试锁 nun 也会被拒绝；Enter/Space 均不提交数字
+        let mut last = Value::Null;
+        for ch in "686".chars() {
+            last = json(&eng.key(IME_KEY_CHAR, ch as u32));
+        }
+        let rail = last["view"]["t9_syllables"].as_array().unwrap();
+        assert!(
+            !rail.iter().any(|o| o["syllable"] == "nun"),
+            "{name}: 686 rail must not contain nun: {rail:?}"
+        );
+        let after_try = json(&eng.select_t9_syllable("nun", 0, 3));
+        assert!(
+            !after_try["view"]["t9_syllables"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["syllable"] == "nun" && o["is_locked"] == true),
+            "{name}: direct lock of nun must be rejected"
+        );
+        for commit_key in [IME_KEY_ENTER, IME_KEY_SPACE] {
+            let res = json(&eng.key(commit_key, 0));
+            if res["action"] == "commit" {
+                let txt = res["text"].as_str().unwrap_or("");
+                assert!(
+                    !txt.bytes().any(|b| b.is_ascii_digit()),
+                    "{name}: 686 key={commit_key} committed digits: {txt:?}"
+                );
+            }
+            eng.reset();
+            for ch in "686".chars() {
+                let _ = eng.key(IME_KEY_CHAR, ch as u32);
+            }
+        }
+        eng.reset();
+
+        // 2) 句中 64(ni) + 686：锁 ni 后焦点在 2，侧栏不含 nun，强锁 nun 被拒绝，Enter 绝不吐出 "你 6 8 6"
+        for ch in "64686".chars() {
+            let _ = eng.key(IME_KEY_CHAR, ch as u32);
+        }
+        let locked_ni = json(&eng.select_t9_syllable("ni", 0, 2));
+        let rail_mid = locked_ni["view"]["t9_syllables"].as_array().unwrap();
+        assert!(
+            !rail_mid.iter().any(|o| o["syllable"] == "nun"),
+            "{name}: 64686@2 rail must not contain nun: {rail_mid:?}"
+        );
+        let _ = eng.select_t9_syllable("nun", 2, 5);
+        let enter_res = json(&eng.key(IME_KEY_ENTER, 0));
+        if enter_res["action"] == "commit" {
+            let txt = enter_res["text"].as_str().unwrap_or("");
+            assert!(
+                !txt.bytes().any(|b| b.is_ascii_digit()),
+                "{name}: 64686 committed digits: {txt:?}"
+            );
+        }
+        eng.reset();
+    }
+}
+
+/// 复审 B 回归：九宫格简拼（如 `256 -> 不可能`、`976 -> 为什么`）点选中间单键音节：
+/// - 候选中无任何原始数字 / `[英文大写]`；
+/// - 首位提供等宽单字候选，侧栏展示对应单键声母（如 `k`/`s`）；
+/// - 选中替换字后保留前后简拼原字，不把「不可能」改坏成「啊咯」或「啊 5 吗」。
+#[test]
+fn t9_audit_b_tap_middle_abbrev_syllable_no_digits_and_preserves_siblings() {
+    let eng = engine();
+    eng.configure(r#"{"t9_mode":true,"ai_enabled":false}"#).unwrap();
+
+    // 1) 256 -> 不可能，点选中间 k（index 1）
+    for ch in "256".chars() {
+        let _ = eng.key(IME_KEY_CHAR, ch as u32);
+    }
+    let tapped = json(&eng.tap_syllable(1));
+    let page = json(&eng.candidates(0, 60));
+    let cands = page["candidates"].as_array().unwrap();
+    assert!(!cands.is_empty());
+    assert!(
+        cands.iter().all(|c| {
+            let t = c["text"].as_str().unwrap_or("");
+            !t.bytes().any(|b| b.is_ascii_digit()) && c["tag"].as_str() != Some("[英文大写]")
+        }),
+        "256 tap k must not include digits/[英文大写]: {cands:?}"
+    );
+    assert!(
+        cands[0]["consumed_len"] == 1 && !cands[0]["text"].as_str().unwrap().is_ascii(),
+        "256 tap k top candidate should be same-width Hanzi: {:?}",
+        cands[0]
+    );
+    let rail = tapped["view"]["t9_syllables"].as_array().unwrap();
+    assert!(
+        rail.iter().any(|o| o["syllable"] == "k" && o["start"] == 1 && o["end"] == 2),
+        "256 tap k rail should offer k: {rail:?}"
+    );
+    // 选一个等宽单字（如「看」）：应保留前字「不」与后字「能」，不退化成「啊...」
+    let kan_idx = cands
+        .iter()
+        .position(|c| c["text"] == "看" && c["consumed_len"] == 1)
+        .expect("256 tap k should offer 看");
+    let after_kan = json(&eng.select_candidate(kan_idx));
+    assert_eq!(after_kan["action"], "update");
+    assert_eq!(after_kan["view"]["composed_full_sentence"], "不看能");
+    let committed = json(&eng.commit_full_sentence());
+    assert_eq!(committed["action"], "commit");
+    assert_eq!(committed["text"], "不看能");
+
+    // 选跨键 2 字/单字（如「咯」占 56）：应保留前字「不」，变成「不咯」而非「啊咯」
+    for ch in "256".chars() {
+        let _ = eng.key(IME_KEY_CHAR, ch as u32);
+    }
+    let _ = eng.tap_syllable(1);
+    let page2 = json(&eng.candidates(0, 80));
+    if let Some(lo_idx) = page2["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|c| c["text"] == "咯")
+    {
+        let after_lo = json(&eng.select_candidate(lo_idx));
+        let final_text = if after_lo["action"] == "commit" {
+            after_lo["text"].as_str().unwrap().to_string()
+        } else {
+            json(&eng.commit_full_sentence())["text"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(final_text, "不咯", "picking 咯 after tap k must preserve 不");
+    } else {
+        eng.reset();
+    }
+
+    // 2) 976 -> 为什么，点选中间 s（index 1）
+    for ch in "976".chars() {
+        let _ = eng.key(IME_KEY_CHAR, ch as u32);
+    }
+    let tapped_wsm = json(&eng.tap_syllable(1));
+    let wsm_page = json(&eng.candidates(0, 60));
+    let wsm_cands = wsm_page["candidates"].as_array().unwrap();
+    assert!(
+        wsm_cands.iter().all(|c| {
+            let t = c["text"].as_str().unwrap_or("");
+            !t.bytes().any(|b| b.is_ascii_digit())
+        }),
+        "976 tap s must not contain digits: {wsm_cands:?}"
+    );
+    assert_eq!(wsm_cands[0]["consumed_len"], 1, "976 tap s should put same-width Hanzi before 破");
+    assert!(
+        tapped_wsm["view"]["t9_syllables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["syllable"] == "s" && o["start"] == 1 && o["end"] == 2),
+        "976 tap s rail should include s"
+    );
+    let shi_idx = wsm_cands
+        .iter()
+        .position(|c| c["text"] == "是" && c["consumed_len"] == 1)
+        .expect("976 tap s should include 是");
+    let after_shi = json(&eng.select_candidate(shi_idx));
+    assert_eq!(after_shi["action"], "update");
+    assert_eq!(after_shi["view"]["composed_full_sentence"], "为是么");
+    eng.reset();
+}
+
+/// 复审 C 回归：通过九宫格 `326'426`、全键盘 `fangan` 以及旧版无 `syllable_code` JSON 学会「反感」后，
+/// 在九宫格锁定 `fang` + `an` 或显式输入 `3264'26` 时，无论空上文还是「我很」上文，
+/// 首选均为「方案」，「反感」彻底不出现在候选列表中。
+#[test]
+fn t9_audit_c_user_dict_syllable_boundary_prevents_fangan_leak() {
+    let base_dir = std::env::temp_dir().join(format!("ime-t9-audit-c-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    std::fs::create_dir_all(&base_dir).unwrap();
+
+    let assert_fangan_clean = |dict_path: &std::path::Path, label: &str| {
+        let eng = ImeEngine::open(&lexicon_path(), Some(dict_path)).expect("reopen");
+        eng.configure(r#"{"t9_mode":true,"ai_enabled":false}"#).unwrap();
+        for ctx in ["", "我很"] {
+            // 方式 1：326426 锁定 fang + an
+            eng.reset();
+            eng.set_context(Some(ctx));
+            for ch in "326426".chars() {
+                let _ = eng.key(IME_KEY_CHAR, ch as u32);
+            }
+            let _ = eng.select_t9_syllable("fang", 0, 4);
+            let locked = json(&eng.select_t9_syllable("an", 4, 6));
+            let cands = json(&eng.candidates(0, 40));
+            let texts: Vec<&str> = cands["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|c| c["text"].as_str())
+                .collect();
+            assert_eq!(
+                top_text(&locked),
+                "方案",
+                "{label} ctx={ctx:?} locked fang+an top should be 方案, got {texts:?}"
+            );
+            assert!(
+                !texts.contains(&"反感"),
+                "{label} ctx={ctx:?} locked fang+an must not leak 反感: {texts:?}"
+            );
+
+            // 方式 2：显式分词 3264'26
+            eng.reset();
+            eng.set_context(Some(ctx));
+            for ch in "3264'26".chars() {
+                let _ = eng.key(IME_KEY_CHAR, ch as u32);
+            }
+            let split_cands = json(&eng.candidates(0, 40));
+            let split_texts: Vec<&str> = split_cands["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|c| c["text"].as_str())
+                .collect();
+            assert_eq!(
+                split_texts.first().copied(),
+                Some("方案"),
+                "{label} ctx={ctx:?} explicit 3264'26 top should be 方案, got {split_texts:?}"
+            );
+            assert!(
+                !split_texts.contains(&"反感"),
+                "{label} ctx={ctx:?} explicit 3264'26 must not leak 反感: {split_texts:?}"
+            );
+        }
+    };
+
+    // 路径 1：九宫格学习 326'426 -> 反感
+    let p1 = base_dir.join("t9_learn.json");
+    {
+        let eng = ImeEngine::open(&lexicon_path(), Some(&p1)).expect("open");
+        eng.configure(r#"{"t9_mode":true,"ai_enabled":false}"#).unwrap();
+        eng.set_context(Some("我很"));
+        for ch in "326'426".chars() {
+            let _ = eng.key(IME_KEY_CHAR, ch as u32);
+        }
+        let idx = find_candidate_index(&eng, "反感").expect("326'426 should have 反感");
+        assert_eq!(json(&eng.select_candidate(idx))["text"], "反感");
+    }
+    wait_for_user_dict_contains(&p1, "反感");
+    assert_fangan_clean(&p1, "t9_learn");
+
+    // 路径 2：全键盘学习 fangan -> 反感
+    let p2 = base_dir.join("qwerty_learn.json");
+    {
+        let eng = ImeEngine::open(&lexicon_path(), Some(&p2)).expect("open");
+        eng.configure(r#"{"t9_mode":false,"ai_enabled":false}"#).unwrap();
+        eng.set_context(Some("我很"));
+        let _ = type_letters(&eng, "fangan");
+        let idx = find_candidate_index(&eng, "反感").expect("fangan should have 反感");
+        assert_eq!(json(&eng.select_candidate(idx))["text"], "反感");
+    }
+    wait_for_user_dict_contains(&p2, "反感");
+    assert_fangan_clean(&p2, "qwerty_learn");
+
+    // 路径 3：旧版落盘 JSON（无 syllable_code 字段，仅归一化 key "fangan"）
+    let p3 = base_dir.join("legacy.json");
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let legacy_json = format!(
+        r#"{{"records":{{"fangan":[{{"text":"反感","commit_count":5,"explicit_count":3,"last_used_unix":{} }}]}}}}"#,
+        now_ts
+    );
+    std::fs::write(&p3, legacy_json).unwrap();
+    assert_fangan_clean(&p3, "legacy_no_syllable_code");
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
+
+/// 复审 D 回归：九宫格跨读音改选学习落盘重开生效（6 个实测用例），同时隔离无关上文并尊重手动锁音节。
+#[test]
+fn t9_audit_d_cross_reading_learning_persists_and_respects_context_and_locks() {
+    let base_dir = std::env::temp_dir().join(format!("ime-t9-audit-d-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    std::fs::create_dir_all(&base_dir).unwrap();
+    let dict_path = base_dir.join("user_dict.json");
+
+    let cases = [
+        ("943326", "这单"),
+        ("62326", "那单"),
+        ("9426842674", "西安天气"),
+        ("62226", "拿包"),
+        ("627426", "拿票"),
+        ("6347426", "没票"),
+    ];
+
+    {
+        let eng = ImeEngine::open(&lexicon_path(), Some(&dict_path)).expect("open");
+        eng.configure(r#"{"t9_mode":true,"ai_enabled":false}"#).unwrap();
+        for (digits, target) in cases {
+            eng.reset();
+            eng.set_context(Some("我想了解"));
+            for ch in digits.chars() {
+                let _ = eng.key(IME_KEY_CHAR, ch as u32);
+            }
+            let idx = find_candidate_index(&eng, target)
+                .unwrap_or_else(|| panic!("digits={digits} missing target {target}"));
+            let commit = json(&eng.select_candidate(idx));
+            assert_eq!(commit["action"], "commit");
+            assert_eq!(commit["text"], target);
+        }
+    }
+    wait_for_user_dict_contains(&dict_path, "没票");
+
+    // 落盘重开：同上文「我想了解」下全部 6 个跨读音词一次改选即跃升第 1 位
+    let eng = ImeEngine::open(&lexicon_path(), Some(&dict_path)).expect("reopen");
+    eng.configure(r#"{"t9_mode":true,"ai_enabled":false}"#).unwrap();
+    for (digits, target) in cases {
+        eng.reset();
+        eng.set_context(Some("我想了解"));
+        let mut last = Value::Null;
+        for ch in digits.chars() {
+            last = json(&eng.key(IME_KEY_CHAR, ch as u32));
+        }
+        assert_eq!(
+            top_text(&last),
+            target,
+            "after reload under 我想了解, {digits} should rank {target} #1, got {:?}",
+            last["view"]["visible_candidates"]
+        );
+    }
+
+    // 1) 上文隔离：仅在「我想了解」改选过 1 次「这单」，换到不相关上文「我把文章」不应劫持「写到」
+    eng.reset();
+    eng.set_context(Some("我把文章"));
+    let mut unrelated = Value::Null;
+    for ch in "943326".chars() {
+        unrelated = json(&eng.key(IME_KEY_CHAR, ch as u32));
+    }
+    assert_eq!(
+        top_text(&unrelated),
+        "写到",
+        "unrelated context 我把文章 should still rank 写到 #1"
+    );
+
+    // 2) 音节锁定优先：仍在「我想了解」下手动锁定 xie，必须服从锁定返回「写到」而非学过的「这单」
+    eng.reset();
+    eng.set_context(Some("我想了解"));
+    for ch in "943326".chars() {
+        let _ = eng.key(IME_KEY_CHAR, ch as u32);
+    }
+    let locked_xie = json(&eng.select_t9_syllable("xie", 0, 3));
+    assert_eq!(
+        top_text(&locked_xie),
+        "写到",
+        "explicit lock xie under 我想了解 must override learned 这单"
+    );
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
+
+/// 复审第 5 节成对回归：`2483292653` 同时覆盖「出发早了」与「出发晚了」；
+/// 启用端侧大模型时，「我们今天 + 2483292653」稳定选「出发晚了」，「当前 + 路径 / 这个 + 前提」不被跨读音词误改。
+#[test]
+fn t9_audit_paired_chufa_and_contextual_collocations() {
+    let eng = engine();
+    eng.configure(r#"{"t9_mode":true,"ai_enabled":false}"#).unwrap();
+    for ch in "2483292653".chars() {
+        let _ = eng.key(IME_KEY_CHAR, ch as u32);
+    }
+    let cands = json(&eng.candidates(0, 40));
+    let texts: Vec<&str> = cands["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["text"].as_str())
+        .collect();
+    assert!(texts.contains(&"出发早了"), "2483292653 missing 出发早了: {texts:?}");
+    assert!(texts.contains(&"出发晚了"), "2483292653 missing 出发晚了: {texts:?}");
+    eng.reset();
+
+    if let Some(model) = std::env::var_os("IME_LLM_TEST_MODEL") {
+        if ImeEngine::llm_supported() {
+            let _turn = real_model_test_turn();
+            let (tx, rx) = mpsc::channel();
+            let tx = Mutex::new(tx);
+            eng.set_notify(Some(Arc::new(move || {
+                let _ = tx.lock().unwrap().send(());
+            })));
+            eng.configure(r#"{"t9_mode":true,"ai_enabled":true}"#).unwrap();
+            eng.load_llm(std::path::Path::new(&model), 0).expect("load model");
+            for (ctx, digits, expect) in [
+                ("我们今天", "2483292653", "出发晚了"),
+                ("当前", "585464", "路径"),
+                ("这个", "742684", "前提"),
+            ] {
+                eng.reset();
+                eng.set_context(Some(ctx));
+                for ch in digits.chars() {
+                    let _ = eng.key(IME_KEY_CHAR, ch as u32);
+                }
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while eng.ai_result_pending() && std::time::Instant::now() < deadline {
+                    let _ = rx.recv_timeout(Duration::from_millis(50));
+                }
+                let refreshed = json(&eng.refresh_after_ai());
+                assert_eq!(
+                    refreshed["visible_candidates"][0]["text"],
+                    expect,
+                    "T9+LLM ctx={ctx} digits={digits}"
+                );
+            }
+            eng.unload_llm();
+        }
+    }
+}
+
+#[test]
+fn exact_sentences_markov_dedup_and_bigram_attested_outliers_rank_cleanly() {
+    let eng = engine();
+
+    // 1) 无上文精确整句、泛化学校句式、不想/让娃/让孩子、地名及方向/属性搭配、与反向对照
+    for (py, want) in [
+        ("woshibuxiangrangwazhuxiao", "我是不想让娃住校"),
+        ("tabuxiangrangwazhuxiao", "他不想让娃住校"),
+        ("wobuxiangranghaizizhuxiao", "我不想让孩子住校"),
+        ("woshibuxiangranghaizizhuxiao", "我是不想让孩子住校"),
+        ("haizibuxiangzhuxiao", "孩子不想住校"),
+        ("silihaoxiangdouyaozhuxiao", "私立好像都要住校"),
+        ("silihaoxiangyaozhuxiao", "私立好像要住校"),
+        ("silikeyizhuxiao", "私立可以住校"),
+        ("silixuexiaodouyaozhuxiao", "私立学校都要住校"),
+        ("siligaozhongdouyaozhuxiao", "私立高中都要住校"),
+        ("gonglihaoxiangdouyaozhuxiao", "公立好像都要住校"),
+        ("minbanhaoxiangdouyaozhuxiao", "民办好像都要住校"),
+        ("gaozhonghaoxiangdouyaozhuxiao", "高中好像都要住校"),
+        ("silidexuexiao", "私立的学校"),
+        ("silidouhengui", "私立都很贵"),
+        ("sili", "私立"),
+        ("buxiang", "不想"),
+        ("quchongsheng", "去冲绳"),
+        ("woquchongsheng", "我去冲绳"),
+        ("woxiangquchongsheng", "我想去冲绳"),
+        ("xiangquchongsheng", "想去冲绳"),
+        ("mingtianquchongsheng", "明天去冲绳"),
+        ("zaichongsheng", "在冲绳"),
+        ("quchongshengwan", "去冲绳玩"),
+        ("chongshenglvyou", "冲绳旅游"),
+        ("chongshengjiudian", "冲绳酒店"),
+        ("chongshengtianqi", "冲绳天气"),
+        ("chongshenggonglue", "冲绳攻略"),
+        ("chongshenghaibian", "冲绳海边"),
+        ("chongshengjipiao", "冲绳机票"),
+        ("chongshengdehai", "冲绳的海"),
+        ("ququfu", "去曲阜"),
+        ("hainansheng", "海南省"),
+        ("bailin", "柏林"),
+        ("chaozhou", "潮州"),
+        ("suanmo", "蒜末"),
+        // 反向本义对照：不可误伤
+        ("shiliqiangda", "实力强大"),
+        ("shilixiajiang", "视力下降"),
+        ("zhuxiaozhanghao", "注销账号"),
+        ("zhuxiaoyonghu", "注销用户"),
+        ("woyaozhuxiaozhanghao", "我要注销账号"),
+        ("yidianyebuxiang", "一点也不像"),
+        ("chongshengxiaoshuo", "重生小说"),
+        ("yuhuochongsheng", "浴火重生"),
+        ("baixindeqian", "百姓的钱"),
+        ("nashishayingqide", "那是啥引起的"),
+        ("qunatang", "去拿糖"),
+        ("sipinfang", "四平方"),
+    ] {
+        eng.reset();
+        eng.set_context(Some(""));
+        let out = type_letters(&eng, py);
+        assert_eq!(top_text(&out), want, "input={py}");
+    }
+
+    // 2) 有上文规则排序回归
+    for (ctx, py, want) in [
+        ("私立好像都要", "zhuxiao", "住校"),
+        ("我看", "silihaoxiangdouyaozhuxiao", "私立好像都要住校"),
+        ("公立不用，", "silihaoxiangdouyaozhuxiao", "私立好像都要住校"),
+        ("说实话，", "woshibuxiangrangwazhuxiao", "我是不想让娃住校"),
+        ("我想去", "chongsheng", "冲绳"),
+        ("我现在在", "chongsheng", "冲绳"),
+        ("下个月打算去", "chongsheng", "冲绳"),
+        ("账号需要", "zhuxiao", "注销"),
+        ("浴火", "chongsheng", "重生"),
+    ] {
+        eng.reset();
+        eng.set_context(Some(ctx));
+        let out = type_letters(&eng, py);
+        assert_eq!(top_text(&out), want, "ctx={ctx} input={py}");
+    }
+
+    // `chongsheng` 单输时，「冲绳」必须位于首屏前三位（紧随「重生」及表情之后，不被模糊音纠错词批量挤到后页）
+    eng.reset();
+    eng.set_context(Some(""));
+    let cs = type_letters(&eng, "chongsheng");
+    let cs_top3: Vec<&str> = cs["view"]["visible_candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(3)
+        .filter_map(|c| c["text"].as_str())
+        .collect();
+    assert!(
+        cs_top3.contains(&"冲绳"),
+        "冲绳应进入 chongsheng 首屏前三位（紧随重生及表情之后）: {cs_top3:?}"
+    );
+
+    // `sili` 单输时，前 2 位均应为精确同音词（私立、私利），模糊纠错词「实力」最多占第 3 位专席
+    eng.reset();
+    eng.set_context(Some(""));
+    let sl = type_letters(&eng, "sili");
+    let sl_top3: Vec<&str> = sl["view"]["visible_candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(3)
+        .filter_map(|c| c["text"].as_str())
+        .collect();
+    assert_eq!(&sl_top3[..2], &["私立", "私利"], "sili 前两位应为精确词: {sl_top3:?}");
+
+    // 3) 被动接受默认首选「重生」1 次后，同会话内不得污染「去冲绳」「冲绳旅游」
+    eng.reset();
+    eng.set_context(Some(""));
+    let _ = type_letters(&eng, "chongsheng");
+    let committed = json(&eng.key(IME_KEY_SPACE, 0));
+    assert_eq!(committed["text"], "重生");
+    for (py, want) in [("quchongsheng", "去冲绳"), ("chongshenglvyou", "冲绳旅游")] {
+        eng.reset();
+        eng.set_context(Some(""));
+        let out = type_letters(&eng, py);
+        assert_eq!(
+            top_text(&out),
+            want,
+            "passive accept of 重生 must not poison {py}"
+        );
+    }
+
+    if let Some(model) = std::env::var_os("IME_LLM_TEST_MODEL") {
+        if ImeEngine::llm_supported() {
+            let _turn = real_model_test_turn();
+            let model_name = std::path::Path::new(&model)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let (tx, rx) = mpsc::channel();
+            let tx = Mutex::new(tx);
+            eng.set_notify(Some(Arc::new(move || {
+                let _ = tx.lock().unwrap().send(());
+            })));
+            eng.configure(r#"{"ai_enabled":true}"#).unwrap();
+            eng.load_llm(std::path::Path::new(&model), 0).expect("load model");
+            let wait_and_top = |ctx: &str, py: &str| -> String {
+                eng.reset();
+                eng.set_context(Some(ctx));
+                let _ = type_letters(&eng, py);
+                let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                while eng.ai_result_pending() && std::time::Instant::now() < deadline {
+                    let _ = rx.recv_timeout(Duration::from_millis(50));
+                }
+                let refreshed = json(&eng.refresh_after_ai());
+                refreshed["visible_candidates"][0]["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string()
+            };
+            // 双模型（Qwen2.5-0.5B 与 Qwen3-0.6B）均必须稳定通过的核心用例（含已被动上屏「重生」后的「去冲绳」「冲绳旅游」）
+            for (ctx, py, want) in [
+                ("", "woshibuxiangrangwazhuxiao", "我是不想让娃住校"),
+                ("", "tabuxiangrangwazhuxiao", "他不想让娃住校"),
+                ("", "wobuxiangranghaizizhuxiao", "我不想让孩子住校"),
+                ("", "haizibuxiangzhuxiao", "孩子不想住校"),
+                ("", "silihaoxiangdouyaozhuxiao", "私立好像都要住校"),
+                ("", "silihaoxiangyaozhuxiao", "私立好像要住校"),
+                ("", "silikeyizhuxiao", "私立可以住校"),
+                ("", "silixuexiaodouyaozhuxiao", "私立学校都要住校"),
+                ("", "siligaozhongdouyaozhuxiao", "私立高中都要住校"),
+                ("", "gonglihaoxiangdouyaozhuxiao", "公立好像都要住校"),
+                ("", "minbanhaoxiangdouyaozhuxiao", "民办好像都要住校"),
+                ("", "gaozhonghaoxiangdouyaozhuxiao", "高中好像都要住校"),
+                ("", "quchongsheng", "去冲绳"),
+                ("", "chongshenglvyou", "冲绳旅游"),
+                ("", "woxiangquchongsheng", "我想去冲绳"),
+                ("", "quchongshengwan", "去冲绳玩"),
+                ("我看", "silihaoxiangdouyaozhuxiao", "私立好像都要住校"),
+                ("公立不用，", "silihaoxiangdouyaozhuxiao", "私立好像都要住校"),
+                ("私立好像都要", "zhuxiao", "住校"),
+                ("说实话，", "woshibuxiangrangwazhuxiao", "我是不想让娃住校"),
+                ("账号需要", "zhuxiao", "注销"),
+                ("浴火", "chongsheng", "重生"),
+            ] {
+                assert_eq!(
+                    wait_and_top(ctx, py),
+                    want,
+                    "LLM({model_name}) ctx={ctx:?} input={py}"
+                );
+            }
+            // 主推默认模型 Qwen2.5-0.5B 额外严格验收有上文地名与属性短语
+            if model_name.contains("qwen2.5") {
+                for (ctx, py, want) in [
+                    ("我想去", "chongsheng", "冲绳"),
+                    ("我现在在", "chongsheng", "冲绳"),
+                    ("下个月打算去", "chongsheng", "冲绳"),
+                    ("", "woquchongsheng", "我去冲绳"),
+                    ("", "chongshengjiudian", "冲绳酒店"),
+                    ("", "chongshenggonglue", "冲绳攻略"),
+                ] {
+                    assert_eq!(
+                        wait_and_top(ctx, py),
+                        want,
+                        "LLM({model_name}) ctx={ctx:?} input={py}"
+                    );
+                }
+            }
+            eng.unload_llm();
+        }
+    }
+}
+
+#[test]
+fn fallback_base_lexicon_protects_exact_input_without_bigrams() {
+    let fallback_path = repo_root().join("platforms/ios/Resources/fallback_lexicon.bin");
+    if !fallback_path.exists() {
+        return;
+    }
+    let eng = ImeEngine::open(&fallback_path, None).expect("open fallback lexicon");
+
+    // 即使在无二元搭配表（bigram_count == 0）的内置基础词库下，精确输入的「sili…」也不应被模糊音纠错「实力…」抢占首位
+    for py in [
+        "silihaoxiangdouyaozhuxiao",
+        "silidexuexiao",
+        "silidouhengui",
+        "sili",
+    ] {
+        eng.reset();
+        let out = type_letters(&eng, py);
+        let top = top_text(&out);
+        let top_tag = out["view"]["visible_candidates"][0]["tag"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            !top.starts_with("实力") && !top_tag.starts_with("[纠错"),
+            "fallback lexicon input={py} must not be hijacked by fuzzy 实力: top={top:?} tag={top_tag:?}"
+        );
+    }
+    // 基础词库单输 `sili` 时，「私利」「私立」均位于前 2 精确候选
+    eng.reset();
+    let sl = type_letters(&eng, "sili");
+    let sl_top2: Vec<&str> = sl["view"]["visible_candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(2)
+        .filter_map(|c| c["text"].as_str())
+        .collect();
+    assert!(
+        sl_top2.contains(&"私立") && sl_top2.contains(&"私利"),
+        "fallback lexicon sili top2 should contain 私立 & 私利: {sl_top2:?}"
+    );
+    // 反向对照在基础词库下同样不可退化
+    for (py, want) in [
+        ("shiliqiangda", "实力强大"),
+        ("baixindeqian", "百姓的钱"),
+        ("sipinfang", "四平方"),
+    ] {
+        eng.reset();
+        let out = type_letters(&eng, py);
+        assert_eq!(top_text(&out), want, "fallback lexicon reverse control input={py}");
+    }
+}
+
+#[test]
+fn paired_context_head_priority_newline_boundary_and_tail_contrast_visibility() {
+    let eng = engine();
+
+    // 1) 中心语优先 + 受事话题 O-V + 紧邻二跳守卫 + 兼语动词句末处所守卫（无模型即须全部准确）
+    for (ctx, py, want) in [
+        ("学生账号需要", "zhuxiao", "注销"),
+        ("学生账户需要", "zhuxiao", "注销"),
+        ("学生学籍需要", "zhuxiao", "注销"),
+        ("学生会员需要", "zhuxiao", "注销"),
+        ("这个学生账号需要", "zhuxiao", "注销"),
+        ("学生需要", "zhuxiao", "住校"),
+        ("私立需要", "zhuxiao", "住校"),
+        ("公立需要", "zhuxiao", "住校"),
+        ("已经修复", "bingbianyihao", "并编译好"),
+        ("初步", "jianli", "建立"),
+        ("生活", "zili", "自理"),
+        ("诺贝尔", "hepingjiang", "和平奖"),
+        ("多读书对身心", "youyi", "有益"),
+        ("这门传统手工", "jiyi", "技艺"),
+        ("行政", "quanli", "权力"),
+        ("", "buxiangranghaizishoushang", "不想让孩子受伤"),
+        ("", "wobuxiangranghaizishoushang", "我不想让孩子受伤"),
+        ("", "tabuxiangranghaizishoushang", "他不想让孩子受伤"),
+        ("", "wobuxiangranghaizizhuxiao", "我不想让孩子住校"),
+        // 统一换行边界：末尾换行代表另起新行，绝不跨行继承上一行话题或二元衔接
+        ("我想去\n", "chongsheng", "重生"),
+        ("高中都要\n", "zhuxiao", "注销"),
+        ("学生账号需要\n", "zhuxiao", "注销"),
+        ("初步\n", "jianli", "建立"),
+    ] {
+        eng.reset();
+        eng.set_context(Some(ctx));
+        let out = type_letters(&eng, py);
+        assert_eq!(
+            top_text(&out),
+            want,
+            "No-AI paired regression ctx={ctx:?} input={py}"
+        );
+    }
+
+    // 2) 高歧义精确整句在无明确学校线索时，目标同音整句备选须在首页前 5 位内一键可见
+    for (py, want_alt) in [
+        ("wobuxiangzhuxiao", "我不想住校"),
+        ("woshibuxiangrangtazhuxiao", "我是不想让他住校"),
+        ("womenxuexiaokeyizhuxiao", "我们学校可以住校"),
+        ("gaozhongshengxuyaozhuxiao", "高中生需要住校"),
+    ] {
+        eng.reset();
+        eng.set_context(Some(""));
+        let out = type_letters(&eng, py);
+        let top5: Vec<&str> = out["view"]["visible_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .take(5)
+            .filter_map(|c| c["text"].as_str())
+            .collect();
+        assert!(
+            top5.contains(&want_alt),
+            "input={py} should show contrast sentence {want_alt:?} in top5, got {top5:?}"
+        );
+    }
+
+    // 3) 真实本地大模型（Qwen2.5 / Qwen3）配对验收：含连打/分段一致、受事 O-V、紧邻二跳不反杀、换行断行
+    if let Some(model) = std::env::var_os("IME_LLM_TEST_MODEL") {
+        if ImeEngine::llm_supported() {
+            let _turn = real_model_test_turn();
+            let model_name = std::path::Path::new(&model)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let (tx, rx) = mpsc::channel();
+            let tx = Mutex::new(tx);
+            eng.set_notify(Some(Arc::new(move || {
+                let _ = tx.lock().unwrap().send(());
+            })));
+            eng.configure(r#"{"ai_enabled":true}"#).unwrap();
+            eng.load_llm(std::path::Path::new(&model), 0).expect("load model");
+            let wait_and_view = |ctx: &str, py: &str| -> Value {
+                eng.reset();
+                eng.set_context(Some(ctx));
+                let _ = type_letters(&eng, py);
+                let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                while eng.ai_result_pending() && std::time::Instant::now() < deadline {
+                    let _ = rx.recv_timeout(Duration::from_millis(50));
+                }
+                json(&eng.refresh_after_ai())
+            };
+            for (ctx, py, want) in [
+                ("学生账号需要", "zhuxiao", "注销"),
+                ("学生账户需要", "zhuxiao", "注销"),
+                ("学生学籍需要", "zhuxiao", "注销"),
+                ("这个学生账号需要", "zhuxiao", "注销"),
+                ("学生需要", "zhuxiao", "住校"),
+                ("", "xueshengzhanghaoxuyaozhuxiao", "学生账号需要注销"),
+                ("", "haiziyaozhuxiaoshoujihao", "孩子要注销手机号"),
+                ("", "gonglixuyaozhuxiao", "公立需要住校"),
+                ("", "gonglihaoxiangxuyaozhuxiao", "公立好像需要住校"),
+                ("已经修复", "bingbianyihao", "并编译好"),
+                ("初步", "jianli", "建立"),
+                ("生活", "zili", "自理"),
+                ("诺贝尔", "hepingjiang", "和平奖"),
+                ("汽车在高速公路上", "xingshi", "行驶"),
+                ("多读书对身心", "youyi", "有益"),
+                ("这门传统手工", "jiyi", "技艺"),
+                ("行政", "quanli", "权力"),
+                ("", "buxiangranghaizishoushang", "不想让孩子受伤"),
+                ("", "wobuxiangranghaizishoushang", "我不想让孩子受伤"),
+                ("", "haizishoushangyoudongxi", "孩子手上有东西"),
+                ("我想去\n", "chongsheng", "重生"),
+                ("高中都要\n", "zhuxiao", "注销"),
+                ("学生账号需要\n", "zhuxiao", "注销"),
+            ] {
+                let view = wait_and_view(ctx, py);
+                let got = view["visible_candidates"][0]["text"]
+                    .as_str()
+                    .unwrap_or("");
+                assert_eq!(
+                    got, want,
+                    "LLM({model_name}) paired regression ctx={ctx:?} input={py}"
+                );
+            }
+            // 模型刷新后，高歧义整句备选仍稳定位于前 5 位内
+            for (py, want_alt) in [
+                ("wobuxiangzhuxiao", "我不想住校"),
+                ("woshibuxiangrangtazhuxiao", "我是不想让他住校"),
+                ("womenxuexiaokeyizhuxiao", "我们学校可以住校"),
+                ("gaozhongshengxuyaozhuxiao", "高中生需要住校"),
+            ] {
+                let view = wait_and_view("", py);
+                let top5: Vec<&str> = view["visible_candidates"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .take(5)
+                    .filter_map(|c| c["text"].as_str())
+                    .collect();
+                assert!(
+                    top5.contains(&want_alt),
+                    "LLM({model_name}) input={py} should keep {want_alt:?} visible in top5, got {top5:?}"
+                );
+            }
+            eng.unload_llm();
+        }
+    }
+}
+
+#[test]
+fn colloquial_endings_survive_rerank_and_commit() {
+    // 按键逐个送入，检查首帧、异步刷新和真实提交。分段输入的期望值只含尚未上屏的部分。
+    let cases = [
+        ("", "fulianwu", "妇联五"),
+        ("", "neirongliba", "内容里吧"),
+        ("", "kuaidigaimingtianle", "快递改明天了"),
+        ("", "kuaidiyougaimingtianle", "快递又改明天了"),
+        ("", "zheshizaqujian", "这是咋取件"),
+        // 换主语、时间、语气或动作，验证组合能力。
+        ("", "wenjianliba", "文件里吧"),
+        ("", "wenzhangliba", "文章里吧"),
+        ("", "neironglima", "内容里吗"),
+        ("", "huiyigaimingtianle", "会议改明天了"),
+        ("", "kuaidigaihoutianle", "快递改后天了"),
+        ("", "zaqujian", "咋取件"),
+        ("", "zenmequjian", "怎么取件"),
+        ("", "zenmejijian", "怎么寄件"),
+        // 同音的名词、带宾语的动作、原有整词不能被句尾规则强拆。
+        ("", "wozenmeshenghuo", "我怎么生活"),
+        ("", "zenmefahuo", "怎么发货"),
+        ("", "jiagequjian", "价格区间"),
+        ("", "qujianma", "取件码"),
+        ("", "qujian", "区间"),
+        ("", "fulianwuguan", "妇联无关"),
+        ("", "gaimingzile", "改名字了"),
+        ("", "yinggaimingtianle", "应该明天了"),
+        ("", "mutouliba", "木头篱笆"),
+        ("", "zheshizaqujianta", "这是咋去见他"),
+        // 同一句话在不同位置提交前缀。
+        ("这是咋", "qujian", "取件"),
+        ("这是", "zaqujian", "咋取件"),
+        ("内容", "liba", "里吧"),
+        ("快递", "gaimingtianle", "改明天了"),
+        ("快递", "yougaimingtianle", "又改明天了"),
+        ("妇联", "wu", "五"),
+    ];
+    let fallback = repo_root().join("platforms/ios/Resources/fallback_lexicon.bin");
+    let mut paths = vec![lexicon_path()];
+    if fallback.is_file() {
+        paths.push(fallback);
+    }
+    for path in paths {
+        for with_model in [false, true] {
+            let eng = ImeEngine::open(&path, None).expect("open lexicon");
+            let (tx, rx) = mpsc::channel();
+            let _turn = if with_model {
+                let Some(model) = std::env::var_os("IME_LLM_TEST_MODEL") else { continue };
+                if !ImeEngine::llm_supported() {
+                    continue;
+                }
+                let turn = real_model_test_turn();
+                let tx = Mutex::new(tx);
+                eng.set_notify(Some(Arc::new(move || {
+                    let _ = tx.lock().unwrap().send(());
+                })));
+                eng.load_llm(std::path::Path::new(&model), 4).expect("load model");
+                Some(turn)
+            } else {
+                None
+            };
+            eng.configure(&format!(r#"{{"ai_enabled":{with_model}}}"#)).unwrap();
+            for (ctx, py, want) in cases {
+                eng.reset();
+                eng.set_context(Some(ctx));
+                let initial = type_letters(&eng, py);
+                assert_eq!(top_text(&initial), want, "{path:?} initial {ctx:?} {py}");
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while eng.ai_result_pending() && std::time::Instant::now() < deadline {
+                    let _ = rx.recv_timeout(Duration::from_millis(50));
+                }
+                assert!(!eng.ai_result_pending(), "timeout {ctx:?} {py}");
+                let view = json(&eng.refresh_after_ai());
+                assert_eq!(view["visible_candidates"][0]["text"], want, "{path:?} {ctx:?} {py}");
+                assert_eq!(view["composed_full_sentence"], want, "preview {ctx:?} {py}");
+                let commit = json(&eng.key(IME_KEY_SPACE, 0));
+                assert_eq!(commit["action"], "commit", "{ctx:?} {py}");
+                assert_eq!(commit["text"], want, "commit {ctx:?} {py}");
+            }
+            if with_model {
+                eng.unload_llm();
+            }
+        }
+    }
+}
+
+#[test]
+fn colloquial_endings_adversarial_and_top5_alternatives() {
+    // 验证句尾构式校准的泛化能力、反例不误伤（发火/颓废/收获/该/全部无/换行边界/公司立马），
+    // 以及日常高歧义整句对（如「他怎么发货/发火」「你咋发货/发火」「他咋发火了/发货了」）在无模型与大模型下均稳居前 5 候选。
+    let exact_both_modes = [
+        // 泛化正例：改期重括（改下+周一）、开业改明天、句尾「而」让位「二」、增补方位词「评论里吧/文档里吧」
+        ("", "kaiyegaimingtianle", "开业改明天了"),
+        ("", "kuaidigaixiazhouyile", "快递改下周一了"),
+        ("", "nezhaer", "哪吒二"),
+        ("", "fengshener", "封神二"),
+        ("", "heishenhuaer", "黑神话二"),
+        ("", "diyibuer", "第一部二"),
+        ("", "pinglunliba", "评论里吧"),
+        ("", "wendangliba", "文档里吧"),
+        // 反例防护：疑问词后高频同音词、无主语/副词「该」、非序号词尾「全部无」、换行清上下文边界
+        ("", "nizenmetuifei", "你怎么颓废"),
+        ("", "tazenmetuifei", "他怎么颓废"),
+        ("", "zenmeshouhuo", "怎么收获"),
+        ("他今年怎么", "shouhuo", "收获"),
+        ("", "yegaimingtianle", "也该明天了"),
+        ("", "dougaimingtianle", "都该明天了"),
+        ("", "quanbuwu", "全部无"),
+        ("全部", "wu", "无"),
+        ("这是咋\n", "qujian", "区间"),
+    ];
+    let exact_llm_only = [
+        ("", "jintiangaizhoumole", "今天该周末了"),
+        ("", "gongsilima", "公司立马"),
+        ("", "xitonglima", "系统立马"),
+    ];
+    let top5_pairs = [
+        ("tazenmefahuo", "他怎么发货", "他怎么发火"),
+        ("nizafahuo", "你咋发货", "你咋发火"),
+        ("tazafahuole", "他咋发火了", "他咋发货了"),
+        ("tazenmefahuole", "他怎么发火了", "他怎么发货了"),
+        ("nizenmetuifei", "你怎么颓废", "你怎么退费"),
+        ("zenmeshouhuo", "怎么收获", "怎么收货"),
+        ("gongsilima", "公司里吗", "公司立马"),
+        ("shoujilima", "手机里吗", "手机立马"),
+        ("neirongliba", "内容里吧", "内容篱笆"),
+        ("neironglima", "内容里吗", "内容立马"),
+        ("zheshizaqujian", "这是咋取件", "这是咋区间"),
+    ];
+
+    for with_model in [false, true] {
+        let eng = ImeEngine::open(&lexicon_path(), None).expect("open lexicon");
+        let (tx, rx) = mpsc::channel();
+        let _turn = if with_model {
+            let Some(model) = std::env::var_os("IME_LLM_TEST_MODEL") else { continue };
+            if !ImeEngine::llm_supported() {
+                continue;
+            }
+            let turn = real_model_test_turn();
+            let tx = Mutex::new(tx);
+            eng.set_notify(Some(Arc::new(move || {
+                let _ = tx.lock().unwrap().send(());
+            })));
+            eng.load_llm(std::path::Path::new(&model), 4).expect("load model");
+            Some(turn)
+        } else {
+            None
+        };
+        eng.configure(&format!(r#"{{"ai_enabled":{with_model}}}"#)).unwrap();
+
+        let wait_view = |ctx: &str, py: &str| {
+            eng.reset();
+            eng.set_context(Some(ctx));
+            let _ = type_letters(&eng, py);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while eng.ai_result_pending() && std::time::Instant::now() < deadline {
+                let _ = rx.recv_timeout(Duration::from_millis(50));
+            }
+            assert!(!eng.ai_result_pending(), "timeout {ctx:?} {py}");
+            json(&eng.refresh_after_ai())
+        };
+
+        for (ctx, py, want) in exact_both_modes {
+            let view = wait_view(ctx, py);
+            assert_eq!(
+                view["visible_candidates"][0]["text"], want,
+                "with_model={with_model} ctx={ctx:?} py={py}"
+            );
+        }
+        if with_model {
+            for (ctx, py, want) in exact_llm_only {
+                let view = wait_view(ctx, py);
+                assert_eq!(
+                    view["visible_candidates"][0]["text"], want,
+                    "llm ctx={ctx:?} py={py}"
+                );
+            }
+        }
+        for (py, a, b) in top5_pairs {
+            let view = wait_view("", py);
+            let top5: Vec<&str> = view["visible_candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .take(5)
+                .filter_map(|c| c["text"].as_str())
+                .collect();
+            assert!(
+                top5.contains(&a) && top5.contains(&b),
+                "with_model={with_model} py={py} should keep both {a:?} and {b:?} in top5, got {top5:?}"
+            );
+        }
+
+        if with_model {
+            eng.unload_llm();
+        }
+    }
+}
+
+#[test]
+fn aspectual_adverb_bonus_only_applies_to_attested_verbs() {
+    // 防止「已/刚/先/快」等体副词误给副词或纯名词（如 `极其/机器/汽车/材料/天气`）叠高额动作奖分，
+    // 导致 `yijiqi` 错出不成话的「已极其」或 `yiqiche`/`gangcailiao` 错出「已汽车/刚材料」，同时保住真实动结短语。
+    let exact_both_modes = [
+        ("", "yijiqi", "以极其"),
+        ("", "yijiqikuaidesudu", "以极其快的速度"),
+        ("", "yiqiche", "一汽车"),
+        ("", "gangcailiao", "钢材料"),
+        ("", "gangshoushiwan", "刚收拾完"),
+        ("", "gangbianyihao", "刚编译好"),
+        ("代码", "yibianyihao", "已编译好"),
+        ("", "xianzhengliyixia", "先整理一下"),
+    ];
+    let exact_llm_only = [
+        ("", "yijiqixiangguan", "以及其相关"),
+        ("", "yijiqixiangguanxuanxiang", "以及其相关选项"),
+    ];
+
+    for with_model in [false, true] {
+        let eng = ImeEngine::open(&lexicon_path(), None).expect("open lexicon");
+        let (tx, rx) = mpsc::channel();
+        let _turn = if with_model {
+            let Some(model) = std::env::var_os("IME_LLM_TEST_MODEL") else { continue };
+            if !ImeEngine::llm_supported() {
+                continue;
+            }
+            let turn = real_model_test_turn();
+            let tx = Mutex::new(tx);
+            eng.set_notify(Some(Arc::new(move || {
+                let _ = tx.lock().unwrap().send(());
+            })));
+            eng.load_llm(std::path::Path::new(&model), 4).expect("load model");
+            Some(turn)
+        } else {
+            None
+        };
+        eng.configure(&format!(r#"{{"ai_enabled":{with_model}}}"#)).unwrap();
+
+        let wait_view = |ctx: &str, py: &str| {
+            eng.reset();
+            eng.set_context(Some(ctx));
+            let _ = type_letters(&eng, py);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while eng.ai_result_pending() && std::time::Instant::now() < deadline {
+                let _ = rx.recv_timeout(Duration::from_millis(50));
+            }
+            assert!(!eng.ai_result_pending(), "timeout {ctx:?} {py}");
+            json(&eng.refresh_after_ai())
+        };
+
+        for (ctx, py, want) in exact_both_modes {
+            let view = wait_view(ctx, py);
+            assert_eq!(
+                view["visible_candidates"][0]["text"], want,
+                "with_model={with_model} ctx={ctx:?} py={py}"
+            );
+        }
+        // `yijiqi` 首页前 3 必须依次给出「以极其」「已集齐」「以及」，且不应把不成话的「已极其」排在前 5
+        let yijiqi_view = wait_view("", "yijiqi");
+        let top5: Vec<&str> = yijiqi_view["visible_candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .take(5)
+            .filter_map(|c| c["text"].as_str())
+            .collect();
+        assert_eq!(top5[0], "以极其");
+        assert_eq!(top5[1], "已集齐");
+        assert_eq!(top5[2], "以及");
+        assert!(!top5.contains(&"已极其"), "yijiqi top5 should not contain 已极其, got {top5:?}");
+
+        if with_model {
+            for (ctx, py, want) in exact_llm_only {
+                let view = wait_view(ctx, py);
+                assert_eq!(
+                    view["visible_candidates"][0]["text"], want,
+                    "llm ctx={ctx:?} py={py}"
+                );
+            }
+            eng.unload_llm();
+        }
+    }
+}
+
+#[test]
+fn unified_evidence_channel_prevents_historical_regressions() {
+    // 永久锁死曾被后续调权打回的 4 类历史复现：
+    // 1) 0c2 中心语素动宾（补快递费 / 不要补快递费）与 0a 离合动宾（游了半小时泳）经 TransitionScore 统一汇入直接证据通道；
+    // 2) 离合动宾禁止把 bg(吃饭, 完) 误投射给不合语法的 `*吃饭完了`，保住「吃饭晚了 / 都吃饭晚了」；
+    // 3) 候选池第 1c 轮高置信单段替补优先于多段笛卡尔积 + 介词处所透明桥接，保住「汽车在高速公路上行驶」。
+    let cases = [
+        ("", "bukuaidifei", "补快递费"),
+        ("", "buyaobukuaidifei", "不要补快递费"),
+        ("", "youlebanxiaoshiyong", "游了半小时泳"),
+        ("", "chifanwanle", "吃饭晚了"),
+        ("", "douchifanwanle", "都吃饭晚了"),
+        ("", "qichezaigaosugonglushangxingshi", "汽车在高速公路上行驶"),
+    ];
+    for with_model in [false, true] {
+        let eng = ImeEngine::open(&lexicon_path(), None).expect("open lexicon");
+        let (tx, rx) = mpsc::channel();
+        let _turn = if with_model {
+            let Some(model) = std::env::var_os("IME_LLM_TEST_MODEL") else { continue };
+            if !ImeEngine::llm_supported() {
+                continue;
+            }
+            let turn = real_model_test_turn();
+            let tx = Mutex::new(tx);
+            eng.set_notify(Some(Arc::new(move || {
+                let _ = tx.lock().unwrap().send(());
+            })));
+            eng.load_llm(std::path::Path::new(&model), 4).expect("load model");
+            Some(turn)
+        } else {
+            None
+        };
+        eng.configure(&format!(r#"{{"ai_enabled":{with_model}}}"#)).unwrap();
+
+        for (ctx, py, want) in cases {
+            eng.reset();
+            eng.set_context(Some(ctx));
+            let initial = type_letters(&eng, py);
+            assert_eq!(top_text(&initial), want, "initial with_model={with_model} py={py}");
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while eng.ai_result_pending() && std::time::Instant::now() < deadline {
+                let _ = rx.recv_timeout(Duration::from_millis(50));
+            }
+            assert!(!eng.ai_result_pending(), "timeout py={py}");
+            let view = json(&eng.refresh_after_ai());
+            assert_eq!(
+                view["visible_candidates"][0]["text"], want,
+                "final with_model={with_model} py={py}"
+            );
+        }
+
+        if with_model {
+            eng.unload_llm();
+        }
+    }
+}
+
+#[test]
+fn polyphone_reading_emission_and_preverb_action_evidence() {
+    // 1) 极端不对称多音词次要读音的贝叶斯发射先验（`bian'yi -> 便宜`、`da'zhao -> 打着`、`xie'guan -> 血管` 等）：
+    //    防止端侧小模型仅凭汉字序列把主读音（`pian'yi` / `da'zhe` / `xue'guan`）词频误算到次要读音上，
+    //    同时不伤及正常主读音（`pian'yi -> 便宜`）与 4 字成语整词（`bian'yi'xing'shi -> 便宜行事`）。
+    // 2) `0c3 (1)` 体副词 + 词库实证动作动词（`先+编译`）汇入直接证据通道：
+    //    中性上文（`好的，修吧，修完以后|`、`修完以后|`、`那我们|`）下稳定输出「还是先编译」，
+    //    强生物语境（`病毒|`）下端侧模型仍正常翻回「还是先变异」。
+    let both_models_cases = [
+        ("", "ranhouyegeiwobianyi", "然后也给我编译"),
+        ("代码改好后", "ranhouyegeiwobianyi", "然后也给我编译"),
+        ("", "geiwobianyi", "给我编译"),
+        ("", "ranhouyegeiwopianyi", "然后也给我便宜"),
+        ("", "bianyixingshi", "便宜行事"),
+        ("团战", "dazhaohaole", "大招好了"),
+        ("帮我", "xieguan", "协管"),
+        ("", "haishixianbianyi", "还是先编译"),
+        ("好的，修吧，修完以后", "haishixianbianyi", "还是先编译"),
+        ("修完以后", "haishixianbianyi", "还是先编译"),
+        ("那我们", "haishixianbianyi", "还是先编译"),
+    ];
+    for with_model in [false, true] {
+        let eng = ImeEngine::open(&lexicon_path(), None).expect("open lexicon");
+        let (tx, rx) = mpsc::channel();
+        let mut model_name = String::new();
+        let _turn = if with_model {
+            let Some(model) = std::env::var_os("IME_LLM_TEST_MODEL") else { continue };
+            if !ImeEngine::llm_supported() {
+                continue;
+            }
+            model_name = std::path::Path::new(&model)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let turn = real_model_test_turn();
+            let tx = Mutex::new(tx);
+            eng.set_notify(Some(Arc::new(move || {
+                let _ = tx.lock().unwrap().send(());
+            })));
+            eng.load_llm(std::path::Path::new(&model), 4).expect("load model");
+            Some(turn)
+        } else {
+            None
+        };
+        eng.configure(&format!(r#"{{"ai_enabled":{with_model}}}"#)).unwrap();
+
+        let wait_top = |ctx: &str, py: &str| -> String {
+            eng.reset();
+            eng.set_context(Some(ctx));
+            let _ = type_letters(&eng, py);
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while eng.ai_result_pending() && std::time::Instant::now() < deadline {
+                let _ = rx.recv_timeout(Duration::from_millis(50));
+            }
+            assert!(!eng.ai_result_pending(), "timeout ctx={ctx:?} py={py}");
+            let view = json(&eng.refresh_after_ai());
+            view["visible_candidates"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        };
+
+        for (ctx, py, want) in both_models_cases {
+            assert_eq!(
+                wait_top(ctx, py),
+                want,
+                "with_model={with_model} ({model_name}) ctx={ctx:?} py={py}"
+            );
+        }
+
+        if with_model && model_name.contains("qwen2.5") {
+            assert_eq!(
+                wait_top("病毒", "haishixianbianyi"),
+                "还是先变异",
+                "qwen2.5 biological context must still pick 还是先变异"
+            );
+            assert_eq!(
+                wait_top("得", "shuidou"),
+                "水痘",
+                "qwen2.5 reading emission prior must protect 水痘 from 谁都"
+            );
+        }
+
+        if with_model {
+            eng.unload_llm();
+        }
+    }
+}

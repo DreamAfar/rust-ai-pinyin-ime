@@ -94,6 +94,9 @@ pub fn insert_emoji_candidates(candidates: &mut Vec<Candidate>, input_len: usize
                     segments: vec![emoji.to_string()],
                     segment_spans: Vec::new(),
                     syllable_spans: Vec::new(),
+                    l1_colloc_bonus: 0.0,
+                    l1_inferred_colloc_bonus: 0.0,
+                    l1_reading_penalty: 0.0,
                 },
             );
             inserted.push(emoji);
@@ -120,6 +123,9 @@ mod tests {
             segments: vec![text.to_string()],
             segment_spans: Vec::new(),
             syllable_spans: Vec::new(),
+            l1_colloc_bonus: 0.0,
+            l1_inferred_colloc_bonus: 0.0,
+            l1_reading_penalty: 0.0,
         }
     }
 

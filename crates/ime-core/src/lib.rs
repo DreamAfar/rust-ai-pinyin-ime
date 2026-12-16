@@ -5,6 +5,7 @@ pub mod decoder;
 pub mod lattice;
 pub mod pinyin;
 pub mod supplement;
+pub mod t9;
 pub mod user_dict;
 pub mod voice;
 
@@ -14,6 +15,7 @@ pub use decoder::{
 };
 pub use lattice::{BilingualLattice, EdgeKind, LatticeEdge};
 pub use pinyin::{FuzzyPinyinConfig, PhonotacticDetector, ShuangpinScheme};
+pub use t9::T9SyllableOption;
 pub use user_dict::{FileStamp, UserDict};
 
 use ime_lexicon::CompiledLexicon;
@@ -141,7 +143,11 @@ pub struct ImeCoreEngine {
     /// 个人词库的持久化状态（`None` 表示不持久化，单元测试与体验台默认如此）
     persistence: Option<UserDictPersistence>,
     /// 最近一次输入串对应的晶格图缓存（避免 `decode_with_pins` 与 `query_segment_alternatives` 及左右移动光标时重复构图）
-    lattice_cache: std::sync::Mutex<Option<(String, u32, BilingualLattice)>>,
+    lattice_cache: std::sync::Mutex<Option<(String, u32, Arc<BilingualLattice>)>>,
+    /// 最近一次九宫格（T9）输入串对应的晶格图缓存（键包含个人词库版本号与条目数，确保重载/学习后即时失效，Arc 零深拷贝复用）
+    t9_lattice_cache: std::sync::Mutex<
+        Option<(String, u32, u64, usize, Vec<(usize, usize, String)>, Arc<BilingualLattice>)>,
+    >,
 }
 
 impl ImeCoreEngine {
@@ -155,6 +161,7 @@ impl ImeCoreEngine {
             decoder_config: DecoderConfig::default(),
             persistence: None,
             lattice_cache: std::sync::Mutex::new(None),
+            t9_lattice_cache: std::sync::Mutex::new(None),
         }
     }
 
@@ -177,25 +184,114 @@ impl ImeCoreEngine {
         bits | (sp << 16)
     }
 
-    fn get_or_build_lattice(&self, input: &str) -> BilingualLattice {
+    fn get_or_build_lattice(&self, input: &str) -> Arc<BilingualLattice> {
         let fp = self.config_fingerprint();
         if let Ok(guard) = self.lattice_cache.lock() {
             if let Some((cached_input, cached_fp, cached_lattice)) = guard.as_ref() {
                 if cached_input == input && *cached_fp == fp {
-                    return cached_lattice.clone();
+                    return Arc::clone(cached_lattice);
                 }
             }
         }
-        let lattice = BilingualLattice::build(
+        let lattice = Arc::new(BilingualLattice::build(
             input,
             &self.lexicon,
             &self.fuzzy_config,
             self.shuangpin,
-        );
+        ));
         if let Ok(mut guard) = self.lattice_cache.lock() {
-            *guard = Some((input.to_string(), fp, lattice.clone()));
+            *guard = Some((input.to_string(), fp, Arc::clone(&lattice)));
         }
         lattice
+    }
+
+    fn get_or_build_t9_lattice(
+        &self,
+        input: &str,
+        locked_syllables: &HashMap<usize, (usize, String)>,
+    ) -> Arc<BilingualLattice> {
+        let fp = self.config_fingerprint();
+        let ud_ver = self.user_dict.version();
+        let ud_len = self.user_dict.records.len();
+        let mut locks_key: Vec<(usize, usize, String)> = locked_syllables
+            .iter()
+            .map(|(&s, (e, syl))| (s, *e, syl.clone()))
+            .collect();
+        locks_key.sort_by_key(|&(s, e, _)| (s, e));
+        if let Ok(guard) = self.t9_lattice_cache.lock() {
+            if let Some((cached_input, cached_fp, cached_ud_ver, cached_ud_len, cached_locks, cached_lattice)) = guard.as_ref() {
+                if cached_input == input
+                    && *cached_fp == fp
+                    && *cached_ud_ver == ud_ver
+                    && *cached_ud_len == ud_len
+                    && *cached_locks == locks_key
+                {
+                    return Arc::clone(cached_lattice);
+                }
+            }
+        }
+        let lattice = Arc::new(BilingualLattice::build_t9(
+            input,
+            &self.lexicon,
+            &self.fuzzy_config,
+            locked_syllables,
+            &self.user_dict,
+        ));
+        if let Ok(mut guard) = self.t9_lattice_cache.lock() {
+            *guard = Some((input.to_string(), fp, ud_ver, ud_len, locks_key, Arc::clone(&lattice)));
+        }
+        lattice
+    }
+
+    /// 执行九宫格（T9 2–9 数字键）L1 解码（支持句中已选词块锁定与音节筛选栏锁定）
+    pub fn decode_t9_with_pins(
+        &self,
+        input: &str,
+        scene: AppScene,
+        surrounding_context: &str,
+        pinned_segments: &HashMap<usize, (usize, String)>,
+        locked_syllables: &HashMap<usize, (usize, String)>,
+    ) -> DecodeOutput {
+        let start = Instant::now();
+        let lattice = self.get_or_build_t9_lattice(input, locked_syllables);
+        let lattice_edge_count: usize = lattice.edges_from.iter().map(|v| v.len()).sum();
+        let candidates = BilingualDecoder::decode_with_pins(
+            &lattice,
+            &self.lexicon,
+            &self.user_dict,
+            scene,
+            surrounding_context,
+            &self.decoder_config,
+            pinned_segments,
+        );
+        DecodeOutput {
+            input: input.to_string(),
+            candidates,
+            lattice_edge_count,
+            elapsed: start.elapsed(),
+        }
+    }
+
+    /// 计算九宫格音节筛选栏在 `focus_pos` 处可选的拼音音节列表
+    pub fn t9_candidate_syllables(
+        &self,
+        input: &str,
+        focus_pos: usize,
+        preferred_syllable: Option<&str>,
+        locked_syllables: &HashMap<usize, (usize, String)>,
+    ) -> Vec<T9SyllableOption> {
+        crate::t9::t9_candidate_syllables(
+            input,
+            focus_pos,
+            preferred_syllable,
+            &self.lexicon,
+            locked_syllables,
+        )
+    }
+
+    /// 结合光标前上文、词库 Bigram 与个人搭配预测空闲态可直接点选的联想词列表
+    pub fn predict_next_words(&self, context: &str, limit: usize) -> Vec<String> {
+        crate::t9::predict_next_words(&self.lexicon, &self.user_dict, context, limit)
     }
 
     /// 启用个人词库持久化：从 `path` 加载已有记忆，并启动后台写盘线程。
@@ -215,6 +311,9 @@ impl ImeCoreEngine {
             None => (UserDict::new(), false),
         };
         self.user_dict = dict;
+        if let Ok(mut guard) = self.t9_lattice_cache.lock() {
+            *guard = None;
+        }
         let stamp = Arc::new(Mutex::new(stamp));
         let pending_writes = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = mpsc::channel::<PersistMessage>();
@@ -285,6 +384,9 @@ impl ImeCoreEngine {
             None => (UserDict::new(), false),
         };
         self.user_dict = dict;
+        if let Ok(mut guard) = self.t9_lattice_cache.lock() {
+            *guard = None;
+        }
         persistence.set_known_stamp(current);
         persistence.dirty = cleaned;
         self.flush_user_dict();
@@ -370,40 +472,235 @@ impl ImeCoreEngine {
             return Vec::new();
         }
         let lattice = self.get_or_build_lattice(input);
+        self.query_segment_alternatives_in_lattice(
+            &lattice,
+            input,
+            start_pos,
+            preferred_end,
+            prev_word,
+            earlier_word,
+            None,
+            None,
+        )
+    }
+
+    /// 九宫格（T9）模式下查询指定音节起始位置 `start_pos` 的可选替换词与同音单字
+    pub fn query_t9_segment_alternatives_with_context(
+        &self,
+        input: &str,
+        start_pos: usize,
+        preferred_end: usize,
+        prev_word: Option<&str>,
+        earlier_word: Option<(&str, Option<&str>)>,
+        locked_syllables: &HashMap<usize, (usize, String)>,
+    ) -> Vec<Candidate> {
+        self.query_t9_segment_alternatives_with_context_and_hint(
+            input,
+            start_pos,
+            preferred_end,
+            prev_word,
+            earlier_word,
+            locked_syllables,
+            None,
+        )
+    }
+
+    /// 九宫格（T9）模式下带当前音节显示字与拼音提示的局部选字查询（优先列出与选中跨度等宽的原字与可替换单字，禁止吐出原始数字）
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_t9_segment_alternatives_with_context_and_hint(
+        &self,
+        input: &str,
+        start_pos: usize,
+        preferred_end: usize,
+        prev_word: Option<&str>,
+        earlier_word: Option<(&str, Option<&str>)>,
+        locked_syllables: &HashMap<usize, (usize, String)>,
+        preferred_span_hint: Option<(&str, &str)>,
+    ) -> Vec<Candidate> {
+        if start_pos >= input.len() {
+            return Vec::new();
+        }
+        let lattice = self.get_or_build_t9_lattice(input, locked_syllables);
+        self.query_segment_alternatives_in_lattice(
+            &lattice,
+            input,
+            start_pos,
+            preferred_end,
+            prev_word,
+            earlier_word,
+            Some(locked_syllables),
+            preferred_span_hint,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn query_segment_alternatives_in_lattice(
+        &self,
+        lattice: &BilingualLattice,
+        input: &str,
+        start_pos: usize,
+        preferred_end: usize,
+        prev_word: Option<&str>,
+        earlier_word: Option<(&str, Option<&str>)>,
+        t9_locked_syllables: Option<&HashMap<usize, (usize, String)>>,
+        preferred_span_hint: Option<(&str, &str)>,
+    ) -> Vec<Candidate> {
+        let is_t9 = t9_locked_syllables.is_some();
         let mut edges = lattice.edges_from.get(start_pos).cloned().unwrap_or_default();
+        if is_t9 {
+            // 九宫格局部改字绝不把内部兜底数字当候选展示
+            edges.retain(|e| {
+                !(e.kind == EdgeKind::EnglishRaw
+                    && !e.text.is_empty()
+                    && e.text.bytes().all(crate::t9::is_t9_digit))
+            });
+        }
         // 补齐当前音节在词库中的全部同音单字（或简拼首字母对应的全部单字）
         let end_clamped = preferred_end.min(input.len()).max(start_pos + 1);
         let raw_slice = &input[start_pos..end_clamped];
-        let lower_slice = raw_slice.to_ascii_lowercase();
-        let canon_slice = crate::pinyin::canonical_syllable(&lower_slice);
-        let exact_ids = self.lexicon.syllable_trie().exact_lookup(canon_slice);
-        let (lookup_ids, is_abbrev_initial) = if exact_ids.is_empty() && lower_slice.len() == 1 {
-            (self.lexicon.abbrev_trie().exact_lookup(&lower_slice), true)
-        } else {
-            (exact_ids, false)
-        };
-        for id in lookup_ids {
-            let entry = self.lexicon.entry(id);
-            let entry_text = entry.text();
-            if entry.syllable_count() == 1
-                && !edges.iter().any(|e| e.end == end_clamped && e.text == entry_text)
-            {
-                edges.push(LatticeEdge {
-                    start: start_pos,
-                    end: end_clamped,
-                    text: entry_text.to_string(),
-                    code_key: if is_abbrev_initial {
-                        lower_slice.clone()
-                    } else {
-                        entry.syllable_key().to_string()
-                    },
-                    kind: EdgeKind::ChineseChar,
-                    base_cost: entry.cost(),
-                    domain: entry.domain(),
-                    syllable_count: 1,
-                    is_fuzzy: false,
-                    pronunciation_hint: None,
+        let is_t9_single_key_tap = is_t9
+            && end_clamped == start_pos + 1
+            && raw_slice.len() == 1
+            && crate::t9::is_t9_digit(raw_slice.as_bytes()[0]);
+        if let Some(locks) = t9_locked_syllables {
+            let locked_at_start = locks.get(&start_pos);
+            let candidate_syls: Vec<String> = if let Some(&(le, ref ls)) = locked_at_start {
+                if le == end_clamped {
+                    vec![crate::pinyin::canonical_syllable(ls).to_string()]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                crate::t9::exact_syllables_for_digits(raw_slice)
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            };
+            for syl in &candidate_syls {
+                for id in self.lexicon.syllable_trie().exact_lookup(syl) {
+                    let entry = self.lexicon.entry(id);
+                    let entry_text = entry.text();
+                    if entry.syllable_count() == 1
+                        && !edges.iter().any(|e| e.end == end_clamped && e.text == entry_text)
+                    {
+                        edges.push(LatticeEdge {
+                            start: start_pos,
+                            end: end_clamped,
+                            text: entry_text.to_string(),
+                            code_key: entry.syllable_key().to_string(),
+                            kind: EdgeKind::ChineseChar,
+                            base_cost: entry.cost(),
+                            domain: entry.domain(),
+                            syllable_count: 1,
+                            is_fuzzy: false,
+                            pronunciation_hint: None,
+                        });
+                    }
+                }
+            }
+            // 九宫格点选简拼中的单个数字键（如 `256 -> 不可能` 中点 `k`、`976 -> 为什么` 中点 `s`）：
+            // 从 `abbrev_trie` 补齐该数字键全部合法声母对应的等宽单字，并保底保留当前已显示的原字
+            if is_t9_single_key_tap {
+                let digit = raw_slice.as_bytes()[0];
+                let locked_initial = locked_at_start.and_then(|(le, ls)| {
+                    let c = crate::pinyin::canonical_syllable(ls);
+                    (*le == end_clamped && crate::t9::is_t9_initial_prefix_lock(c)).then_some(c)
                 });
+                let pref_initial = preferred_span_hint
+                    .map(|(_, code)| code.trim_matches('\'').to_ascii_lowercase())
+                    .filter(|s| s.len() == 1);
+                let mut letters: Vec<u8> = crate::t9::t9_letters_for_digit(digit)
+                    .iter()
+                    .copied()
+                    .filter(|&b| !matches!(b, b'i' | b'u' | b'v'))
+                    .filter(|&b| {
+                        locked_initial.is_none_or(|li| li.as_bytes().first() == Some(&b))
+                    })
+                    .collect();
+                if let Some(ref pi) = pref_initial {
+                    if let Some(pb) = pi.as_bytes().first().copied() {
+                        if let Some(idx) = letters.iter().position(|&b| b == pb) {
+                            let ch = letters.remove(idx);
+                            letters.insert(0, ch);
+                        }
+                    }
+                }
+                for b in letters {
+                    let letter_str = (b as char).to_string();
+                    for id in self.lexicon.abbrev_trie().exact_lookup(&letter_str).into_iter().take(60) {
+                        let entry = self.lexicon.entry(id);
+                        let entry_text = entry.text();
+                        if entry.syllable_count() == 1
+                            && !edges.iter().any(|e| e.end == end_clamped && e.text == entry_text)
+                        {
+                            edges.push(LatticeEdge {
+                                start: start_pos,
+                                end: end_clamped,
+                                text: entry_text.to_string(),
+                                code_key: letter_str.clone(),
+                                kind: EdgeKind::ChineseChar,
+                                base_cost: entry.cost(),
+                                domain: entry.domain(),
+                                syllable_count: 1,
+                                is_fuzzy: false,
+                                pronunciation_hint: None,
+                            });
+                        }
+                    }
+                }
+                if let Some((cur_text, cur_code)) = preferred_span_hint {
+                    if !cur_text.is_empty()
+                        && !cur_text.is_ascii()
+                        && cur_text.chars().count() == 1
+                        && !edges.iter().any(|e| e.end == end_clamped && e.text == cur_text)
+                    {
+                        edges.push(LatticeEdge {
+                            start: start_pos,
+                            end: end_clamped,
+                            text: cur_text.to_string(),
+                            code_key: cur_code.trim_matches('\'').to_string(),
+                            kind: EdgeKind::ChineseChar,
+                            base_cost: 6.0,
+                            domain: ime_lexicon::DomainTag::General,
+                            syllable_count: 1,
+                            is_fuzzy: false,
+                            pronunciation_hint: None,
+                        });
+                    }
+                }
+            }
+        } else {
+            let lower_slice = raw_slice.to_ascii_lowercase();
+            let canon_slice = crate::pinyin::canonical_syllable(&lower_slice);
+            let exact_ids = self.lexicon.syllable_trie().exact_lookup(canon_slice);
+            let (lookup_ids, is_abbrev_initial) = if exact_ids.is_empty() && lower_slice.len() == 1 {
+                (self.lexicon.abbrev_trie().exact_lookup(&lower_slice), true)
+            } else {
+                (exact_ids, false)
+            };
+            for id in lookup_ids {
+                let entry = self.lexicon.entry(id);
+                let entry_text = entry.text();
+                if entry.syllable_count() == 1
+                    && !edges.iter().any(|e| e.end == end_clamped && e.text == entry_text)
+                {
+                    edges.push(LatticeEdge {
+                        start: start_pos,
+                        end: end_clamped,
+                        text: entry_text.to_string(),
+                        code_key: if is_abbrev_initial {
+                            lower_slice.clone()
+                        } else {
+                            entry.syllable_key().to_string()
+                        },
+                        kind: EdgeKind::ChineseChar,
+                        base_cost: entry.cost(),
+                        domain: entry.domain(),
+                        syllable_count: 1,
+                        is_fuzzy: false,
+                        pronunciation_hint: None,
+                    });
+                }
             }
         }
         // 若当前音节曾因上文搭配被切短（如 `陕西 + xian` 切成 `xi'an` 后点选 `xi`），
@@ -539,10 +836,15 @@ impl ImeCoreEngine {
             } else {
                 0.0
             };
-            let raw_u_boost = self.user_dict.user_boost(raw, &e.text);
+            let raw_u_boost = self
+                .user_dict
+                .user_boost(raw, &e.text)
+                .max(self.user_dict.user_boost(&e.code_key, &e.text));
             let u_boost = if e.start == 0 && e.end == n {
                 raw_u_boost.min(6.0)
-            } else if self.user_dict.explicit_choice_count(raw, &e.text) > 0 {
+            } else if self.user_dict.explicit_choice_count(raw, &e.text) > 0
+                || self.user_dict.explicit_choice_count(&e.code_key, &e.text) > 0
+            {
                 raw_u_boost.min(4.5)
             } else {
                 (raw_u_boost * 0.20).min(0.85)
@@ -608,6 +910,25 @@ impl ImeCoreEngine {
             .cloned()
             .collect();
         exact_syl_edges.sort_by(|a, b| {
+            if is_t9_single_key_tap {
+                let cur_text = preferred_span_hint.map(|(t, _)| t).unwrap_or("");
+                let cur_init = preferred_span_hint
+                    .map(|(_, c)| c.trim_matches('\''))
+                    .unwrap_or("");
+                let a_is_cur = !cur_text.is_empty() && a.text == cur_text;
+                let b_is_cur = !cur_text.is_empty() && b.text == cur_text;
+                let a_same_init = !cur_init.is_empty() && a.code_key.eq_ignore_ascii_case(cur_init);
+                let b_same_init = !cur_init.is_empty() && b.code_key.eq_ignore_ascii_case(cur_init);
+                return b_is_cur
+                    .cmp(&a_is_cur)
+                    .then_with(|| b_same_init.cmp(&a_same_init))
+                    .then_with(|| a.is_fuzzy.cmp(&b.is_fuzzy))
+                    .then_with(|| {
+                        rank_cost(a)
+                            .partial_cmp(&rank_cost(b))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+            }
             a.is_fuzzy.cmp(&b.is_fuzzy).then_with(|| {
                 rank_cost(a)
                     .partial_cmp(&rank_cost(b))
@@ -646,73 +967,92 @@ impl ImeCoreEngine {
         let mut full_span_taken = 0usize;
         let mut prefix_word_taken = 0usize;
         let mut deferred_full_span = Vec::new();
-        // 1) 精确匹配的多字词组排在单字之前：
-        //    - 若词组覆盖到整句末尾 (`e.end >= n`，如 `fan |zhong li` 下的「重力」「中立」「钟离」，或 `|zai jia` 下的「在家」「再加」「宅家」)，
-        //      首屏先取前 3 个，紧接着穿插前 2 个最高频单字（保证第 1 页同时有词组与常用单字），随后立即补齐其余同音多字词；
-        //    - 若词组是长句中的局部前缀词 (`e.end < n`，如 `nizaifansipaichayixia` 下的「你在」「你再」「拟在」)，最多取 12 个。
-        for e in multi_syl_words.iter().filter(|e| !e.is_fuzzy) {
-            if e.end >= n {
-                if full_span_taken < 3 {
-                    ordered_edges.push(e.clone());
-                    full_span_taken += 1;
-                } else if deferred_full_span.len() < 10 {
-                    deferred_full_span.push(e.clone());
-                }
-            } else if prefix_word_taken < 12 {
+        if is_t9_single_key_tap {
+            // 九宫格点选简拼中间单键（如 `256` 的 `k`、`976` 的 `s`）：
+            // 先完整列出与选中音节等宽（1 键）的原字与同声母/同键单字，再在末尾补充跨后续键的多字词与跨音节候选
+            for e in exact_syl_edges.iter().filter(|e| !e.is_fuzzy) {
                 ordered_edges.push(e.clone());
-                prefix_word_taken += 1;
             }
-        }
-        // 2) 当前音节精确匹配的同音单字（在穿插前 2 个常用单字后立即补回延后的同音多字词，避免被几十个生僻单字挤到十几页之后）
-        let mut char_taken = 0usize;
-        let mut deferred_flushed = false;
-        for e in exact_syl_edges.iter().filter(|e| !e.is_fuzzy) {
-            if !deferred_flushed && char_taken >= 2 {
-                deferred_flushed = true;
+            for e in multi_syl_words.iter().filter(|e| !e.is_fuzzy).take(12) {
+                ordered_edges.push(e.clone());
+            }
+            for e in other_edges {
+                ordered_edges.push(e);
+            }
+        } else {
+            // 1) 精确匹配的多字词组排在单字之前：
+            //    - 若词组覆盖到整句末尾 (`e.end >= n`，如 `fan |zhong li` 下的「重力」「中立」「钟离」，或 `|zai jia` 下的「在家」「再加」「宅家」)，
+            //      首屏先取前 3 个，紧接着穿插前 2 个最高频单字（保证第 1 页同时有词组与常用单字），随后立即补齐其余同音多字词；
+            //    - 若词组是长句中的局部前缀词 (`e.end < n`，如 `nizaifansipaichayixia` 下的「你在」「你再」「拟在」)，最多取 12 个。
+            for e in multi_syl_words.iter().filter(|e| !e.is_fuzzy) {
+                if e.end >= n {
+                    if full_span_taken < 3 {
+                        ordered_edges.push(e.clone());
+                        full_span_taken += 1;
+                    } else if deferred_full_span.len() < 10 {
+                        deferred_full_span.push(e.clone());
+                    }
+                } else if prefix_word_taken < 12 {
+                    ordered_edges.push(e.clone());
+                    prefix_word_taken += 1;
+                }
+            }
+            // 2) 当前音节精确匹配的同音单字（在穿插前 2 个常用单字后立即补回延后的同音多字词，避免被几十个生僻单字挤到十几页之后）
+            let mut char_taken = 0usize;
+            let mut deferred_flushed = false;
+            for e in exact_syl_edges.iter().filter(|e| !e.is_fuzzy) {
+                if !deferred_flushed && char_taken >= 2 {
+                    deferred_flushed = true;
+                    ordered_edges.extend(deferred_full_span.drain(..));
+                }
+                ordered_edges.push(e.clone());
+                char_taken += 1;
+            }
+            if !deferred_flushed {
                 ordered_edges.extend(deferred_full_span.drain(..));
             }
-            ordered_edges.push(e.clone());
-            char_taken += 1;
+            // 3) 其余生僻多字词与模糊音候选兜底
+            for e in multi_syl_words {
+                ordered_edges.push(e);
+            }
+            for e in exact_syl_edges {
+                ordered_edges.push(e);
+            }
+            for e in other_edges {
+                ordered_edges.push(e);
+            }
+            // 4) 拆短前缀音节（如 `jie` 里的 `ji`）其余全部同音单字放在最末
+            split_prefix_edges.sort_by(|a, b| {
+                rank_cost(a)
+                    .partial_cmp(&rank_cost(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            ordered_edges.extend(split_prefix_edges);
         }
-        if !deferred_flushed {
-            ordered_edges.extend(deferred_full_span.drain(..));
-        }
-        // 3) 其余生僻多字词与模糊音候选兜底
-        for e in multi_syl_words {
-            ordered_edges.push(e);
-        }
-        for e in exact_syl_edges {
-            ordered_edges.push(e);
-        }
-        for e in other_edges {
-            ordered_edges.push(e);
-        }
-        // 4) 拆短前缀音节（如 `jie` 里的 `ji`）其余全部同音单字放在最末
-        split_prefix_edges.sort_by(|a, b| {
-            rank_cost(a)
-                .partial_cmp(&rank_cost(b))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        ordered_edges.extend(split_prefix_edges);
 
         let mut out = Vec::new();
         let mut seen = HashSet::new();
 
-        // 优先注入用户针对当前音节高频记忆的单字或词条（含全拼历史词的简拼联想）
+        // 优先注入用户针对当前音节高频记忆的单字或词条（含全拼历史词的简拼联想；九宫格数字切片不按原数字查英文记忆）
         let end_clamped = preferred_end.min(input.len()).max(start_pos + 1);
         let raw_slice = &input[start_pos..end_clamped];
-        let norm_slice = UserDict::normalize_key(raw_slice);
-        let mut user_recs = self.user_dict.top_user_records(raw_slice);
-        for jrec in self
-            .user_dict
-            .top_jianpin_records(raw_slice)
-            .into_iter()
-            .filter(|r| r.text.is_ascii() || r.text.chars().count() == norm_slice.len())
-        {
-            if !user_recs.iter().any(|r| r.text == jrec.text) {
-                user_recs.push(jrec);
+        let user_recs = if is_t9 {
+            Vec::new()
+        } else {
+            let norm_slice = UserDict::normalize_key(raw_slice);
+            let mut recs = self.user_dict.top_user_records(raw_slice);
+            for jrec in self
+                .user_dict
+                .top_jianpin_records(raw_slice)
+                .into_iter()
+                .filter(|r| r.text.is_ascii() || r.text.chars().count() == norm_slice.len())
+            {
+                if !recs.iter().any(|r| r.text == jrec.text) {
+                    recs.push(jrec);
+                }
             }
-        }
+            recs
+        };
         for urec in user_recs.into_iter().take(4) {
             if (urec.dynamic_score >= 4.5
                 || urec.commit_count >= 2
@@ -738,6 +1078,9 @@ impl ImeCoreEngine {
                     segments: vec![urec.text],
                     segment_spans: vec![span.clone()],
                     syllable_spans: vec![span],
+                    l1_colloc_bonus: 0.0,
+                    l1_inferred_colloc_bonus: 0.0,
+                    l1_reading_penalty: 0.0,
                 });
             }
         }
@@ -748,6 +1091,9 @@ impl ImeCoreEngine {
             }
             let tag = if e.is_fuzzy {
                 format!("(纠错 {})", e.code_key)
+            } else if is_t9_single_key_tap && e.end > end_clamped {
+                let span_keys = e.end.saturating_sub(e.start);
+                format!("(跨{span_keys}键 {})", e.code_key)
             } else {
                 match e.kind {
                     EdgeKind::EnglishWord | EdgeKind::EnglishPrefixCompletion | EdgeKind::EnglishRaw => {
@@ -777,37 +1123,45 @@ impl ImeCoreEngine {
                 segments: vec![e.text],
                 segment_spans: vec![span.clone()],
                 syllable_spans: vec![span],
+                l1_colloc_bonus: 0.0,
+                l1_inferred_colloc_bonus: 0.0,
+                l1_reading_penalty: 0.0,
             });
             if out.len() >= 400 {
                 break;
             }
         }
 
-        // 末尾保底追加该音节区间的英文全大写与原样小写选项（按 Tab 可一键跳选，且不挤占前几页中文候选）
-        for (en_variant, label) in [
-            (raw_slice.to_ascii_uppercase(), "[英文大写]"),
-            (raw_slice.to_ascii_lowercase(), "[英文原词]"),
-        ] {
-            if seen.insert(en_variant.clone()) {
-                let span = SegmentSpan {
-                    start: start_pos,
-                    end: end_clamped,
-                    text: en_variant.clone(),
-                    code_key: raw_slice.to_string(),
-                };
-                out.push(Candidate {
-                    text: en_variant.clone(),
-                    preedit: raw_slice.to_string(),
-                    consumed_len: end_clamped.saturating_sub(start_pos),
-                    l1_cost: 2.0,
-                    final_score: 96.0,
-                    ai_boosted: false,
-                    tag: label.to_string(),
-                    pronunciation_hint: None,
-                    segments: vec![en_variant],
-                    segment_spans: vec![span.clone()],
-                    syllable_spans: vec![span],
-                });
+        // 末尾保底追加该音节区间的英文全大写与原样小写选项（仅全键盘模式；九宫格模式绝不把内部数字编码标成 [英文大写] 供点选）
+        if !is_t9 {
+            for (en_variant, label) in [
+                (raw_slice.to_ascii_uppercase(), "[英文大写]"),
+                (raw_slice.to_ascii_lowercase(), "[英文原词]"),
+            ] {
+                if seen.insert(en_variant.clone()) {
+                    let span = SegmentSpan {
+                        start: start_pos,
+                        end: end_clamped,
+                        text: en_variant.clone(),
+                        code_key: raw_slice.to_string(),
+                    };
+                    out.push(Candidate {
+                        text: en_variant.clone(),
+                        preedit: raw_slice.to_string(),
+                        consumed_len: end_clamped.saturating_sub(start_pos),
+                        l1_cost: 2.0,
+                        final_score: 96.0,
+                        ai_boosted: false,
+                        tag: label.to_string(),
+                        pronunciation_hint: None,
+                        segments: vec![en_variant],
+                        segment_spans: vec![span.clone()],
+                        syllable_spans: vec![span],
+                        l1_colloc_bonus: 0.0,
+                        l1_inferred_colloc_bonus: 0.0,
+                        l1_reading_penalty: 0.0,
+                    });
+                }
             }
         }
 

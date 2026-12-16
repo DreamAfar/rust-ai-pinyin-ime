@@ -1,0 +1,132 @@
+# 历代用户亲报问题与对抗反例永久防复现回归集（2026-11-10 至 2026-12-16）
+# 格式：上文\t目标\t拼音（空上文直接以制表符开头）
+# 任何解码器/重排器改动必须同步通过本回归集与 13 套官方标注集，杜绝「修新坏旧」。
+
+# 1. 早期经典搭配与语法消歧（v0.2 / 86254ff）
+	反重力	fanzhongli
+	这个词	zhegeci
+	怎么回事	zenmehuishi
+	现在再研究一下	xianzaizaiyanjiuyixia
+
+# 2. 现代词汇、专名、中英混输与半音节召回（dde03c8 / 65ebf5f）
+	受众人群	shouzhongrenqun
+	人设	renshe
+	女频短剧	nvpinduanju
+	馄饨	huntun
+	富人区	furenqu
+	趁现在AI	chenxianzaiAI
+	咋呀	zaya
+	iPhone	iphone
+	GitHub	github
+
+# 3. 数词量词、动结式、离合动宾与快递物流（9fd9981 / 87e75d2 / 07f4aaa / 9b9e279 / a95fdff）
+	四平方	sipingfang
+	刚收拾完	gangshoushiwan
+	交了税了	jiaoleshuile
+	洗了个澡	xilegezao
+	请三天假	qingsantianjia
+	游了半小时泳	youlebanxiaoshiyong
+	顺丰标快	shunfengbiaokuai
+	顺丰特快	shunfengtekuai
+	快递柜	kuaidigui
+	取件码	qujianma
+
+# 4. 程度补语「死了」、费用动宾「了吧」、百万级 Bigram 泛化（cc9ec2a / b807d95 / 1788cf2 / a584d4c / 21a9759）
+	麻烦死了	mafansile
+	生气死了	shengqisile
+	心疼死了	xintengsile
+	委屈死了	weiqusile
+	尾款付了吧	weikuanfuleba
+	房贷还了吧	fangdaihuanleba
+	尾款什么时候付	weikuanshenmeshihoufu
+	百姓的钱	baixingdeqian
+	戴耳钉	daierding
+	这把伞	zhebasan
+	额温计	ewenji
+	耳温计	erwenji
+	我娃	wowa
+	你娃	niwa
+
+# 5. 跨副词透明搭配、右向中心语复合词、把字句、量词短语（124f8bd / 28eb295 / e74784c）
+	胃部偶尔不适	weibuouerbushi
+	啥也行	shayexing
+	落地机柜	luodijigui
+	你把我整糊涂了	nibawozhenghutule
+	你把我整无语了	nibawozhengwuyule
+	把事情整复杂了	bashiqingzhengfuzale
+	这单	zhedan
+
+# 6. 中心语素正序动宾、界面后缀、动结补语、离合完/晚消歧（982f27d / b3be8be）
+	补快递费	bukuaidifei
+	不要补快递费	buyaobukuaidifei
+	付快递费	fukuaidifei
+	日志栏太小了	rizhilantaixiaole
+	搜索框太小了	sousuokuangtaixiaole
+	并编译好	bingbianyihao
+	已经修复并编译好	yijingxiufubingbianyihao
+	并配置好	bingpeizhihao
+	西安手机	xianshouji
+	西安天气	xiantianqi
+	一下班	yixiaban
+	我编译之后	wobianyizhihou
+	特别卡	tebieka
+	非常卡	feichangka
+	非常懒	feichanglan
+	吃饭晚了	chifanwanle
+	都吃饭晚了	douchifanwanle
+	睡觉晚了	shuijiaowanle
+
+# 7. 话题-谓词双通道证据、中心语优先、介词处所桥接、精确输入保护（1.2.1）
+	私立好像都要住校	silihaoxiangdouyaozhuxiao
+	我是不想让娃住校	woshibuxiangrangwazhuxiao
+	我不想让孩子住校	wobuxiangranghaizizhuxiao
+我想去	冲绳	chongsheng
+我现在在	冲绳	chongsheng
+	去冲绳玩	quchongshengwan
+学生账号需要	注销	zhuxiao
+	诺贝尔和平奖	nuobeierhepingjiang
+	初步建立	chubujianli
+	生活自理	shenghuozili
+	汽车在高速公路上行驶	qichezaigaosugonglushangxingshi
+多读书对身心	有益	youyi
+这门传统手工	技艺	jiyi
+行政	权力	quanli
+	不想让孩子受伤	buxiangranghaizishoushang
+
+# 8. 口语句尾构式校准、反例防护与体副词动词门控（2026-12-16）
+	妇联五	fulianwu
+	哪吒二	nezhaer
+	封神二	fengshener
+	黑神话二	heishenhuaer
+	全部无	quanbuwu
+	内容里吧	neirongliba
+	内容里吗	neironglima
+	文章里吧	wenzhangliba
+	公司立马	gongsilima
+	快递改明天了	kuaidigaimingtianle
+	快递又改明天了	kuaidiyougaimingtianle
+	开业改明天了	kaiyegaimingtianle
+	快递改下周一了	kuaidigaixiazhouyile
+	今天该周末了	jintiangaizhoumole
+	也该明天了	yegaimingtianle
+	这是咋取件	zheshizaqujian
+	怎么寄件	zenmejijian
+	他咋发火了	tazafahuole
+	你怎么颓废	nizenmetuifei
+他今年怎么	收获	shouhuo
+	以极其	yijiqi
+	以及其相关选项	yijiqixiangguanxuanxiang
+	以极其快的速度	yijiqikuaidesudu
+	一汽车	yiqiche
+	钢材料	gangcailiao
+
+# 9. 多音词次要读音贝叶斯发射先验与体副词动作动词直接证据通道（2026-12-16）
+	然后也给我编译	ranhouyegeiwobianyi
+代码改好后	然后也给我编译	ranhouyegeiwobianyi
+	给我编译	geiwobianyi
+	然后也给我便宜	ranhouyegeiwopianyi
+	便宜行事	bianyixingshi
+团战	大招好了	dazhaohaole
+	还是先编译	haishixianbianyi
+好的，修吧，修完以后	还是先编译	haishixianbianyi
+病毒	还是先变异	haishixianbianyi

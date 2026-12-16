@@ -403,6 +403,7 @@ impl DualModeAiOrchestrator {
         user_memory: &dyn Fn(&str) -> UserMemory,
     ) -> AiRerankReport {
         let gen_id = self.next_generation();
+        let surrounding_context = lm_text::effective_lm_context(surrounding_context);
         let mut report = self
             .local_engine
             .rerank_candidates(surrounding_context, scene, l1_candidates);
@@ -540,12 +541,50 @@ impl DualModeAiOrchestrator {
                     let top_is_fuzzy = pool.first().is_some_and(|c| {
                         c.tag.starts_with("[纠错") || c.tag.starts_with("[错音·近义")
                     });
+                    let max_len = pool.first().map(|c| c.consumed_len).unwrap_or(0);
+                    let input_letter_len = pool
+                        .first()
+                        .filter(|c| !c.segment_spans.is_empty())
+                        .map(|c| {
+                            c.segment_spans
+                                .iter()
+                                .map(|s| s.end.saturating_sub(s.start))
+                                .sum()
+                        })
+                        .unwrap_or(max_len);
+                    let top_letters = pool
+                        .first()
+                        .map(|c| inprocess::code_letters_normalized(&c.preedit))
+                        .unwrap_or_default();
+                    let diff_reading_from_top: Vec<bool> =
+                        if top_is_fuzzy || top_letters.is_empty() || top_letters.len() != input_letter_len {
+                            vec![false; pool.len()]
+                        } else {
+                            pool.iter()
+                                .enumerate()
+                                .map(|(i, c)| {
+                                    if i == 0 {
+                                        false
+                                    } else {
+                                        let letters = inprocess::code_letters_normalized(&c.preedit);
+                                        letters.len() == input_letter_len && letters != top_letters
+                                    }
+                                })
+                                .collect()
+                        };
                     request = Some(InProcessRequest {
                         cache_key: format!("{cache_prefix}:{pool_hash:016x}:{surrounding_context}\t{pinyin_input}"),
                         pinyin_input: pinyin_input.to_string(),
                         surrounding_context: surrounding_context.to_string(),
                         priors: pool.iter().map(|c| user_memory(&c.text).prior()).collect(),
                         l1_costs: pool.iter().map(|c| c.l1_cost).collect(),
+                        l1_colloc_bonuses: pool.iter().map(|c| c.l1_colloc_bonus).collect(),
+                        l1_inferred_colloc_bonuses: pool
+                            .iter()
+                            .map(|c| c.l1_inferred_colloc_bonus)
+                            .collect(),
+                        l1_reading_penalties: pool.iter().map(|c| c.l1_reading_penalty).collect(),
+                        diff_reading_from_top,
                         top_is_fuzzy,
                         pool: pool_texts,
                     });
@@ -624,7 +663,7 @@ impl DualModeAiOrchestrator {
             if let Some(mut alt) = tail_contrast {
                 if !report.candidates.iter().any(|c| c.text == alt.text) {
                     alt.tag = "[整句]".to_string();
-                    let insert_at = report
+                    let first_single_or_fuzzy = report
                         .candidates
                         .iter()
                         .enumerate()
@@ -637,6 +676,9 @@ impl DualModeAiOrchestrator {
                         })
                         .map(|(i, _)| i)
                         .unwrap_or(report.candidates.len());
+                    // 优先保留前 2 条递进前缀词供分步改选，同时将唯一高质量同音整句备选稳定展示在首页前 4~5 位，
+                    // 避免长句中因前缀词过多而被挤到第 7~10 位导致用户难以一眼改选。
+                    let insert_at = first_single_or_fuzzy.min(3).min(report.candidates.len());
                     report.candidates.insert(insert_at, alt);
                 }
             }
@@ -724,6 +766,9 @@ impl DualModeAiOrchestrator {
                                 segments: slice_segs.iter().map(|s| s.text.clone()).collect(),
                                 segment_spans: slice_segs,
                                 syllable_spans: prog_syls,
+                                l1_colloc_bonus: 0.0,
+                                l1_inferred_colloc_bonus: 0.0,
+                                l1_reading_penalty: 0.0,
                             },
                         );
                     }
@@ -813,7 +858,7 @@ impl DualModeAiOrchestrator {
         candidates
             .iter()
             .skip(1)
-            .filter(|c| c.tag == "[整句备选]" && c.l1_cost <= ref_l1_cost + 2.35 && matches_tail_contrast(c))
+            .filter(|c| c.tag == "[整句备选]" && c.l1_cost <= ref_l1_cost + 4.8 && matches_tail_contrast(c))
             .min_by(|a, b| a.l1_cost.total_cmp(&b.l1_cost))
             .cloned()
     }
@@ -928,6 +973,9 @@ mod tests {
             segments: segments.iter().map(|s| s.to_string()).collect(),
             segment_spans: Vec::new(),
             syllable_spans: Vec::new(),
+            l1_colloc_bonus: 0.0,
+            l1_inferred_colloc_bonus: 0.0,
+            l1_reading_penalty: 0.0,
         }
     }
 
@@ -1030,6 +1078,39 @@ mod tests {
                 "{py} 首选必须覆盖完整输入而非被半截前缀反超: {:?}",
                 l2.candidates[0].text
             );
+        }
+
+        // 4) 单一真相源守护：L1 精确整词与语法构式不再被 `local_engine` 二次叠加语气词/量词规则翻盘
+        for (ctx, py, want) in [
+            ("", "xiahouba", "夏侯霸"),
+            ("", "qianjiadian", "千家店"),
+            ("", "xiaoheya", "小河崖"),
+            ("", "wenzhangliba", "文章里吧"),
+            ("", "bingbianyiwan", "并编译完"),
+            // 「在/再」进行体、处所短语及「先生」子串守护
+            ("", "xianzaizaikaihui", "现在在开会"),
+            ("", "xianzaizaishangban", "现在在上班"),
+            ("", "xianzaizaichifan", "现在在吃饭"),
+            ("", "xianzaizaishuijiao", "现在在睡觉"),
+            ("", "wozaijialixiuxiyixia", "我在家里休息一下"),
+            ("", "zaiqunliwenyixia", "在群里问一下"),
+            ("", "nizaishoujishangchayixia", "你在手机上查一下"),
+            ("王先生", "zaijia", "在家"),
+            ("李先生", "zaixian", "在线"),
+            ("", "woyegaimingtianle", "我也该明天了"),
+        ] {
+            let l1 = core.decode(py, AppScene::General, ctx);
+            let l2 = ai.rerank(py, ctx, AppScene::General, l1.candidates);
+            assert_eq!(l2.candidates[0].text, want, "L2 local_engine mismatch on {ctx}|{py}");
+        }
+        // `今天都/我也` 并非可改期事件主语，不应误触发 `is_reschedulable_subject` 而变成「改周末了/改明天了」
+        for (ctx, py, bad) in [
+            ("今天都", "gaizhoumole", "改周末了"),
+            ("今天都", "gaimingtianle", "改明天了"),
+            ("我也", "gaimingtianle", "改明天了"),
+        ] {
+            let l1 = core.decode(py, AppScene::General, ctx);
+            assert_ne!(l1.candidates[0].text, bad, "{ctx}|{py} must not trigger reschedulable subject");
         }
     }
 
@@ -1143,6 +1224,9 @@ mod tests {
                 segments: vec!["技术".to_string()],
                 segment_spans: Vec::new(),
                 syllable_spans: Vec::new(),
+                l1_colloc_bonus: 0.0,
+                l1_inferred_colloc_bonus: 0.0,
+                l1_reading_penalty: 0.0,
             },
             Candidate {
                 text: "级数".to_string(),
@@ -1156,6 +1240,9 @@ mod tests {
                 segments: vec!["级数".to_string()],
                 segment_spans: Vec::new(),
                 syllable_spans: Vec::new(),
+                l1_colloc_bonus: 0.0,
+                l1_inferred_colloc_bonus: 0.0,
+                l1_reading_penalty: 0.0,
             },
         ];
 
@@ -1280,6 +1367,9 @@ mod tests {
             tag: tag.to_string(),
             ai_boosted: false,
             pronunciation_hint: None,
+            l1_colloc_bonus: 0.0,
+            l1_inferred_colloc_bonus: 0.0,
+            l1_reading_penalty: 0.0,
         };
         // 生僻单段词（l1_cost = 14.3 >= 13.55）不应拦截精确 2 段组合进入大模型候选池
         let rare_cands = vec![

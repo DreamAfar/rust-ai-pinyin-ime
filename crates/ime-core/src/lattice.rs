@@ -199,6 +199,7 @@ impl BilingualLattice {
                     false,
                     false,
                     fuzzy.typo_correction && !whole_input_is_english,
+                    false,
                     &in_embedded_english,
                     input,
                     &spans_at,
@@ -271,7 +272,7 @@ impl BilingualLattice {
         // （如「戴围巾/戴耳钉/戴隐形眼镜」的「戴」、「药吃了吗」的「药」、「请了三天假」的「假」、「这把伞」的「伞」、「尾款付了吧」的「付」）。
         // 仅在存在统计 Bigram 表且串长 > 6 时，用相邻边与词库 Bigram/词法回退自动打捞被截断的精确字词，摆脱硬编码白名单。
         if lexicon.bigram_count() > 0 && n > 6 {
-            rescue_pruned_edges_with_bigrams(input, &spans_at, lexicon, &mut edges_from);
+            rescue_pruned_edges_with_bigrams(input, &spans_at, lexicon, &mut edges_from, false);
         }
 
         // 3. 扫描首字母简拼前缀树 (`abbrev_trie`)，支持如 `jsj` -> `计算机`, `wzj` -> `为自己 / 我在... / 我...`
@@ -781,6 +782,577 @@ impl BilingualLattice {
             edges_from,
         }
     }
+
+    /// 构建九宫格（T9 2–9 数字键）中文晶格图（零词库格式变更，直接复用 `AIMELX03` 音节树、简拼树与 Bigram）
+    pub fn build_t9(
+        input: &str,
+        lexicon: &CompiledLexicon,
+        fuzzy: &FuzzyPinyinConfig,
+        locked_syllables: &std::collections::HashMap<usize, (usize, String)>,
+        user_dict: &crate::user_dict::UserDict,
+    ) -> Self {
+        let n = input.len();
+        let mut edges_from: Vec<Vec<LatticeEdge>> = vec![Vec::new(); n + 1];
+        if n == 0 {
+            return Self {
+                input: String::new(),
+                edges_from,
+            };
+        }
+
+        // 1. 提取 T9 精确与模糊音节跨度（遵循用户音节筛选锁定与 `'` 隔音符）
+        let spans = crate::t9::extract_t9_syllable_spans(input, fuzzy, locked_syllables);
+        let mut spans_at: Vec<Vec<&SyllableSpan>> = vec![Vec::new(); n + 1];
+        for sp in &spans {
+            if !sp.is_abbrev {
+                spans_at[sp.start].push(sp);
+            }
+        }
+        for bucket in &mut spans_at {
+            bucket.sort_by_key(|sp| match sp.origin {
+                SpanOrigin::Exact => 0u8,
+                SpanOrigin::OrderTypo => 1u8,
+                SpanOrigin::PhoneticFuzzy => 2u8,
+                SpanOrigin::AdjacentInvalid => 3u8,
+            });
+        }
+        let has_exact_syl_at: Vec<bool> = (0..=n)
+            .map(|pos| spans_at[pos].iter().any(|sp| sp.fuzzy_penalty == 0.0))
+            .collect();
+        let full_coverable = can_cover_with_full_pinyin(input, &spans_at, None, lexicon, false);
+        let no_embedded_en = vec![false; n];
+
+        // 2. 基于音节 Trie 增量 DFS 收集 1~6 音节中文词条与单字（以及内置补丁词/常见易错读音）
+        for start_pos in 0..n {
+            if !input.is_char_boundary(start_pos) {
+                continue;
+            }
+            if !spans_at[start_pos].is_empty() {
+                collect_chinese_edges(
+                    start_pos,
+                    start_pos,
+                    0,
+                    0,
+                    0.0,
+                    0,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                    &no_embedded_en,
+                    input,
+                    &spans_at,
+                    lexicon,
+                    &mut edges_from[start_pos],
+                );
+                crate::supplement::collect_supplement_edges(
+                    start_pos,
+                    input,
+                    &spans_at,
+                    &mut edges_from[start_pos],
+                );
+                crate::corrector::collect_misread_edges(
+                    start_pos,
+                    input,
+                    &spans_at,
+                    &mut edges_from[start_pos],
+                );
+            }
+        }
+
+        // 2.5 长句上下文感知 Bigram 边打捞
+        if lexicon.bigram_count() > 0 && n > 6 {
+            rescue_pruned_edges_with_bigrams(input, &spans_at, lexicon, &mut edges_from, true);
+        }
+
+        // 3. T9 简拼（声母/首字母）召回与句尾不完整音节前缀补全
+        //    完整音节锁（如 `ni`）仍禁止简拼跨越；声母前缀锁（如 `w`/`s`/`n`/`zh`）则将起始声母约束为该锁并放行简拼与前缀补全。
+        let bytes = input.as_bytes();
+        let blocked_for_start = |pos: usize| -> bool {
+            locked_syllables.iter().any(|(&ls, &(le, ref syl))| {
+                if ls == pos {
+                    !crate::t9::is_t9_initial_prefix_lock(crate::pinyin::canonical_syllable(syl))
+                } else {
+                    ls < pos && pos < le
+                }
+            })
+        };
+        let initial_lock_at = |pos: usize| -> Option<(usize, &str)> {
+            locked_syllables.get(&pos).and_then(|(le, syl)| {
+                let canon = crate::pinyin::canonical_syllable(syl);
+                crate::t9::is_t9_initial_prefix_lock(canon).then_some(((*le).min(n), canon))
+            })
+        };
+        let overlaps_other_lock = |origin: usize, s: usize, e: usize| -> bool {
+            locked_syllables.iter().any(|(&ls, &(le, _))| {
+                if ls == origin {
+                    return false;
+                }
+                s < le && e > ls
+            })
+        };
+        for start_pos in 0..n {
+            if !crate::t9::is_t9_digit(bytes[start_pos]) {
+                continue;
+            }
+            if blocked_for_start(start_pos) {
+                continue;
+            }
+            let init_lock = initial_lock_at(start_pos);
+            collect_t9_abbrev_edges(
+                start_pos,
+                input,
+                locked_syllables,
+                init_lock,
+                full_coverable,
+                has_exact_syl_at[start_pos],
+                lexicon,
+                &mut edges_from[start_pos],
+            );
+
+            // 3.1 句尾不完整单音节前缀补全（如输入 `9466` 尚未敲完 `zhong` 的末键 `4`，依然出「中/重/种」；
+            //     或在声母锁 `zh` 后继续敲 `66` 时，仅补全以 `zh` 开头的音节前缀）
+            let tail_len = n - start_pos;
+            let min_end_ok = init_lock.map_or(true, |(le, _)| n >= le);
+            if (2..=5).contains(&tail_len)
+                && min_end_ok
+                && !bytes[start_pos..n].contains(&b'\'')
+                && !overlaps_other_lock(start_pos, start_pos, n)
+                && !spans_at[start_pos]
+                    .iter()
+                    .any(|sp| sp.fuzzy_penalty == 0.0 && sp.end == n)
+            {
+                let pref_syls = crate::t9::prefix_syllables_for_digits(&input[start_pos..n]);
+                if !pref_syls.is_empty() {
+                    let take_inc = if start_pos == 0 { 24 } else { 6 };
+                    let inc_char_penalty = if start_pos == 0 { 1.25 } else { 2.85 };
+                    let mut best: Vec<(f32, u32, &'static str)> = Vec::new();
+                    let mut checked = 0usize;
+                    for &syl in pref_syls.iter() {
+                        if let Some((_, prefix)) = init_lock {
+                            if !syl.starts_with(prefix) {
+                                continue;
+                            }
+                        }
+                        if checked >= 16 {
+                            break;
+                        }
+                        checked += 1;
+                        for id in lexicon.syllable_trie().exact_lookup(syl).iter().take(6) {
+                            let entry = lexicon.entry(id);
+                            if entry.syllable_count() == 1 && entry.text().chars().count() == 1 {
+                                best.push((entry.cost(), id, syl));
+                            }
+                        }
+                    }
+                    best.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let mut pushed = 0usize;
+                    for (cost, id, syl) in best {
+                        if pushed >= take_inc {
+                            break;
+                        }
+                        let entry = lexicon.entry(id);
+                        let text = entry.text();
+                        if !edges_from[start_pos]
+                            .iter()
+                            .any(|e| e.end == n && e.text == text)
+                        {
+                            edges_from[start_pos].push(LatticeEdge {
+                                start: start_pos,
+                                end: n,
+                                text: text.to_string(),
+                                code_key: syl.to_string(),
+                                kind: EdgeKind::ChineseChar,
+                                base_cost: cost + inc_char_penalty,
+                                domain: entry.domain(),
+                                syllable_count: 1,
+                                is_fuzzy: false,
+                                pronunciation_hint: None,
+                            });
+                            pushed += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. 个人词库自定义整词召回（跨全拼与九宫格共享个人自造词）：
+        //    严格校验显式 `'` 分词边界与所有已锁定音节/声母前缀，绝不越过用户明确指定的分词，也不因兼容锁定而误关召回
+        if !user_dict.records.is_empty() {
+            let clean_digits: String = input
+                .bytes()
+                .filter(|&b| crate::t9::is_t9_digit(b))
+                .map(|b| b as char)
+                .collect();
+            if clean_digits.len() >= 2 {
+                for rec in user_dict.t9_matching_records(&clean_digits, 8) {
+                    let Some(aligned_code_key) = crate::t9::validate_t9_user_record_alignment(
+                        input,
+                        &rec.code_key,
+                        rec.syllable_code.as_deref(),
+                        &rec.text,
+                        lexicon,
+                        locked_syllables,
+                    ) else {
+                        continue;
+                    };
+                    if !edges_from[0]
+                        .iter()
+                        .any(|e| e.end == n && e.text == rec.text)
+                    {
+                        let syl_cnt = rec.text.chars().count().max(1);
+                        // 仅在多次主动选词（或自造生词无高频重码竞争）时压低代价，
+                        // 避免单次语境改选（如某上文下选了一次「拿包」）在无关上文下强行压过「那般」
+                        let user_edge_cost = if rec.explicit_count >= 2 || rec.commit_count >= 3 {
+                            9.5
+                        } else {
+                            11.5
+                        };
+                        edges_from[0].push(LatticeEdge {
+                            start: 0,
+                            end: n,
+                            text: rec.text.clone(),
+                            code_key: aligned_code_key,
+                            kind: if syl_cnt == 1 {
+                                EdgeKind::ChineseChar
+                            } else {
+                                EdgeKind::ChineseWord
+                            },
+                            base_cost: user_edge_cost,
+                            domain: DomainTag::General,
+                            syllable_count: syl_cnt,
+                            is_fuzzy: false,
+                            pronunciation_hint: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 5. 隔音符 `'` 零代价跳过边与兜底单字节推进边
+        for start_pos in 0..n {
+            if bytes[start_pos] == b'\'' {
+                edges_from[start_pos].push(LatticeEdge {
+                    start: start_pos,
+                    end: start_pos + 1,
+                    text: String::new(),
+                    code_key: "'".to_string(),
+                    kind: EdgeKind::EnglishRaw,
+                    base_cost: 0.0,
+                    domain: DomainTag::General,
+                    syllable_count: 0,
+                    is_fuzzy: false,
+                    pronunciation_hint: None,
+                });
+                continue;
+            }
+            if edges_from[start_pos].is_empty() {
+                let ch = input[start_pos..].chars().next().unwrap();
+                let end_pos = start_pos + ch.len_utf8();
+                edges_from[start_pos].push(LatticeEdge {
+                    start: start_pos,
+                    end: end_pos,
+                    text: ch.to_string(),
+                    code_key: ch.to_string(),
+                    kind: EdgeKind::EnglishRaw,
+                    base_cost: 14.0,
+                    domain: DomainTag::General,
+                    syllable_count: 1,
+                    is_fuzzy: false,
+                    pronunciation_hint: None,
+                });
+            }
+        }
+
+        Self {
+            input: input.to_string(),
+            edges_from,
+        }
+    }
+}
+
+/// 在 `abbrev_trie` 上按九宫格数字键有界 DFS，召回 T9 单键高频单字与 2–6 键首字母简拼词条（如 `976 -> 为什么`、`64 -> 你好`）
+///
+/// 当 `locked_initial` 为 `Some((lock_end, prefix))`（如单字母声母 `"w"` 或双字母声母 `"zh"`/`"ch"`/`"sh"`）时，
+/// 仅沿该声母首字母展开，并在双字母声母下校验词条 `syllable_key` 以该声母开头，确保点选声母筛选后仍能正常出字与续输简拼。
+#[allow(clippy::too_many_arguments)]
+fn collect_t9_abbrev_edges(
+    start_pos: usize,
+    input: &str,
+    locked_syllables: &std::collections::HashMap<usize, (usize, String)>,
+    locked_initial: Option<(usize, &str)>,
+    full_coverable: bool,
+    has_exact_syl_at_start: bool,
+    lexicon: &CompiledLexicon,
+    out_edges: &mut Vec<LatticeEdge>,
+) {
+    let n = input.len();
+    let bytes = input.as_bytes();
+    let max_depth = if start_pos == 0 && !full_coverable {
+        (n - start_pos).min(6)
+    } else if start_pos == 0 && n <= 4 {
+        (n - start_pos).min(4)
+    } else if !has_exact_syl_at_start {
+        (n - start_pos).min(4)
+    } else {
+        // 长句全拼可覆盖时，中间位置仅允许深度 1 兜底，避免随机 2 键简拼干扰切分
+        1
+    };
+    if max_depth == 0 {
+        return;
+    }
+
+    let overlaps_other_lock = |s: usize, e: usize| -> bool {
+        locked_syllables.iter().any(|(&ls, &(le, _))| {
+            if ls == start_pos {
+                return false;
+            }
+            s < le && e > ls
+        })
+    };
+
+    let trie = lexicon.abbrev_trie();
+    let mut single_chars: Vec<(f32, u32, u8)> = Vec::new();
+    // 按匹配长度分桶保存候选词 `(cost, entry_id, end_pos)`，统一截断避免单一字母占满配额
+    let mut multi_by_len: [Vec<(f32, u32, usize)>; 7] = Default::default();
+    let mut budget = 256usize;
+    let first_span_len = locked_initial
+        .map(|(le, _)| le.saturating_sub(start_pos).max(1))
+        .unwrap_or(1);
+    let required_prefix = locked_initial.map(|(_, p)| p);
+
+    #[allow(clippy::too_many_arguments)]
+    fn dfs(
+        pos: usize,
+        depth: usize,
+        max_depth: usize,
+        node: u32,
+        start_pos: usize,
+        first_span_len: usize,
+        required_prefix: Option<&str>,
+        bytes: &[u8],
+        trie: ime_lexicon::TrieView<'_>,
+        lexicon: &CompiledLexicon,
+        overlaps_other_lock: &dyn Fn(usize, usize) -> bool,
+        budget: &mut usize,
+        single_chars: &mut Vec<(f32, u32, u8)>,
+        multi_by_len: &mut [Vec<(f32, u32, usize)>; 7],
+    ) {
+        if *budget == 0 || depth >= max_depth || pos >= bytes.len() {
+            return;
+        }
+        let step_len = if depth == 0 { first_span_len } else { 1 };
+        let next_pos = pos + step_len;
+        if next_pos > bytes.len() {
+            return;
+        }
+        if !bytes[pos..next_pos].iter().all(|&b| crate::t9::is_t9_digit(b))
+            || overlaps_other_lock(start_pos, next_pos)
+        {
+            return;
+        }
+        let single_letter_buf = [required_prefix
+            .and_then(|p| p.as_bytes().first().copied())
+            .unwrap_or(0)];
+        let letters: &[u8] = if depth == 0 && required_prefix.is_some() {
+            &single_letter_buf
+        } else {
+            crate::t9::t9_letters_for_digit(bytes[pos])
+        };
+        for &letter in letters {
+            if *budget == 0 || letter == 0 {
+                break;
+            }
+            let Some(next_node) = trie.advance_node(node, std::str::from_utf8(&[letter]).unwrap_or("")) else {
+                continue;
+            };
+            *budget -= 1;
+            let next_depth = depth + 1;
+            let exact = trie.exact_entries(next_node);
+            if next_depth == 1 {
+                let scan_cap = if required_prefix.is_some_and(|p| p.len() >= 2) {
+                    64
+                } else {
+                    24
+                };
+                let mut taken = 0usize;
+                for id in exact.iter().take(scan_cap) {
+                    let entry = lexicon.entry(id);
+                    if entry.syllable_count() != 1 {
+                        continue;
+                    }
+                    if let Some(pref) = required_prefix {
+                        if pref.len() >= 2 && !entry.syllable_key().starts_with(pref) {
+                            continue;
+                        }
+                    }
+                    single_chars.push((entry.cost(), id, letter));
+                    taken += 1;
+                    if taken >= 16 {
+                        break;
+                    }
+                }
+            } else if next_depth <= 6 {
+                let scan_cap = if required_prefix.is_some_and(|p| p.len() >= 2) {
+                    32
+                } else {
+                    12
+                };
+                let mut taken = 0usize;
+                for id in exact.iter().take(scan_cap) {
+                    let entry = lexicon.entry(id);
+                    if entry.syllable_count() < 2 {
+                        continue;
+                    }
+                    if let Some(pref) = required_prefix {
+                        if pref.len() >= 2 && !entry.syllable_key().starts_with(pref) {
+                            continue;
+                        }
+                    }
+                    multi_by_len[next_depth].push((entry.cost(), id, next_pos));
+                    taken += 1;
+                    if taken >= 8 {
+                        break;
+                    }
+                }
+            }
+            dfs(
+                next_pos,
+                next_depth,
+                max_depth,
+                next_node,
+                start_pos,
+                first_span_len,
+                required_prefix,
+                bytes,
+                trie,
+                lexicon,
+                overlaps_other_lock,
+                budget,
+                single_chars,
+                multi_by_len,
+            );
+        }
+    }
+
+    dfs(
+        start_pos,
+        0,
+        max_depth,
+        0,
+        start_pos,
+        first_span_len,
+        required_prefix,
+        bytes,
+        trie,
+        lexicon,
+        &overlaps_other_lock,
+        &mut budget,
+        &mut single_chars,
+        &mut multi_by_len,
+    );
+
+    // 1) 单键单字（如按 `9` 或锁定声母 `w`/`zh` 显示 `我/为/无/这/中`；或全拼无法覆盖时的单键兜底）
+    let single_end = start_pos + first_span_len;
+    if !single_chars.is_empty() && (single_end == n || !has_exact_syl_at_start) {
+        single_chars.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let take_chars = if single_end == n {
+            30
+        } else if single_end == n || n <= 6 {
+            6
+        } else {
+            3
+        };
+        let char_penalty = if single_end == n {
+            0.5
+        } else if n <= 6 {
+            2.6
+        } else if single_end == n {
+            3.2
+        } else {
+            4.2
+        };
+        let mut pushed = 0usize;
+        for (cost, id, letter) in single_chars {
+            if pushed >= take_chars {
+                break;
+            }
+            let entry = lexicon.entry(id);
+            let text = entry.text();
+            if !out_edges
+                .iter()
+                .any(|e| e.end == single_end && e.text == text)
+            {
+                let code_key = required_prefix
+                    .map(str::to_string)
+                    .unwrap_or_else(|| (letter as char).to_string());
+                out_edges.push(LatticeEdge {
+                    start: start_pos,
+                    end: single_end,
+                    text: text.to_string(),
+                    code_key,
+                    kind: EdgeKind::ChineseChar,
+                    base_cost: cost + char_penalty,
+                    domain: entry.domain(),
+                    syllable_count: 1,
+                    is_fuzzy: false,
+                    pronunciation_hint: None,
+                });
+                pushed += 1;
+            }
+        }
+    }
+
+    // 2) 多键简拼词条（如 `976 -> 为什么`、`64 -> 你好`、`94 -> 一个/这个/中国`）
+    for matched_len in 2..=max_depth.min(6) {
+        let bucket = &mut multi_by_len[matched_len];
+        if bucket.is_empty() {
+            continue;
+        }
+        bucket.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut pushed = 0usize;
+        for &(cost, id, end_pos) in bucket.iter() {
+            let is_whole_input = start_pos == 0 && end_pos == n;
+            if !is_whole_input && full_coverable && n > 4 {
+                continue;
+            }
+            let (abbrev_penalty, take_limit) = if is_whole_input && !full_coverable {
+                (1.4 + (matched_len as f32) * 0.25, 24)
+            } else if is_whole_input {
+                let extra = if matched_len == 2 { 2.75 } else { 5.8 + (matched_len as f32) * 0.8 };
+                (extra, if matched_len == 2 { 12 } else { 6 })
+            } else if !has_exact_syl_at_start {
+                (2.2 + (matched_len as f32) * 0.35, 12)
+            } else {
+                (6.8 + (matched_len as f32) * 1.8, 4)
+            };
+            if pushed >= take_limit {
+                break;
+            }
+            let entry = lexicon.entry(id);
+            let text = entry.text();
+            if !out_edges
+                .iter()
+                .any(|e| e.end == end_pos && e.text == text)
+            {
+                out_edges.push(LatticeEdge {
+                    start: start_pos,
+                    end: end_pos,
+                    text: text.to_string(),
+                    code_key: entry.syllable_key().to_string(),
+                    kind: EdgeKind::AbbrevPinyin,
+                    base_cost: cost + abbrev_penalty,
+                    domain: entry.domain(),
+                    syllable_count: entry.syllable_count(),
+                    is_fuzzy: false,
+                    pronunciation_hint: None,
+                });
+                pushed += 1;
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -796,6 +1368,7 @@ fn collect_chinese_edges<'a>(
     adj_consonant_attached: bool,
     adj_len2_used: bool,
     typo_correction: bool,
+    t9_mode: bool,
     in_embedded_english: &[bool],
     input: &str,
     spans_at: &[Vec<&'a SyllableSpan>],
@@ -897,7 +1470,29 @@ fn collect_chinese_edges<'a>(
                 // 单字纠错仅允许出现在长串句尾虚词位（如 `chifanlr -> 吃饭了`），句首与句中绝不发孤立单字边去抢占「还是/公司/开始」简拼！
                 let blocked_len2_adj_single =
                     is_invalid_typo_single && sp_is_len2_adj && !(sp.end == n && origin_start >= 4);
-                let take_limit = if syl_count == 1 {
+                let take_limit = if t9_mode {
+                    if syl_count == 1 {
+                        if adj_valid_used || consonant_attached_adj_single || blocked_len2_adj_single {
+                            0
+                        } else if new_fuzzy > 0.0 {
+                            if n > 6 { 0 } else { 2 }
+                        } else if n > 6 {
+                            8
+                        } else if n > 4 {
+                            12
+                        } else {
+                            20
+                        }
+                    } else if adj_valid_used {
+                        2
+                    } else if new_fuzzy > 0.0 {
+                        if n > 8 { 1 } else { 3 }
+                    } else if n > 8 {
+                        6
+                    } else {
+                        8
+                    }
+                } else if syl_count == 1 {
                     if adj_valid_used || consonant_attached_adj_single || blocked_len2_adj_single {
                         0
                     } else if is_invalid_typo_single {
@@ -990,24 +1585,32 @@ fn collect_chinese_edges<'a>(
                 let adj_valid_cost_cap = if syl_count >= 3 { 9.0 } else { 8.4 };
                 for (idx, id) in hit_ids.iter().take(scan_cap).enumerate() {
                     let entry = lexicon.entry(id);
-                    if adj_valid_used && entry.cost() >= adj_valid_cost_cap {
+                    let raw_cost = entry.cost();
+                    let entry_cost = if new_fuzzy == 0.0 && syl_count >= 2 {
+                        calibrated_exact_word_cost(lexicon, entry.text(), syl_count, raw_cost)
+                    } else {
+                        raw_cost
+                    };
+                    if adj_valid_used && entry_cost >= adj_valid_cost_cap {
                         continue;
                     }
-                    if len2_adj_single && entry.cost() >= 7.5 {
+                    if len2_adj_single && entry_cost >= 7.5 {
                         continue;
                     }
-                    if new_adj_len2 && syl_count >= 2 && entry.cost() >= 11.0 {
+                    if new_adj_len2 && syl_count >= 2 && entry_cost >= 11.0 {
                         continue;
                     }
-                    if new_adj_consonant_attached && n > 6 && entry.cost() >= 12.0 {
+                    if new_adj_consonant_attached && n > 6 && entry_cost >= 12.0 {
                         continue;
                     }
                     if idx >= take_limit {
-                        // 封闭类语法单字（数词/常见度量衡单字，如 `qi` 的第 6 字「七」、`ling` 的第 7 字「零」、`jin` 的「斤」、`mu` 的「亩」）
-                        // 与双音节复合数词（如 `qishi` 的第 7 词「七十」）在长句中不因字频位次被提前剪枝
+                        // 封闭类语法单字（数词/常见度量衡单字，如 `qi` 的第 6 字「七」、`ling` 的第 7 字「零」、`jin` 的「斤」、`mu` 的「亩」）、
+                        // 双音节复合数词（如 `qishi` 的第 7 词「七十」）、以及被词库静态低频占位（`w <= 30`）但受统计二元语法显著佐证的真实词条
+                        // 在长句中不因原始静态位次被提前剪枝
                         let keep_closed = new_fuzzy == 0.0
                             && ((syl_count == 1 && is_closed_numeral_or_measure_char(entry.text()))
-                                || (syl_count == 2 && is_closed_compound_numeral(entry.text())));
+                                || (syl_count == 2 && is_closed_compound_numeral(entry.text()))
+                                || (syl_count >= 2 && entry_cost + 1.5 < raw_cost));
                         if !keep_closed {
                             continue;
                         }
@@ -1015,7 +1618,7 @@ fn collect_chinese_edges<'a>(
                     let rare_fuzzy_extra = if !adj_valid_used
                         && has_common_exact_word_at_origin
                         && syl_count >= 3
-                        && entry.cost() >= 14.8
+                        && entry_cost >= 14.8
                     {
                         2.5
                     } else {
@@ -1031,7 +1634,7 @@ fn collect_chinese_edges<'a>(
                         } else {
                             EdgeKind::ChineseChar
                         },
-                        base_cost: entry.cost()
+                        base_cost: entry_cost
                             + effective_fuzzy
                             + rare_fuzzy_extra
                             + split_penalty,
@@ -1055,6 +1658,7 @@ fn collect_chinese_edges<'a>(
                 new_adj_consonant_attached,
                 new_adj_len2,
                 typo_correction,
+                t9_mode,
                 in_embedded_english,
                 input,
                 spans_at,
@@ -1130,6 +1734,7 @@ fn collect_chinese_edges<'a>(
                     false,
                     false,
                     typo_correction,
+                    t9_mode,
                     in_embedded_english,
                     input,
                     spans_at,
@@ -1194,7 +1799,12 @@ fn collect_chinese_edges<'a>(
                 let prefix_limit = if tail_is_valid_syl { 3 } else { 8 };
                 for id in collect_syllable_prefix_entries(lexicon, base_node, rem_tail, false, prefix_limit) {
                     let entry = lexicon.entry(id);
-                    let cal_cost = entry.cost();
+                    let cal_cost = calibrated_exact_word_cost(
+                        lexicon,
+                        entry.text(),
+                        entry.syllable_count(),
+                        entry.cost(),
+                    );
                     if tail_is_valid_syl {
                         let last_syl_len = entry
                             .syllables()
@@ -1279,7 +1889,13 @@ fn collect_syllable_prefix_entries(
         let node = syllable_trie.node(node_idx);
         if depth > 0 || include_self {
             for id in node.exact_entries() {
-                let cost = lexicon.entry(id).cost();
+                let entry = lexicon.entry(id);
+                let cost = calibrated_exact_word_cost(
+                    lexicon,
+                    entry.text(),
+                    entry.syllable_count(),
+                    entry.cost(),
+                );
                 cands.push((cost, id));
             }
         }
@@ -1385,13 +2001,15 @@ fn collect_chinese_edges_from_sep<'a>(
         let hit_ids = lexicon.syllable_trie().exact_entries(next_node);
         for id in hit_ids.iter().take(6) {
             let entry = lexicon.entry(id);
+            let cal_cost =
+                calibrated_exact_word_cost(lexicon, entry.text(), syl_count, entry.cost());
             out_edges.push(LatticeEdge {
                 start: origin_start,
                 end: sp.end,
                 text: entry.text().to_string(),
                 code_key: entry.syllable_key().to_string(),
                 kind: EdgeKind::ChineseWord,
-                base_cost: entry.cost() + base_penalty,
+                base_cost: cal_cost + base_penalty,
                 domain: entry.domain(),
                 syllable_count: syl_count,
                 is_fuzzy: false,
@@ -1406,6 +2024,7 @@ fn collect_chinese_edges_from_sep<'a>(
                 syl_count,
                 0.0,
                 0,
+                false,
                 false,
                 false,
                 false,
@@ -1449,6 +2068,48 @@ fn is_closed_compound_numeral(text: &str) -> bool {
     matches!((chars.next(), chars.next(), chars.next()), (Some(a), Some(b), None) if is_pure_numeral_char(a) && is_pure_numeral_char(b))
 }
 
+/// 基于词库内置统计二元语法表（`libime` PMI Bigram）的极低频占位异常词零拷贝代价校准：
+/// 上游 `rime_ice_base` 中部分地名、专名与常用实体词（如「冲绳」「柏林」「潮州」「韶关」「海南省」「曲阜」「华润」「蒜末」「软糯」）
+/// 因分表导入时保留了占位权重 `1..25`（静态 `cost >= 18.0`），远低于同词库二元语法表与派生词反映的真实语料频次。
+/// 对静态 `cost < 18.0` 的 99.9% 常规词条单次比较即返回（零开销）；仅对 `cost >= 18.0` 的精确多音节词条，
+/// 利用 `bigram_range` 出边搭配数与通用虚词语法探针入边搭配强度将占位异常词拉回合理中频区间 `[12.85, 14.85]`。
+#[inline]
+pub(crate) fn calibrated_exact_word_cost(
+    lexicon: &CompiledLexicon,
+    text: &str,
+    syl_count: usize,
+    raw_cost: f32,
+) -> f32 {
+    if syl_count < 2 || raw_cost < 18.0 || lexicon.bigram_count() == 0 {
+        return raw_cost;
+    }
+    const SYNTACTIC_PROBES: [&str; 12] = [
+        "的", "在", "是", "了", "有", "去", "到", "和", "与", "从", "对", "很",
+    ];
+    let out_cnt = lexicon.bigram_range(text).len();
+    let mut in_hits = 0u32;
+    let mut in_sum = 0.0f32;
+    for probe in SYNTACTIC_PROBES {
+        let b = lexicon.bigram_bonus(probe, text);
+        if b > 0.0 {
+            in_hits += 1;
+            in_sum += b;
+        }
+    }
+    if out_cnt == 0 && in_hits < 2 {
+        return raw_cost;
+    }
+    let evidence = ((out_cnt as f32).ln_1p() * 0.85)
+        + (in_hits as f32 * 0.55)
+        + (in_sum.min(8.0) * 0.18);
+    if evidence < 1.15 {
+        return raw_cost;
+    }
+    let len_adj = if syl_count >= 3 { 0.25 } else { 0.0 };
+    let target = (14.85 - evidence.min(4.75) * 0.42 - len_adj).max(12.85);
+    raw_cost.min(target)
+}
+
 /// 上下文感知二元语法与动宾离合词边打捞（RC3）：
 /// 1) 词与单字分桶收集相邻精确边（每位置各保前 12 词 + 前 8 字），防止高频单字挤掉「耳钉」等多字宾语；
 /// 2) 对因静态单字/双字频排名靠后而被 `take_limit` 截断的精确候选，只要与相邻边存在统计 Bigram 支撑
@@ -1458,8 +2119,12 @@ fn rescue_pruned_edges_with_bigrams(
     spans_at: &[Vec<&SyllableSpan>],
     lexicon: &CompiledLexicon,
     edges_from: &mut [Vec<LatticeEdge>],
+    t9_mode: bool,
 ) {
     let n = input.len();
+    let long_t9 = t9_mode && n > 14;
+    let word_cap = if long_t9 { 8usize } else { 12usize };
+    let char_cap = if long_t9 { 5usize } else { 8usize };
     let mut incoming_words: Vec<Vec<(f32, usize, String, String)>> = vec![Vec::new(); n + 1];
     let mut incoming_chars: Vec<Vec<(f32, usize, String, String)>> = vec![Vec::new(); n + 1];
     let mut outgoing_words: Vec<Vec<(f32, String, String)>> = vec![Vec::new(); n + 1];
@@ -1510,37 +2175,55 @@ fn rescue_pruned_edges_with_bigrams(
         }
     }
     for b in &mut incoming_words {
-        if b.len() > 12 {
+        if b.len() > word_cap {
             b.sort_by(|a, b| a.0.total_cmp(&b.0));
-            b.truncate(12);
+            b.truncate(word_cap);
         }
     }
     for b in &mut outgoing_words {
-        if b.len() > 12 {
+        if b.len() > word_cap {
             b.sort_by(|a, b| a.0.total_cmp(&b.0));
-            b.truncate(12);
+            b.truncate(word_cap);
         }
     }
     for b in &mut incoming_chars {
-        if b.len() > 8 {
+        if b.len() > char_cap {
             b.sort_by(|a, b| a.0.total_cmp(&b.0));
-            b.truncate(8);
+            b.truncate(char_cap);
         }
     }
     for b in &mut outgoing_chars {
-        if b.len() > 8 {
+        if b.len() > char_cap {
             b.sort_by(|a, b| a.0.total_cmp(&b.0));
-            b.truncate(8);
+            b.truncate(char_cap);
         }
     }
 
     const CHAR_RESCUE_THRESHOLD: f32 = 0.85;
     const WORD_RESCUE_THRESHOLD: f32 = 2.20;
     let syl_trie = lexicon.syllable_trie();
+    let char_take_limit = 8usize;
+    let char_scan_max = if long_t9 { 18usize } else if t9_mode { 26usize } else { 32usize };
+    let word_scan_max = if long_t9 { 11usize } else { 18usize };
 
     for start_pos in 0..n {
+        if t9_mode
+            && start_pos > 0
+            && incoming_words[start_pos].is_empty()
+            && incoming_chars[start_pos].is_empty()
+        {
+            continue;
+        }
+        // 预先检查当前起点是否存在可能触发离合动宾打捞的前驱（含直接 V+了/过/完/着、中间修饰语或时量单位），
+        // 绝大多数位置均无此类前驱，可整批跳过内层 LatticeEdge 分配与多轮词库探测（行为与逐字检查完全等价）
+        let has_vo_pred = incoming_words[start_pos].iter().any(|(_, _, prev, _)| {
+            prev.chars().next().is_some_and(crate::decoder::is_separable_vo_verb_char)
+                || crate::decoder::is_vo_intervening_mod(prev)
+                || crate::decoder::is_vo_duration_unit_candidate(prev)
+        }) || incoming_chars[start_pos]
+            .iter()
+            .any(|(_, _, prev, _)| crate::decoder::is_vo_duration_unit_candidate(prev));
         let mut to_add: Vec<LatticeEdge> = Vec::new();
-        let char_take_limit = 8usize;
 
         for sp in &spans_at[start_pos] {
             if sp.fuzzy_penalty > 0.0 || sp.end > n {
@@ -1549,10 +2232,10 @@ fn rescue_pruned_edges_with_bigrams(
             let Some(nd1) = syl_trie.advance_node(0, &sp.syllable) else {
                 continue;
             };
-            // 1. 精确单音节汉字打捞（扫描被截断的 #take_limit .. #32）
+            // 1. 精确单音节汉字打捞（扫描被截断的 #take_limit .. #char_scan_max）
             let hit_ids = syl_trie.exact_entries(nd1);
             if hit_ids.len() > char_take_limit {
-                let scan_end = hit_ids.len().min(32);
+                let scan_end = hit_ids.len().min(char_scan_max);
                 for id in hit_ids.iter().take(scan_end).skip(char_take_limit) {
                     let entry = lexicon.entry(id);
                     let text = entry.text();
@@ -1587,7 +2270,7 @@ fn rescue_pruned_edges_with_bigrams(
                             })
                         });
                     let mut cand_edge = None;
-                    let vo_supported = if !bigram_supported && !head_vo_supported {
+                    let vo_supported = if has_vo_pred && !bigram_supported && !head_vo_supported {
                         let tmp = LatticeEdge {
                             start: start_pos,
                             end: sp.end,
@@ -1701,7 +2384,7 @@ fn rescue_pruned_edges_with_bigrams(
                         if ids2.len() <= 6 {
                             continue;
                         }
-                        for id in ids2.iter().take(18).skip(6) {
+                        for id in ids2.iter().take(word_scan_max).skip(6) {
                             let entry = lexicon.entry(id);
                             let text = entry.text();
                             if edges_from[start_pos]
@@ -1731,7 +2414,12 @@ fn rescue_pruned_edges_with_bigrams(
                                     text: text.to_string(),
                                     code_key: entry.syllable_key().to_string(),
                                     kind: EdgeKind::ChineseWord,
-                                    base_cost: entry.cost(),
+                                    base_cost: calibrated_exact_word_cost(
+                                        lexicon,
+                                        text,
+                                        2,
+                                        entry.cost(),
+                                    ),
                                     domain: entry.domain(),
                                     syllable_count: 2,
                                     is_fuzzy: false,

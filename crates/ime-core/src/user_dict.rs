@@ -126,6 +126,10 @@ pub struct UserWordRecord {
     /// 旧版本写出的词库没有这个字段，按 0 读入
     #[serde(default)]
     pub explicit_count: u32,
+    /// 带音节边界的标准全拼编码（如 `"fan'gan"`、`"fang'an"`、`"zhe'dan"`），用于在九宫格锁音/手动分词时
+    /// 精确区分同串多切分歧义词（如「反感」vs「方案」），旧版本词库缺省为 `None`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syllable_code: Option<String>,
 }
 
 /// 用户在某段上文下主动改选的结果（上文相关的纠正记忆）
@@ -153,6 +157,15 @@ pub struct UserDict {
     /// 与 `records` 的区别：只在同样的上文末尾 + 同样的编码下生效，不影响别的上文
     #[serde(default)]
     pub context_choices: HashMap<String, ContextChoice>,
+    /// 内存派生索引：完整拼音 T9 数字串 -> `records` 键列表（O(1) 召回，避免逐键全表扫描与重复转码）
+    #[serde(skip)]
+    t9_index: HashMap<String, Vec<String>>,
+    /// 内存派生索引：前驱词 -> `(后继词, 分数)` 列表（O(1) 个人联想）
+    #[serde(skip)]
+    bigram_by_prev: HashMap<String, Vec<(String, f32)>>,
+    /// 单调递增内容版本号（每次学习/加载/裁剪/清理递增，供晶格图缓存精确失效）
+    #[serde(skip)]
+    version: u64,
 }
 
 impl UserDict {
@@ -164,7 +177,44 @@ impl UserDict {
             decay_lambda: 0.000_001_1, // 约 7 天半衰期
             next_seq: 1,
             context_choices: HashMap::new(),
+            t9_index: HashMap::new(),
+            bigram_by_prev: HashMap::new(),
+            version: 0,
         }
+    }
+
+    /// 返回当前个人词库内容版本号（学习、裁剪、清理或外部重载时均会递增）
+    #[inline]
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// 根据当前 `records` 与 `user_bigrams` 重建内存派生索引并递增版本号
+    pub fn rebuild_derived_indexes(&mut self) {
+        self.t9_index.clear();
+        for (map_key, rec) in &self.records {
+            if !rec.text.is_ascii() && !rec.code_key.is_empty() {
+                let t9 = crate::t9::t9_code_of_pinyin(&rec.code_key);
+                if !t9.is_empty() {
+                    self.t9_index.entry(t9).or_default().push(map_key.clone());
+                }
+            }
+        }
+        self.bigram_by_prev.clear();
+        for (bg_key, &score) in &self.user_bigrams {
+            if score <= 0.0 {
+                continue;
+            }
+            if let Some((prev, next)) = bg_key.split_once('\t') {
+                if !prev.is_empty() && !next.is_empty() {
+                    self.bigram_by_prev
+                        .entry(prev.to_string())
+                        .or_default()
+                        .push((next.to_string(), score));
+                }
+            }
+        }
+        self.version = self.version.wrapping_add(1);
     }
 
     /// 上文相关纠正记忆取上文末尾几个字符作键
@@ -172,10 +222,11 @@ impl UserDict {
     /// 上文相关纠正记忆的条数上限，超出时丢掉较旧的一半
     pub const MAX_CONTEXT_CHOICES: usize = 4000;
 
-    /// 上文相关纠正记忆的键：上文去掉末尾的空白与标点后，最后 3 个字符 + 规范化的编码。
-    /// 上文不足 2 个字符时不够区分语境，返回 `None`
+    /// 上文相关纠正记忆的键：仅取当前活跃行（换行符之后）去掉末尾空白与标点后的最后 3 个字符 + 规范化的编码。
+    /// 与 L1 `active_line_before_cursor`、L2 `effective_lm_context` 保持统一断行边界；不足 2 个字符时返回 `None`。
     pub fn context_choice_key(context: &str, code_key: &str) -> Option<String> {
-        let trimmed = context.trim_end_matches(|c: char| {
+        let active_line = context.rsplit(['\n', '\r']).next().unwrap_or("");
+        let trimmed = active_line.trim_end_matches(|c: char| {
             c.is_whitespace() || "，。！？、：；,.!?:;\"'“”‘’（）()".contains(c)
         });
         let chars: Vec<char> = trimmed.chars().collect();
@@ -208,6 +259,7 @@ impl UserDict {
                 seq: self.next_seq,
             },
         );
+        self.version = self.version.wrapping_add(1);
         if self.context_choices.len() > Self::MAX_CONTEXT_CHOICES {
             let mut seqs: Vec<u64> = self.context_choices.values().map(|c| c.seq).collect();
             seqs.sort_unstable();
@@ -218,11 +270,17 @@ impl UserDict {
 
     /// 用户曾在这段上文下为这个编码改选的词
     pub fn context_choice(&self, context: &str, code_key: &str) -> Option<&str> {
+        self.context_choice_entry(context, code_key)
+            .map(|c| c.text.as_str())
+    }
+
+    /// 用户曾在这段上文下为这个编码改选的完整记录（含全局序号 `seq`，供 T9 跨读音比较新近程度）
+    pub fn context_choice_entry(&self, context: &str, code_key: &str) -> Option<&ContextChoice> {
         if self.context_choices.is_empty() {
             return None;
         }
         let key = Self::context_choice_key(context, code_key)?;
-        self.context_choices.get(&key).map(|c| c.text.as_str())
+        self.context_choices.get(&key)
     }
 
     /// 默认持久化路径（`%LOCALAPPDATA%\RustAiPinyinIME\user_dict.json`）
@@ -274,6 +332,7 @@ impl UserDict {
             }
         }
         self.custom_words.retain(|_, v| !v.is_empty());
+        self.rebuild_derived_indexes();
     }
 
     #[inline]
@@ -365,6 +424,7 @@ impl UserDict {
             });
         }
         self.custom_words.retain(|_, v| !v.is_empty());
+        self.rebuild_derived_indexes();
         before.saturating_sub(self.records.len())
     }
 
@@ -401,6 +461,32 @@ impl UserDict {
         self.record_commit_at_ex(code_key, text, prev_word, now_secs, true);
     }
 
+    /// 若原始输入编码带有显式音节分隔（`'` 或空白）且切出的合法音节数与中文词字数一致，
+    /// 返回规范化后的带边界拼音串（如 `"fan'gan"`、`"fang'an"`）供落盘保留。
+    fn parse_explicit_syllable_code(raw_code: &str, text: &str) -> Option<String> {
+        if text.is_ascii() || (!raw_code.contains('\'') && !raw_code.contains(' ')) {
+            return None;
+        }
+        let char_cnt = text.chars().count();
+        if char_cnt == 0 {
+            return None;
+        }
+        let parts: Vec<String> = raw_code
+            .split(|c: char| c == '\'' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .map(|s| crate::pinyin::canonical_syllable(&s.to_ascii_lowercase()).to_string())
+            .collect();
+        if parts.len() == char_cnt
+            && parts
+                .iter()
+                .all(|s| crate::pinyin::is_valid_or_alias_syllable(s))
+        {
+            Some(parts.join("'"))
+        } else {
+            None
+        }
+    }
+
     pub fn record_commit_at_ex(
         &mut self,
         code_key: &str,
@@ -413,11 +499,13 @@ impl UserDict {
             return;
         }
         let normalized_key = Self::normalize_key(code_key);
+        let explicit_syl_code = Self::parse_explicit_syllable_code(code_key, text);
         self.next_seq = self.next_seq.wrapping_add(1);
         let cur_seq = self.next_seq;
         let map_key = format!("{normalized_key}\t{text}");
+        let is_new_record = !self.records.contains_key(&map_key);
 
-        let rec = self.records.entry(map_key).or_insert_with(|| UserWordRecord {
+        let rec = self.records.entry(map_key.clone()).or_insert_with(|| UserWordRecord {
             text: text.to_string(),
             code_key: normalized_key.clone(),
             dynamic_score: 0.0,
@@ -425,6 +513,7 @@ impl UserDict {
             commit_count: 0,
             last_seq: cur_seq,
             explicit_count: 0,
+            syllable_code: explicit_syl_code.clone(),
         });
 
         let elapsed = now_secs.saturating_sub(rec.last_updated_secs) as f32;
@@ -435,9 +524,23 @@ impl UserDict {
         rec.last_updated_secs = now_secs;
         rec.commit_count += 1;
         rec.last_seq = cur_seq;
+        if let Some(sc) = explicit_syl_code {
+            rec.syllable_code = Some(sc);
+        }
         if is_explicit_override {
             rec.explicit_count = rec.explicit_count.saturating_add(1);
         }
+
+        if is_new_record && !text.is_ascii() && !normalized_key.is_empty() {
+            let t9 = crate::t9::t9_code_of_pinyin(&normalized_key);
+            if !t9.is_empty() {
+                let bucket = self.t9_index.entry(t9).or_default();
+                if !bucket.iter().any(|k| k == &map_key) {
+                    bucket.push(map_key);
+                }
+            }
+        }
+        self.version = self.version.wrapping_add(1);
 
         let list = self.custom_words.entry(normalized_key).or_default();
         list.retain(|w| w != text);
@@ -460,12 +563,22 @@ impl UserDict {
         let bg_key = format!("{prev_word}\t{next_word}");
         let entry = self.user_bigrams.entry(bg_key).or_insert(0.0);
         *entry = (*entry + 1.6).min(4.0);
+        let updated_score = *entry;
         if self.user_bigrams.len() > Self::MAX_RECORDS * 2 {
             // 极端情况下的简单保护：丢弃最弱的一半搭配
             let mut v: Vec<(String, f32)> = self.user_bigrams.drain().collect();
             v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
             v.truncate(Self::MAX_RECORDS);
             self.user_bigrams = v.into_iter().collect();
+            self.rebuild_derived_indexes();
+        } else {
+            let list = self.bigram_by_prev.entry(prev_word.to_string()).or_default();
+            if let Some(existing) = list.iter_mut().find(|(w, _)| w == next_word) {
+                existing.1 = updated_score;
+            } else {
+                list.push((next_word.to_string(), updated_score));
+            }
+            self.version = self.version.wrapping_add(1);
         }
     }
 
@@ -662,6 +775,17 @@ impl UserDict {
             .map_or(0, |r| r.explicit_count)
     }
 
+    /// 这个词在这个编码下累计上屏过几次（含空格接受与主动改选）
+    pub fn commit_count(&self, code_key: &str, text: &str) -> u32 {
+        if self.records.is_empty() {
+            return 0;
+        }
+        let normalized_key = Self::normalize_key(code_key);
+        self.records
+            .get(&format!("{normalized_key}\t{text}"))
+            .map_or(0, |r| r.commit_count)
+    }
+
     /// 获取某词在当前时刻经过时间衰减后的动态奖励分（用于抵扣解码 cost）
     #[inline]
     pub fn user_boost(&self, code_key: &str, text: &str) -> f32 {
@@ -693,6 +817,73 @@ impl UserDict {
         }
         let bg_key = format!("{prev_word}\t{next_word}");
         self.user_bigrams.get(&bg_key).copied().unwrap_or(0.0)
+    }
+
+    /// 按前驱词查询个人二元搭配中出现过的后继词，按权重降序返回至多 `limit` 条（优先走 O(1) 派生索引）
+    pub fn bigram_followers(&self, prev_word: &str, limit: usize) -> Vec<(&str, f32)> {
+        if self.user_bigrams.is_empty() || prev_word.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let mut out: Vec<(&str, f32)> = if !self.bigram_by_prev.is_empty() {
+            self.bigram_by_prev
+                .get(prev_word)
+                .map(|list| {
+                    list.iter()
+                        .filter(|(next, score)| !next.is_empty() && *score > 0.0)
+                        .map(|(next, score)| (next.as_str(), *score))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            let prefix = format!("{prev_word}\t");
+            self.user_bigrams
+                .iter()
+                .filter_map(|(k, &score)| {
+                    let next = k.strip_prefix(&prefix)?;
+                    (!next.is_empty() && score > 0.0).then_some((next, score))
+                })
+                .collect()
+        };
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        out.truncate(limit);
+        out
+    }
+
+    /// 查找个人词库中与九宫格数字串 `clean_digits` 匹配的自定义词条（优先走 O(1) 派生索引）
+    pub fn t9_matching_records(&self, clean_digits: &str, limit: usize) -> Vec<UserWordRecord> {
+        if self.records.is_empty() || clean_digits.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let now = Self::now_secs();
+        let mut matched: Vec<(f32, UserWordRecord)> = Vec::new();
+        if !self.t9_index.is_empty() {
+            if let Some(keys) = self.t9_index.get(clean_digits) {
+                for key in keys {
+                    if let Some(rec) = self.records.get(key) {
+                        if rec.text.is_ascii() || rec.code_key.is_empty() {
+                            continue;
+                        }
+                        let elapsed = now.saturating_sub(rec.last_updated_secs) as f32;
+                        let decayed = rec.dynamic_score * (-self.decay_lambda * elapsed).exp();
+                        matched.push((decayed, rec.clone()));
+                    }
+                }
+            }
+        } else {
+            for rec in self.records.values() {
+                if rec.text.is_ascii() || rec.code_key.is_empty() {
+                    continue;
+                }
+                let full_t9 = crate::t9::t9_code_of_pinyin(&rec.code_key);
+                if full_t9 == clean_digits {
+                    let elapsed = now.saturating_sub(rec.last_updated_secs) as f32;
+                    let decayed = rec.dynamic_score * (-self.decay_lambda * elapsed).exp();
+                    matched.push((decayed, rec.clone()));
+                }
+            }
+        }
+        matched.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.commit_count.cmp(&a.1.commit_count)));
+        matched.into_iter().take(limit).map(|(_, r)| r).collect()
     }
 
     /// 原子写入：先写临时文件再重命名，避免进程被杀/断电时把词库写坏。
@@ -1186,6 +1377,7 @@ mod tests {
                 commit_count: 2,
                 last_seq: 99,
                 explicit_count: 1,
+                syllable_code: None,
             },
         );
         dirty
@@ -1197,5 +1389,15 @@ mod tests {
         assert!(!cleaned.records.contains_key("shishenm\t是什么印章"));
         assert!(cleaned.top_user_records("shishenm").is_empty());
         assert!(cleaned.records.contains_key("shishenmeyz\t是什么印章"));
+    }
+
+    #[test]
+    fn test_context_choice_key_respects_newline_boundary() {
+        assert_eq!(UserDict::context_choice_key("野外露营要先\n", "shenghuo"), None);
+        assert_eq!(UserDict::context_choice_key("野外露营要先\r\n   ", "shenghuo"), None);
+        assert_eq!(
+            UserDict::context_choice_key("野外露营要先\n这里", "shenghuo").as_deref(),
+            Some("这里\tshenghuo")
+        );
     }
 }

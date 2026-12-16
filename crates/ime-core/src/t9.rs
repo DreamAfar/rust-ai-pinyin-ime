@@ -1,0 +1,1488 @@
+//! `t9`: 九宫格（T9 2–9 数字键）拼音切分、音节筛选与空闲上下文联想
+//!
+//! 直接复用现有 `AIMELX03` 词库（零格式变更、零重下载），将标准 412 个现代汉语拼音音节
+//! 映射到 ITU E.161 九宫格数字键位（2=abc, 3=def, 4=ghi, 5=jkl, 6=mno, 7=pqrs, 8=tuv, 9=wxyz），
+//! 生成与全拼一致的 `SyllableSpan` 送入统一晶格图与 Beam Search / Bigram / 个人词库 / AI 选词管线。
+
+use crate::pinyin::{
+    canonical_syllable, is_valid_or_alias_syllable, FuzzyPinyinConfig, SpanOrigin, SyllableSpan,
+    VALID_PINYIN_SYLLABLES,
+};
+use crate::user_dict::UserDict;
+use ime_lexicon::CompiledLexicon;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+
+/// 九宫格左侧音节筛选栏中的一个候选音节
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct T9SyllableOption {
+    /// 合法拼音音节（或单键首字母），如 `"ni"` / `"mi"` / `"hao"`
+    pub syllable: String,
+    /// 在当前 T9 输入串中的起始字节偏移
+    pub start: usize,
+    /// 在当前 T9 输入串中的结束字节偏移
+    pub end: usize,
+    /// 用户是否已在筛选栏中点选锁定了该音节
+    pub is_locked: bool,
+}
+
+/// 九宫格数字键位对应的 ASCII 字母列表（`v` 代表 `ü`）
+#[inline]
+pub fn t9_letters_for_digit(d: u8) -> &'static [u8] {
+    match d {
+        b'2' => b"abc",
+        b'3' => b"def",
+        b'4' => b"ghi",
+        b'5' => b"jkl",
+        b'6' => b"mno",
+        b'7' => b"pqrs",
+        b'8' => b"tuv",
+        b'9' => b"wxyz",
+        _ => b"",
+    }
+}
+
+/// 单个小写 ASCII 字母对应的九宫格数字字节 (`b'2'..=b'9'`)
+#[inline]
+pub fn t9_digit_for_char(b: u8) -> Option<u8> {
+    match b.to_ascii_lowercase() {
+        b'a' | b'b' | b'c' => Some(b'2'),
+        b'd' | b'e' | b'f' => Some(b'3'),
+        b'g' | b'h' | b'i' => Some(b'4'),
+        b'j' | b'k' | b'l' => Some(b'5'),
+        b'm' | b'n' | b'o' => Some(b'6'),
+        b'p' | b'q' | b'r' | b's' => Some(b'7'),
+        b't' | b'u' | b'v' => Some(b'8'),
+        b'w' | b'x' | b'y' | b'z' => Some(b'9'),
+        _ => None,
+    }
+}
+
+#[inline]
+pub fn is_t9_digit(b: u8) -> bool {
+    matches!(b, b'2'..=b'9')
+}
+
+/// 判断输入串是否为九宫格数字输入（至少包含 1 个 `'2'..='9'`，且其余字符仅为 `'2'..='9'` 或隔音符 `'\''`）
+#[inline]
+pub fn is_t9_input(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && bytes.iter().any(|&b| is_t9_digit(b))
+        && bytes.iter().all(|&b| is_t9_digit(b) || b == b'\'')
+}
+
+/// 将标准拼音串（忽略 `'` 与非字母）转为对应的九宫格数字串（如 `"ni'hao"` -> `"64426"`）
+pub fn t9_code_of_pinyin(pinyin: &str) -> String {
+    let mut out = String::with_capacity(pinyin.len());
+    for b in pinyin.bytes() {
+        if let Some(d) = t9_digit_for_char(b) {
+            out.push(d as char);
+        }
+    }
+    out
+}
+
+/// 判断某个拼音音节（或其零代价别名 `lue`/`nue`）是否与九宫格数字切片完全匹配
+#[inline]
+pub fn syllable_matches_t9(syl: &str, digits: &str) -> bool {
+    if syl.len() != digits.len() {
+        return false;
+    }
+    if syl.bytes().zip(digits.bytes()).all(|(c, d)| t9_digit_for_char(c) == Some(d)) {
+        return true;
+    }
+    // `lve`/`nve` 在九宫格上与 `lue`/`nue` 同为 `583`/`683`（u 与 v 同在 8 键），上面的逐字节映射已天然覆盖
+    false
+}
+
+struct T9Tables {
+    /// 精确数字串 -> 全部匹配的合法拼音音节（按字典序稳定去重）
+    exact: HashMap<String, Vec<&'static str>>,
+    /// 严格前缀数字串（长度 1..=5）-> 以该前缀开头的合法完整拼音音节
+    prefix: HashMap<String, Vec<&'static str>>,
+}
+
+fn tables() -> &'static T9Tables {
+    static TABLES: OnceLock<T9Tables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut exact: HashMap<String, Vec<&'static str>> = HashMap::with_capacity(320);
+        let mut prefix: HashMap<String, Vec<&'static str>> = HashMap::with_capacity(512);
+        for &syl in VALID_PINYIN_SYLLABLES {
+            let code = t9_code_of_pinyin(syl);
+            exact.entry(code.clone()).or_default().push(syl);
+            for len in 1..code.len() {
+                let list = prefix.entry(code[..len].to_string()).or_default();
+                if !list.contains(&syl) {
+                    list.push(syl);
+                }
+            }
+        }
+        // `lue`/`nue` 归一化到 `lve`/`nve`，两者 T9 码相同（583 / 683），确保不重复
+        for list in exact.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+        for list in prefix.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+        T9Tables { exact, prefix }
+    })
+}
+
+/// 返回精确匹配九宫格数字串 `digits` 的全部合法拼音音节（如 `"64"` -> `["mi", "ni"]`）
+#[inline]
+pub fn exact_syllables_for_digits(digits: &str) -> &'static [&'static str] {
+    tables()
+        .exact
+        .get(digits)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+/// 返回以九宫格数字串 `digits` 为严格前缀的合法拼音音节（如 `"9466"` -> `["zhong"]`）
+#[inline]
+pub fn prefix_syllables_for_digits(digits: &str) -> &'static [&'static str] {
+    tables()
+        .prefix
+        .get(digits)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+/// 判断一个音节锁字符串是否为声母前缀锁（如 `"w"` / `"s"` / `"n"` / `"zh"` / `"ch"` / `"sh"`），
+/// 而非可独立成字的完整合法拼音音节（如 `"ni"` / `"hao"` / `"a"` / `"e"` / `"o"`）。
+#[inline]
+pub fn is_t9_initial_prefix_lock(syl: &str) -> bool {
+    !syl.is_empty() && !is_valid_or_alias_syllable(syl)
+}
+
+/// 判断九宫格数字串 `s` 是否能完全切分为 1 个或多个合法完整拼音音节（尊重显式隔音符 `'`）。
+///
+/// 采用 O(N) 自底向上动态规划，避免长句后缀重复递归搜索。
+pub fn can_segment_t9_as_clean_syllables(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let n = bytes.len();
+    if n == 0 {
+        return false;
+    }
+    let mut dp = vec![false; n + 1];
+    // 尾部连续隔音符视作已到达末尾
+    let mut i = n;
+    dp[n] = true;
+    while i > 0 && bytes[i - 1] == b'\'' {
+        i -= 1;
+        dp[i] = true;
+    }
+    let mut has_digit = false;
+    for pos in (0..n).rev() {
+        let b = bytes[pos];
+        if b == b'\'' {
+            dp[pos] = dp[pos + 1];
+            continue;
+        }
+        if !is_t9_digit(b) {
+            dp[pos] = false;
+            continue;
+        }
+        has_digit = true;
+        let max_len = (n - pos).min(6);
+        let mut ok = false;
+        for len in 1..=max_len {
+            let end = pos + len;
+            if bytes[end - 1] == b'\'' {
+                break;
+            }
+            if !dp[end] {
+                continue;
+            }
+            if !exact_syllables_for_digits(&s[pos..end]).is_empty() {
+                ok = true;
+                break;
+            }
+        }
+        dp[pos] = ok;
+    }
+    has_digit && dp[0]
+}
+
+/// 提取九宫格输入串的全部合法/模糊音节跨度（遵循用户已在音节筛选栏中锁定的音节与 `'` 隔音符）。
+///
+/// - 完整音节锁（如 `"ni"` / `"hao"` / `"a"`）：精确固定 `[ls, le)` 为该音节，过滤同区间其他重码；
+/// - 声母前缀锁（如 `"w"` / `"s"` / `"n"` / `"zh"`）：约束从 `ls` 出发的音节必须以该声母开头并允许向后延伸成完整音节（如 `9` 锁 `w` 后按 `6` 产出 `wo`）。
+///
+/// 不应用任何 QWERTY 物理邻键或顺序手误纠错（九宫格键位布局完全不同）。
+pub fn extract_t9_syllable_spans(
+    input: &str,
+    fuzzy: &FuzzyPinyinConfig,
+    locked_syllables: &HashMap<usize, (usize, String)>,
+) -> Vec<SyllableSpan> {
+    let n = input.len();
+    let bytes = input.as_bytes();
+    let mut out = Vec::new();
+    let any_fuzzy = fuzzy.z_zh
+        || fuzzy.c_ch
+        || fuzzy.s_sh
+        || fuzzy.n_l
+        || fuzzy.f_h
+        || fuzzy.in_ing
+        || fuzzy.en_eng
+        || fuzzy.an_ang;
+
+    let overlaps_other_lock = |origin: usize, start: usize, end: usize| -> bool {
+        locked_syllables.iter().any(|(&ls, &(le, _))| {
+            if ls == origin {
+                return false;
+            }
+            start < le && end > ls
+        })
+    };
+
+    for start in 0..n {
+        if !is_t9_digit(bytes[start]) {
+            continue;
+        }
+        let mut required_initial: Option<(&str, usize)> = None;
+        if let Some(&(lock_end, ref lock_syl)) = locked_syllables.get(&start) {
+            let end = lock_end.min(n);
+            if end > start {
+                let canon = canonical_syllable(lock_syl);
+                if is_t9_initial_prefix_lock(canon) {
+                    // 声母前缀锁：不发非法单字母完整音节，而是放行所有从 start 出发且以该声母开头的完整音节
+                    required_initial = Some((canon, end));
+                } else {
+                    out.push(SyllableSpan {
+                        start,
+                        end,
+                        syllable: canon.to_string(),
+                        fuzzy_penalty: 0.0,
+                        is_abbrev: false,
+                        origin: SpanOrigin::Exact,
+                    });
+                    continue;
+                }
+            }
+        }
+        // 起点落入某个锁定区间内部（含完整音节锁内部或双字母声母锁 `zh`/`ch`/`sh` 的第 2 字节）：跳过
+        if overlaps_other_lock(start, start, start + 1) {
+            continue;
+        }
+
+        // 先按长度由长到短发射精确音节，再补充模糊音音节（避免同一 (start, end, syl) 重复）
+        let mut seen: HashMap<(usize, String), usize> = HashMap::new();
+        let max_len = (n - start).min(6);
+        let mut fuzzy_added = 0usize;
+        const MAX_FUZZY_PER_START: usize = 10;
+
+        for len in (1..=max_len).rev() {
+            let end = start + len;
+            if let Some((_, min_end)) = required_initial {
+                if end < min_end {
+                    continue;
+                }
+            }
+            if bytes[start..end].contains(&b'\'') || overlaps_other_lock(start, start, end) {
+                continue;
+            }
+            let slice = &input[start..end];
+            let exacts = exact_syllables_for_digits(slice);
+            for &syl in exacts {
+                if let Some((prefix, _)) = required_initial {
+                    if !syl.starts_with(prefix) {
+                        continue;
+                    }
+                }
+                let key = (end, syl.to_string());
+                if !seen.contains_key(&key) {
+                    let idx = out.len();
+                    out.push(SyllableSpan {
+                        start,
+                        end,
+                        syllable: syl.to_string(),
+                        fuzzy_penalty: 0.0,
+                        is_abbrev: false,
+                        origin: SpanOrigin::Exact,
+                    });
+                    seen.insert(key, idx);
+                }
+            }
+            if any_fuzzy && len >= 2 && fuzzy_added < MAX_FUZZY_PER_START {
+                for &syl in exacts {
+                    if let Some((prefix, _)) = required_initial {
+                        if !syl.starts_with(prefix) {
+                            continue;
+                        }
+                    }
+                    for (fsyl, penalty) in fuzzy.expand_fuzzy(syl) {
+                        if penalty <= 0.0 {
+                            continue;
+                        }
+                        if let Some((prefix, _)) = required_initial {
+                            if !fsyl.starts_with(prefix) {
+                                continue;
+                            }
+                        }
+                        if fuzzy_added >= MAX_FUZZY_PER_START {
+                            break;
+                        }
+                        let key = (end, fsyl.clone());
+                        if let Some(&existing_idx) = seen.get(&key) {
+                            if penalty < out[existing_idx].fuzzy_penalty {
+                                out[existing_idx].fuzzy_penalty = penalty;
+                            }
+                        } else {
+                            let idx = out.len();
+                            out.push(SyllableSpan {
+                                start,
+                                end,
+                                syllable: fsyl,
+                                fuzzy_penalty: penalty,
+                                is_abbrev: false,
+                                origin: SpanOrigin::PhoneticFuzzy,
+                            });
+                            seen.insert(key, idx);
+                            fuzzy_added += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 判断完整拼音音节 `canon_syl` 在当前词库与九宫格输入 `input[start..]` 下是否存在可用汉字路径：
+/// 1) 词库 `syllable_trie` 中存在该单音节汉字；或
+/// 2) `end` 之后仍有剩余数字，且以 `canon_syl'` 开头在词库中存在可匹配后续数字的多音节词条（如基础词库中的 `lve'you -> 略有`）。
+///
+/// 用于防止侧栏提供并锁定当前词库下无任何对应汉字的空音节（如 `nun`、基础词库单输 `lve`/`nve`/`rua`）导致回退提交原始数字。
+pub fn t9_complete_syllable_has_lexicon_path(
+    input: &str,
+    _start: usize,
+    end: usize,
+    canon_syl: &str,
+    lexicon: &CompiledLexicon,
+) -> bool {
+    let syl_trie = lexicon.syllable_trie();
+    if !syl_trie.exact_lookup(canon_syl).is_empty() {
+        return true;
+    }
+    let bytes = input.as_bytes();
+    let n = bytes.len();
+    let mut next_pos = end;
+    while next_pos < n && bytes[next_pos] == b'\'' {
+        next_pos += 1;
+    }
+    if next_pos >= n || !is_t9_digit(bytes[next_pos]) {
+        return false;
+    }
+    let Some(nd1) = syl_trie.advance_node(0, canon_syl) else {
+        return false;
+    };
+    let Some(sep_nd) = syl_trie.advance_node(nd1, "'") else {
+        return false;
+    };
+    fn dfs_multi(
+        pos: usize,
+        node: u32,
+        depth: usize,
+        input: &str,
+        bytes: &[u8],
+        syl_trie: &ime_lexicon::TrieView<'_>,
+    ) -> bool {
+        let n = bytes.len();
+        let mut p = pos;
+        while p < n && bytes[p] == b'\'' {
+            p += 1;
+        }
+        if p >= n || !is_t9_digit(bytes[p]) || depth >= 3 {
+            return false;
+        }
+        let max_len = (n - p).min(6);
+        for len in 1..=max_len {
+            let end = p + len;
+            if bytes[end - 1] == b'\'' || !is_t9_digit(bytes[end - 1]) {
+                break;
+            }
+            for &syl in exact_syllables_for_digits(&input[p..end]) {
+                let Some(next_nd) = syl_trie.advance_node(node, syl) else {
+                    continue;
+                };
+                if !syl_trie.exact_entries(next_nd).is_empty() {
+                    return true;
+                }
+                if let Some(next_sep) = syl_trie.advance_node(next_nd, "'") {
+                    if dfs_multi(end, next_sep, depth + 1, input, bytes, syl_trie) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+    dfs_multi(next_pos, sep_nd, 0, input, bytes, &syl_trie)
+}
+
+/// 为九宫格音节筛选栏计算从 `focus_pos` 出发的候选音节列表（按当前解码首选音节优先、词频与续接可行性排序）。
+///
+/// 例如输入 `"64426"`（`focus_pos = 0`）时，返回 `["ni", "mi", ...]`；
+/// 用户点选 `"ni"` 锁定 `0..2` 后，`focus_pos` 自动推进到 `2`，返回 `["hao", "han", "gao", "gan", "ha", "ga", "he", "ge"]`。
+pub fn t9_candidate_syllables(
+    input: &str,
+    focus_pos: usize,
+    preferred_syllable: Option<&str>,
+    lexicon: &CompiledLexicon,
+    locked_syllables: &HashMap<usize, (usize, String)>,
+) -> Vec<T9SyllableOption> {
+    let n = input.len();
+    let bytes = input.as_bytes();
+    let mut pos = focus_pos.min(n);
+    while pos < n && bytes[pos] == b'\'' {
+        pos += 1;
+    }
+    if pos >= n || !is_t9_digit(bytes[pos]) {
+        return Vec::new();
+    }
+
+    // 找到从 pos 起至下一个隔音符或下一个锁定音节之间的连续数字段上界
+    let mut seg_limit = n;
+    for i in pos..n {
+        if !is_t9_digit(bytes[i]) {
+            seg_limit = i;
+            break;
+        }
+    }
+    for (&ls, _) in locked_syllables {
+        if ls > pos && ls < seg_limit {
+            seg_limit = ls;
+        }
+    }
+
+    let locked_here = locked_syllables.get(&pos);
+    let locked_initial_prefix = locked_here.and_then(|(le, ls)| {
+        let canon = canonical_syllable(ls);
+        is_t9_initial_prefix_lock(canon).then_some((*le, canon))
+    });
+    let max_len = (seg_limit - pos).min(6);
+    let mut scored: Vec<(f32, T9SyllableOption)> = Vec::new();
+    let mut seen: HashSet<(String, usize)> = HashSet::new();
+
+    // 1. 枚举所有精确匹配的合法拼音音节（长度 1..=max_len）；先跳过无精确音节的长度再查后缀可达性
+    for len in (1..=max_len).rev() {
+        let end = pos + len;
+        let slice = &input[pos..end];
+        let exacts = exact_syllables_for_digits(slice);
+        if exacts.is_empty() {
+            continue;
+        }
+        let rest_ok = end == n
+            || bytes[end] == b'\''
+            || locked_syllables.contains_key(&end)
+            || can_segment_t9_as_clean_syllables(&input[end..]);
+        for &syl in exacts {
+            if let Some((min_end, prefix)) = locked_initial_prefix {
+                if end < min_end || !syl.starts_with(prefix) {
+                    continue;
+                }
+            }
+            if !seen.insert((syl.to_string(), end)) {
+                continue;
+            }
+            let is_locked = locked_here
+                .is_some_and(|(le, ls)| *le == end && canonical_syllable(ls) == syl);
+            let exact_hits = lexicon.syllable_trie().exact_lookup(syl);
+            if !is_locked
+                && exact_hits.is_empty()
+                && !t9_complete_syllable_has_lexicon_path(input, pos, end, syl, lexicon)
+            {
+                continue;
+            }
+            let best_char_cost = exact_hits
+                .first()
+                .map(|id| lexicon.entry(id).cost())
+                .unwrap_or(14.0);
+            let is_preferred = preferred_syllable.is_some_and(|p| canonical_syllable(p) == syl);
+
+            // 评分越小越靠前：锁定项/当前首选最优先，其次能顺畅切完剩余数字串的更长音节，再按单字最高频排序
+            let mut rank = best_char_cost;
+            if is_locked {
+                rank -= 100.0;
+            } else if is_preferred {
+                rank -= 50.0;
+            }
+            if rest_ok {
+                rank -= 8.0;
+            }
+            if len >= 2 {
+                rank -= (len as f32) * 1.4;
+            } else {
+                // 单字母零声母音节（a / e / o）仅在剩余也能切完或单键输入时靠前，否则让位给双字母音节
+                rank += if max_len > 1 { 4.5 } else { 0.0 };
+            }
+            scored.push((
+                rank,
+                T9SyllableOption {
+                    syllable: syl.to_string(),
+                    start: pos,
+                    end,
+                    is_locked,
+                },
+            ));
+        }
+    }
+
+    // 1.5 若当前位置存在声母前缀锁（如先按 `9` 锁定 `w`，随后又续输了 `6` 变成 `96`），
+    //     始终把已锁定的声母置顶展示以便用户随时点按解锁，下方紧跟该声母展开出的完整音节（如 `wo`）。
+    if let Some((lock_end, prefix)) = locked_initial_prefix {
+        let end = lock_end.min(seg_limit);
+        if end > pos && seen.insert((prefix.to_string(), end)) {
+            scored.push((
+                -100.0,
+                T9SyllableOption {
+                    syllable: prefix.to_string(),
+                    start: pos,
+                    end,
+                    is_locked: true,
+                },
+            ));
+        }
+    }
+
+    // 2. 若仅输入 1 个数字、无完整音节覆盖当前位，或当前焦点位于简拼单字母声母（如在 `256` 中点选中间的 `k`、在 `976` 中点选 `s`），
+    //    补充合法声母选项（如 `9` -> `w, y, z, x`，`5` -> `k, j, l`），并确认在词库中存在对应汉字
+    let preferred_is_initial =
+        preferred_syllable.is_some_and(|p| is_t9_initial_prefix_lock(canonical_syllable(p)));
+    if max_len == 1
+        || scored.is_empty()
+        || preferred_is_initial
+        || (locked_initial_prefix.is_some() && scored.len() <= 1)
+    {
+        if max_len >= 2 {
+            let pair = &input[pos..pos + 2];
+            for cand in ["zh", "ch", "sh"] {
+                if syllable_matches_t9(cand, pair) && seen.insert((cand.to_string(), pos + 2)) {
+                    let is_locked = locked_here.is_some_and(|(le, ls)| *le == pos + 2 && ls == cand);
+                    let is_preferred = preferred_syllable.is_some_and(|p| canonical_syllable(p) == cand);
+                    let rank = if is_locked {
+                        -100.0
+                    } else if is_preferred {
+                        -50.0
+                    } else {
+                        22.0
+                    };
+                    scored.push((
+                        rank,
+                        T9SyllableOption {
+                            syllable: cand.to_string(),
+                            start: pos,
+                            end: pos + 2,
+                            is_locked,
+                        },
+                    ));
+                }
+            }
+        }
+        for &b in t9_letters_for_digit(bytes[pos]) {
+            let s = (b as char).to_string();
+            if s == "i" || s == "u" || s == "v" {
+                continue;
+            }
+            if seen.insert((s.clone(), pos + 1)) {
+                let abbrev_hits = lexicon.abbrev_trie().exact_lookup(&s);
+                let syl_hits = lexicon.syllable_trie().exact_lookup(&s);
+                if abbrev_hits.is_empty() && syl_hits.is_empty() {
+                    continue;
+                }
+                let best_cost = abbrev_hits
+                    .first()
+                    .or_else(|| syl_hits.first())
+                    .map(|id| lexicon.entry(id).cost())
+                    .unwrap_or(18.0);
+                let is_locked = locked_here.is_some_and(|(le, ls)| *le == pos + 1 && ls == &s);
+                let is_preferred = preferred_syllable.is_some_and(|p| canonical_syllable(p) == s);
+                let rank = if is_locked {
+                    -100.0
+                } else if is_preferred {
+                    -50.0
+                } else if preferred_is_initial {
+                    best_cost - 2.0
+                } else {
+                    25.0 + best_cost
+                };
+                scored.push((
+                    rank,
+                    T9SyllableOption {
+                        syllable: s.clone(),
+                        start: pos,
+                        end: pos + 1,
+                        is_locked,
+                    },
+                ));
+            }
+        }
+    }
+
+    scored.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| b.1.end.cmp(&a.1.end))
+            .then_with(|| a.1.syllable.cmp(&b.1.syllable))
+    });
+    scored.into_iter().take(16).map(|(_, opt)| opt).collect()
+}
+
+/// 空白输入框或句末标点后的高频起手词表（供折叠屏九宫格空闲态左侧面板直接点选）
+const STARTER_WORDS: &[&str] = &[
+    "我", "你", "是", "好", "有",
+    "可以", "在", "哈哈", "不", "没",
+    "现在", "今天", "明天", "我们", "这个",
+    "怎么", "什么", "觉得", "好的", "谢谢",
+    "已经", "就是", "一下", "还是", "但是",
+    "因为", "所以", "知道", "嗯", "啊",
+];
+
+#[inline]
+fn is_cjk_char(c: char) -> bool {
+    matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF)
+}
+
+/// 日常高频自然接续候选池（供高扇出前词如「你/我/是/的/我们」直接用 O(1) Bigram 精确打分，
+/// 避免纯 PMI Top-K 被古语/低频专名/生僻搭配垄断首屏；排序完全仍由词库真实 Bigram 概率与活跃度决定）
+const COMMON_FOLLOWERS: &[&str] = &[
+    "好", "是", "在", "有", "不", "没", "去", "来", "看", "说", "想", "要", "能", "会", "也",
+    "都", "就", "还", "又", "再", "先", "才", "很", "太", "真", "更", "最", "把", "被", "让",
+    "给", "跟", "和", "对", "到", "从", "比", "们", "的", "了", "吗", "呢", "吧", "啊",
+    "可以", "觉得", "知道", "喜欢", "怎么", "什么", "为什么", "时候", "地方", "东西", "问题",
+    "事情", "意思", "时间", "朋友", "感觉", "工作", "生活", "大家", "自己", "这里", "那里",
+    "现在", "今天", "明天", "昨天", "刚才", "刚刚", "以前", "以后", "之后", "之前", "最近",
+    "已经", "正在", "一直", "总是", "经常", "偶尔", "还是", "就是", "只是", "都是", "不是",
+    "也是", "没有", "还没", "不要", "不用", "不会", "不想", "不能", "应该", "需要", "准备",
+    "开始", "继续", "完成", "解决", "确认", "检查", "研究", "看看", "试试", "一起", "一下",
+    "一点", "一样", "一个", "这个", "那个", "这样", "那样", "真的", "确实", "其实", "可能",
+    "肯定", "一定", "大概", "好像", "希望", "打算", "决定", "发现", "看到", "收到", "找到",
+    "明白", "理解", "同意", "方便", "麻烦", "正常", "重要", "简单", "清楚", "合适", "直接",
+    "尽快", "马上", "比较", "非常", "特别", "挺好", "不错", "厉害", "开心", "高兴", "放心",
+    "因为", "所以", "但是", "如果", "虽然", "不过", "而且", "或者", "然后", "接着",
+];
+
+/// 主动联想展示过滤（仅过滤空闲面板未经用户拼写即主动推送的粗俗/侮辱/不雅短语，绝不影响用户主动输入拼音检索）
+fn is_blocked_proactive_prediction(prev: &str, word: &str) -> bool {
+    const EXACT_BLOCKED: &[&str] = &[
+        "丫", "丫的", "侬", "操", "艹", "草泥马", "妈的", "他妈", "他妈的", "她妈", "她妈的",
+        "你妈", "你妈的", "卧槽", "我操", "我靠", "泥马", "尼玛", "傻逼", "沙雕", "智障",
+        "白痴", "蠢货", "废物", "滚蛋", "去死", "混蛋", "王八蛋", "狗日", "狗日的", "狗娘",
+        "逼", "装逼", "牛逼", "撕逼", "傻叉", "二逼", "贱人", "婊子", "妈逼", "鸡巴", "屌",
+        "屁眼", "脑残", "弱智", "死妈", "杂种", "畜生", "狗屎", "放屁", "闭嘴", "死定",
+        "蛋疼", "扯淡", "滚", "找死", "该死",
+    ];
+    if EXACT_BLOCKED.contains(&word) {
+        return true;
+    }
+    // 组合型粗俗/冒犯短语（如「你妹」「你全家」「你大爷」「我靠」）
+    if prev.ends_with('你') && matches!(word, "妹" | "大爷" | "全家" | "丫" | "妈" | "爹" | "滚") {
+        return true;
+    }
+    if prev.ends_with('我') && matches!(word, "靠" | "擦" | "草" | "晕" | "呸") {
+        return true;
+    }
+    const SUBSTR_BLOCKED: &[&str] = &[
+        "他妈", "她妈", "你妈", "妈逼", "傻逼", "装逼", "牛逼", "二逼", "操你", "草泥马",
+        "卧槽", "狗日", "王八蛋", "鸡巴", "贱人", "婊子", "脑残", "死妈",
+    ];
+    SUBSTR_BLOCKED.iter().any(|&p| word.contains(p))
+}
+
+/// 结合光标前上文、词库 100 万条 Bigram 及个人习惯搭配，预测空闲态下一词联想列表。
+///
+/// - 光标前为空或以标点/空白结尾时，返回高频起手词；
+/// - 光标前以中文词结尾时，综合 Bigram 搭配强度与后继词自身常用度（`ln(1 + follower_count)`），
+///   并对高扇出常见前词补充核验高频自然接续池（确保「你好/你可以/我觉得/的时候」等日常高频搭配稳居首屏），
+///   同时过滤粗俗/侮辱性主动推送词；再用高频起手词补足至 `limit` 条。
+pub fn predict_next_words(
+    lexicon: &CompiledLexicon,
+    user_dict: &UserDict,
+    context: &str,
+    limit: usize,
+) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut results: Vec<String> = Vec::with_capacity(limit);
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let last_char = context.chars().next_back();
+    if last_char.is_some_and(is_cjk_char) {
+        // 提取末尾连续中文片段，最多取最后 4 字
+        let cjk_tail: Vec<char> = context
+            .chars()
+            .rev()
+            .take_while(|&c| is_cjk_char(c))
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let len = cjk_tail.len();
+        let mut scored: HashMap<String, f32> = HashMap::new();
+        for w_len in (1..=len).rev() {
+            let suffix: String = cjk_tail[len - w_len..].iter().collect();
+            let len_bonus = (w_len.saturating_sub(1) as f32) * 1.8;
+            for (next, bonus) in user_dict.bigram_followers(&suffix, 24) {
+                if !next.is_empty()
+                    && next.chars().all(is_cjk_char)
+                    && next.chars().count() <= 4
+                    && !is_blocked_proactive_prediction(&suffix, next)
+                {
+                    let score = bonus + len_bonus + 4.0;
+                    scored
+                        .entry(next.to_string())
+                        .and_modify(|s| {
+                            if score > *s {
+                                *s = score;
+                            }
+                        })
+                        .or_insert(score);
+                }
+            }
+
+            let fanout = lexicon.bigram_follower_count(&suffix);
+            if fanout == 0 {
+                continue;
+            }
+
+            let mut consider_lex_follower = |next: &str, bonus: f32| {
+                if next.is_empty()
+                    || !next.chars().all(is_cjk_char)
+                    || next.chars().count() > 4
+                    || is_blocked_proactive_prediction(&suffix, next)
+                {
+                    return;
+                }
+                let followers = lexicon.bigram_follower_count(next);
+                // 结合 PMI 搭配强度与后继词自身常用活跃度（逼近 log P(next | prev)）：
+                // 孤立生僻/古语词（自身极少作前驱）降权，日常高频自然接续词稳居前排
+                let commonness = if followers == 0 {
+                    -1.6
+                } else {
+                    ((followers as f32 + 1.0).ln() * 0.62).min(5.0)
+                };
+                let score = bonus + len_bonus + commonness;
+                scored
+                    .entry(next.to_string())
+                    .and_modify(|s| {
+                        if score > *s {
+                            *s = score;
+                        }
+                    })
+                    .or_insert(score);
+            };
+
+            let fetch = if fanout <= 256 {
+                fanout
+            } else {
+                limit.saturating_mul(6).clamp(96, 160)
+            };
+            for (next, bonus) in lexicon.bigram_followers(&suffix, fetch) {
+                consider_lex_follower(next, bonus);
+            }
+            // 对高扇出前词（如「的/是/我/你/在/我们」），额外对日常高频接续词做 O(1) Bigram 查分（约 0.1ms），
+            // 确保中等 PMI 但极高频的日常接续（如「的时候/的人/可以/觉得/不是」）不被低频高 PMI 词淹没
+            if fanout > fetch {
+                for &cand in COMMON_FOLLOWERS {
+                    if cand == suffix {
+                        continue;
+                    }
+                    let bonus = lexicon.bigram_bonus(&suffix, cand);
+                    if bonus > 0.0 {
+                        consider_lex_follower(cand, bonus);
+                    }
+                }
+            }
+        }
+        let mut ranked: Vec<(String, f32)> = scored.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (word, _) in ranked {
+            if results.len() >= limit {
+                break;
+            }
+            if seen.insert(word.clone()) {
+                results.push(word);
+            }
+        }
+    }
+
+    for &word in STARTER_WORDS {
+        if results.len() >= limit {
+            break;
+        }
+        if seen.insert(word.to_string()) {
+            results.push(word.to_string());
+        }
+    }
+    results
+}
+
+/// 将九宫格边上的多个标准拼音音节精确对齐到原始九宫格数字串区间 `[start, end)`，
+/// 返回每个音节对应的 `(rel_start, rel_end)` 字节范围。
+pub fn align_t9_edge_syllables(raw_digits: &str, syls: &[&str]) -> Option<Vec<(usize, usize)>> {
+    let bytes = raw_digits.as_bytes();
+    let n = bytes.len();
+    let k = syls.len();
+    if k == 0 || n == 0 {
+        return None;
+    }
+
+    fn dfs(
+        raw: &str,
+        pos: usize,
+        syls: &[&str],
+        idx: usize,
+        out: &mut Vec<(usize, usize)>,
+    ) -> bool {
+        let bytes = raw.as_bytes();
+        let n = bytes.len();
+        let mut cur = pos;
+        while cur < n && bytes[cur] == b'\'' {
+            cur += 1;
+        }
+        if idx == syls.len() {
+            return cur == n;
+        }
+        if cur >= n {
+            return false;
+        }
+        let rem_syls = syls.len() - idx - 1;
+        let max_end = n.saturating_sub(rem_syls).min(cur + 6);
+        let syl = syls[idx];
+
+        // 1) 优先尝试精确匹配 T9 数字长度
+        let target_t9 = t9_code_of_pinyin(syl);
+        let exact_end = cur + target_t9.len();
+        if exact_end <= max_end
+            && !bytes[cur..exact_end].contains(&b'\'')
+            && &raw[cur..exact_end] == target_t9.as_str()
+        {
+            out.push((cur, exact_end));
+            if dfs(raw, exact_end, syls, idx + 1, out) {
+                return true;
+            }
+            out.pop();
+        }
+        // 2) 回退：处理模糊音（如 z/zh、in/ing 长度差 1）或末尾未输完前缀
+        for end in (cur + 1..=max_end).rev() {
+            if end == exact_end || bytes[cur..end].contains(&b'\'') {
+                continue;
+            }
+            let slice = &raw[cur..end];
+            let ok = is_valid_or_alias_syllable(syl)
+                && (target_t9.starts_with(slice)
+                    || !exact_syllables_for_digits(slice).is_empty()
+                    || end - cur == 1);
+            if ok {
+                out.push((cur, end));
+                if dfs(raw, end, syls, idx + 1, out) {
+                    return true;
+                }
+                out.pop();
+            }
+        }
+        false
+    }
+
+    let mut out = Vec::with_capacity(k);
+    if dfs(raw_digits, 0, syls, 0, &mut out) && out.len() == k {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// 枚举无分隔纯净全拼串 `norm` 切分为恰好 `k` 个合法完整拼音音节的全部方案（上限 `max_results` 条，用于旧词库无 `syllable_code` 记录的消歧）。
+fn enumerate_exact_k_syllable_cuts(
+    norm: &str,
+    k: usize,
+    max_results: usize,
+) -> Vec<Vec<String>> {
+    let mut results = Vec::new();
+    let mut cur = Vec::with_capacity(k);
+    fn dfs(
+        rem: &str,
+        k: usize,
+        max_results: usize,
+        cur: &mut Vec<String>,
+        out: &mut Vec<Vec<String>>,
+    ) {
+        if out.len() >= max_results || rem.len() < k {
+            return;
+        }
+        if k == 1 {
+            if rem.len() <= 6 && is_valid_or_alias_syllable(rem) {
+                cur.push(canonical_syllable(rem).to_string());
+                out.push(cur.clone());
+                cur.pop();
+            }
+            return;
+        }
+        let max_len = (rem.len() - (k - 1)).min(6);
+        for len in (1..=max_len).rev() {
+            let piece = &rem[..len];
+            if is_valid_or_alias_syllable(piece) {
+                cur.push(canonical_syllable(piece).to_string());
+                dfs(&rem[len..], k - 1, max_results, cur, out);
+                cur.pop();
+                if out.len() >= max_results {
+                    return;
+                }
+            }
+        }
+    }
+    dfs(norm, k, max_results, &mut cur, &mut results);
+    results
+}
+
+/// 校验个人词库中的一条记录 `(code_key, syllable_code, text)` 是否与当前九宫格原始输入 `input` 的显式分词边界（`'`）
+/// 以及用户已选的音节/声母锁定（`locked_syllables`）完全兼容。
+///
+/// - 优先使用落盘保留的带边界音节串 `syllable_code`（如 `"fan'gan"` vs `"fang'an"`）；
+/// - 对旧版本无边界记录，枚举全部合法 k 段切分并用词库整词/逐字读音核验对应文字（如「反感」仅命中 `fan'gan`，绝不误配 `fang'an`）；
+/// - 若旧记录存在多种合法切分且无法唯一核验，当用户已指定显式 `'` 或锁定时返回 `None` 跳过，绝不突破用户指定的边界。
+pub fn validate_t9_user_record_alignment(
+    input: &str,
+    code_key: &str,
+    syllable_code: Option<&str>,
+    text: &str,
+    lexicon: &CompiledLexicon,
+    locked_syllables: &HashMap<usize, (usize, String)>,
+) -> Option<String> {
+    let char_cnt = text.chars().count();
+    if char_cnt == 0 || text.is_ascii() || !text.chars().all(is_cjk_char) {
+        return None;
+    }
+
+    // 1. 提取可靠的标准完整拼音音节序列（个数必须等于汉字数）
+    let explicit_src = syllable_code
+        .filter(|s| !s.is_empty())
+        .or_else(|| (code_key.contains('\'') || code_key.contains(' ')).then_some(code_key));
+    let syls: Vec<String> = if let Some(src) = explicit_src {
+        let parts: Vec<String> = src
+            .split(|c: char| c == '\'' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .map(|s| canonical_syllable(&s.to_ascii_lowercase()).to_string())
+            .collect();
+        if parts.len() != char_cnt || !parts.iter().all(|s| is_valid_or_alias_syllable(s)) {
+            return None;
+        }
+        parts
+    } else {
+        let norm = UserDict::normalize_key(code_key);
+        if norm.is_empty() || !norm.bytes().all(|b| b.is_ascii_lowercase()) {
+            return None;
+        }
+        if char_cnt == 1 {
+            let canon = canonical_syllable(&norm).to_string();
+            if !is_valid_or_alias_syllable(&canon) {
+                return None;
+            }
+            vec![canon]
+        } else {
+            let all_cuts = enumerate_exact_k_syllable_cuts(&norm, char_cnt, 8);
+            if all_cuts.is_empty() {
+                return None;
+            }
+            if all_cuts.len() == 1 {
+                all_cuts.into_iter().next().unwrap()
+            } else {
+                let syl_trie = lexicon.syllable_trie();
+                let word_verified: Vec<Vec<String>> = all_cuts
+                    .iter()
+                    .filter(|cut| {
+                        let joined = cut.join("'");
+                        syl_trie
+                            .exact_lookup(&joined)
+                            .iter()
+                            .any(|id| lexicon.entry(id).text() == text)
+                    })
+                    .cloned()
+                    .collect();
+                if word_verified.len() == 1 {
+                    word_verified.into_iter().next().unwrap()
+                } else {
+                    let chars: Vec<char> = text.chars().collect();
+                    let char_verified: Vec<Vec<String>> = all_cuts
+                        .iter()
+                        .filter(|cut| {
+                            cut.iter().zip(chars.iter()).all(|(syl, &ch)| {
+                                let mut buf = [0u8; 4];
+                                let ch_str = ch.encode_utf8(&mut buf);
+                                syl_trie
+                                    .exact_lookup(syl)
+                                    .iter()
+                                    .any(|id| lexicon.entry(id).text() == ch_str)
+                            })
+                        })
+                        .cloned()
+                        .collect();
+                    if char_verified.len() == 1 {
+                        char_verified.into_iter().next().unwrap()
+                    } else if input.contains('\'') || !locked_syllables.is_empty() {
+                        return None;
+                    } else if let Some(first) = char_verified.into_iter().next() {
+                        first
+                    } else {
+                        all_cuts.into_iter().next().unwrap()
+                    }
+                }
+            }
+        }
+    };
+
+    // 2. 将每个音节依次对齐到含 `'` 的原始输入串：任何 `'` 绝不能落在音节内部
+    let bytes = input.as_bytes();
+    let n = bytes.len();
+    let mut pos = 0usize;
+    let mut aligned: Vec<(usize, usize, &str)> = Vec::with_capacity(syls.len());
+    for syl in &syls {
+        while pos < n && bytes[pos] == b'\'' {
+            pos += 1;
+        }
+        let t9 = t9_code_of_pinyin(syl);
+        let end = pos + t9.len();
+        if end > n || bytes[pos..end].contains(&b'\'') || &input[pos..end] != t9.as_str() {
+            return None;
+        }
+        aligned.push((pos, end, syl.as_str()));
+        pos = end;
+    }
+    while pos < n && bytes[pos] == b'\'' {
+        pos += 1;
+    }
+    if pos != n {
+        return None;
+    }
+
+    // 3. 校验所有已锁定音节与声母前缀锁
+    for (&ls, &(le, ref lock_syl)) in locked_syllables {
+        let lock_end = le.min(n);
+        if lock_end <= ls {
+            continue;
+        }
+        let canon_lock = canonical_syllable(lock_syl);
+        if is_t9_initial_prefix_lock(canon_lock) {
+            let matched = aligned.iter().any(|&(s, e, syl)| {
+                s == ls && e >= lock_end && syl.starts_with(canon_lock)
+            });
+            if !matched {
+                return None;
+            }
+        } else {
+            let matched = aligned.iter().any(|&(s, e, syl)| {
+                s == ls && e == lock_end && syl == canon_lock
+            });
+            if !matched {
+                return None;
+            }
+        }
+    }
+
+    Some(syls.join("'"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AppScene, ImeCoreEngine};
+    use ime_lexicon::CompiledLexicon;
+    use std::path::PathBuf;
+
+    fn load_test_lexicon() -> CompiledLexicon {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let ios_lex = root.join("platforms/ios/Resources/merged_lexicon.bin");
+        if ios_lex.exists() {
+            CompiledLexicon::load_mmap(&ios_lex).unwrap()
+        } else {
+            CompiledLexicon::load_or_build_default(root).unwrap()
+        }
+    }
+
+    #[test]
+    fn test_t9_tables_and_decoding_core_cases() {
+        assert_eq!(exact_syllables_for_digits("64"), &["mi", "ni"]);
+        assert_eq!(exact_syllables_for_digits("426"), &["gan", "gao", "han", "hao"]);
+        assert_eq!(exact_syllables_for_digits("94664"), &["xiong", "zhong"]);
+        assert!(exact_syllables_for_digits("58").contains(&"lv"));
+        assert!(exact_syllables_for_digits("68").contains(&"nv"));
+        assert!(prefix_syllables_for_digits("9466").contains(&"zhong"));
+        assert_eq!(t9_code_of_pinyin("ni'hao"), "64426");
+
+        let engine = ImeCoreEngine::new(load_test_lexicon());
+        let empty_pins = HashMap::new();
+        let empty_locks = HashMap::new();
+
+        // 1) 标准双字/多字词与长句
+        for (digits, expected) in [
+            ("64426", "你好"),
+            ("94664486", "中国"),
+            ("96636", "我们"),
+            ("5468426", "今天"),
+            ("965468426436524946", "我今天很开心"),
+            ("96636646484267852634269464", "我们明天去看电影"),
+        ] {
+            let out = engine.decode_t9_with_pins(digits, AppScene::General, "", &empty_pins, &empty_locks);
+            assert!(!out.candidates.is_empty(), "{digits} 无候选");
+            assert_eq!(out.candidates[0].text, expected, "digits={digits}");
+            // 预编辑音节必须是可读拼音，不能退化成数字
+            assert!(
+                out.candidates[0]
+                    .syllable_spans
+                    .iter()
+                    .all(|sp| sp.code_key.bytes().all(|b| b.is_ascii_alphabetic())),
+                "digits={digits} spans={:?}",
+                out.candidates[0].syllable_spans
+            );
+        }
+        // 高歧义 23 键长句（q/s 同在 7 键，`xiangqu` vs `xiangsu`）：完整候选池（含 `[整句备选]`）应包含「我今天想去游泳」供 AI 优选
+        let swim = engine.decode_t9_with_pins(
+            "96546842694264789689664",
+            AppScene::General,
+            "",
+            &empty_pins,
+            &empty_locks,
+        );
+        let full_cands: Vec<&str> = swim
+            .candidates
+            .iter()
+            .filter(|c| c.consumed_len == "96546842694264789689664".len())
+            .map(|c| c.text.as_str())
+            .collect();
+        assert!(
+            full_cands.contains(&"我今天想去游泳"),
+            "swim full_cands={full_cands:?}"
+        );
+
+        // 2) T9 简拼（如 976 = wsm -> 为什么）
+        let wsm = engine.decode_t9_with_pins("976", AppScene::General, "", &empty_pins, &empty_locks);
+        assert!(
+            wsm.candidates.iter().take(5).any(|c| c.text == "为什么"),
+            "976 top={:?}",
+            wsm.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+        );
+
+        // 3) 句尾未完前缀（9466 -> zhong 前缀「中」）
+        let pref = engine.decode_t9_with_pins("9466", AppScene::General, "", &empty_pins, &empty_locks);
+        assert!(
+            pref.candidates.iter().take(10).any(|c| c.text == "中"),
+            "9466 top={:?}",
+            pref.candidates.iter().take(10).map(|c| &c.text).collect::<Vec<_>>()
+        );
+
+        // 4) 音节筛选栏锁定（64426 锁定 0..2="mi" 后，首选不能再以「你」开头，筛选栏推进到 426）
+        let mut locks = HashMap::new();
+        locks.insert(0usize, (2usize, "mi".to_string()));
+        let locked = engine.decode_t9_with_pins("64426", AppScene::General, "", &empty_pins, &locks);
+        assert!(
+            !locked.candidates[0].text.starts_with('你'),
+            "锁定 mi 后不应出你: {}",
+            locked.candidates[0].text
+        );
+        let syls_at_2 = engine.t9_candidate_syllables("64426", 2, None, &locks);
+        assert!(syls_at_2.iter().any(|s| s.syllable == "hao"));
+        assert!(syls_at_2.iter().any(|s| s.syllable == "gao"));
+
+        // 5) 空闲态 Bigram 下一词联想
+        let idle_empty = engine.predict_next_words("", 16);
+        assert_eq!(idle_empty.len(), 16);
+        assert_eq!(idle_empty[0], "我");
+
+        let after_today = engine.predict_next_words("今天", 16);
+        assert_eq!(after_today.len(), 16);
+        // 完整词库含 100 万 Bigram 时，「今天」后应联想出与“今天”相关的常见续写词而非全盘退回起手词
+        if engine.lexicon.bigram_count() > 0 {
+            assert_ne!(after_today[0], "我", "今天后的联想不应退回空白起手词: {after_today:?}");
+        }
+    }
+
+    #[test]
+    fn test_t9_audit_diagnostics_and_regressions() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let full_lex = load_test_lexicon();
+        let fallback_path = root.join("platforms/ios/Resources/fallback_lexicon.bin");
+
+        // 1) P1 · 01：在完整词库与基础词库上遍历 2-9 全部单键侧栏选项，确认 0 个会退化上屏数字
+        let lexicons: Vec<(&str, CompiledLexicon)> = if fallback_path.exists() {
+            vec![
+                ("full", load_test_lexicon()),
+                ("fallback", CompiledLexicon::load_mmap(&fallback_path).unwrap()),
+            ]
+        } else {
+            vec![("full", load_test_lexicon())]
+        };
+        for (name, lex) in &lexicons {
+            let eng = ImeCoreEngine::new(CompiledLexicon::from_bytes(lex.as_bytes().to_vec()).unwrap());
+            let empty_pins = HashMap::new();
+            let empty_locks = HashMap::new();
+            for d in '2'..='9' {
+                let ds = d.to_string();
+                let opts = eng.t9_candidate_syllables(&ds, 0, None, &empty_locks);
+                assert!(!opts.is_empty(), "{name}: digit {d} has no rail options");
+                for opt in &opts {
+                    let mut lock = HashMap::new();
+                    lock.insert(opt.start, (opt.end, opt.syllable.clone()));
+                    let out = eng.decode_t9_with_pins(&ds, AppScene::General, "", &empty_pins, &lock);
+                    assert!(
+                        !out.candidates.is_empty(),
+                        "{name}: digit {d} lock {} produced empty candidates",
+                        opt.syllable
+                    );
+                    let top = &out.candidates[0].text;
+                    assert!(
+                        !top.bytes().any(|b| b.is_ascii_digit()),
+                        "{name}: digit {d} lock {} fell back to digit: {top}",
+                        opt.syllable
+                    );
+                }
+            }
+            // 9 -> w -> 6 -> 我；6 -> n -> 4 -> 426 -> 你好；976 -> w -> 为什么
+            let mut lock_w = HashMap::new();
+            lock_w.insert(0usize, (1usize, "w".to_string()));
+            let wo = eng.decode_t9_with_pins("96", AppScene::General, "", &empty_pins, &lock_w);
+            assert_eq!(wo.candidates[0].text, "我", "{name}: 9->w->6 top={:?}", wo.candidates[0]);
+            let wsm = eng.decode_t9_with_pins("976", AppScene::General, "", &empty_pins, &lock_w);
+            assert!(
+                wsm.candidates.iter().take(3).any(|c| c.text == "为什么"),
+                "{name}: 976->w top={:?}",
+                wsm.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+            );
+            let mut lock_n = HashMap::new();
+            lock_n.insert(0usize, (1usize, "n".to_string()));
+            let nh = eng.decode_t9_with_pins("64426", AppScene::General, "", &empty_pins, &lock_n);
+            assert_eq!(nh.candidates[0].text, "你好", "{name}: 6->n->4426 top={:?}", nh.candidates[0]);
+        }
+
+        // 2) P2 · 05：个人词库不越过显式分词符 `'`，但在正确分词及兼容锁定时仍正常召回
+        let mut eng = ImeCoreEngine::new(full_lex);
+        eng.user_dict.record_commit("nihao", "你好", None);
+        eng.user_dict.record_commit("wuzengji", "武增吉", None);
+        let empty_pins = HashMap::new();
+        let empty_locks = HashMap::new();
+        let split_bad = eng.decode_t9_with_pins("64'4'26", AppScene::General, "", &empty_pins, &empty_locks);
+        assert_ne!(split_bad.candidates[0].text, "你好", "个人词库不能越过显式分词 64'4'26");
+        let split_ok = eng.decode_t9_with_pins("64'426", AppScene::General, "", &empty_pins, &empty_locks);
+        assert_eq!(split_ok.candidates[0].text, "你好");
+        let mut lock_wu = HashMap::new();
+        lock_wu.insert(0usize, (2usize, "wu".to_string()));
+        let custom_locked = eng.decode_t9_with_pins("98936454", AppScene::General, "", &empty_pins, &lock_wu);
+        assert_eq!(custom_locked.candidates[0].text, "武增吉", "兼容音节锁不应关闭个人词库整词召回");
+
+        // 3) P2 · 06：全量 bigram_followers 与主动联想内容质量回归
+        for ctx in ["你", "我", "是", "的", "今天", "我们"] {
+            let preds = eng.predict_next_words(ctx, 12);
+            assert_eq!(preds.len(), 12);
+            for bad in ["丫", "丫的", "侬", "他妈", "他妈的", "妹", "全家", "死定"] {
+                assert!(!preds.iter().any(|w| w == bad), "主动联想不应推粗俗词 {bad} for {ctx}: {preds:?}");
+            }
+        }
+        // 验证「的」「是」「我」「你」的 bigram_followers 与全量扫描完全一致（无 512 截断）
+        for prev in ["的", "是", "我", "你"] {
+            let fast = eng.lexicon.bigram_followers(prev, 32);
+            let prefix = format!("{prev}\t");
+            let mut full: Vec<(&str, f32)> = eng
+                .lexicon
+                .bigram_entries()
+                .filter_map(|(k, b)| k.strip_prefix(&prefix).filter(|w| !w.is_empty()).map(|w| (w, b)))
+                .collect();
+            full.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            full.truncate(32);
+            assert_eq!(fast, full, "bigram_followers({prev}) 必须与全量排序逐条一致");
+        }
+
+        // 4) P2 · 07：关键短语与长句候选召回回归（拿票/拿包/没票/这单/那单/西安天气/我编译以后/回家晚了/已经修改并编译好了）
+        let probes = [
+            ("943326", "这单"),
+            ("62326", "那单"),
+            ("627426", "拿票"),
+            ("62226", "拿包"),
+            ("6347426", "没票"),
+            ("9426842674", "西安天气"),
+            ("9624269494468", "我编译以后"),
+            ("48454292653", "回家晚了"),
+            ("945464948424246424269442653", "已经修改并编译好了"),
+        ];
+        for (digits, target) in probes {
+            let out = eng.decode_t9_with_pins(digits, AppScene::General, "", &empty_pins, &empty_locks);
+            assert!(
+                out.candidates.iter().any(|c| c.text == target),
+                "T9 {digits} 应包含目标候选 {target}, top10={:?}",
+                out.candidates.iter().take(10).map(|c| &c.text).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn test_t9_exhaustive_412_syllables_and_512_three_key_taps() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let fallback_path = root.join("platforms/ios/Resources/fallback_lexicon.bin");
+        let lexicons: Vec<(&str, CompiledLexicon)> = if fallback_path.exists() {
+            vec![
+                ("full", load_test_lexicon()),
+                ("fallback", CompiledLexicon::load_mmap(&fallback_path).unwrap()),
+            ]
+        } else {
+            vec![("full", load_test_lexicon())]
+        };
+
+        let empty_pins = HashMap::new();
+        let empty_locks = HashMap::new();
+
+        for (name, lex) in &lexicons {
+            let eng = ImeCoreEngine::new(CompiledLexicon::from_bytes(lex.as_bytes().to_vec()).unwrap());
+
+            // A) 412 音节穷举：每个音节转 T9 后，侧栏给出的任意可锁定项锁完解码都绝不出 ASCII 数字
+            for &syl in VALID_PINYIN_SYLLABLES {
+                let digits = t9_code_of_pinyin(syl);
+                let opts = eng.t9_candidate_syllables(&digits, 0, None, &empty_locks);
+                for opt in &opts {
+                    let mut lock = HashMap::new();
+                    lock.insert(opt.start, (opt.end, opt.syllable.clone()));
+                    let out = eng.decode_t9_with_pins(&digits, AppScene::General, "", &empty_pins, &lock);
+                    assert!(
+                        !out.candidates.is_empty(),
+                        "{name}: syl={syl} digits={digits} lock={} produced empty candidates",
+                        opt.syllable
+                    );
+                    let top = &out.candidates[0].text;
+                    assert!(
+                        !top.bytes().any(|b| b.is_ascii_digit()),
+                        "{name}: syl={syl} digits={digits} lock={} emitted digits: {top}",
+                        opt.syllable
+                    );
+                }
+            }
+
+            // A 专项：686 侧栏绝不提供无字完整音节 nun；句中 64(ni)+686 焦点 2 也不提供 nun
+            let rail_686 = eng.t9_candidate_syllables("686", 0, None, &empty_locks);
+            assert!(
+                !rail_686.iter().any(|o| o.syllable == "nun"),
+                "{name}: 686 rail must not offer nun: {rail_686:?}"
+            );
+            let mut lock_ni = HashMap::new();
+            lock_ni.insert(0usize, (2usize, "ni".to_string()));
+            let rail_mid_686 = eng.t9_candidate_syllables("64686", 2, None, &lock_ni);
+            assert!(
+                !rail_mid_686.iter().any(|o| o.syllable == "nun"),
+                "{name}: 64686@2 rail must not offer nun: {rail_mid_686:?}"
+            );
+
+            // A 专项（fallback_lexicon）：AOSP 基础词表不含 rua，单独输入 782 不得提供无字音节 rua；
+            // 若该基础词库已归一 lue/nue -> lve/nve，则 583/683 锁 lve/nve 正常解出「略/虐」且绝不出数字；
+            // 若尚未归一（旧版 bin），则 583/683 不应把空音节 lve/nve 放到侧栏供锁定。
+            if *name == "fallback" {
+                let rail_rua = eng.t9_candidate_syllables("782", 0, None, &empty_locks);
+                assert!(
+                    !rail_rua.iter().any(|o| o.syllable == "rua"),
+                    "fallback 782 must not offer standalone rua: {rail_rua:?}"
+                );
+                for (digits, syl, expect_char) in [("583", "lve", "略"), ("683", "nve", "虐")] {
+                    let rail = eng.t9_candidate_syllables(digits, 0, None, &empty_locks);
+                    if !lex.syllable_trie().exact_lookup(syl).is_empty() {
+                        assert!(
+                            rail.iter().any(|o| o.syllable == syl),
+                            "fallback {digits} with normalized {syl} should offer {syl}: {rail:?}"
+                        );
+                        let mut lock = HashMap::new();
+                        lock.insert(0usize, (3usize, syl.to_string()));
+                        let dec = eng.decode_t9_with_pins(digits, AppScene::General, "", &empty_pins, &lock);
+                        assert_eq!(dec.candidates[0].text, expect_char);
+                    } else {
+                        assert!(
+                            !rail.iter().any(|o| o.syllable == syl),
+                            "fallback {digits} without {syl} entries must not offer {syl}: {rail:?}"
+                        );
+                    }
+                }
+            }
+
+            // B) 512 组三键组合（2..=9）^3 穷举：
+            // 凡首选为 3 字且含 3 个单键简拼 span 的，点选中间第 2 键：
+            // 1) 候选列表中绝无任何纯数字 / 含数字候选（无 [英文大写]）；
+            // 2) 必有等宽（1 键）汉字可替换；
+            // 3) 侧栏以该单键声母（含原声母）为先。
+            let mut checked_three_abbrev = 0usize;
+            for d0 in '2'..='9' {
+                for d1 in '2'..='9' {
+                    for d2 in '2'..='9' {
+                        let digits = format!("{d0}{d1}{d2}");
+                        let dec = eng.decode_t9_with_pins(&digits, AppScene::General, "", &empty_pins, &empty_locks);
+                        let Some(top) = dec.candidates.first() else {
+                            continue;
+                        };
+                        if top.text.chars().count() != 3
+                            || !top.text.chars().all(is_cjk_char)
+                            || top.syllable_spans.len() != 3
+                            || !top.syllable_spans.iter().all(|sp| sp.end == sp.start + 1)
+                        {
+                            continue;
+                        }
+                        checked_three_abbrev += 1;
+                        let mid = &top.syllable_spans[1];
+                        let prev = top.syllable_spans[0].text.as_str();
+                        let alts = eng.query_t9_segment_alternatives_with_context_and_hint(
+                            &digits,
+                            mid.start,
+                            mid.end,
+                            Some(prev),
+                            None,
+                            &empty_locks,
+                            Some((mid.text.as_str(), mid.code_key.as_str())),
+                        );
+                        assert!(
+                            alts.iter().all(|c| !c.text.bytes().any(|b| b.is_ascii_digit())),
+                            "{name}: {digits} ({}) mid tap emitted digits: {:?}",
+                            top.text,
+                            alts.iter().take(10).map(|c| (&c.text, &c.tag)).collect::<Vec<_>>()
+                        );
+                        assert!(
+                            alts.iter().any(|c| c.consumed_len == 1 && !c.text.is_ascii()),
+                            "{name}: {digits} ({}) mid tap has no same-width Hanzi replacement: {:?}",
+                            top.text,
+                            alts.iter().take(10).map(|c| (&c.text, c.consumed_len)).collect::<Vec<_>>()
+                        );
+                        let mid_rail = eng.t9_candidate_syllables(
+                            &digits,
+                            mid.start,
+                            Some(mid.code_key.as_str()),
+                            &empty_locks,
+                        );
+                        assert!(
+                            mid_rail.iter().any(|o| o.syllable == mid.code_key && o.start == 1 && o.end == 2),
+                            "{name}: {digits} ({}) mid rail missing {}: {:?}",
+                            top.text,
+                            mid.code_key,
+                            mid_rail
+                        );
+                    }
+                }
+            }
+            assert!(
+                checked_three_abbrev >= 250,
+                "{name}: expected >=250 3-key abbrev cases, got {checked_three_abbrev}"
+            );
+        }
+    }
+}
+

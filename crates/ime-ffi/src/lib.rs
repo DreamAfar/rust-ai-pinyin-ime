@@ -55,7 +55,8 @@ use std::time::{Duration, Instant, SystemTime};
 /// 3：新增 `ime_engine_voice_vocabulary`、`ime_engine_correct_voice_text`
 /// 4：新增桌面键码、`ime_engine_set_english`、`ime_engine_refresh_after_ai_desktop`、`ime_engine_user_dict_count`
 /// 5：新增 `ime_local_llm_generate`、`ime_local_llm_cancel_generate`（端侧文本生成与可选 LoRA 挂载）
-pub const IME_FFI_ABI_VERSION: i32 = 5;
+/// 6：新增九宫格（T9）输入模式（`t9_mode` 配置项、`t9_syllables` 视图字段、`ime_engine_select_t9_syllable`）与空闲上下文联想 `ime_engine_predict_next`
+pub const IME_FFI_ABI_VERSION: i32 = 6;
 
 pub const IME_KEY_CHAR: i32 = 0;
 pub const IME_KEY_SPACE: i32 = 1;
@@ -177,6 +178,8 @@ struct SettingsIn {
     touch_syllable_editing: Option<bool>,
     /// 上屏后 Tab 续写预测（默认 false）
     ghost_text: Option<bool>,
+    /// 九宫格（T9 2–9 数字键）中文拼音模式（默认 false）
+    t9_mode: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -442,6 +445,15 @@ impl ImeEngine {
         if session.english_passthrough_mode {
             return KeyAction::PassThrough;
         }
+        if session.t9_mode {
+            if matches!(ch, '2'..='9') {
+                return Self::extend_composition(session, ch);
+            }
+            if ch == '\'' && session.is_composing() {
+                return Self::extend_composition(session, ch);
+            }
+            return KeyAction::PassThrough;
+        }
         if ch.is_ascii_alphabetic() {
             // 空闲时的大写字母直接上屏（英文缩写、人名首字母）；输入中途的大写保留给解码器，
             // 它用大小写判断中英混输的词边界（如 wozaiyongRust）
@@ -491,6 +503,23 @@ impl ImeEngine {
         }
         let view = session.build_view_model();
         self.finish(&session, KeyAction::EatAndUpdateUi(view))
+    }
+
+    /// 九宫格音节筛选栏点选音节：锁定或取消锁定 `[start, end)` 为指定音节
+    pub fn select_t9_syllable(&self, syllable: &str, start: usize, end: usize) -> String {
+        let mut session = self.session();
+        if !session.is_composing() {
+            return self.finish(&session, KeyAction::PassThrough);
+        }
+        let view = session.select_t9_syllable(syllable, start, end);
+        self.finish(&session, KeyAction::EatAndUpdateUi(view))
+    }
+
+    /// 空闲态结合当前光标前上文预测下一词联想列表，返回 JSON 数组 `["天气","晚上",...]`
+    pub fn predict_next(&self, limit: usize) -> String {
+        let session = self.session();
+        let words = session.predict_idle_candidates(limit.min(60));
+        serde_json::to_string(&words).unwrap_or_else(|_| "[]".to_string())
     }
 
     /// 把当前整句预览上屏。没有输入时放行；正在输入时一定上屏：
@@ -702,6 +731,9 @@ impl ImeEngine {
         }
         if let Some(ghost) = settings.ghost_text {
             session.ghost_text_enabled = ghost;
+        }
+        if let Some(t9) = settings.t9_mode {
+            session.set_t9_mode(t9);
         }
         if policy_changed {
             session.refresh_candidates();
@@ -1356,6 +1388,43 @@ pub unsafe extern "C" fn ime_engine_tap_syllable(
 ) -> *mut c_char {
     // SAFETY: 调用方保证指针有效
     unsafe { call_json(engine, pass_json, |e| e.tap_syllable(index as usize)) }
+}
+
+/// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针，`syllable` 必须是 NULL 或有效的 UTF-8 C 字符串
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_select_t9_syllable(
+    engine: *mut ime_engine,
+    syllable: *const c_char,
+    start: u32,
+    end: u32,
+) -> *mut c_char {
+    // SAFETY: 调用方保证指针有效
+    let syl = unsafe { borrow_str(syllable) };
+    let Some(syl) = syl else {
+        return into_c_string(pass_json());
+    };
+    unsafe {
+        call_json(engine, pass_json, |e| {
+            e.select_t9_syllable(syl, start as usize, end as usize)
+        })
+    }
+}
+
+/// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_predict_next(
+    engine: *const ime_engine,
+    limit: u32,
+) -> *mut c_char {
+    // SAFETY: 调用方保证指针有效
+    let Some(engine) = (unsafe { engine.as_ref() }) else {
+        return into_c_string("[]".to_string());
+    };
+    let json = catch_unwind(AssertUnwindSafe(|| engine.predict_next(limit as usize)))
+        .unwrap_or_else(|_| "[]".to_string());
+    into_c_string(json)
 }
 
 /// # Safety

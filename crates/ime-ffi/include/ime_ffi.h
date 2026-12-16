@@ -34,7 +34,8 @@ extern "C" {
 //    ime_engine_set_english、ime_engine_refresh_after_ai_desktop、ime_engine_user_dict_count，
 //    以及可选配置字段 touch_syllable_editing / ghost_text
 // 5：新增 ime_local_llm_generate、ime_local_llm_cancel_generate（端侧本地模型文本生成与可选 LoRA 挂载）
-#define IME_FFI_ABI_VERSION 5
+// 6：新增九宫格（T9）输入模式（t9_mode 配置项、t9_syllables 视图字段、ime_engine_select_t9_syllable）与空闲上下文联想 ime_engine_predict_next
+#define IME_FFI_ABI_VERSION 6
 
 typedef struct ime_engine ime_engine;
 
@@ -85,6 +86,10 @@ char *ime_engine_select_candidate(ime_engine *engine, uint32_t global_index);
 // 点击预编辑栏的第 index 个音节；再点一次同一个音节回到整句。
 // 在点的音节上选字之后回到整句（选到句尾且整句都已选定时直接上屏）；点着已选定的音节按退格，撤销那里的选字
 char *ime_engine_tap_syllable(ime_engine *engine, uint32_t index);
+// 九宫格音节筛选栏点选音节：锁定（或再次点选解锁）输入串字节区间 [start, end) 为指定拼音音节 syllable，返回动作信封 JSON
+char *ime_engine_select_t9_syllable(ime_engine *engine, const char *syllable, uint32_t start, uint32_t end);
+// 空闲态结合当前光标前上文（Bigram + 个人习惯 + 高频词）返回至多 limit 条下一词联想 JSON 数组（如 ["天气","晚上"]）
+char *ime_engine_predict_next(const ime_engine *engine, uint32_t limit);
 // 把当前整句预览上屏；没有输入时返回 pass。正在输入时一定返回 commit：解码不出整句时
 // （在已选定的片段里再次改选之后可能没有任何候选），上屏的是「已选定的词 + 剩余字母原样」，与 IME_KEY_ENTER 相同
 char *ime_engine_commit_full_sentence(ime_engine *engine);
@@ -141,7 +146,8 @@ bool ime_engine_ai_pending(const ime_engine *engine);
 //                                  都有近期个人记忆才问，always = 有上文就问，taught = 首选曾被主动改选过、
 //                                  记忆强度仍在门槛以上、而且没有争议时不问，其余有上文就问（默认）
 //    "touch_syllable_editing":true, 触屏音节改写语义（iOS 默认 true；macOS 桌面端设为 false）
-//    "ghost_text":false          是否开启上屏后 Tab 续写预测（默认 false）
+//    "ghost_text":false,         是否开启上屏后 Tab 续写预测（默认 false）
+//    "t9_mode":false             九宫格（T9 2–9 数字键）中文拼音模式（默认 false）
 //   }
 // 成功返回 0，JSON 解析失败返回 -1（设置保持不变）。
 int32_t ime_engine_configure(ime_engine *engine, const char *settings_json);

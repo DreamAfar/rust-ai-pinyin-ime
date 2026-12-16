@@ -517,22 +517,24 @@ impl MultiSourceBuilder {
                 continue;
             }
             let last_char = token.chars().last().unwrap();
-            if ('1'..='5').contains(&last_char) && token.len() > 1 {
+            let raw_body = if ('1'..='5').contains(&last_char) && token.len() > 1 {
                 has_tone = true;
                 tones.push((last_char as u8) - b'0');
-                let clean = token[..token.len() - 1]
-                    .to_ascii_lowercase()
-                    .replace('ü', "v")
-                    .replace("u:", "v");
-                syllables.push(clean);
+                &token[..token.len() - 1]
             } else {
                 tones.push(5);
-                let clean = token
-                    .to_ascii_lowercase()
-                    .replace('ü', "v")
-                    .replace("u:", "v");
-                syllables.push(clean);
-            }
+                token
+            };
+            let clean = raw_body
+                .to_ascii_lowercase()
+                .replace('ü', "v")
+                .replace("u:", "v");
+            let clean = match clean.as_str() {
+                "lue" => "lve".to_string(),
+                "nue" => "nve".to_string(),
+                _ => clean,
+            };
+            syllables.push(clean);
         }
         (syllables, if has_tone { Some(tones) } else { None })
     }

@@ -4,7 +4,7 @@
 //! 界面只用得到文字、拼音、覆盖长度和标签，所以这里只输出这些字段（字段名与完整视图一致，
 //! 宿主那边用同一套解码代码即可）。
 
-use ime_core::{Candidate, SegmentSpan};
+use ime_core::{Candidate, SegmentSpan, T9SyllableOption};
 use ime_session::{CandidateWindowViewModel, KeyAction};
 use serde::Serialize;
 
@@ -50,6 +50,8 @@ pub(crate) struct ViewOut<'a> {
     active_syllable_index: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     edited_byte_range: Option<(usize, usize)>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    t9_syllables: &'a [T9SyllableOption],
     ai_semantic_hint: &'a str,
     ghost_text_preview: Option<&'a str>,
 }
@@ -71,6 +73,7 @@ impl<'a> ViewOut<'a> {
             cursor_byte_pos: vm.cursor_byte_pos,
             active_syllable_index: vm.active_syllable_index,
             edited_byte_range: vm.edited_byte_range,
+            t9_syllables: &vm.t9_syllables,
             ai_semantic_hint: &vm.ai_semantic_hint,
             ghost_text_preview: vm.ghost_text_preview.as_deref(),
         }
