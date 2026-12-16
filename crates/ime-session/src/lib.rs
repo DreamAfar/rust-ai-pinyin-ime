@@ -1194,6 +1194,44 @@ impl KeySession {
         true
     }
 
+    /// 整句面板按数字键（或点击备选格）选备选，语义照搬星语 `choose()`：
+    /// 备选覆盖整段输入（如单字/单音节词的备选列）时直接上屏该备选；
+    /// 只覆盖句子中某一块时把它锁成该词块继续组句（等价 `NOVA_ACTION_PIN`）。
+    pub fn pick_nova_choice(
+        &mut self,
+        visible_idx: usize,
+        start: usize,
+        end: usize,
+        alt_text: &str,
+    ) -> KeyAction {
+        let global = self.current_page * self.page_size + visible_idx;
+        let Some(cand) = self.current_candidates.get(global).cloned() else {
+            return KeyAction::EatAndUpdateUi(self.build_view_model());
+        };
+        let char_len = cand.text.chars().count();
+        if alt_text.is_empty() {
+            return KeyAction::EatAndUpdateUi(self.build_view_model());
+        }
+        if start == 0 && end >= char_len {
+            let code = self.input_buffer.clone();
+            let text = alt_text.to_string();
+            self.ai.invalidate_cache_for_pinyin(&code);
+            if text.chars().count() <= 4 {
+                self.core.commit_candidate_ex(&code, &text, None, true);
+            }
+            self.reset_input_state();
+            self.append_history(&text);
+            let ghost = self.predict_ghost();
+            self.pending_ghost_text = ghost.clone();
+            return KeyAction::EatAndCommit {
+                committed_text: text,
+                ghost_text: ghost,
+            };
+        }
+        self.replace_nova_block(visible_idx, start, end, alt_text);
+        KeyAction::EatAndUpdateUi(self.build_view_model())
+    }
+
     /// 鼠标点击回到整句模式（或按 End 键跳回拼音末尾）
     pub fn return_cursor_to_end(&mut self) {
         self.cursor_pos = self.input_buffer.len();
@@ -3685,6 +3723,36 @@ mod tests {
             "应按输入按键字节区间锁定被替换的词块"
         );
         assert_eq!(session.nova_blocks_by_text.len(), 0);
+    }
+
+    /// 整句面板数字键/点击备选：备选覆盖整段输入时直接上屏该备选（星语 choose()）。
+    #[test]
+    fn pick_nova_choice_commits_when_covering_whole_input() {
+        let mut session = new_test_session();
+        session.input_buffer = "ui".to_string();
+        session.cursor_pos = 2;
+        session.current_candidates = vec![Candidate {
+            text: "是".to_string(),
+            preedit: "ui".to_string(),
+            consumed_len: 2,
+            l1_cost: 0.0,
+            final_score: 0.0,
+            ai_boosted: false,
+            tag: "[Nova test]".to_string(),
+            pronunciation_hint: None,
+            segments: vec!["是".to_string()],
+            segment_spans: vec![SegmentSpan::plain(0, 2, "是", "ui")],
+            syllable_spans: vec![SegmentSpan::plain(0, 2, "是", "ui")],
+        }];
+        let act = session.pick_nova_choice(0, 0, 1, "事");
+        assert_eq!(
+            act,
+            KeyAction::EatAndCommit {
+                committed_text: "事".to_string(),
+                ghost_text: None,
+            }
+        );
+        assert!(session.input_buffer.is_empty(), "整词备选应直接上屏并清空输入");
     }
 
     fn type_str(session: &mut KeySession, s: &str) {

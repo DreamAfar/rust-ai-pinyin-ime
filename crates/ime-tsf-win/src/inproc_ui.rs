@@ -198,6 +198,8 @@ struct OverlayState {
     layout_max_w: i32,
     /// 当前是否以「整句面板」透明分层窗呈现（`WS_EX_LAYERED` + 逐像素 alpha）。
     layered: bool,
+    /// 整句面板是否向上生长（光标在屏幕下方/下面放不下时翻到光标上方）。
+    upward: bool,
 }
 
 impl Default for OverlayState {
@@ -215,6 +217,7 @@ impl Default for OverlayState {
             scale: 100,
             layout_max_w: 0,
             layered: false,
+            upward: false,
         }
     }
 }
@@ -269,7 +272,7 @@ pub(crate) fn debug_log_overlay(msg: &str) {
 
 /// 把推送过来的候选数据转成共享渲染器的视图模型。服务推送的字段已经够画
 /// 完整的服务浮窗样式（拼音音节、整句分段、序号、注音、AI 标记、翻页箭头）。
-fn build_view(o: &TsfCandidateOverlay) -> CandView {
+fn build_view(o: &TsfCandidateOverlay, upward: bool) -> CandView {
     let app = cand_ui::normalize_app(&o.appearance);
     let mut syllables = Vec::new();
     if app.show_preedit {
@@ -386,6 +389,7 @@ fn build_view(o: &TsfCandidateOverlay) -> CandView {
         ghost_hover: false,
         alt: None,
         nova_panel,
+        upward,
         tool_hover: None,
         prev_enabled: o.has_prev_page,
         next_enabled: o.has_next_page,
@@ -501,18 +505,30 @@ unsafe fn host_anchor_to_window_coords(owner: Hwnd, anchor: (i32, i32)) -> (i32,
 }
 
 /// 让候选窗避开光标：优先放下，其次放上；两侧都放不下时选空间更大的一侧。
+/// 返回 `(y, upward)`；`upward=true` 表示整句面板要翻到光标上方、向上生长。
+/// 整句面板照搬星语 `NovaPanel.wantsUpward`：光标落在屏幕下方三分之一，
+/// 或者下方放不下整棵树，就放到光标上方。
 /// place_window 会做工作区收边，这里只决定上下。
-fn choose_overlay_y(wa: Rect, anchor: (i32, i32), height: i32) -> i32 {
+fn choose_overlay_y(wa: Rect, anchor: (i32, i32), height: i32, sentence: bool) -> (i32, bool) {
     let below_space = wa.bottom - (anchor.1 + 10);
     let above_space = anchor.1 - 8 - wa.top;
+    if sentence {
+        let wa_h = (wa.bottom - wa.top).max(1);
+        let lower_part = anchor.1 - wa.top > wa_h * 2 / 3;
+        let upward = lower_part || below_space < height;
+        if upward {
+            return (anchor.1 - height - 8, true);
+        }
+        return (anchor.1 + 10, false);
+    }
     if below_space >= height {
-        anchor.1 + 10
+        (anchor.1 + 10, false)
     } else if above_space >= height {
-        anchor.1 - height - 8
+        (anchor.1 - height - 8, true)
     } else if above_space >= below_space {
-        anchor.1 - height - 8
+        (anchor.1 - height - 8, true)
     } else {
-        anchor.1 + 10
+        (anchor.1 + 10, false)
     }
 }
 
@@ -560,7 +576,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let state = OVERLAY.lock().unwrap();
                 if state.layered {
                     // 星语整句面板：透明分层窗，逐像素 alpha 呈现（无白色整窗底/边框）。
-                    let view = build_view(&state.overlay);
+                    let view = build_view(&state.overlay, state.upward);
                     if view.nova_panel.is_some() {
                         let mut rc: Rect = zeroed();
                         let max_w = if state.layout_max_w > 0 {
@@ -645,7 +661,7 @@ fn paint(hdc: isize, hwnd: Hwnd, state: &OverlayState) {
     if unsafe { GetClientRect(hwnd, &mut rc) } == 0 {
         return;
     }
-    let view = build_view(&state.overlay);
+    let view = build_view(&state.overlay, state.upward);
     let max_w = if state.layout_max_w > 0 {
         state.layout_max_w
     } else {
@@ -1173,35 +1189,45 @@ pub fn update_overlay(
     // 尺寸必须用真实字体实测（不再用 est_text_w 估算），否则拼音音节多时窗口偏窄会裁字。
     let wa = work_area_for(anchor.0, anchor.1);
     let max_w = ((wa.right - wa.left) - px(24, scale)).max(px(160, scale));
-    let (size, y, layered_changed, layered_now) = {
+    let (size, y, layered_changed, layered_now, upward_now) = {
         let mut state = OVERLAY.lock().unwrap();
         state.overlay = overlay;
         // 字号/字体族设置或 DPI 变化后重建字体（ensure_window 快路径不会处理这些）。
         unsafe { refresh_fonts(&mut state, scale) };
-        let view = build_view(&state.overlay);
-        let layout = unsafe { layout_state(&state, &view, max_w) };
+        let mut view = build_view(&state.overlay, false);
+        let mut layout = unsafe { layout_state(&state, &view, max_w) };
         state.layout_max_w = max_w;
         // 整句面板走透明分层窗；普通候选栏保持原来的 GDI 窗口。
         let layered_now = view.nova_panel.is_some();
         let layered_changed = state.layered != layered_now;
         state.layered = layered_now;
+        let (y, upward) = choose_overlay_y(wa, anchor, layout.h, layered_now);
+        let upward_now = upward && layered_now;
+        if upward_now {
+            // 向上生长会翻转面板内各段的上下顺序（高度不变），重算热区与尺寸。
+            view.upward = true;
+            layout = unsafe { layout_state(&state, &view, max_w) };
+        }
+        state.upward = upward_now;
         debug_log_overlay(&format!(
-            "layout scale={} max_w={} w={} h={} syls={} caret={:?} pinned={:?} cands={:?}",
+            "layout scale={} max_w={} w={} h={} upward={} syls={} caret={:?} pinned={:?} cands={:?}",
             scale,
             max_w,
             layout.w,
             layout.h,
+            upward_now,
             view.syllables.len(),
             view.syllables.iter().map(|s| s.caret_chars).collect::<Vec<_>>(),
             view.syllables.iter().map(|s| s.pinned).collect::<Vec<_>>(),
             view.candidates.iter().map(|c| c.text.as_str()).collect::<Vec<_>>()
         ));
-        let y = choose_overlay_y(wa, anchor, layout.h);
-        ((layout.w, layout.h), y, layered_changed, layered_now)
+        ((layout.w, layout.h), y, layered_changed, layered_now, upward_now)
     };
     if layered_changed {
         unsafe {
             cand_ui::set_window_layered(hwnd, layered_now);
+            // 整句面板透明浮层去掉 DWM 圆角/描边（否则透明区域外会多出一圈浅灰边框）。
+            cand_ui::set_window_plain_frame(hwnd, layered_now, 0xFFFF_FFFF);
         }
     }
     // 先把窗口定位到光标处并设好尺寸，最后才显示。
@@ -1215,13 +1241,14 @@ pub fn update_overlay(
     }
     let visible_after_show = unsafe { IsWindowVisible(hwnd) };
     debug_log_overlay(&format!(
-        "owner={} view_owner={} hwnd={} anchor=({},{}) y={} shown={} visible_after_show={}",
+        "owner={} view_owner={} hwnd={} anchor=({},{}) y={} upward={} shown={} visible_after_show={}",
         owner,
         remembered_owner,
         hwnd,
         anchor.0,
         anchor.1,
         y,
+        upward_now,
         OVERLAY.lock().map(|s| s.overlay.candidates.len()).unwrap_or(0),
         visible_after_show
     ));
@@ -1435,7 +1462,7 @@ mod tests {
         o.candidate_ai = vec![false, true];
         o.selected = 1;
         o.has_prev_page = true;
-        let v = build_view(&o);
+        let v = build_view(&o, false);
         assert_eq!(v.syllables.len(), 2);
         assert!(v.syllables[0].active);
         assert_eq!(v.sentence.as_ref().unwrap().parts.len(), 1);
@@ -1454,7 +1481,7 @@ mod tests {
         o.preedit_spans = vec![("ni".into(), true), ("hao".into(), false)];
         o.preedit_caret_chars = vec![Some(1), None];
         o.preedit_pinned = vec![true, false];
-        let v = build_view(&o);
+        let v = build_view(&o, false);
         assert_eq!(v.syllables[0].caret_chars, Some(1));
         assert!(v.syllables[0].pinned);
         assert_eq!(v.syllables[1].caret_chars, None);
@@ -1465,7 +1492,7 @@ mod tests {
     fn old_overlay_without_caret_fields_still_renders() {
         let mut o = TsfCandidateOverlay::default();
         o.preedit_spans = vec![("ni".into(), true)];
-        let v = build_view(&o);
+        let v = build_view(&o, false);
         assert_eq!(v.syllables[0].caret_chars, None);
         assert!(!v.syllables[0].pinned);
     }
@@ -1475,7 +1502,7 @@ mod tests {
         let mut o = TsfCandidateOverlay::default();
         o.preedit_spans = vec![("ni".into(), true)];
         o.appearance.show_preedit = false;
-        let v = build_view(&o);
+        let v = build_view(&o, false);
         assert!(v.syllables.is_empty());
     }
 }

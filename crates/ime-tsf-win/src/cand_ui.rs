@@ -471,6 +471,9 @@ pub struct CandView {
     /// 星语整句面板；存在时窗口只画「字母行 + 词块树 + 备选分支」，
     /// 完全跳过普通候选列表。这是与星语候选栏一致的独立显示模式。
     pub nova_panel: Option<NovaPanelView>,
+    /// 整句面板是否向上生长（光标在屏幕下方/下面放不下时，星语面板翻到光标上方：
+    /// 自上而下为备选列 → 词块 → 字母行，字母行贴着光标）。
+    pub upward: bool,
     pub tool_hover: Option<SpotKind>,
     pub prev_enabled: bool,
     pub next_enabled: bool,
@@ -558,13 +561,16 @@ impl CandFonts {
 // ---------------------------------------------------------------------------
 
 /// 星语整句面板的独立布局，照搬 nova-ui/src/layout.cc 的 `AddLetters` +
-/// `AddTree`(`AddTier`/`AddChip`/`AddAlternatives`)（面板在光标下方时的顺序）：
-/// 视觉顺序自上而下：深色字母行 → 词块 chip 行 → 总览/焦点块的分支备选格。
+/// `AddTree`(`AddTier`/`AddChip`/`AddAlternatives`)：
+/// - `upward=false`（面板在光标下方）：字母行 → 词块 chip 行 → 分支备选格；
+/// - `upward=true`（面板在光标上方，字母行贴着光标）：分支备选格 → 词块 chip 行 → 字母行。
+///   tier 内部上下翻转：chip 在 tier 底部、share 在 chip 上方、备选 1 在最上面。
 /// 返回同型 `CandLayout`，调用方无需感知两套布局差异。
 fn layout_nova_panel<F: Fn(FontKind, &str) -> i32>(
     panel: &NovaPanelView,
     s: i32,
     max_w_raw: i32,
+    upward: bool,
     measure: &F,
 ) -> CandLayout {
     // 与 layout.cc MakeStyle / 常量表一致（100% 基准，再按 scale 缩放）。
@@ -589,47 +595,46 @@ fn layout_nova_panel<F: Fn(FontKind, &str) -> i32>(
     let show_share = panel.chips.iter().any(|c| c.has_share)
         || panel.choices.iter().any(|c| c.has_share);
     let share_row = if show_share { share_h } else { 0 };
+    let alt_row_h = row_h + if show_share { share_h } else { px(3, s) };
 
     let mut y = edge;
     let mut content_right = 0;
 
-    // ---- 第 1 段：深色字母行（AddLetters）：等宽网格 + 音节间半字宽空隙 ----
+    // ---- 字母行几何（AddLetters）：等宽网格 + 音节间半字宽空隙 ----
+    // 先只算相对位置，等确定字母行在树上方（downward）还是下方（upward）后再落到 spots。
+    let mut letter_items: Vec<(usize, i32, i32, usize)> = Vec::new();
+    let mut letter_rows: usize = 0;
     if !panel.letters.is_empty() {
         let cell_w = measure(FontKind::Pinyin, "m").max(px(8, s));
         let gap = (cell_w + 1) / 2; // ceil(width/2)
         let limit = (max_w - edge * 2 - chip_pad * 2).max(cell_w * 4);
         let mut x = edge + chip_pad;
-        let mut row_top = y;
+        let mut row = 0usize;
         let mut max_row_right = x;
         for (idx, letter) in panel.letters.iter().enumerate() {
-            let mut need = cell_w;
-            if idx > 0 && letter.syllable_start {
-                need += gap;
-            }
+            let need = cell_w + if idx > 0 && letter.syllable_start { gap } else { 0 };
             if idx > 0 && x + need > edge + chip_pad + limit {
-                y += row_h;
-                row_top = y;
+                row += 1;
                 x = edge + chip_pad;
-                need = cell_w;
             } else if idx > 0 && letter.syllable_start {
                 x += gap;
             }
-            spots.push(mk(
-                x,
-                row_top,
-                x + cell_w,
-                row_top + row_h,
-                SpotKind::NovaLetter(idx),
-            ));
+            letter_items.push((idx, x, x + cell_w, row));
             x += cell_w;
             max_row_right = max_row_right.max(x);
         }
-        y += row_h;
+        letter_rows = row + 1;
         content_right = content_right.max(max_row_right + chip_pad);
-        y += px(6, s); // layout.cc: AddLetters 后 !upward_ 时 bottom_ += 6
     }
+    let letter_total_h = letter_rows as i32 * row_h;
+    let place_letters = |base_y: i32, spots: &mut Vec<CandSpot>| {
+        for &(idx, l, r, row) in &letter_items {
+            let top = base_y + row as i32 * row_h;
+            spots.push(mk(l, top, r, top + row_h, SpotKind::NovaLetter(idx)));
+        }
+    };
 
-    // ---- 第 2 段：词块 chip 行（AddTree + AddTier + AddChip） ----
+    // ---- 词块 chip 行（AddTree + AddTier + AddChip） ----
     let chip_limit = max_w - edge * 2;
     let mut rows: Vec<Vec<(usize, i32, i32)>> = Vec::new();
     let mut cur: Vec<(usize, i32, i32)> = Vec::new();
@@ -657,32 +662,89 @@ fn layout_nova_panel<F: Fn(FontKind, &str) -> i32>(
         w + alt_pad * 2
     };
 
-    for (ri, row) in rows.iter().enumerate() {
-        let row_top = y;
-        for &(idx, l, r) in row {
-            spots.push(mk(l, row_top, r, row_top + chip_h, SpotKind::NovaChip(idx)));
-            content_right = content_right.max(r);
-        }
-        y = row_top + chip_h + share_row;
-        let shows_choices = choices_chip
-            .is_some_and(|ci| row.iter().any(|(idx, _, _)| *idx == ci));
-        if shows_choices && !panel.choices.is_empty() {
-            let anchor_left = choices_chip
-                .and_then(|ci| row.iter().find(|(idx, _, _)| *idx == ci).map(|(_, l, _)| *l))
-                .unwrap_or(edge);
-            let base = y + bus_gap;
-            let step = row_h + if show_share { share_h } else { px(3, s) };
-            let cell_x = (anchor_left + alt_indent).min((max_w - edge - choice_w).max(edge));
-            for ci in 0..panel.choices.len() {
-                let ct = base + ci as i32 * step;
-                let rc = PRect::new(cell_x, ct, (cell_x + choice_w).min(max_w - edge), ct + row_h);
-                spots.push(mk(rc.left, rc.top, rc.right, rc.bottom, SpotKind::NovaChoice(ci)));
-                content_right = content_right.max(rc.right);
+    if upward {
+        // ---- 向上生长：先 AddTree 再 AddLetters；tier 内部上下翻转 ----
+        for (ri, row) in rows.iter().enumerate() {
+            let shows_choices = choices_chip
+                .is_some_and(|ci| row.iter().any(|(idx, _, _)| *idx == ci));
+            let depth = if shows_choices { panel.choices.len() } else { 0 };
+            let alts_height = if depth > 0 {
+                bus_gap + depth as i32 * alt_row_h
+            } else {
+                0
+            };
+            let tier_top = y;
+            let tier_h = chip_h + share_row + alts_height;
+            // tier.Y(0) = tier_top + tier_h：chip 占 tier 最底部，share 在其上方。
+            let chip_top = tier_top + tier_h - chip_h;
+            for &(idx, l, r) in row {
+                spots.push(mk(l, chip_top, r, chip_top + chip_h, SpotKind::NovaChip(idx)));
+                content_right = content_right.max(r);
             }
-            y = base + panel.choices.len() as i32 * step;
+            if shows_choices && depth > 0 {
+                let anchor_left = choices_chip
+                    .and_then(|ci| row.iter().find(|(idx, _, _)| *idx == ci).map(|(_, l, _)| *l))
+                    .unwrap_or(edge);
+                let cell_x = (anchor_left + alt_indent).min((max_w - edge - choice_w).max(edge));
+                let first_row = chip_h + share_row + bus_gap;
+                for ci in 0..depth {
+                    // layout.cc slot(row) = upward ? depth - 1 - row : row：1 在最上面。
+                    let distance = first_row + (depth - 1 - ci) as i32 * alt_row_h;
+                    let ct = tier_top + tier_h - distance - row_h;
+                    let rc = PRect::new(cell_x, ct, (cell_x + choice_w).min(max_w - edge), ct + row_h);
+                    spots.push(mk(rc.left, rc.top, rc.right, rc.bottom, SpotKind::NovaChoice(ci)));
+                    content_right = content_right.max(rc.right);
+                }
+            }
+            y = tier_top + tier_h;
+            if ri + 1 < rows.len() {
+                y += px(8, s); // layout.cc: 多 tier 之间 bottom_ += 8
+            }
         }
-        if ri + 1 < rows.len() {
-            y += px(8, s); // layout.cc: 多 tier 之间 bottom_ += 8
+        if !letter_items.is_empty() {
+            y += px(6, s); // layout.cc: AddLetters 前 upward_ 时 bottom_ += 6
+            place_letters(y, &mut spots);
+            y += letter_total_h;
+        }
+    } else {
+        // ---- 向下生长：先 AddLetters 再 AddTree ----
+        if !letter_items.is_empty() {
+            place_letters(y, &mut spots);
+            y += letter_total_h;
+            y += px(6, s); // layout.cc: AddLetters 后 !upward_ 时 bottom_ += 6
+        }
+        for (ri, row) in rows.iter().enumerate() {
+            let shows_choices = choices_chip
+                .is_some_and(|ci| row.iter().any(|(idx, _, _)| *idx == ci));
+            let depth = if shows_choices { panel.choices.len() } else { 0 };
+            let alts_height = if depth > 0 {
+                bus_gap + depth as i32 * alt_row_h
+            } else {
+                0
+            };
+            let tier_top = y;
+            let tier_h = chip_h + share_row + alts_height;
+            for &(idx, l, r) in row {
+                spots.push(mk(l, tier_top, r, tier_top + chip_h, SpotKind::NovaChip(idx)));
+                content_right = content_right.max(r);
+            }
+            if shows_choices && depth > 0 {
+                let anchor_left = choices_chip
+                    .and_then(|ci| row.iter().find(|(idx, _, _)| *idx == ci).map(|(_, l, _)| *l))
+                    .unwrap_or(edge);
+                let cell_x = (anchor_left + alt_indent).min((max_w - edge - choice_w).max(edge));
+                let first_row = chip_h + share_row + bus_gap;
+                for ci in 0..depth {
+                    let ct = tier_top + first_row + ci as i32 * alt_row_h;
+                    let rc = PRect::new(cell_x, ct, (cell_x + choice_w).min(max_w - edge), ct + row_h);
+                    spots.push(mk(rc.left, rc.top, rc.right, rc.bottom, SpotKind::NovaChoice(ci)));
+                    content_right = content_right.max(rc.right);
+                }
+            }
+            y = tier_top + tier_h;
+            if ri + 1 < rows.len() {
+                y += px(8, s);
+            }
         }
     }
 
@@ -734,7 +796,7 @@ pub fn layout_cand<F: Fn(FontKind, &str) -> i32>(
 
     // 星语整句面板：独立于普通候选列表的显示模式，命中即整窗改画词块树。
     if let Some(panel) = &view.nova_panel {
-        return layout_nova_panel(panel, s, max_w, measure);
+        return layout_nova_panel(panel, s, max_w, view.upward, measure);
     }
 
     if let Some(g) = &view.ghost {
@@ -1297,6 +1359,57 @@ pub unsafe fn present_cand_layered(
     ok
 }
 
+const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+const DWMWA_BORDER_COLOR: u32 = 34;
+const DWMWCP_DONOTROUND: u32 = 1;
+const DWMWCP_ROUND: u32 = 2;
+const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+/// 去掉/恢复窗口的 DWM 圆角与 1px 描边。
+///
+/// 整句面板是逐像素 alpha 的透明浮层，但 DWM 仍会给顶层窗口画圆角描边
+/// （`enable_win11_round_corners` 设的浅灰边框），在透明面板外看起来就是
+/// 一圈多余的外边框。切到整句面板时设为「不圆角 + 无边框」，切回传统候选栏
+/// 再恢复（`restore_border` 传原来的边框色，传 0xFFFF_FFFF 表示系统默认）。
+pub unsafe fn set_window_plain_frame(hwnd: isize, plain: bool, restore_border: u32) {
+    if hwnd == 0 {
+        return;
+    }
+    type DwmSetAttrFn = unsafe extern "system" fn(isize, u32, *const c_void, u32) -> i32;
+    static DWM_SET_ATTR: OnceLock<Option<DwmSetAttrFn>> = OnceLock::new();
+    let func = *DWM_SET_ATTR.get_or_init(|| {
+        let dll = wide_nul("dwmapi.dll");
+        let h = LoadLibraryW(dll.as_ptr());
+        if h == 0 {
+            return None;
+        }
+        gp_sym::<DwmSetAttrFn>(h, "DwmSetWindowAttribute")
+    });
+    let Some(func) = func else {
+        return;
+    };
+    let corner: u32 = if plain {
+        DWMWCP_DONOTROUND
+    } else if restore_border == 0xFFFF_FFFF {
+        0 // DWMWCP_DEFAULT：恢复系统默认（宿主内候选窗原本没设过圆角）
+    } else {
+        DWMWCP_ROUND
+    };
+    let border: u32 = if plain { DWMWA_COLOR_NONE } else { restore_border };
+    let _ = func(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &corner as *const u32 as *const c_void,
+        std::mem::size_of::<u32>() as u32,
+    );
+    let _ = func(
+        hwnd,
+        DWMWA_BORDER_COLOR,
+        &border as *const u32 as *const c_void,
+        std::mem::size_of::<u32>() as u32,
+    );
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Size {
@@ -1723,6 +1836,7 @@ unsafe fn paint_nova_panel(
     fonts: &CandFonts,
     theme: &CandTheme,
     s: i32,
+    upward: bool,
     chrome: bool,
 ) {
     let chip_pad = px(8, s);
@@ -1890,11 +2004,17 @@ unsafe fn paint_nova_panel(
         );
         if chip.has_share {
             let share = format!("{:.0}%", chip.share * 100.0);
+            // 向下生长时 share 在 chip 下方；向上生长（tier 翻转）时在 chip 上方。
+            let share_rc = if upward {
+                PRect::new(rc.left, rc.top - share_h, rc.right, rc.top)
+            } else {
+                PRect::new(rc.left, rc.bottom, rc.right, rc.bottom + share_h)
+            };
             draw_text(
                 hdc,
                 fonts.small,
                 theme.nova_share,
-                PRect::new(rc.left, rc.bottom, rc.right, rc.bottom + share_h),
+                share_rc,
                 &share,
                 T_CENTER,
             );
@@ -1906,7 +2026,12 @@ unsafe fn paint_nova_panel(
         let first = choice_rects[0].1;
         let last = choice_rects[choice_rects.len() - 1].1;
         let spine_x = first.left - spine_offset;
-        let bus_y = first.top - bus_gap / 2;
+        // 向下：总线在第一个备选格上方（紧贴 chip share 下方）；向上：总线在最后一个备选格下方。
+        let bus_y = if upward {
+            last.bottom + bus_gap / 2
+        } else {
+            first.top - bus_gap / 2
+        };
         if let Some(chip_rc) = panel.choices_chip.and_then(|ci| {
             chip_rects
                 .iter()
@@ -1914,26 +2039,49 @@ unsafe fn paint_nova_panel(
                 .map(|(_, r)| *r)
         }) {
             let start_x = chip_rc.left + branch_indent;
-            fill_rect(
-                hdc,
-                start_x,
-                chip_rc.bottom,
-                start_x + link_h,
-                bus_y + link_h,
-                theme.nova_branch,
-            );
+            if upward {
+                fill_rect(
+                    hdc,
+                    start_x,
+                    bus_y,
+                    start_x + link_h,
+                    chip_rc.top,
+                    theme.nova_branch,
+                );
+            } else {
+                fill_rect(
+                    hdc,
+                    start_x,
+                    chip_rc.bottom,
+                    start_x + link_h,
+                    bus_y + link_h,
+                    theme.nova_branch,
+                );
+            }
             let lx = start_x.min(spine_x);
             let rx = start_x.max(spine_x) + link_h;
             fill_rect(hdc, lx, bus_y, rx, bus_y + link_h, theme.nova_branch);
         }
-        fill_rect(
-            hdc,
-            spine_x,
-            bus_y,
-            spine_x + link_h,
-            last.top + last.height() / 2,
-            theme.nova_branch,
-        );
+        let last_mid = last.top + last.height() / 2;
+        if upward {
+            fill_rect(
+                hdc,
+                spine_x,
+                last_mid,
+                spine_x + link_h,
+                bus_y + link_h,
+                theme.nova_branch,
+            );
+        } else {
+            fill_rect(
+                hdc,
+                spine_x,
+                bus_y,
+                spine_x + link_h,
+                last_mid,
+                theme.nova_branch,
+            );
+        }
         for (ci, rc) in &choice_rects {
             let mid = rc.top + rc.height() / 2;
             fill_rect(hdc, spine_x, mid, rc.left, mid + link_h, theme.nova_branch);
@@ -1984,11 +2132,16 @@ unsafe fn paint_nova_panel(
             );
             if ch.has_share {
                 let share = format!("{:.0}%", ch.share * 100.0);
+                let share_rc = if upward {
+                    PRect::new(rc.left, rc.top - share_h, rc.right, rc.top)
+                } else {
+                    PRect::new(rc.left, rc.bottom, rc.right, rc.bottom + share_h)
+                };
                 draw_text(
                     hdc,
                     fonts.small,
                     theme.nova_share,
-                    PRect::new(rc.left, rc.bottom, rc.right, rc.bottom + share_h),
+                    share_rc,
                     &share,
                     T_CENTER,
                 );
@@ -2031,7 +2184,7 @@ pub unsafe fn paint_cand(
 
     // 星语整句面板：独立的第三种显示模式，命中最优先。
     if let Some(panel) = &view.nova_panel {
-        paint_nova_panel(hdc, panel, layout, fonts, theme, s, chrome);
+        paint_nova_panel(hdc, panel, layout, fonts, theme, s, view.upward, chrome);
         return;
     }
 
@@ -2857,6 +3010,58 @@ mod tests {
             .expect("备选热区");
         assert!(letter.rect.bottom <= chip.rect.top, "字母行应在词块上方");
         assert!(chip.rect.bottom <= choice.rect.top, "备选格应在词块下方");
+    }
+
+    #[test]
+    fn nova_panel_layout_upward_puts_letters_at_bottom() {
+        // 屏幕底部输入：星语面板翻到光标上方，自上而下为备选列(1 在最上) → 词块 → 字母行。
+        let inputs = vec![NovaChipInput {
+            text: "上".into(),
+            share: 0.4,
+            has_share: true,
+            focused: false,
+            pinned: false,
+            corrected: false,
+            uncertain: false,
+            key_start: 0,
+            key_end: 2,
+            alts: vec![("商".into(), 0.3), ("伤".into(), 0.2), ("尚".into(), 0.1)],
+        }];
+        let panel = build_nova_panel("uh", 2, &inputs, &[2]);
+        assert_eq!(panel.choices.len(), 3);
+        let layout = layout_cand(
+            &CandView {
+                nova_panel: Some(panel),
+                upward: true,
+                ..Default::default()
+            },
+            100,
+            1200,
+            &|_, text| (text.chars().count() * 14) as i32,
+        );
+        let letter = layout
+            .spots
+            .iter()
+            .find(|sp| matches!(sp.kind, SpotKind::NovaLetter(_)))
+            .expect("字母热区");
+        let chip = layout
+            .spots
+            .iter()
+            .find(|sp| matches!(sp.kind, SpotKind::NovaChip(_)))
+            .expect("词块热区");
+        let choices: Vec<_> = layout
+            .spots
+            .iter()
+            .filter_map(|sp| match sp.kind {
+                SpotKind::NovaChoice(i) => Some((i, sp.rect)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(choices.len(), 3);
+        assert!(choices[0].1.top < choices[1].1.top, "1 应在 2 上方");
+        assert!(choices[1].1.top < choices[2].1.top, "2 应在 3 上方");
+        assert!(choices[2].1.bottom <= chip.rect.top, "备选列应在词块上方");
+        assert!(chip.rect.bottom <= letter.rect.top, "词块应在字母行上方");
     }
 
     #[test]

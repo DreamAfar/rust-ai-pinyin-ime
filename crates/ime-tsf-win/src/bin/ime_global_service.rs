@@ -1753,19 +1753,37 @@ unsafe fn clamp_to_work_area(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
 
 /// 候选窗跟随光标时先尝试下方，放不下就翻到上方；只有两侧都放不下时才退回 clamp。
 /// 这条路径服务于还没切到进程内候选窗的宿主，也避免服务侧浮窗压住屏幕底部的输入框。
-unsafe fn candidate_window_pos(anchor_x: i32, anchor_y: i32, w: i32, h: i32) -> (i32, i32) {
+/// `sentence=true`（整句面板）照搬星语 `wantsUpward`：光标在屏幕下方三分之一
+/// 或下方放不下时翻到光标上方，面板向上生长（字母行贴着光标，备选列在最上面）。
+/// 返回 `(x, y, upward)`。
+unsafe fn candidate_window_pos_ex(
+    anchor_x: i32,
+    anchor_y: i32,
+    w: i32,
+    h: i32,
+    sentence: bool,
+) -> (i32, i32, bool) {
     let wa = get_work_area_for_point(anchor_x, anchor_y);
     let below_y = anchor_y + 8;
     let above_y = anchor_y - h - 8;
-    let y = if below_y + h <= wa.bottom {
-        below_y
+    let (y, upward) = if sentence {
+        let wa_h = (wa.bottom - wa.top).max(1);
+        let lower_part = anchor_y - wa.top > wa_h * 2 / 3;
+        let upward = lower_part || below_y + h > wa.bottom;
+        (if upward { above_y } else { below_y }, upward)
+    } else if below_y + h <= wa.bottom {
+        (below_y, false)
     } else if above_y >= wa.top {
-        above_y
+        (above_y, true)
     } else {
-        below_y
+        (below_y, false)
     };
     let x = anchor_x.clamp(wa.left + 2, (wa.right - w - 2).max(wa.left + 2));
-    (x, y.clamp(wa.top + 2, (wa.bottom - h - 2).max(wa.top + 2)))
+    (
+        x,
+        y.clamp(wa.top + 2, (wa.bottom - h - 2).max(wa.top + 2)),
+        upward,
+    )
 }
 
 /// 取消组合后把候选锚点放回安全位置。开始菜单/搜索拿不到宿主锚点时，
@@ -2023,6 +2041,10 @@ struct GlobalImeState {
     nova_alt_menu: Option<NovaAltMenu>,
     status_hover: StatusHitZone,
     cand_pos: (i32, i32),
+    /// 整句面板是否向上生长（光标在屏幕下方/下面放不下时翻到光标上方）。
+    cand_upward: bool,
+    /// 最近一次有效的光标锚点（物理像素），用于按新候选高度重新决定整句面板方向。
+    last_caret: Option<(i32, i32)>,
     status_pos: (i32, i32),
     dragging_status: Option<(i32, i32)>,
     status_drag_moved: bool,
@@ -3028,6 +3050,57 @@ fn build_nova_panel_from_vm(
     Some(build_nova_panel(&letters, cursor_char, &inputs, &key_lens))
 }
 
+/// 整句面板下数字键的处理结果。
+enum NovaPanelDigitOutcome {
+    /// 当前不是整句面板 / 没有词块：交回原有数字键流程。
+    NotHandled,
+    /// 已处理并吞掉数字键（选中备选或面板上没有这个编号），无文本上屏。
+    Handled,
+    /// 备选覆盖整段输入，直接上屏该备选。
+    Commit(String),
+}
+
+/// 整句输入模式下按数字键：照搬星语 `nova_tree_keys.lua` 的 `find_choice` / `choose`，
+/// 数字对应面板上显示的备选编号（按概率排序），而不是旧候选列表的同序号候选：
+/// 备选覆盖整段输入时直接上屏，否则把它锁成该词块；面板上没有的编号直接吞掉。
+fn apply_nova_panel_digit(st: &mut GlobalImeState, digit: usize) -> NovaPanelDigitOutcome {
+    if st.persistent_cfg.candidate_mode != CandidateMode::Sentence {
+        return NovaPanelDigitOutcome::NotHandled;
+    }
+    let vm = st.session.build_view_model();
+    let focus_range = st.nova_alt_menu.as_ref().map(|m| (m.start, m.end));
+    let Some(panel) = build_nova_panel_from_vm(&vm, focus_range) else {
+        return NovaPanelDigitOutcome::NotHandled;
+    };
+    let Some(chip_idx) = panel.choices_chip else {
+        return NovaPanelDigitOutcome::Handled;
+    };
+    let Some(choice) = digit
+        .checked_sub(1)
+        .and_then(|i| panel.choices.get(i))
+    else {
+        return NovaPanelDigitOutcome::Handled;
+    };
+    let Some(cand_idx) = nova_panel_cand_idx(&vm) else {
+        return NovaPanelDigitOutcome::Handled;
+    };
+    let Some(block) = vm
+        .candidate_blocks
+        .get(cand_idx)
+        .and_then(|blocks| blocks.get(chip_idx))
+    else {
+        return NovaPanelDigitOutcome::Handled;
+    };
+    let text = choice.text.clone();
+    match st
+        .session
+        .pick_nova_choice(cand_idx, block.start, block.end, &text)
+    {
+        KeyAction::EatAndCommit { committed_text, .. } => NovaPanelDigitOutcome::Commit(committed_text),
+        _ => NovaPanelDigitOutcome::Handled,
+    }
+}
+
 /// 把服务侧视图模型 + 会话状态填成共享渲染器的 `CandView`。
 /// 布局与绘制都用它，保证服务浮窗和宿主内候选窗的样式来自同一份数据模型。
 fn build_cand_view(
@@ -3128,6 +3201,8 @@ fn build_cand_view(
         ghost_hover: hover == CandHitZone::AcceptGhostBtn,
         alt,
         nova_panel,
+        upward: st.cand_upward
+            && st.persistent_cfg.candidate_mode == CandidateMode::Sentence,
         tool_hover,
         prev_enabled: vm.page_index > 0,
         next_enabled: (vm.page_index + 1) * vm.page_size.max(1) < vm.total_candidates,
@@ -3370,7 +3445,30 @@ unsafe fn sync_ui_windows() {
                     st.persistent_cfg.candidate_layout == CandidateLayout::Vertical;
                 let view = build_cand_view(st, &vm, ghost.as_deref(), CandHitZone::None, vertical);
                 sentence_panel = view.nova_panel.is_some();
-                let (w, h, spots) = compute_cand_layout(&view);
+                let (mut w, mut h, mut spots) = compute_cand_layout(&view);
+                // 整句面板高度随内容变化：用真实的新尺寸重新判定上下方向与位置，
+                // 否则屏幕底部会沿用上一键的旧高度继续向下生长而被截断。
+                if sentence_panel {
+                    if let Some((ax, ay)) = st.last_caret {
+                        let (_px, _py, upward) = candidate_window_pos_ex(ax, ay, w, h, true);
+                        if upward != st.cand_upward {
+                            st.cand_upward = upward;
+                            let view2 = build_cand_view(
+                                st,
+                                &vm,
+                                ghost.as_deref(),
+                                CandHitZone::None,
+                                vertical,
+                            );
+                            let (w2, h2, spots2) = compute_cand_layout(&view2);
+                            w = w2;
+                            h = h2;
+                            spots = spots2;
+                        }
+                        let (px2, py2, _) = candidate_window_pos_ex(ax, ay, w, h, true);
+                        st.cand_pos = (px2, py2);
+                    }
+                }
                 if let Ok(mut g) = CAND_LAYOUT.lock() {
                     *g = spots;
                 }
@@ -3454,11 +3552,14 @@ unsafe fn sync_ui_windows() {
             );
             CAND_LAYERED.store(sentence_panel, Ordering::Relaxed);
             if sentence_panel {
-                // 整句面板：透明分层窗，外框/底色由逐像素 alpha 决定，不需要窗口区域裁剪。
+                // 整句面板：透明分层窗，外框/底色由逐像素 alpha 决定，不需要窗口区域裁剪；
+                // 同时去掉 DWM 给顶层窗口画的圆角描边（否则透明面板外会多出一圈浅灰边框）。
                 cand_ui::set_window_layered(hwnd_cand, true);
+                cand_ui::set_window_plain_frame(hwnd_cand, true, UI_BORDER);
                 SetWindowRgn(hwnd_cand, 0, 1);
             } else {
                 cand_ui::set_window_layered(hwnd_cand, false);
+                cand_ui::set_window_plain_frame(hwnd_cand, false, UI_BORDER);
                 apply_cand_window_style(hwnd_cand, &cand_app());
             }
             ShowWindow(hwnd_cand, SW_SHOWNOACTIVATE);
@@ -3633,8 +3734,15 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                         st.session.input_buffer.len(), st.cand_pos.0, st.cand_pos.1
                     ));
                     if caret_valid {
+                        st.last_caret = Some((caret_x, caret_y));
                         let (cand_w, cand_h) = cand_cur_size();
-                        st.cand_pos = candidate_window_pos(caret_x, caret_y, cand_w, cand_h);
+                        let sentence_mode =
+                            st.persistent_cfg.candidate_mode == CandidateMode::Sentence;
+                        let (px, py, upward) = candidate_window_pos_ex(
+                            caret_x, caret_y, cand_w, cand_h, sentence_mode,
+                        );
+                        st.cand_pos = (px, py);
+                        st.cand_upward = upward;
                     } else {
                         // TSF 坐标越界：旧逻辑会 clamp 到右下角并一直粘住。
                         // 改为基于真实 Win32 插入符/鼠标位置重新探测；兜底放在当前工作区底部中间。
@@ -3660,12 +3768,12 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                             let idx = (vk - 0x31) as usize;
                             if let Some(menu) = st.nova_alt_menu.take() {
                                 if let Some((text, _)) = menu.alts.get(idx).cloned() {
-                                    st.session.replace_nova_block(
-                                        menu.visible_idx,
-                                        menu.start,
-                                        menu.end,
-                                        &text,
-                                    );
+                                    if let KeyAction::EatAndCommit { committed_text, .. } = st
+                                        .session
+                                        .pick_nova_choice(menu.visible_idx, menu.start, menu.end, &text)
+                                    {
+                                        resp.commit_text = committed_text;
+                                    }
                                 }
                             }
                             resp.eaten = true;
@@ -3678,10 +3786,39 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                         }
                     }
 
+                    // 整句输入模式：数字键按整句面板显示的备选编号选择（星语 find_choice / choose 语义），
+                    // 备选覆盖整段输入时直接上屏；否则只固定该词块。不能再走旧候选列表的同序号上屏。
+                    let mut digit_handled = false;
+                    if !alt_handled
+                        && !req.ctrl
+                        && !req.alt
+                        && !req.shift
+                        && !st.session.input_buffer.is_empty()
+                        && (0x31..=0x39).contains(&vk)
+                        && st.persistent_cfg.candidate_mode == CandidateMode::Sentence
+                    {
+                        match apply_nova_panel_digit(st, (vk - 0x30) as usize) {
+                            NovaPanelDigitOutcome::NotHandled => {}
+                            NovaPanelDigitOutcome::Handled => {
+                                resp.eaten = true;
+                                need_ui_sync = true;
+                                digit_handled = true;
+                            }
+                            NovaPanelDigitOutcome::Commit(text) => {
+                                resp.commit_text = text;
+                                resp.eaten = true;
+                                need_ui_sync = true;
+                                digit_handled = true;
+                            }
+                        }
+                    }
+
                     // 单 Delete：忘掉当前高亮候选的个人记忆（微软拼音 / 搜狗 / QQ 都是这个习惯）。
                     // 只删个人记忆，系统词库里的词删不掉；删到后按新词库重排，候选随响应推回宿主。
                     // 光标在编码中间时这里返回 false，继续往下走正常的删字母逻辑。
-                    if !alt_handled && try_delete_candidate_memory(st, vk, req.shift, req.ctrl, req.alt) {
+                    if digit_handled {
+                        // 整句面板数字键已处理
+                    } else if !alt_handled && try_delete_candidate_memory(st, vk, req.shift, req.ctrl, req.alt) {
                         resp.eaten = true;
                         need_ui_sync = true;
                     } else if req.ctrl && !req.alt && vk == 0x20 {
@@ -4684,7 +4821,13 @@ unsafe extern "system" fn wnd_proc_cand(
             if let Ok(mut guard) = GLOBAL_STATE.lock() {
                 if let Some(st) = guard.as_mut() {
                     let (w, h) = cand_cur_size();
-                    st.cand_pos = candidate_window_pos(x, y, w, h);
+                    let sentence_mode =
+                        st.persistent_cfg.candidate_mode == CandidateMode::Sentence;
+                    st.last_caret = Some((x, y));
+                    let (px, py, upward) =
+                        candidate_window_pos_ex(x, y, w, h, sentence_mode);
+                    st.cand_pos = (px, py);
+                    st.cand_upward = upward;
                 }
             }
             INPROC_ANCHOR_VALID.store(true, Ordering::Relaxed);
@@ -4847,12 +4990,12 @@ unsafe extern "system" fn wnd_proc_cand(
                         CandHitZone::NovaAlt(idx) => {
                             if let Some(menu) = st.nova_alt_menu.take() {
                                 if let Some((text, _)) = menu.alts.get(idx).cloned() {
-                                    st.session.replace_nova_block(
-                                        menu.visible_idx,
-                                        menu.start,
-                                        menu.end,
-                                        &text,
-                                    );
+                                    if let KeyAction::EatAndCommit { committed_text, .. } = st
+                                        .session
+                                        .pick_nova_choice(menu.visible_idx, menu.start, menu.end, &text)
+                                    {
+                                        text_to_send = Some(committed_text);
+                                    }
                                 }
                             }
                         }
@@ -4936,12 +5079,12 @@ unsafe extern "system" fn wnd_proc_cand(
                             });
                             if let Some(menu) = menu {
                                 if let Some((text, _)) = menu.alts.get(idx).cloned() {
-                                    st.session.replace_nova_block(
-                                        menu.visible_idx,
-                                        menu.start,
-                                        menu.end,
-                                        &text,
-                                    );
+                                    if let KeyAction::EatAndCommit { committed_text, .. } = st
+                                        .session
+                                        .pick_nova_choice(menu.visible_idx, menu.start, menu.end, &text)
+                                    {
+                                        text_to_send = Some(committed_text);
+                                    }
                                 }
                             }
                         }
@@ -9221,6 +9364,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             nova_alt_menu: None,
             status_hover: StatusHitZone::None,
             cand_pos: init_cand_pos,
+            cand_upward: false,
+            last_caret: None,
             status_pos: init_status_pos,
             dragging_status: None,
             status_drag_moved: false,
