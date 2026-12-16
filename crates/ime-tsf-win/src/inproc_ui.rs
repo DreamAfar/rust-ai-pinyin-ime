@@ -190,6 +190,8 @@ struct OverlayState {
     /// 上次计算窗口尺寸时用的屏幕可用宽度（物理像素），paint 复用同一值保证
     /// 尺寸与绘制/截断完全一致。
     layout_max_w: i32,
+    /// 当前是否以「整句面板」透明分层窗呈现（`WS_EX_LAYERED` + 逐像素 alpha）。
+    layered: bool,
 }
 
 impl Default for OverlayState {
@@ -206,6 +208,7 @@ impl Default for OverlayState {
             font_key: (String::new(), 0, 0, 0),
             scale: 100,
             layout_max_w: 0,
+            layered: false,
         }
     }
 }
@@ -549,7 +552,36 @@ unsafe extern "system" fn overlay_wnd_proc(
             let hdc = BeginPaint(hwnd, &mut ps);
             if hdc != 0 {
                 let state = OVERLAY.lock().unwrap();
-                paint(hdc, hwnd, &state);
+                if state.layered {
+                    // 星语整句面板：透明分层窗，逐像素 alpha 呈现（无白色整窗底/边框）。
+                    let view = build_view(&state.overlay);
+                    if view.nova_panel.is_some() {
+                        let mut rc: Rect = zeroed();
+                        let max_w = if state.layout_max_w > 0 {
+                            state.layout_max_w
+                        } else if GetClientRect(hwnd, &mut rc) != 0 {
+                            rc.right.max(1)
+                        } else {
+                            1
+                        };
+                        let layout = layout_state(&state, &view, max_w);
+                        let theme: &CandTheme = &view.appearance.theme;
+                        let mut wr = [0i32; 4];
+                        GetWindowRect(hwnd, wr.as_mut_ptr());
+                        cand_ui::present_cand_layered(
+                            hwnd,
+                            (wr[0], wr[1]),
+                            &view,
+                            &layout,
+                            &state.fonts,
+                            theme,
+                            state.scale,
+                            100,
+                        );
+                    }
+                } else {
+                    paint(hdc, hwnd, &state);
+                }
             }
             EndPaint(hwnd, &ps);
             0
@@ -1135,7 +1167,7 @@ pub fn update_overlay(
     // 尺寸必须用真实字体实测（不再用 est_text_w 估算），否则拼音音节多时窗口偏窄会裁字。
     let wa = work_area_for(anchor.0, anchor.1);
     let max_w = ((wa.right - wa.left) - px(24, scale)).max(px(160, scale));
-    let (size, y) = {
+    let (size, y, layered_changed, layered_now) = {
         let mut state = OVERLAY.lock().unwrap();
         state.overlay = overlay;
         // 字号/字体族设置或 DPI 变化后重建字体（ensure_window 快路径不会处理这些）。
@@ -1143,6 +1175,10 @@ pub fn update_overlay(
         let view = build_view(&state.overlay);
         let layout = unsafe { layout_state(&state, &view, max_w) };
         state.layout_max_w = max_w;
+        // 整句面板走透明分层窗；普通候选栏保持原来的 GDI 窗口。
+        let layered_now = view.nova_panel.is_some();
+        let layered_changed = state.layered != layered_now;
+        state.layered = layered_now;
         debug_log_overlay(&format!(
             "layout scale={} max_w={} w={} h={} syls={} caret={:?} pinned={:?} cands={:?}",
             scale,
@@ -1155,8 +1191,13 @@ pub fn update_overlay(
             view.candidates.iter().map(|c| c.text.as_str()).collect::<Vec<_>>()
         ));
         let y = choose_overlay_y(wa, anchor, layout.h);
-        ((layout.w, layout.h), y)
+        ((layout.w, layout.h), y, layered_changed, layered_now)
     };
+    if layered_changed {
+        unsafe {
+            cand_ui::set_window_layered(hwnd, layered_now);
+        }
+    }
     // 先把窗口定位到光标处并设好尺寸，最后才显示。
     // 旧顺序是 MoveWindow(hwnd,0,0,...) → ShowWindow → place_window，
     // 窗口会先在屏幕左上角以目标尺寸显示一帧，再被挪到光标处 —— 每敲一个键

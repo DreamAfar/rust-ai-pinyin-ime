@@ -17,7 +17,7 @@ use crate::cand_theme::CandTheme;
 use crate::tsf_com::OverlayAppearance;
 use std::ffi::c_void;
 use std::mem::zeroed;
-use std::ptr::null;
+use std::ptr::{null, null_mut};
 
 use std::sync::OnceLock;
 
@@ -1102,6 +1102,199 @@ extern "system" {
     fn GetTextExtentPoint32W(hdc: Hdc, text: *const u16, len: i32, size: *mut Size) -> i32;
     fn RoundRect(hdc: Hdc, l: i32, t: i32, r: i32, b: i32, w: i32, h: i32) -> i32;
     fn Ellipse(hdc: Hdc, l: i32, t: i32, r: i32, b: i32) -> i32;
+    fn CreateDIBSection(
+        hdc: Hdc,
+        bmi: *const BitmapInfo,
+        usage: u32,
+        bits: *mut *mut c_void,
+        section: isize,
+        offset: u32,
+    ) -> isize;
+    fn GdiFlush() -> i32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn UpdateLayeredWindow(
+        hwnd: isize,
+        hdc_dst: Hdc,
+        ppt_dst: *const PointI,
+        psize: *const SizeI,
+        hdc_src: Hdc,
+        ppt_src: *const PointI,
+        cr_key: u32,
+        pblend: *const BlendFunction,
+        dw_flags: u32,
+    ) -> i32;
+    // 用 32 位版本：x86 的 user32 不导出 *LongPtrW（它只是头文件宏）。
+    fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
+    fn SetWindowLongW(hwnd: isize, index: i32, value: i32) -> i32;
+    fn SetWindowPos(
+        hwnd: isize,
+        after: isize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> i32;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PointI {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SizeI {
+    cx: i32,
+    cy: i32,
+}
+
+#[repr(C)]
+struct BlendFunction {
+    blend_op: u8,
+    blend_flags: u8,
+    source_constant_alpha: u8,
+    alpha_format: u8,
+}
+
+#[repr(C)]
+struct BitmapInfoHeader {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_x_pels_per_meter: i32,
+    bi_y_pels_per_meter: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32,
+}
+
+#[repr(C)]
+struct BitmapInfo {
+    bmi_header: BitmapInfoHeader,
+    bmi_colors: [u32; 1],
+}
+
+const GWL_EXSTYLE: i32 = -20;
+const WS_EX_LAYERED: i32 = 0x0008_0000;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOZORDER: u32 = 0x0004;
+const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_FRAMECHANGED: u32 = 0x0020;
+const ULW_ALPHA: u32 = 0x02;
+
+/// 给窗口加/去 `WS_EX_LAYERED`。整句面板用逐像素 alpha 分层窗口（透明底），
+/// 普通候选栏仍是原来的 GDI 窗口，切回时要去掉这个样式。
+pub unsafe fn set_window_layered(hwnd: isize, on: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+    let want = if on {
+        ex | WS_EX_LAYERED
+    } else {
+        ex & !WS_EX_LAYERED
+    };
+    if want != ex {
+        SetWindowLongW(hwnd, GWL_EXSTYLE, want);
+        SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+/// 把整句面板以逐像素 alpha 的分层窗口呈到屏幕：透明底，只有字母行、词块 chip、
+/// 备选格这些元素可见（对齐星语 `card_ = false`：整句面板没有整窗卡片底）。
+///
+/// GDI/GDI+ 画到 32 位 DIB 时不会写 alpha，这里约定「纯黑 = 透明」：
+/// 先把 DIB 清黑，画完再把非黑像素标成不透明（`nova_focus_text` 已避开纯黑）。
+/// 返回 false 表示创建 DIB/提交失败，调用方应退回普通绘制。
+pub unsafe fn present_cand_layered(
+    hwnd: isize,
+    screen_pos: (i32, i32),
+    view: &CandView,
+    layout: &CandLayout,
+    fonts: &CandFonts,
+    theme: &CandTheme,
+    scale: i32,
+    opacity_percent: i32,
+) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let w = layout.w.max(1);
+    let h = layout.h.max(1);
+    let bmi = BitmapInfo {
+        bmi_header: BitmapInfoHeader {
+            bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+            bi_width: w,
+            bi_height: -h, // 负数 = top-down
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: 0, // BI_RGB
+            bi_size_image: 0,
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        },
+        bmi_colors: [0],
+    };
+    let mut bits: *mut c_void = null_mut();
+    let hbm = CreateDIBSection(0, &bmi, 0, &mut bits, 0, 0);
+    if hbm == 0 || bits.is_null() {
+        return false;
+    }
+    let mem_dc = CreateCompatibleDC(0);
+    if mem_dc == 0 {
+        DeleteObject(hbm);
+        return false;
+    }
+    let old_bm = SelectObject(mem_dc, hbm);
+    std::ptr::write_bytes(bits as *mut u8, 0, (w as usize) * (h as usize) * 4);
+    paint_cand(mem_dc, view, layout, fonts, theme, scale, false);
+    GdiFlush();
+    // 纯黑像素 → alpha=0（透明），其余像素 → alpha=255（不透明，颜色保持）。
+    let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (w as usize) * (h as usize));
+    for px in pixels.iter_mut() {
+        let rgb = *px & 0x00FF_FFFF;
+        *px = if rgb == 0 { 0 } else { 0xFF00_0000 | rgb };
+    }
+    let pt_dst = PointI {
+        x: screen_pos.0,
+        y: screen_pos.1,
+    };
+    let size = SizeI { cx: w, cy: h };
+    let pt_src = PointI { x: 0, y: 0 };
+    let alpha = ((opacity_percent.clamp(0, 100) * 255) / 100) as u8;
+    let blend = BlendFunction {
+        blend_op: 0,   // AC_SRC_OVER
+        blend_flags: 0,
+        source_constant_alpha: alpha,
+        alpha_format: 1, // AC_SRC_ALPHA
+    };
+    let ok = UpdateLayeredWindow(
+        hwnd, 0, &pt_dst, &size, mem_dc, &pt_src, 0, &blend, ULW_ALPHA,
+    ) != 0;
+    SelectObject(mem_dc, old_bm);
+    DeleteObject(hbm);
+    DeleteDC(mem_dc);
+    ok
 }
 
 #[repr(C)]
@@ -1532,16 +1725,15 @@ unsafe fn paint_nova_panel(
     s: i32,
     chrome: bool,
 ) {
-    let (w, h) = (layout.w, layout.h);
     let chip_pad = px(8, s);
     let link_h = px(3, s);
     let share_h = px(13, s);
     let bus_gap = px(5, s);
     let spine_offset = px(10, s);
     let branch_indent = px(6, s);
-    if chrome {
-        fill_round(hdc, 0, 0, w, h, px(10, s), theme.bg, theme.border);
-    }
+    // 整句面板没有整窗卡片底（星语 layout.cc: card_ = block_count == 0 && !letters_only）：
+    // 只有字母行、词块、备选格各自着色，其余区域透明。
+    let _ = chrome;
     SetBkMode(hdc, TRANSPARENT);
 
     // 按变体类型取矩形（忽略 payload），payload 即词块/字母/备选下标。
@@ -1822,8 +2014,9 @@ pub unsafe fn paint_cand(
     let radius_panel = px(app.corner_radius.max(4), s);
 
     // 面板底：chrome=true 自绘圆角底 + 描边；chrome=false 由调用方先铺底并画外框
-    // （服务浮窗的 DWM 圆角 / fallback 边框画在共享绘制之外，这里不能再盖一次底）
-    if chrome {
+    // （服务浮窗的 DWM 圆角 / fallback 边框画在共享绘制之外，这里不能再盖一次底）。
+    // 星语整句面板是透明浮层，不画整窗底/描边，交给逐像素 alpha 分层窗呈现。
+    if chrome && view.nova_panel.is_none() {
         fill_round(hdc, 0, 0, w, h, radius_panel, theme.bg, theme.border);
     }
     SetBkMode(hdc, TRANSPARENT);

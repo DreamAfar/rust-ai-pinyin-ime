@@ -1157,6 +1157,8 @@ const STATUS_AUTOHIDE_TIMER_ID: usize = 0x5EEF;
 const STATUS_AUTOHIDE_DELAY_MS: u32 = 2500;
 
 static CAND_CUR_W: AtomicI32 = AtomicI32::new(CAND_W);
+/// 候选浮窗当前是否以「整句面板」透明分层窗呈现（逐像素 alpha，无白色整窗底）。
+static CAND_LAYERED: AtomicBool = AtomicBool::new(false);
 static CAND_CUR_H: AtomicI32 = AtomicI32::new(CAND_H);
 /// 收缩为小方块时停靠的边：0 = 无，1 = 左，2 = 右，3 = 上
 static STATUS_DOCK_SIDE: AtomicI32 = AtomicI32::new(0);
@@ -3336,6 +3338,7 @@ unsafe fn select_inproc_registration() {
 unsafe fn sync_ui_windows() {
     select_inproc_registration();
     let mut show_cand = false;
+    let mut sentence_panel = false;
     let mut cand_pos = (0, 0);
     let mut cand_size = cand_cur_size();
     let mut status_pos = (0, 0);
@@ -3359,6 +3362,7 @@ unsafe fn sync_ui_windows() {
                 let vertical =
                     st.persistent_cfg.candidate_layout == CandidateLayout::Vertical;
                 let view = build_cand_view(st, &vm, ghost.as_deref(), CandHitZone::None, vertical);
+                sentence_panel = view.nova_panel.is_some();
                 let (w, h, spots) = compute_cand_layout(&view);
                 if let Ok(mut g) = CAND_LAYOUT.lock() {
                     *g = spots;
@@ -3441,7 +3445,15 @@ unsafe fn sync_ui_windows() {
                 cand_size.1,
                 SWP_NOACTIVATE,
             );
-            apply_cand_window_style(hwnd_cand, &cand_app());
+            CAND_LAYERED.store(sentence_panel, Ordering::Relaxed);
+            if sentence_panel {
+                // 整句面板：透明分层窗，外框/底色由逐像素 alpha 决定，不需要窗口区域裁剪。
+                cand_ui::set_window_layered(hwnd_cand, true);
+                SetWindowRgn(hwnd_cand, 0, 1);
+            } else {
+                cand_ui::set_window_layered(hwnd_cand, false);
+                apply_cand_window_style(hwnd_cand, &cand_app());
+            }
             ShowWindow(hwnd_cand, SW_SHOWNOACTIVATE);
             InvalidateRect(hwnd_cand, null(), 0);
         } else if IsWindowVisible(hwnd_cand) != 0 {
@@ -3461,6 +3473,11 @@ unsafe fn sync_ui_windows() {
 /// `SetWindowRgn` 的圆角矩形区域（边缘是硬边，但半径可以自己定）。
 unsafe fn apply_cand_window_style(hwnd: isize, app: &CandidateAppearance) {
     if hwnd == 0 {
+        return;
+    }
+    // 整句面板是逐像素 alpha 分层窗：不能调用 SetLayeredWindowAttributes/SetWindowRgn，
+    // 否则会把 UpdateLayeredWindow 的透明通道冲掉、或把面板裁成整块矩形。
+    if CAND_LAYERED.load(Ordering::Relaxed) {
         return;
     }
     let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -4898,6 +4915,50 @@ unsafe extern "system" fn wnd_proc_cand(
             let (cw, ch) = cand_cur_size();
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc_screen = BeginPaint(hwnd, &mut ps);
+            // 整句面板：透明分层窗（逐像素 alpha 呈现），不画白色整窗底与边框。
+            if CAND_LAYERED.load(Ordering::Relaxed) {
+                let mut presented = false;
+                if let Ok(guard) = GLOBAL_STATE.lock() {
+                    if let Some(st) = guard.as_ref() {
+                        let session = &st.session;
+                        let hover = st.cand_hover;
+                        let vm = session.build_view_model();
+                        let vertical =
+                            st.persistent_cfg.candidate_layout == CandidateLayout::Vertical;
+                        let ghost = if session.input_buffer.is_empty() {
+                            session.pending_ghost_text.as_deref()
+                        } else {
+                            None
+                        };
+                        if ghost.is_some() || vm.visible {
+                            let view = build_cand_view(st, &vm, ghost, hover, vertical);
+                            if view.nova_panel.is_some() {
+                                let layout = layout_cand_view(&view);
+                                let theme = cand_theme();
+                                let cf = cand_fonts_from_ui(ui_fonts());
+                                let mut wr: RECT = std::mem::zeroed();
+                                GetWindowRect(hwnd, &mut wr);
+                                let opacity =
+                                    st.persistent_cfg.candidate_appearance.opacity as i32;
+                                presented = cand_ui::present_cand_layered(
+                                    hwnd,
+                                    (wr.left, wr.top),
+                                    &view,
+                                    &layout,
+                                    &cf,
+                                    &theme,
+                                    100,
+                                    opacity,
+                                );
+                            }
+                        }
+                    }
+                }
+                if presented {
+                    EndPaint(hwnd, &ps);
+                    return 0;
+                }
+            }
             let hdc = CreateCompatibleDC(hdc_screen);
             let hbm = CreateCompatibleBitmap(hdc_screen, cw, ch);
             let old_bm = SelectObject(hdc, hbm);
@@ -7953,7 +8014,7 @@ unsafe extern "system" fn wnd_proc_settings(
             };
 
             // 页签 0：候选栏模式 + 排列方式
-            let mut btn_mode_trad = btn(
+            let btn_mode_trad = btn(
                 "传统模式",
                 IN_L,
                 162,
@@ -7963,7 +8024,7 @@ unsafe extern "system" fn wnd_proc_settings(
                 PAGE_CAND,
             );
             tag_tab(btn_mode_trad, CAND_TAB_LAYOUT as u8);
-            let mut btn_mode_sent = btn(
+            let btn_mode_sent = btn(
                 "整句输入模式",
                 IN_L + (IN_R - IN_L - 8) / 2 + 8,
                 162,

@@ -144,7 +144,9 @@ impl Default for CandTheme {
             nova_focus: rgb(0xf5, 0xc5, 0x18),
             // 与星语 nova-ui 默认深色主题（model.cc nova_ui_default_color / dark.yaml）一致。
             nova_chip_text: rgb(0xff, 0xff, 0xff), // chip_text 白
-            nova_focus_text: rgb(0x00, 0x00, 0x00), // focus_text 黑
+            // 视觉上是黑，但不用纯黑 #000000：整句面板用「黑色=透明」的逐像素
+            // alpha 通道呈现，纯黑文字会在透明底上被抠出洞。
+            nova_focus_text: rgb(0x01, 0x01, 0x01), // focus_text 黑（避开透明键色）
             nova_alt_fill: rgb(0x29, 0x29, 0x29),   // alt_fill #292929 深灰（备选格 + 字母行底）
             nova_share: rgb(0x80, 0x80, 0x80),      // share #808080
             nova_branch: rgb(0x8c, 0x8c, 0x8c),     // branch #8c8c8c
