@@ -500,6 +500,44 @@ fn strip_whitespace(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+/// 为 Nova 生成的整句候选构造两套 span。
+///
+/// 两套 span 的坐标系不同，绝不能共用一份：
+/// - `segment_spans`（整句分段 / 鼠标点击换词）：start/end 是**生成汉字串**的字节偏移，
+///   一个汉字 3 字节，按 `byte += ch.len_utf8()` 递进。
+/// - `syllable_spans`（编码行音节切分）：start/end 是**输入按键串**的字节偏移
+///   （小鹤 / 自然码下每个音节 2 键）。必须沿用规则候选 `src` 的按键坐标，只把
+///   显示文本换成生成汉字。若误用汉字坐标，Nova 候选成为首选后
+///   `build_view_model` 会按超出 input_buffer 长度的偏移截断音节，
+///   表现为「编码显示对不上」「打字过程中编码时长时短」。
+fn build_nova_candidate_spans(
+    generated_text: &str,
+    src_spans: &[SegmentSpan],
+) -> (Vec<SegmentSpan>, Vec<SegmentSpan>) {
+    let mut byte = 0usize;
+    let mut segment_spans = Vec::with_capacity(src_spans.len());
+    let mut syllable_spans = Vec::with_capacity(src_spans.len());
+    for (ch, src) in generated_text.chars().zip(src_spans.iter()) {
+        let start = byte;
+        byte += ch.len_utf8();
+        segment_spans.push(SegmentSpan::with_pinyin(
+            start,
+            byte,
+            ch.to_string(),
+            src.code_key.clone(),
+            src.pinyin.clone(),
+        ));
+        syllable_spans.push(SegmentSpan::with_pinyin(
+            src.start,
+            src.end,
+            ch.to_string(),
+            src.code_key.clone(),
+            src.pinyin.clone(),
+        ));
+    }
+    (segment_spans, syllable_spans)
+}
+
 /// TSF 文本输入会话状态机（遵循主流输入法标准逻辑：拼音光标移动 + 光标处直接增删改拼音 + 光标音节联动选词）
 pub struct KeySession {
     pub core: ImeCoreEngine,
@@ -1711,19 +1749,8 @@ impl KeySession {
                 if nova_gpt2_mode && nova_promoted.is_none() {
                     nova_promoted = Some(generated.text.clone());
                 }
-                let mut byte = 0usize;
-                let mut new_spans = Vec::with_capacity(spans.len());
-                for (ch, src) in generated.text.chars().zip(spans.iter()) {
-                    let start = byte;
-                    byte += ch.len_utf8();
-                    new_spans.push(SegmentSpan::with_pinyin(
-                        start,
-                        byte,
-                        ch.to_string(),
-                        src.code_key.clone(),
-                        src.pinyin.clone(),
-                    ));
-                }
+                let (new_segment_spans, new_syllable_spans) =
+                    build_nova_candidate_spans(&generated.text, spans);
                 let segments = generated
                     .text
                     .chars()
@@ -1752,8 +1779,8 @@ impl KeySession {
                         ),
                         pronunciation_hint: None,
                         segments,
-                        segment_spans: new_spans.clone(),
-                        syllable_spans: new_spans,
+                        segment_spans: new_segment_spans,
+                        syllable_spans: new_syllable_spans,
                     },
                 );
             }
@@ -2607,6 +2634,47 @@ mod tests {
     use super::*;
     use ime_lexicon::CompiledLexicon;
     use std::path::PathBuf;
+
+    /// 回归「编码显示对不上 / 时长时短」：Nova 候选的 syllable_spans 必须用
+    /// 输入按键坐标（每音节 2 键），而不是生成汉字的 3 字节坐标。
+    /// 长句（如 14 音节）用错坐标会超出 input_buffer 长度被截断，编码显示不全。
+    #[test]
+    fn nova_candidate_syllable_spans_use_key_coordinates() {
+        // 小鹤双拼 "mogfuidjlihxxbjijbdsuivhbmgg" = 14 音节 × 2 键 = 28 字节
+        let code = "mogfuidjlihxxbjijbdsuivhbmgg";
+        let generated = "摩根士丹利华鑫基金董事长变更"; // 14 个汉字
+        assert_eq!(code.len(), 28);
+        assert_eq!(generated.chars().count(), 14);
+        let src_spans: Vec<SegmentSpan> = generated
+            .chars()
+            .enumerate()
+            .map(|(i, _)| {
+                SegmentSpan::with_pinyin(
+                    i * 2,
+                    i * 2 + 2,
+                    "",
+                    &code[i * 2..i * 2 + 2],
+                    "",
+                )
+            })
+            .collect();
+        let (seg, syl) = build_nova_candidate_spans(generated, &src_spans);
+        assert_eq!(seg.len(), 14);
+        assert_eq!(syl.len(), 14);
+        // 编码行 span 必须连续覆盖 input_buffer 的 [0, 28)，每音节 2 字节。
+        let mut cursor = 0usize;
+        for (i, span) in syl.iter().enumerate() {
+            assert_eq!(span.start, i * 2, "第 {i} 个音节起点应为按键坐标 {}", i * 2);
+            assert_eq!(span.end, i * 2 + 2);
+            assert_eq!(span.start, cursor, "编码 span 必须连续，否则编码行会被判为不完整");
+            cursor = span.end;
+        }
+        assert_eq!(cursor, code.len(), "编码 span 必须覆盖整个输入缓冲");
+        // 整句分段 span 则用汉字字节坐标（每字 3 字节），与编码 span 不同。
+        assert_eq!(seg.last().unwrap().end, generated.len());
+        assert!(seg.last().unwrap().end > syl.last().unwrap().end,
+                "汉字坐标与按键坐标必须分开，不能共用一份 span");
+    }
 
     /// 回归「第一次打候选不刷新、第二次才生效」：
     /// Nova 调度器会因模式切换 / 设置变更被反复 set_nova_generator 重建，
