@@ -251,6 +251,9 @@ impl ImePersistentConfig {
                     }
                     cfg.ai_config.sanitize_local_only();
                     cfg.nova_config.clamp();
+                    // 旧版本默认 min_syllables=3，导致单字/双字输入不走 Nova、整句面板无法出现；
+                    // 星语对单音节同样给出词块与同音备选，这里统一迁移为 1。
+                    cfg.nova_config.min_syllables = 1;
                     cfg.candidate_appearance.clamp();
                     cfg.normalize_model_mode();
                     return cfg;

@@ -113,7 +113,9 @@ impl Default for NovaConfig {
             // 星语 v1 活跃敲键用 20、停顿重排用 32；默认取 20。
             beam_width: 20,
             top_chars_per_syllable: 24,
-            min_syllables: 3,
+            // 星语单字/双字也走整句模型（单音节 `yi` 也要给出词块和同音备选），
+            // 因此不再以 3 音节为门槛。
+            min_syllables: 1,
             max_syllables: 24,
             char_prior_weight: 0.12,
             engine: NovaEngine::PinyinGeneration,
