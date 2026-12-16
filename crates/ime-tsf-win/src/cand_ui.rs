@@ -34,7 +34,10 @@ pub const T_RIGHT: u32 = 0x0000_0002;
 const DT_NOPREFIX: u32 = 0x0000_0800;
 const DT_SINGLELINE: u32 = 0x0000_0020;
 const DT_VCENTER: u32 = 0x0000_0004;
-const DT_CALCRECT: u32 = 0x0000_1000;
+// Win32: DT_CALCRECT = 0x400；0x1000 是 DT_INTERNAL。
+// 写错时 DrawTextW 不会计算宽度，measure_text 恒返 0，
+// 窗口宽度只剩固定开销，候选文字会被 DT_END_ELLIPSIS 提前截断。
+const DT_CALCRECT: u32 = 0x0000_0400;
 /// 不带省略号的行绘制：编码音节 / 分隔符 / 整句分段都很短，窗口宽度已按
 /// 完整文本计算过，绝不能因为 1~2px 的 GDI 舍入差就被画成 `...`。
 pub const T_LINE_FULL: u32 = DT_SINGLELINE | DT_VCENTER;
@@ -1686,6 +1689,18 @@ mod tests {
             l.w - 18
         );
         assert!(c0.rect.width() > est(FontKind::Cand, "真机体验需要时"));
+    }
+
+    #[test]
+    fn real_gdi_measure_returns_text_width_not_zero() {
+        // DT_CALCRECT 必须是 0x400；写成 0x1000（DT_INTERNAL）时 DrawTextW 不量宽，
+        // 所有 measure 返回 0，窗口宽度只剩固定开销，长候选会被提前画成 "..."。
+        let fonts = unsafe { CandFonts::build(&OverlayAppearance::default(), 100) };
+        let dc = unsafe { MeasureDc::new(&fonts) };
+        let w = unsafe { dc.width(&fonts, FontKind::Cand, "候选窗还是会省略显示") };
+        assert!(w > 100, "中文候选实测宽度异常：{w}");
+        let p = unsafe { dc.width(&fonts, FontKind::Pinyin, "hz") };
+        assert!(p > 8, "编码实测宽度异常：{p}");
     }
 
     #[test]

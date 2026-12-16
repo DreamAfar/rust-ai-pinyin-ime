@@ -24,7 +24,7 @@
 #define MyTipDir "RustAIPinyin"
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.12"
+  #define MyAppVersion "0.2.13"
 #endif
 
 ; build_installer.ps1 会把组装好的目录绝对路径传进来
