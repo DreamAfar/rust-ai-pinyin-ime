@@ -138,13 +138,13 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         return created
     }
 
-    /// 候选样式切换：经典候选栏与星语词块行互斥，切回经典或离开组字态时收起备选浮层。
-    func setCandidateStyle(_ style: IMESettings.CandidateStyle, composing: Bool) {
+    /// 候选样式切换：经典候选栏与星语词块行互斥。
+    /// 这里只记样式，显隐统一交给 `updateVisibility()`：以前这里直接改 `isHidden`，
+    /// 空闲态 `isComposing` 值没变时其 didSet 不跑，经典候选栏就残留在工具栏上叠加。
+    func setCandidateStyle(_ style: IMESettings.CandidateStyle) {
+        let changed = novaStyleActive != (style == .nova)
         novaStyleActive = style == .nova
-        let showNova = novaStyleActive && composing
-        barIfLoaded?.isHidden = showNova
-        novaBarIfLoaded?.isHidden = !showNova
-        if !showNova { novaOverlayIfLoaded?.close() }
+        if changed { updateVisibility() }
     }
 
     var grid: CandidateGridView {
@@ -548,10 +548,14 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         toolbar.isHidden = isComposing || showSymbols
         if isComposing {
             _ = strip
-            _ = bar
+            // 组字态按当前候选样式只加载用到的那条候选视图，另一条根本不建
+            _ = novaStyleActive ? novaBar : bar
         }
         stripIfLoaded?.isHidden = !isComposing
-        barIfLoaded?.isHidden = !isComposing
+        // 经典候选栏与星语词块行同框互斥；显隐只在这里定，setCandidateStyle 不再插手
+        barIfLoaded?.isHidden = !isComposing || novaStyleActive
+        novaBarIfLoaded?.isHidden = !isComposing || !novaStyleActive
+        if !isComposing || !novaStyleActive { novaOverlayIfLoaded?.close() }
         // 展开按钮只在组合态、且真有候选时出现
         let showExpand = isComposing && isExpandAvailable
         expandButton.isHidden = !showExpand

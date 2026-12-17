@@ -405,7 +405,8 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
     private func currentItems() -> [Item] {
         var items: [Item] = [.mode(.apple), .mode(.local), .mode(.nova), .mode(.off)]
         if state.settings.aiMode == .nova { items.append(.novaModel) }
-        items.append(contentsOf: [.scheme, .toggle(.splitKeyboard)])
+        // 候选样式紧跟方案：打字时最常想切的就是它，别埋到第二页去
+        items.append(contentsOf: [.scheme, .toggle(.candidateStyle), .toggle(.splitKeyboard)])
         items.append(contentsOf: [
             .toggle(.emoji), .toggle(.typoCorrection), .toggle(.keyClickSound),
             .toggle(.haptics), .toggle(.syllablePinyin), .toggle(.spaceArcFan),

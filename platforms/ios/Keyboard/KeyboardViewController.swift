@@ -832,7 +832,7 @@ final class KeyboardViewController: UIInputViewController {
 
         // 候选样式由快捷设置切换：经典候选栏 / 星语整句词块行，两者同框不同时可见
         novaOpenedBlock = nil
-        rootView.setCandidateStyle(settings.candidateStyle, composing: composing)
+        rootView.setCandidateStyle(settings.candidateStyle)
 
         // 候选字号：候选栏和展开网格各存一份，两个都只在自己已经建出来时更新
         let candidateScale = CGFloat(settings.candidateFontScale.multiplier)
