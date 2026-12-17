@@ -1232,6 +1232,75 @@ struct UiFonts {
 static CAND_APP: Mutex<Option<CandidateAppearance>> = Mutex::new(None);
 /// 候选词/拼音字体随外观设置重建；只有字体族或两个字号变了才重建
 static UI_FONTS_DYN: Mutex<Option<(FontKey, UiFonts)>> = Mutex::new(None);
+/// 候选窗所在显示器的 DPI（96 = 100%）。候选窗按 PER_MONITOR_AWARE_V2 创建、按物理像素
+/// 渲染：整句面板走 `UpdateLayeredWindow` 提交位图，若窗口仍是 DPI 未感知的，系统会把
+/// 1x 位图整体拉伸（200% 下是最近邻 2 倍放大），文字发虚并带锯齿。
+static CAND_DPI: AtomicUsize = AtomicUsize::new(96);
+/// 候选窗专用字体（按候选窗 DPI 建物理像素字号）；与状态栏/设置窗的逻辑字体分开缓存
+static CAND_FONTS_DYN: Mutex<Option<(FontKey, i32, CandFonts)>> = Mutex::new(None);
+
+/// 候选窗的 DPI 百分比（96 DPI = 100）。
+fn cand_scale() -> i32 {
+    let dpi = CAND_DPI.load(Ordering::Relaxed) as i32;
+    if dpi >= 48 {
+        (dpi * 100 / 96).max(100)
+    } else {
+        100
+    }
+}
+
+/// 物理像素尺寸 → 服务内部逻辑坐标尺寸（用于工作区避让、上下方向判定等逻辑坐标运算）。
+fn cand_phys_size_to_logical(w: i32, h: i32) -> (i32, i32) {
+    let s = cand_scale();
+    if s <= 100 {
+        return (w, h);
+    }
+    (
+        ((w as i64 * 100 + s as i64 - 1) / s as i64) as i32,
+        ((h as i64 * 100 + s as i64 - 1) / s as i64) as i32,
+    )
+}
+
+/// 服务内部逻辑坐标 → 候选窗物理像素坐标（仅用于窗口定位）。
+fn cand_logical_to_physical(x: i32, y: i32) -> (i32, i32) {
+    let s = cand_scale();
+    if s <= 100 {
+        return (x, y);
+    }
+    (
+        (x as f64 * s as f64 / 100.0).round() as i32,
+        (y as f64 * s as f64 / 100.0).round() as i32,
+    )
+}
+
+/// 当前候选窗物理尺寸换算回逻辑坐标尺寸。
+fn cand_logical_size() -> (i32, i32) {
+    let (w, h) = cand_cur_size();
+    cand_phys_size_to_logical(w, h)
+}
+
+/// 候选窗物理像素字体：字号随 `cand_scale()` 放大，与布局/绘制同一比例。
+fn cand_fonts() -> CandFonts {
+    let app = cand_app();
+    let key = font_key(&app);
+    let scale = cand_scale();
+    if let Ok(guard) = CAND_FONTS_DYN.lock() {
+        if let Some((cached, cached_scale, fonts)) = guard.as_ref() {
+            if *cached == key && *cached_scale == scale {
+                return *fonts;
+            }
+        }
+    }
+    let appearance = overlay_appearance_from(&app, false, CandidateMode::Sentence);
+    let fonts = unsafe { CandFonts::build(&appearance, scale) };
+    if let Ok(mut guard) = CAND_FONTS_DYN.lock() {
+        if let Some((_, _, old)) = guard.take() {
+            unsafe { old.delete() };
+        }
+        *guard = Some((key, scale, fonts));
+    }
+    fonts
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct FontKey {
@@ -1465,23 +1534,6 @@ unsafe fn build_ui_fonts(app: &CandidateAppearance) -> UiFonts {
     }
 }
 
-/// 从服务的 UiFonts 里取出共享渲染器需要的候选栏字体组合。
-fn cand_fonts_from_ui(f: UiFonts) -> CandFonts {
-    CandFonts {
-        pinyin: f.pinyin,
-        small: f.small,
-        small_b: f.small_b,
-        num: f.num,
-        cand: f.cand,
-        icon: f.icon,
-        arrow: f.arrow,
-        nova_body: f.nova_body,
-        nova_letter: f.nova_letter,
-        nova_label: f.nova_label,
-        nova_share: f.nova_share,
-    }
-}
-
 /// 用临时内存 DC 测量文本像素宽度（与绘制使用同一字体，保证热区与绘制严格一致）
 struct TextMeasurer {
     dc: isize,
@@ -1631,6 +1683,20 @@ fn to_logical(v: i32) -> i32 {
 }
 
 const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+const DPI_AWARENESS_CONTEXT_UNAWARE: isize = -1;
+
+/// 以 DPI 未感知上下文读取光标屏幕坐标（服务内部逻辑坐标）。
+/// 候选窗本身按 PER_MONITOR_AWARE_V2 创建，窗口过程执行时线程上下文可能被系统切成
+/// 物理像素，而 `st.cand_pos` 仍是逻辑坐标；拖动候选窗时必须统一按逻辑坐标计算。
+unsafe fn cursor_pos_service_coords() -> POINT {
+    let prev = set_thread_dpi_context(DPI_AWARENESS_CONTEXT_UNAWARE);
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    if prev != 0 {
+        set_thread_dpi_context(prev);
+    }
+    pt
+}
 
 /// 临时切换当前线程的 DPI 感知上下文，返回原来的值（0 = 系统太旧，不支持，调用方忽略即可）
 unsafe fn set_thread_dpi_context(ctx: isize) -> isize {
@@ -3241,15 +3307,16 @@ fn build_cand_view(
     }
 }
 
-/// 用共享布局算法计算服务浮窗尺寸与热区（`scale = 100`：服务进程候选窗是
-/// DPI 未感知坐标，系统统一拉伸）。
+/// 用共享布局算法计算服务浮窗尺寸与热区。
+/// 候选窗按 PER_MONITOR_AWARE_V2 创建、按物理像素渲染，因此这里用真实 DPI 比例和
+/// 物理像素字体布局（与宿主内候选窗完全一致），避免 1x 位图被系统拉伸成马赛克。
 unsafe fn layout_cand_view(view: &CandView) -> CandLayout {
-    let f = ui_fonts();
-    let cf = cand_fonts_from_ui(f);
+    let cf = cand_fonts();
     let m = TextMeasurer::new();
     let wa = get_work_area();
-    let max_w = (wa.right - wa.left) - 24;
-    cand_ui::layout_cand(view, 100, max_w, &|kind, text| m.width(cf.font(kind), text))
+    let s = cand_scale();
+    let max_w = ((wa.right - wa.left) * s / 100) - cand_ui::px(24, s);
+    cand_ui::layout_cand(view, s, max_w, &|kind, text| m.width(cf.font(kind), text))
 }
 
 /// 根据视图计算候选框尺寸与全部可点击热区。
@@ -3480,7 +3547,8 @@ unsafe fn sync_ui_windows() {
                 // 否则屏幕底部会沿用上一键的旧高度继续向下生长而被截断。
                 if sentence_panel {
                     if let Some((ax, ay)) = st.last_caret {
-                        let (_px, _py, upward) = candidate_window_pos_ex(ax, ay, w, h, true);
+                        let (mut lw, mut lh) = cand_phys_size_to_logical(w, h);
+                        let (_px, _py, upward) = candidate_window_pos_ex(ax, ay, lw, lh, true);
                         if upward != st.cand_upward {
                             st.cand_upward = upward;
                             let view2 = build_cand_view(
@@ -3494,8 +3562,11 @@ unsafe fn sync_ui_windows() {
                             w = w2;
                             h = h2;
                             spots = spots2;
+                            let l2 = cand_phys_size_to_logical(w, h);
+                            lw = l2.0;
+                            lh = l2.1;
                         }
-                        let (px2, py2, _) = candidate_window_pos_ex(ax, ay, w, h, true);
+                        let (px2, py2, _) = candidate_window_pos_ex(ax, ay, lw, lh, true);
                         st.cand_pos = (px2, py2);
                     }
                 }
@@ -3508,8 +3579,9 @@ unsafe fn sync_ui_windows() {
             }
             let (sw, sh) = current_status_size();
             st.status_pos = clamp_to_work_area(st.status_pos.0, st.status_pos.1, sw, sh);
+            let (cand_lw, cand_lh) = cand_phys_size_to_logical(cand_size.0, cand_size.1);
             st.cand_pos =
-                clamp_to_work_area(st.cand_pos.0, st.cand_pos.1, cand_size.0, cand_size.1);
+                clamp_to_work_area(st.cand_pos.0, st.cand_pos.1, cand_lw, cand_lh);
             cand_pos = st.cand_pos;
             status_pos = st.status_pos;
             hwnd_cand = st.hwnd_cand;
@@ -3571,11 +3643,13 @@ unsafe fn sync_ui_windows() {
     ));
     if hwnd_cand != 0 {
         if show_cand && !inproc_ui_active {
+            // 候选窗是 DPI 感知窗口：位置换算成物理像素，尺寸本身就是物理像素。
+            let (cand_phys_x, cand_phys_y) = cand_logical_to_physical(cand_pos.0, cand_pos.1);
             SetWindowPos(
                 hwnd_cand,
                 HWND_TOPMOST,
-                cand_pos.0,
-                cand_pos.1,
+                cand_phys_x,
+                cand_phys_y,
                 cand_size.0,
                 cand_size.1,
                 SWP_NOACTIVATE,
@@ -3641,7 +3715,7 @@ unsafe fn apply_cand_window_style(hwnd: isize, app: &CandidateAppearance) {
         return;
     }
     let (w, h) = cand_cur_size();
-    let d = app.corner_radius * 2;
+    let d = cand_ui::px(app.corner_radius, cand_scale()) * 2;
     let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
     if rgn != 0 {
         SetWindowRgn(hwnd, rgn, 1);
@@ -3765,7 +3839,7 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                     ));
                     if caret_valid {
                         st.last_caret = Some((caret_x, caret_y));
-                        let (cand_w, cand_h) = cand_cur_size();
+                        let (cand_w, cand_h) = cand_logical_size();
                         let sentence_mode =
                             st.persistent_cfg.candidate_mode == CandidateMode::Sentence;
                         let (px, py, upward) = candidate_window_pos_ex(
@@ -4850,7 +4924,7 @@ unsafe extern "system" fn wnd_proc_cand(
             }
             if let Ok(mut guard) = GLOBAL_STATE.lock() {
                 if let Some(st) = guard.as_mut() {
-                    let (w, h) = cand_cur_size();
+                    let (w, h) = cand_logical_size();
                     let sentence_mode =
                         st.persistent_cfg.candidate_mode == CandidateMode::Sentence;
                     st.last_caret = Some((x, y));
@@ -4877,9 +4951,8 @@ unsafe extern "system" fn wnd_proc_cand(
                 if let Some(st) = guard.as_mut() {
                     if let Some((dx, dy)) = st.dragging_cand {
                         if (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0 {
-                            let mut pt = POINT { x: 0, y: 0 };
-                            GetCursorPos(&mut pt);
-                            let (cw, ch) = cand_cur_size();
+                            let pt = cursor_pos_service_coords();
+                            let (cw, ch) = cand_logical_size();
                             st.cand_pos = clamp_to_work_area(pt.x - dx, pt.y - dy, cw, ch);
                             move_win = Some(st.cand_pos);
                         } else {
@@ -4893,7 +4966,8 @@ unsafe extern "system" fn wnd_proc_cand(
                 }
             }
             if let Some((nx, ny)) = move_win {
-                SetWindowPos(hwnd, HWND_TOPMOST, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                let (phys_x, phys_y) = cand_logical_to_physical(nx, ny);
+                SetWindowPos(hwnd, HWND_TOPMOST, phys_x, phys_y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
             }
             let cursor_id = match zone {
                 CandHitZone::None => 32512,
@@ -4951,8 +5025,7 @@ unsafe extern "system" fn wnd_proc_cand(
                 if let Some(st) = guard.as_mut() {
                     match zone {
                         CandHitZone::DragHeader => {
-                            let mut pt = POINT { x: 0, y: 0 };
-                            GetCursorPos(&mut pt);
+                            let pt = cursor_pos_service_coords();
                             st.dragging_cand = Some((pt.x - st.cand_pos.0, pt.y - st.cand_pos.1));
                             start_drag = true;
                         }
@@ -5192,7 +5265,7 @@ unsafe extern "system" fn wnd_proc_cand(
                             if view.nova_panel.is_some() {
                                 let layout = layout_cand_view(&view);
                                 let theme = cand_theme();
-                                let cf = cand_fonts_from_ui(ui_fonts());
+                                let cf = cand_fonts();
                                 let mut wr: RECT = std::mem::zeroed();
                                 GetWindowRect(hwnd, &mut wr);
                                 let opacity =
@@ -5204,7 +5277,7 @@ unsafe extern "system" fn wnd_proc_cand(
                                     &layout,
                                     &cf,
                                     &theme,
-                                    100,
+                                    cand_scale(),
                                     opacity,
                                 );
                             }
@@ -5219,8 +5292,8 @@ unsafe extern "system" fn wnd_proc_cand(
             let hdc = CreateCompatibleDC(hdc_screen);
             let hbm = CreateCompatibleBitmap(hdc_screen, cw, ch);
             let old_bm = SelectObject(hdc, hbm);
-            let f = ui_fonts();
-            let old_font = SelectObject(hdc, f.pinyin);
+            let cf = cand_fonts();
+            let old_font = SelectObject(hdc, cf.pinyin);
 
             SetBkMode(hdc, TRANSPARENT);
             fill_rect_color(hdc, 0, 0, cw, ch, UI_BG);
@@ -5241,9 +5314,8 @@ unsafe extern "system" fn wnd_proc_cand(
                         let view = build_cand_view(st, &vm, ghost, hover, vertical);
                         let layout = layout_cand_view(&view);
                         let theme = cand_theme();
-                        let cf = cand_fonts_from_ui(f);
                         // chrome=false：外框由 DWM 圆角 / draw_fallback_border 负责
-                        cand_ui::paint_cand(hdc, &view, &layout, &cf, &theme, 100, false);
+                        cand_ui::paint_cand(hdc, &view, &layout, &cf, &theme, cand_scale(), false);
                     }
                 }
             }
@@ -9481,20 +9553,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         RegisterClassExW(&wc_settings);
 
+        // 候选窗按物理像素渲染：先把线程切到 PER_MONITOR_AWARE_V2 再创建窗口，窗口的
+        // DPI 感知在创建那一刻定下来；建完立刻切回未感知上下文，状态栏与设置窗逻辑不变。
+        // 否则 200% 缩放下整句面板的 1x 分层位图会被系统最近邻放大 2 倍，文字发虚带锯齿。
+        let cand_dpi = get_dpi_for_system();
+        CAND_DPI.store(cand_dpi as usize, Ordering::Relaxed);
+        let prev_cand_dpi_ctx = set_thread_dpi_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let init_cand_phys_pos = cand_logical_to_physical(init_cand_pos.0, init_cand_pos.1);
+        let init_cand_scale = cand_scale();
         let hwnd_cand = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             cand_class.as_ptr(),
             to_wide("RustAI拼音候选窗").as_ptr(),
             WS_POPUP,
-            init_cand_pos.0,
-            init_cand_pos.1,
-            CAND_W,
-            CAND_H,
+            init_cand_phys_pos.0,
+            init_cand_phys_pos.1,
+            cand_ui::px(CAND_W, init_cand_scale),
+            cand_ui::px(CAND_H, init_cand_scale),
             0,
             0,
             h_instance,
             null(),
         );
+        if prev_cand_dpi_ctx != 0 {
+            set_thread_dpi_context(prev_cand_dpi_ctx);
+        }
         enable_win11_round_corners(hwnd_cand);
 
         let hwnd_status = CreateWindowExW(
