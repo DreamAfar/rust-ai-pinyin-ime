@@ -5,7 +5,9 @@ pub mod decoder;
 pub mod lattice;
 pub mod pinyin;
 pub mod supplement;
+pub mod t9;
 pub mod user_dict;
+pub mod voice;
 
 pub use decoder::{
     is_classifier_phrase, is_countable_single_noun, is_ungrammatical_after_classifier, AppScene,
@@ -13,11 +15,13 @@ pub use decoder::{
 };
 pub use lattice::{BilingualLattice, EdgeKind, LatticeEdge};
 pub use pinyin::{FuzzyPinyinConfig, PhonotacticDetector, ShuangpinScheme};
+pub use t9::T9SyllableOption;
 pub use user_dict::{FileStamp, UserDict};
 
 use ime_lexicon::CompiledLexicon;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,13 +40,18 @@ struct UserDictPersistence {
     /// 本引擎上次读入或写出的那份词库文件的修改时间与长度（`None` = 当时文件不存在）。
     /// 写盘线程每写成功一次就更新；与文件现状不一致说明别的进程改过它
     stamp: Arc<Mutex<Option<FileStamp>>>,
+    /// 已投递给写盘线程但尚未落盘完成的 `Save` 消息数（为 0 时 `wait_for_writer` 无需唤醒后台线程）
+    pending_writes: Arc<AtomicUsize>,
     /// 内存里的词库有还没交给写盘线程的改动
     dirty: bool,
 }
 
 impl UserDictPersistence {
-    /// 等写盘线程处理完已经排队的快照（最多等 `timeout`）。线程已经退出时立刻返回
+    /// 等写盘线程处理完已经排队的快照（最多等 `timeout`）。没有在途写盘或线程已经退出时立刻返回
     fn wait_for_writer(&self, timeout: Duration) {
+        if self.pending_writes.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let (ack_tx, ack_rx) = mpsc::channel();
         if self.tx.send(PersistMessage::Sync(ack_tx)).is_ok() {
             let _ = ack_rx.recv_timeout(timeout);
@@ -63,17 +72,22 @@ fn run_user_dict_writer(
     path: PathBuf,
     rx: mpsc::Receiver<PersistMessage>,
     stamp: Arc<Mutex<Option<FileStamp>>>,
+    pending_writes: Arc<AtomicUsize>,
 ) {
     // 以前写到一半被杀掉的进程留下的临时文件（留 10 分钟余量，不碰别的进程正在写的）
     user_dict::remove_stale_tmp_files(&path, Duration::from_secs(600));
     let mut failure_reported = false;
     while let Ok(first) = rx.recv() {
         let mut latest: Option<UserDict> = None;
+        let mut drained_saves = 0usize;
         let mut waiters: Vec<mpsc::Sender<()>> = Vec::new();
         let mut next = Some(first);
         while let Some(message) = next {
             match message {
-                PersistMessage::Save(snapshot) => latest = Some(snapshot),
+                PersistMessage::Save(snapshot) => {
+                    drained_saves += 1;
+                    latest = Some(snapshot);
+                }
                 PersistMessage::Sync(ack) => waiters.push(ack),
             }
             next = rx.try_recv().ok();
@@ -101,6 +115,9 @@ fn run_user_dict_writer(
                 }
             }
         }
+        if drained_saves > 0 {
+            pending_writes.fetch_sub(drained_saves, Ordering::Release);
+        }
         for ack in waiters {
             let _ = ack.send(());
         }
@@ -126,7 +143,11 @@ pub struct ImeCoreEngine {
     /// 个人词库的持久化状态（`None` 表示不持久化，单元测试与体验台默认如此）
     persistence: Option<UserDictPersistence>,
     /// 最近一次输入串对应的晶格图缓存（避免 `decode_with_pins` 与 `query_segment_alternatives` 及左右移动光标时重复构图）
-    lattice_cache: std::sync::Mutex<Option<(String, u32, BilingualLattice)>>,
+    lattice_cache: std::sync::Mutex<Option<(String, u32, Arc<BilingualLattice>)>>,
+    /// 最近一次九宫格（T9）输入串对应的晶格图缓存（键包含个人词库版本号与条目数，确保重载/学习后即时失效，Arc 零深拷贝复用）
+    t9_lattice_cache: std::sync::Mutex<
+        Option<(String, u32, u64, usize, Vec<(usize, usize, String)>, Arc<BilingualLattice>)>,
+    >,
 }
 
 impl ImeCoreEngine {
@@ -140,6 +161,7 @@ impl ImeCoreEngine {
             decoder_config: DecoderConfig::default(),
             persistence: None,
             lattice_cache: std::sync::Mutex::new(None),
+            t9_lattice_cache: std::sync::Mutex::new(None),
         }
     }
 
@@ -162,25 +184,114 @@ impl ImeCoreEngine {
         bits | (sp << 16)
     }
 
-    fn get_or_build_lattice(&self, input: &str) -> BilingualLattice {
+    fn get_or_build_lattice(&self, input: &str) -> Arc<BilingualLattice> {
         let fp = self.config_fingerprint();
         if let Ok(guard) = self.lattice_cache.lock() {
             if let Some((cached_input, cached_fp, cached_lattice)) = guard.as_ref() {
                 if cached_input == input && *cached_fp == fp {
-                    return cached_lattice.clone();
+                    return Arc::clone(cached_lattice);
                 }
             }
         }
-        let lattice = BilingualLattice::build(
+        let lattice = Arc::new(BilingualLattice::build(
             input,
             &self.lexicon,
             &self.fuzzy_config,
             self.shuangpin,
-        );
+        ));
         if let Ok(mut guard) = self.lattice_cache.lock() {
-            *guard = Some((input.to_string(), fp, lattice.clone()));
+            *guard = Some((input.to_string(), fp, Arc::clone(&lattice)));
         }
         lattice
+    }
+
+    fn get_or_build_t9_lattice(
+        &self,
+        input: &str,
+        locked_syllables: &HashMap<usize, (usize, String)>,
+    ) -> Arc<BilingualLattice> {
+        let fp = self.config_fingerprint();
+        let ud_ver = self.user_dict.version();
+        let ud_len = self.user_dict.records.len();
+        let mut locks_key: Vec<(usize, usize, String)> = locked_syllables
+            .iter()
+            .map(|(&s, (e, syl))| (s, *e, syl.clone()))
+            .collect();
+        locks_key.sort_by_key(|&(s, e, _)| (s, e));
+        if let Ok(guard) = self.t9_lattice_cache.lock() {
+            if let Some((cached_input, cached_fp, cached_ud_ver, cached_ud_len, cached_locks, cached_lattice)) = guard.as_ref() {
+                if cached_input == input
+                    && *cached_fp == fp
+                    && *cached_ud_ver == ud_ver
+                    && *cached_ud_len == ud_len
+                    && *cached_locks == locks_key
+                {
+                    return Arc::clone(cached_lattice);
+                }
+            }
+        }
+        let lattice = Arc::new(BilingualLattice::build_t9(
+            input,
+            &self.lexicon,
+            &self.fuzzy_config,
+            locked_syllables,
+            &self.user_dict,
+        ));
+        if let Ok(mut guard) = self.t9_lattice_cache.lock() {
+            *guard = Some((input.to_string(), fp, ud_ver, ud_len, locks_key, Arc::clone(&lattice)));
+        }
+        lattice
+    }
+
+    /// 执行九宫格（T9 2–9 数字键）L1 解码（支持句中已选词块锁定与音节筛选栏锁定）
+    pub fn decode_t9_with_pins(
+        &self,
+        input: &str,
+        scene: AppScene,
+        surrounding_context: &str,
+        pinned_segments: &HashMap<usize, (usize, String)>,
+        locked_syllables: &HashMap<usize, (usize, String)>,
+    ) -> DecodeOutput {
+        let start = Instant::now();
+        let lattice = self.get_or_build_t9_lattice(input, locked_syllables);
+        let lattice_edge_count: usize = lattice.edges_from.iter().map(|v| v.len()).sum();
+        let candidates = BilingualDecoder::decode_with_pins(
+            &lattice,
+            &self.lexicon,
+            &self.user_dict,
+            scene,
+            surrounding_context,
+            &self.decoder_config,
+            pinned_segments,
+        );
+        DecodeOutput {
+            input: input.to_string(),
+            candidates,
+            lattice_edge_count,
+            elapsed: start.elapsed(),
+        }
+    }
+
+    /// 计算九宫格音节筛选栏在 `focus_pos` 处可选的拼音音节列表
+    pub fn t9_candidate_syllables(
+        &self,
+        input: &str,
+        focus_pos: usize,
+        preferred_syllable: Option<&str>,
+        locked_syllables: &HashMap<usize, (usize, String)>,
+    ) -> Vec<T9SyllableOption> {
+        crate::t9::t9_candidate_syllables(
+            input,
+            focus_pos,
+            preferred_syllable,
+            &self.lexicon,
+            locked_syllables,
+        )
+    }
+
+    /// 结合光标前上文、词库 Bigram 与个人搭配预测空闲态可直接点选的联想词列表
+    pub fn predict_next_words(&self, context: &str, limit: usize) -> Vec<String> {
+        crate::t9::predict_next_words(&self.lexicon, &self.user_dict, context, limit)
     }
 
     /// 启用个人词库持久化：从 `path` 加载已有记忆，并启动后台写盘线程。
@@ -200,15 +311,23 @@ impl ImeCoreEngine {
             None => (UserDict::new(), false),
         };
         self.user_dict = dict;
+        if let Ok(mut guard) = self.t9_lattice_cache.lock() {
+            *guard = None;
+        }
         let stamp = Arc::new(Mutex::new(stamp));
+        let pending_writes = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = mpsc::channel::<PersistMessage>();
         let writer_path = path.clone();
         let writer_stamp = Arc::clone(&stamp);
-        std::thread::spawn(move || run_user_dict_writer(writer_path, rx, writer_stamp));
+        let writer_pending = Arc::clone(&pending_writes);
+        std::thread::spawn(move || {
+            run_user_dict_writer(writer_path, rx, writer_stamp, writer_pending)
+        });
         self.persistence = Some(UserDictPersistence {
             path,
             tx,
             stamp,
+            pending_writes,
             // 读入时清掉了历史残片：把清理后的结果写回去（经写盘线程，不在调用线程上做 I/O）
             dirty: cleaned,
         });
@@ -234,9 +353,14 @@ impl ImeCoreEngine {
         persistence.dirty = false;
         // 快照是整个词库的克隆，序列化留给写盘线程。实测 20,000 条记录的词库克隆一次约 1.8 ms，
         // 在调用线程上直接序列化反而要约 3 ms
-        let _ = persistence
+        persistence.pending_writes.fetch_add(1, Ordering::AcqRel);
+        if persistence
             .tx
-            .send(PersistMessage::Save(self.user_dict.clone()));
+            .send(PersistMessage::Save(self.user_dict.clone()))
+            .is_err()
+        {
+            persistence.pending_writes.fetch_sub(1, Ordering::Release);
+        }
     }
 
     /// 词库文件若被别的进程改过（修改时间或长度与本引擎上次读入 / 写出时不同）就重新读入，
@@ -260,6 +384,9 @@ impl ImeCoreEngine {
             None => (UserDict::new(), false),
         };
         self.user_dict = dict;
+        if let Ok(mut guard) = self.t9_lattice_cache.lock() {
+            *guard = None;
+        }
         persistence.set_known_stamp(current);
         persistence.dirty = cleaned;
         self.flush_user_dict();
@@ -329,44 +456,251 @@ impl ImeCoreEngine {
         preferred_end: usize,
         prev_word: Option<&str>,
     ) -> Vec<Candidate> {
+        self.query_segment_alternatives_with_context(input, start_pos, preferred_end, prev_word, None)
+    }
+
+    /// 查询长句中指定起始字节位置 `start_pos` 的所有可选替换词，支持跨状语前驱词 `earlier_word`（如 `胃部 + 偶尔 + |bu'shi`）
+    pub fn query_segment_alternatives_with_context(
+        &self,
+        input: &str,
+        start_pos: usize,
+        preferred_end: usize,
+        prev_word: Option<&str>,
+        earlier_word: Option<(&str, Option<&str>)>,
+    ) -> Vec<Candidate> {
         if start_pos >= input.len() {
             return Vec::new();
         }
         let lattice = self.get_or_build_lattice(input);
+        self.query_segment_alternatives_in_lattice(
+            &lattice,
+            input,
+            start_pos,
+            preferred_end,
+            prev_word,
+            earlier_word,
+            None,
+            None,
+        )
+    }
+
+    /// 九宫格（T9）模式下查询指定音节起始位置 `start_pos` 的可选替换词与同音单字
+    pub fn query_t9_segment_alternatives_with_context(
+        &self,
+        input: &str,
+        start_pos: usize,
+        preferred_end: usize,
+        prev_word: Option<&str>,
+        earlier_word: Option<(&str, Option<&str>)>,
+        locked_syllables: &HashMap<usize, (usize, String)>,
+    ) -> Vec<Candidate> {
+        self.query_t9_segment_alternatives_with_context_and_hint(
+            input,
+            start_pos,
+            preferred_end,
+            prev_word,
+            earlier_word,
+            locked_syllables,
+            None,
+        )
+    }
+
+    /// 九宫格（T9）模式下带当前音节显示字与拼音提示的局部选字查询（优先列出与选中跨度等宽的原字与可替换单字，禁止吐出原始数字）
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_t9_segment_alternatives_with_context_and_hint(
+        &self,
+        input: &str,
+        start_pos: usize,
+        preferred_end: usize,
+        prev_word: Option<&str>,
+        earlier_word: Option<(&str, Option<&str>)>,
+        locked_syllables: &HashMap<usize, (usize, String)>,
+        preferred_span_hint: Option<(&str, &str)>,
+    ) -> Vec<Candidate> {
+        if start_pos >= input.len() {
+            return Vec::new();
+        }
+        let lattice = self.get_or_build_t9_lattice(input, locked_syllables);
+        self.query_segment_alternatives_in_lattice(
+            &lattice,
+            input,
+            start_pos,
+            preferred_end,
+            prev_word,
+            earlier_word,
+            Some(locked_syllables),
+            preferred_span_hint,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn query_segment_alternatives_in_lattice(
+        &self,
+        lattice: &BilingualLattice,
+        input: &str,
+        start_pos: usize,
+        preferred_end: usize,
+        prev_word: Option<&str>,
+        earlier_word: Option<(&str, Option<&str>)>,
+        t9_locked_syllables: Option<&HashMap<usize, (usize, String)>>,
+        preferred_span_hint: Option<(&str, &str)>,
+    ) -> Vec<Candidate> {
+        let is_t9 = t9_locked_syllables.is_some();
         let mut edges = lattice.edges_from.get(start_pos).cloned().unwrap_or_default();
+        if is_t9 {
+            // 九宫格局部改字绝不把内部兜底数字当候选展示
+            edges.retain(|e| {
+                !(e.kind == EdgeKind::EnglishRaw
+                    && !e.text.is_empty()
+                    && e.text.bytes().all(crate::t9::is_t9_digit))
+            });
+        }
         // 补齐当前音节在词库中的全部同音单字（或简拼首字母对应的全部单字）
         let end_clamped = preferred_end.min(input.len()).max(start_pos + 1);
         let raw_slice = &input[start_pos..end_clamped];
-        let lower_slice = raw_slice.to_ascii_lowercase();
-        let canon_slice = crate::pinyin::canonical_syllable(&lower_slice);
-        let exact_ids = self.lexicon.syllable_trie().exact_lookup(canon_slice);
-        let (lookup_ids, is_abbrev_initial) = if exact_ids.is_empty() && lower_slice.len() == 1 {
-            (self.lexicon.abbrev_trie().exact_lookup(&lower_slice), true)
-        } else {
-            (exact_ids, false)
-        };
-        for id in lookup_ids {
-            let entry = self.lexicon.entry(id);
-            let entry_text = entry.text();
-            if entry.syllable_count() == 1
-                && !edges.iter().any(|e| e.end == end_clamped && e.text == entry_text)
-            {
-                edges.push(LatticeEdge {
-                    start: start_pos,
-                    end: end_clamped,
-                    text: entry_text.to_string(),
-                    code_key: if is_abbrev_initial {
-                        lower_slice.clone()
-                    } else {
-                        entry.syllable_key().to_string()
-                    },
-                    kind: EdgeKind::ChineseChar,
-                    base_cost: entry.cost(),
-                    domain: entry.domain(),
-                    syllable_count: 1,
-                    is_fuzzy: false,
-                    pronunciation_hint: None,
+        let is_t9_single_key_tap = is_t9
+            && end_clamped == start_pos + 1
+            && raw_slice.len() == 1
+            && crate::t9::is_t9_digit(raw_slice.as_bytes()[0]);
+        if let Some(locks) = t9_locked_syllables {
+            let locked_at_start = locks.get(&start_pos);
+            let candidate_syls: Vec<String> = if let Some(&(le, ref ls)) = locked_at_start {
+                if le == end_clamped {
+                    vec![crate::pinyin::canonical_syllable(ls).to_string()]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                crate::t9::exact_syllables_for_digits(raw_slice)
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            };
+            for syl in &candidate_syls {
+                for id in self.lexicon.syllable_trie().exact_lookup(syl) {
+                    let entry = self.lexicon.entry(id);
+                    let entry_text = entry.text();
+                    if entry.syllable_count() == 1
+                        && !edges.iter().any(|e| e.end == end_clamped && e.text == entry_text)
+                    {
+                        edges.push(LatticeEdge {
+                            start: start_pos,
+                            end: end_clamped,
+                            text: entry_text.to_string(),
+                            code_key: entry.syllable_key().to_string(),
+                            kind: EdgeKind::ChineseChar,
+                            base_cost: entry.cost(),
+                            domain: entry.domain(),
+                            syllable_count: 1,
+                            is_fuzzy: false,
+                            pronunciation_hint: None,
+                        });
+                    }
+                }
+            }
+            // 九宫格点选简拼中的单个数字键（如 `256 -> 不可能` 中点 `k`、`976 -> 为什么` 中点 `s`）：
+            // 从 `abbrev_trie` 补齐该数字键全部合法声母对应的等宽单字，并保底保留当前已显示的原字
+            if is_t9_single_key_tap {
+                let digit = raw_slice.as_bytes()[0];
+                let locked_initial = locked_at_start.and_then(|(le, ls)| {
+                    let c = crate::pinyin::canonical_syllable(ls);
+                    (*le == end_clamped && crate::t9::is_t9_initial_prefix_lock(c)).then_some(c)
                 });
+                let pref_initial = preferred_span_hint
+                    .map(|(_, code)| code.trim_matches('\'').to_ascii_lowercase())
+                    .filter(|s| s.len() == 1);
+                let mut letters: Vec<u8> = crate::t9::t9_letters_for_digit(digit)
+                    .iter()
+                    .copied()
+                    .filter(|&b| !matches!(b, b'i' | b'u' | b'v'))
+                    .filter(|&b| {
+                        locked_initial.is_none_or(|li| li.as_bytes().first() == Some(&b))
+                    })
+                    .collect();
+                if let Some(ref pi) = pref_initial {
+                    if let Some(pb) = pi.as_bytes().first().copied() {
+                        if let Some(idx) = letters.iter().position(|&b| b == pb) {
+                            let ch = letters.remove(idx);
+                            letters.insert(0, ch);
+                        }
+                    }
+                }
+                for b in letters {
+                    let letter_str = (b as char).to_string();
+                    for id in self.lexicon.abbrev_trie().exact_lookup(&letter_str).into_iter().take(60) {
+                        let entry = self.lexicon.entry(id);
+                        let entry_text = entry.text();
+                        if entry.syllable_count() == 1
+                            && !edges.iter().any(|e| e.end == end_clamped && e.text == entry_text)
+                        {
+                            edges.push(LatticeEdge {
+                                start: start_pos,
+                                end: end_clamped,
+                                text: entry_text.to_string(),
+                                code_key: letter_str.clone(),
+                                kind: EdgeKind::ChineseChar,
+                                base_cost: entry.cost(),
+                                domain: entry.domain(),
+                                syllable_count: 1,
+                                is_fuzzy: false,
+                                pronunciation_hint: None,
+                            });
+                        }
+                    }
+                }
+                if let Some((cur_text, cur_code)) = preferred_span_hint {
+                    if !cur_text.is_empty()
+                        && !cur_text.is_ascii()
+                        && cur_text.chars().count() == 1
+                        && !edges.iter().any(|e| e.end == end_clamped && e.text == cur_text)
+                    {
+                        edges.push(LatticeEdge {
+                            start: start_pos,
+                            end: end_clamped,
+                            text: cur_text.to_string(),
+                            code_key: cur_code.trim_matches('\'').to_string(),
+                            kind: EdgeKind::ChineseChar,
+                            base_cost: 6.0,
+                            domain: ime_lexicon::DomainTag::General,
+                            syllable_count: 1,
+                            is_fuzzy: false,
+                            pronunciation_hint: None,
+                        });
+                    }
+                }
+            }
+        } else {
+            let lower_slice = raw_slice.to_ascii_lowercase();
+            let canon_slice = crate::pinyin::canonical_syllable(&lower_slice);
+            let exact_ids = self.lexicon.syllable_trie().exact_lookup(canon_slice);
+            let (lookup_ids, is_abbrev_initial) = if exact_ids.is_empty() && lower_slice.len() == 1 {
+                (self.lexicon.abbrev_trie().exact_lookup(&lower_slice), true)
+            } else {
+                (exact_ids, false)
+            };
+            for id in lookup_ids {
+                let entry = self.lexicon.entry(id);
+                let entry_text = entry.text();
+                if entry.syllable_count() == 1
+                    && !edges.iter().any(|e| e.end == end_clamped && e.text == entry_text)
+                {
+                    edges.push(LatticeEdge {
+                        start: start_pos,
+                        end: end_clamped,
+                        text: entry_text.to_string(),
+                        code_key: if is_abbrev_initial {
+                            lower_slice.clone()
+                        } else {
+                            entry.syllable_key().to_string()
+                        },
+                        kind: EdgeKind::ChineseChar,
+                        base_cost: entry.cost(),
+                        domain: entry.domain(),
+                        syllable_count: 1,
+                        is_fuzzy: false,
+                        pronunciation_hint: None,
+                    });
+                }
             }
         }
         // 若当前音节曾因上文搭配被切短（如 `陕西 + xian` 切成 `xi'an` 后点选 `xi`），
@@ -540,14 +874,54 @@ impl ImeCoreEngine {
         let rank_cost = |e: &LatticeEdge| -> f32 {
             let raw = &input[e.start..e.end.min(n)];
             let ctx_bonus = if let Some(pw) = prev_word {
-                self.lexicon.bigram_bonus(pw, &e.text)
+                let direct_bg = crate::decoder::effective_bigram_bonus(&self.lexicon, pw, &e.text);
+                let skip_bg = earlier_word.map_or(0.0, |(ew, ec)| {
+                    (crate::decoder::skip_adverbial_bigram_bonus(&self.lexicon, ew, ec, pw, e)
+                        - direct_bg * 0.70)
+                        .max(0.0)
+                });
+                let copula_adj = if e.end == n
+                    && start_pos > 0
+                    && !e.is_fuzzy
+                    && e.kind == EdgeKind::ChineseWord
+                    && e.code_key == "bu'shi"
+                {
+                    if e.text == "不是" && crate::decoder::is_non_copula_clause_final_modifier(pw) {
+                        -1.45
+                    } else if e.text == "不时" {
+                        if matches!(pw, "偶尔" | "经常" | "常常" | "反复" | "持续" | "不断") {
+                            -4.85
+                        } else {
+                            -1.45
+                        }
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                direct_bg
+                    + skip_bg
+                    + copula_adj
                     + self.user_dict.bigram_boost(pw, &e.text)
                     + crate::decoder::word_pair_collocation_bonus(pw, e)
             } else {
                 0.0
             };
-            e.base_cost - self.user_dict.user_boost(raw, &e.text).min(6.0) - ctx_bonus
-                + if e.is_fuzzy { 1.5 } else { 0.0 }
+            let raw_u_boost = self
+                .user_dict
+                .user_boost(raw, &e.text)
+                .max(self.user_dict.user_boost(&e.code_key, &e.text));
+            let u_boost = if e.start == 0 && e.end == n {
+                raw_u_boost.min(6.0)
+            } else if self.user_dict.explicit_choice_count(raw, &e.text) > 0
+                || self.user_dict.explicit_choice_count(&e.code_key, &e.text) > 0
+            {
+                raw_u_boost.min(4.5)
+            } else {
+                (raw_u_boost * 0.20).min(0.85)
+            };
+            e.base_cost - u_boost - ctx_bonus + if e.is_fuzzy { 1.5 } else { 0.0 }
         };
         let is_incomplete_tail = |e: &LatticeEdge| -> bool {
             e.kind == EdgeKind::ChineseWord
@@ -608,6 +982,25 @@ impl ImeCoreEngine {
             .cloned()
             .collect();
         exact_syl_edges.sort_by(|a, b| {
+            if is_t9_single_key_tap {
+                let cur_text = preferred_span_hint.map(|(t, _)| t).unwrap_or("");
+                let cur_init = preferred_span_hint
+                    .map(|(_, c)| c.trim_matches('\''))
+                    .unwrap_or("");
+                let a_is_cur = !cur_text.is_empty() && a.text == cur_text;
+                let b_is_cur = !cur_text.is_empty() && b.text == cur_text;
+                let a_same_init = !cur_init.is_empty() && a.code_key.eq_ignore_ascii_case(cur_init);
+                let b_same_init = !cur_init.is_empty() && b.code_key.eq_ignore_ascii_case(cur_init);
+                return b_is_cur
+                    .cmp(&a_is_cur)
+                    .then_with(|| b_same_init.cmp(&a_same_init))
+                    .then_with(|| a.is_fuzzy.cmp(&b.is_fuzzy))
+                    .then_with(|| {
+                        rank_cost(a)
+                            .partial_cmp(&rank_cost(b))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+            }
             a.is_fuzzy.cmp(&b.is_fuzzy).then_with(|| {
                 rank_cost(a)
                     .partial_cmp(&rank_cost(b))
@@ -646,54 +1039,68 @@ impl ImeCoreEngine {
         let mut full_span_taken = 0usize;
         let mut prefix_word_taken = 0usize;
         let mut deferred_full_span = Vec::new();
-        // 1) 精确匹配的多字词组排在单字之前：
-        //    - 若词组覆盖到整句末尾 (`e.end >= n`，如 `fan |zhong li` 下的「重力」「中立」「钟离」，或 `|zai jia` 下的「在家」「再加」「宅家」)，
-        //      首屏先取前 3 个，紧接着穿插前 2 个最高频单字（保证第 1 页同时有词组与常用单字），随后立即补齐其余同音多字词；
-        //    - 若词组是长句中的局部前缀词 (`e.end < n`，如 `nizaifansipaichayixia` 下的「你在」「你再」「拟在」)，最多取 12 个。
-        for e in multi_syl_words.iter().filter(|e| !e.is_fuzzy) {
-            if e.end >= n {
-                if full_span_taken < 3 {
-                    ordered_edges.push(e.clone());
-                    full_span_taken += 1;
-                } else if deferred_full_span.len() < 10 {
-                    deferred_full_span.push(e.clone());
-                }
-            } else if prefix_word_taken < 12 {
+        if is_t9_single_key_tap {
+            // 九宫格点选简拼中间单键（如 `256` 的 `k`、`976` 的 `s`）：
+            // 先完整列出与选中音节等宽（1 键）的原字与同声母/同键单字，再在末尾补充跨后续键的多字词与跨音节候选
+            for e in exact_syl_edges.iter().filter(|e| !e.is_fuzzy) {
                 ordered_edges.push(e.clone());
-                prefix_word_taken += 1;
             }
-        }
-        // 2) 当前音节精确匹配的同音单字（在穿插前 2 个常用单字后立即补回延后的同音多字词，避免被几十个生僻单字挤到十几页之后）
-        let mut char_taken = 0usize;
-        let mut deferred_flushed = false;
-        for e in exact_syl_edges.iter().filter(|e| !e.is_fuzzy) {
-            if !deferred_flushed && char_taken >= 2 {
-                deferred_flushed = true;
+            for e in multi_syl_words.iter().filter(|e| !e.is_fuzzy).take(12) {
+                ordered_edges.push(e.clone());
+            }
+            for e in other_edges {
+                ordered_edges.push(e);
+            }
+        } else {
+            // 1) 精确匹配的多字词组排在单字之前：
+            //    - 若词组覆盖到整句末尾 (`e.end >= n`，如 `fan |zhong li` 下的「重力」「中立」「钟离」，或 `|zai jia` 下的「在家」「再加」「宅家」)，
+            //      首屏先取前 3 个，紧接着穿插前 2 个最高频单字（保证第 1 页同时有词组与常用单字），随后立即补齐其余同音多字词；
+            //    - 若词组是长句中的局部前缀词 (`e.end < n`，如 `nizaifansipaichayixia` 下的「你在」「你再」「拟在」)，最多取 12 个。
+            for e in multi_syl_words.iter().filter(|e| !e.is_fuzzy) {
+                if e.end >= n {
+                    if full_span_taken < 3 {
+                        ordered_edges.push(e.clone());
+                        full_span_taken += 1;
+                    } else if deferred_full_span.len() < 10 {
+                        deferred_full_span.push(e.clone());
+                    }
+                } else if prefix_word_taken < 12 {
+                    ordered_edges.push(e.clone());
+                    prefix_word_taken += 1;
+                }
+            }
+            // 2) 当前音节精确匹配的同音单字（在穿插前 2 个常用单字后立即补回延后的同音多字词，避免被几十个生僻单字挤到十几页之后）
+            let mut char_taken = 0usize;
+            let mut deferred_flushed = false;
+            for e in exact_syl_edges.iter().filter(|e| !e.is_fuzzy) {
+                if !deferred_flushed && char_taken >= 2 {
+                    deferred_flushed = true;
+                    ordered_edges.extend(deferred_full_span.drain(..));
+                }
+                ordered_edges.push(e.clone());
+                char_taken += 1;
+            }
+            if !deferred_flushed {
                 ordered_edges.extend(deferred_full_span.drain(..));
             }
-            ordered_edges.push(e.clone());
-            char_taken += 1;
+            // 3) 其余生僻多字词与模糊音候选兜底
+            for e in multi_syl_words {
+                ordered_edges.push(e);
+            }
+            for e in exact_syl_edges {
+                ordered_edges.push(e);
+            }
+            for e in other_edges {
+                ordered_edges.push(e);
+            }
+            // 4) 拆短前缀音节（如 `jie` 里的 `ji`）其余全部同音单字放在最末
+            split_prefix_edges.sort_by(|a, b| {
+                rank_cost(a)
+                    .partial_cmp(&rank_cost(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            ordered_edges.extend(split_prefix_edges);
         }
-        if !deferred_flushed {
-            ordered_edges.extend(deferred_full_span.drain(..));
-        }
-        // 3) 其余生僻多字词与模糊音候选兜底
-        for e in multi_syl_words {
-            ordered_edges.push(e);
-        }
-        for e in exact_syl_edges {
-            ordered_edges.push(e);
-        }
-        for e in other_edges {
-            ordered_edges.push(e);
-        }
-        // 4) 拆短前缀音节（如 `jie` 里的 `ji`）其余全部同音单字放在最末
-        split_prefix_edges.sort_by(|a, b| {
-            rank_cost(a)
-                .partial_cmp(&rank_cost(b))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        ordered_edges.extend(split_prefix_edges);
 
         let mut out = Vec::new();
         let mut seen = HashSet::new();
@@ -701,44 +1108,57 @@ impl ImeCoreEngine {
         // 仅当当前音节已是整串末尾（`end_clamped >= input.len()`，后方已无多字词可组合）或无多字词候选时，
         // 才将当前单音节的用户记忆字/简拼词直接置顶；若后方仍有未选音节（如 `rang |you xia jiao`），
         // 多音节词组（如「右下角」「右下」）必须优先排在最前，单字记忆已通过 `rank_cost` 在单字层内部提权！
+        // （九宫格数字切片不按原数字查英文记忆）
         let end_clamped = preferred_end.min(input.len()).max(start_pos + 1);
         let raw_slice = &input[start_pos..end_clamped];
         let has_multi_word_ahead = end_clamped < input.len()
             && ordered_edges.iter().any(|e| !e.is_fuzzy && e.end > end_clamped);
-        if !has_multi_word_ahead {
-            let mut user_recs = self.user_dict.top_user_records(raw_slice);
-            for jrec in self.user_dict.top_jianpin_records(raw_slice) {
-                if !user_recs.iter().any(|r| r.text == jrec.text) {
-                    user_recs.push(jrec);
+        let user_recs = if is_t9 || has_multi_word_ahead {
+            Vec::new()
+        } else {
+            let norm_slice = UserDict::normalize_key(raw_slice);
+            let mut recs = self.user_dict.top_user_records(raw_slice);
+            for jrec in self
+                .user_dict
+                .top_jianpin_records(raw_slice)
+                .into_iter()
+                .filter(|r| r.text.is_ascii() || r.text.chars().count() == norm_slice.len())
+            {
+                if !recs.iter().any(|r| r.text == jrec.text) {
+                    recs.push(jrec);
                 }
             }
-            for urec in user_recs.into_iter().take(4) {
-                if (urec.dynamic_score >= 4.5
-                    || (urec.commit_count >= 2 && urec.dynamic_score >= 2.2)
-                    || (urec.code_key != raw_slice && urec.commit_count >= 1 && urec.dynamic_score >= 1.5))
-                    && seen.insert(urec.text.clone())
-                {
-                    let span = SegmentSpan {
-                        start: start_pos,
-                        end: end_clamped,
-                        text: urec.text.clone(),
-                        code_key: raw_slice.to_string(),
-                    };
-                    let hint = crate::corrector::lookup_hint_flat(raw_slice, &urec.text).map(str::to_string);
-                    out.push(Candidate {
-                        text: urec.text.clone(),
-                        preedit: raw_slice.to_string(),
-                        consumed_len: end_clamped.saturating_sub(start_pos),
-                        l1_cost: 0.05,
-                        final_score: 135.0 + urec.dynamic_score,
-                        ai_boosted: false,
-                        tag: format!("[记忆·{}次]", urec.commit_count),
-                        pronunciation_hint: hint,
-                        segments: vec![urec.text],
-                        segment_spans: vec![span.clone()],
-                        syllable_spans: vec![span],
-                    });
-                }
+            recs
+        };
+        for urec in user_recs.into_iter().take(4) {
+            if (urec.dynamic_score >= 4.5
+                || (urec.commit_count >= 2 && urec.dynamic_score >= 2.2)
+                || (urec.code_key != raw_slice && urec.commit_count >= 1 && urec.dynamic_score >= 1.5))
+                && seen.insert(urec.text.clone())
+            {
+                let span = SegmentSpan {
+                    start: start_pos,
+                    end: end_clamped,
+                    text: urec.text.clone(),
+                    code_key: raw_slice.to_string(),
+                };
+                let hint = crate::corrector::lookup_hint_flat(raw_slice, &urec.text).map(str::to_string);
+                out.push(Candidate {
+                    text: urec.text.clone(),
+                    preedit: raw_slice.to_string(),
+                    consumed_len: end_clamped.saturating_sub(start_pos),
+                    l1_cost: 0.05,
+                    final_score: 135.0 + urec.dynamic_score,
+                    ai_boosted: false,
+                    tag: format!("[记忆·{}次]", urec.commit_count),
+                    pronunciation_hint: hint,
+                    segments: vec![urec.text],
+                    segment_spans: vec![span.clone()],
+                    syllable_spans: vec![span],
+                    l1_colloc_bonus: 0.0,
+                    l1_inferred_colloc_bonus: 0.0,
+                    l1_reading_penalty: 0.0,
+                });
             }
         }
 
@@ -748,6 +1168,9 @@ impl ImeCoreEngine {
             }
             let tag = if e.is_fuzzy {
                 format!("(纠错 {})", e.code_key)
+            } else if is_t9_single_key_tap && e.end > end_clamped {
+                let span_keys = e.end.saturating_sub(e.start);
+                format!("(跨{span_keys}键 {})", e.code_key)
             } else {
                 match e.kind {
                     EdgeKind::EnglishWord | EdgeKind::EnglishPrefixCompletion | EdgeKind::EnglishRaw => {
@@ -777,37 +1200,45 @@ impl ImeCoreEngine {
                 segments: vec![e.text],
                 segment_spans: vec![span.clone()],
                 syllable_spans: vec![span],
+                l1_colloc_bonus: 0.0,
+                l1_inferred_colloc_bonus: 0.0,
+                l1_reading_penalty: 0.0,
             });
             if out.len() >= 400 {
                 break;
             }
         }
 
-        // 末尾保底追加该音节区间的英文全大写与原样小写选项（按 Tab 可一键跳选，且不挤占前几页中文候选）
-        for (en_variant, label) in [
-            (raw_slice.to_ascii_uppercase(), "[英文大写]"),
-            (raw_slice.to_ascii_lowercase(), "[英文原词]"),
-        ] {
-            if seen.insert(en_variant.clone()) {
-                let span = SegmentSpan {
-                    start: start_pos,
-                    end: end_clamped,
-                    text: en_variant.clone(),
-                    code_key: raw_slice.to_string(),
-                };
-                out.push(Candidate {
-                    text: en_variant.clone(),
-                    preedit: raw_slice.to_string(),
-                    consumed_len: end_clamped.saturating_sub(start_pos),
-                    l1_cost: 2.0,
-                    final_score: 96.0,
-                    ai_boosted: false,
-                    tag: label.to_string(),
-                    pronunciation_hint: None,
-                    segments: vec![en_variant],
-                    segment_spans: vec![span.clone()],
-                    syllable_spans: vec![span],
-                });
+        // 末尾保底追加该音节区间的英文全大写与原样小写选项（仅全键盘模式；九宫格模式绝不把内部数字编码标成 [英文大写] 供点选）
+        if !is_t9 {
+            for (en_variant, label) in [
+                (raw_slice.to_ascii_uppercase(), "[英文大写]"),
+                (raw_slice.to_ascii_lowercase(), "[英文原词]"),
+            ] {
+                if seen.insert(en_variant.clone()) {
+                    let span = SegmentSpan {
+                        start: start_pos,
+                        end: end_clamped,
+                        text: en_variant.clone(),
+                        code_key: raw_slice.to_string(),
+                    };
+                    out.push(Candidate {
+                        text: en_variant.clone(),
+                        preedit: raw_slice.to_string(),
+                        consumed_len: end_clamped.saturating_sub(start_pos),
+                        l1_cost: 2.0,
+                        final_score: 96.0,
+                        ai_boosted: false,
+                        tag: label.to_string(),
+                        pronunciation_hint: None,
+                        segments: vec![en_variant],
+                        segment_spans: vec![span.clone()],
+                        syllable_spans: vec![span],
+                        l1_colloc_bonus: 0.0,
+                        l1_inferred_colloc_bonus: 0.0,
+                        l1_reading_penalty: 0.0,
+                    });
+                }
             }
         }
 
@@ -1721,15 +2152,58 @@ mod tests {
             ("baixingdeqian", "百姓的钱"),
             ("baixindeqiansanqifenzhang", "百姓的钱三七分账"),
             ("baixingdeqiansanqifenzhang", "百姓的钱三七分账"),
-            ("haoshenchuleqianbaixingcaihuichu", "豪绅出了钱百姓才会出"),
-            // 未在补充词表中枚举的构词泛化验证
+            // 未在任何硬编码词表中枚举的跨类泛化验证（由百万级统计 Bigram + RC3 晶格打捞 + 汉语语法规则自然召回）
             ("gongsideqian", "公司的钱"),
             ("hualeqian", "花了钱"),
             ("chunshougong", "纯手工"),
+            ("daiweijin", "戴围巾"),
+            ("daierding", "戴耳钉"),
+            ("daiyinxingyanjing", "戴隐形眼镜"),
+            ("fangdaihuanlema", "房贷还了吗"),
+            ("zuoyejiaoleba", "作业交了吧"),
+            ("jipiaodingleba", "机票订了吧"),
+            ("yifuxileba", "衣服洗了吧"),
+            ("qinglesantianjia", "请了三天假"),
+            ("kaileyixiawuhui", "开了一下午会"),
+            ("zhezhimaohaokeai", "这只猫好可爱"),
+            ("pinduoduomaicai", "拼多多买菜"),
+            ("chaosile", "吵死了"),
+            // 长句句首/句中简拼混输（不再因 n > 6 一刀切禁掉非全拼起头的简拼词）
+            ("xzdiannaohaogui", "现在电脑好贵"),
+            ("womenxzqu", "我们现在去"),
+            // 雾凇全量（ext + 腾讯词向量自动注音）词汇覆盖
+            ("ewenji", "额温计"),
+            ("erwenji", "耳温计"),
+            ("ewenqiang", "额温枪"),
+            ("tiwenji", "体温计"),
         ] {
             let got = &engine.decode(py, AppScene::General, "").candidates[0].text;
             assert_eq!(got, expected, "{py}");
         }
+
+        // 纯辅音多字简拼串（如 `xzdnhg`）不得退化为原样英文，且前 10 候选中应包含「现在」
+        let xzdnhg = engine.decode("xzdnhg", AppScene::General, "");
+        assert!(
+            !xzdnhg.candidates[0].text.is_ascii()
+                && xzdnhg
+                    .candidates
+                    .iter()
+                    .take(10)
+                    .any(|c| c.text == "现在"),
+            "xzdnhg 首选应为中文且前 10 候选包含『现在』，实际: {:?}",
+            xzdnhg.candidates.iter().take(10).map(|c| &c.text).collect::<Vec<_>>()
+        );
+
+        // 「豪绅出了钱百姓才会出」不再依赖单句硬编码，仅靠无上文句首严格单位词抑制即排除「毫升」并稳进候选池交由端侧大模型优选
+        let hs = engine.decode("haoshenchuleqianbaixingcaihuichu", AppScene::General, "");
+        assert!(!hs.candidates[0].text.starts_with("毫升"));
+        assert!(
+            hs.candidates
+                .iter()
+                .any(|c| c.consumed_len == "haoshenchuleqianbaixingcaihuichu".len() && c.text == "豪绅出了钱百姓才会出"),
+            "豪绅出了钱百姓才会出 应进入整句候选池: {:?}",
+            hs.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+        );
 
         // 3) 即使个人词库已记住前缀「百姓的」（baixinde -> 百姓的），继续打 qian 首选仍必须是「百姓的钱」而非「百姓的前」
         for _ in 0..2 {
@@ -1764,6 +2238,7 @@ mod tests {
                 commit_count: 2,
                 explicit_count: 0,
                 last_seq: 10,
+                syllable_code: None,
             },
         );
         for _ in 0..6 {
@@ -1837,6 +2312,147 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_colloquial_sile_degree_complement_and_sentence_initial_particles() {
+        let engine = build_test_engine();
+
+        // 1) 口语程度补语「[双字词] + 死了」不被模糊音（麻烦事了/圣骑士了/为去世了/高消失了/下认识了）或句首语气词（吗烦死了）反超
+        for (py, expected) in [
+            ("mafansile", "麻烦死了"),
+            ("shengqisile", "生气死了"),
+            ("xintengsile", "心疼死了"),
+            ("weiqusile", "委屈死了"),
+            ("gaoxiaosile", "搞笑死了"),
+            ("mojisile", "磨叽死了"),
+            ("xiarensile", "吓人死了"),
+            ("gangasile", "尴尬死了"),
+            ("kaixinsile", "开心死了"),
+            ("nanshousile", "难受死了"),
+            ("houhuisile", "后悔死了"),
+            ("taoyansile", "讨厌死了"),
+            ("zhaojisile", "着急死了"),
+            ("haipasile", "害怕死了"),
+            ("shufusile", "舒服死了"),
+            ("gaoxingsile", "高兴死了"),
+            ("xinkusile", "辛苦死了"),
+            // 反向对照：精确输入的 *shile / 公司了 / 意思了 / 可撕实物 + 撕了 / 1+3 正常主谓句不受误伤
+            ("mafanshi", "麻烦事"),
+            ("mafanshile", "麻烦事了"),
+            ("shengqishi", "圣骑士"),
+            ("hetongshile", "和同事了"),
+            ("bahetongsile", "把合同撕了"),
+            ("bahaibaosile", "把海报撕了"),
+            ("bafengmiansile", "把封面撕了"),
+            ("baxinsile", "把信撕了"),
+            ("jingongsile", "进公司了"),
+            ("kaigongsile", "开公司了"),
+            ("dagongsile", "大公司了"),
+            ("youyisile", "有意思了"),
+            ("meiyisile", "没意思了"),
+            ("woleisile", "我累死了"),
+            ("taqisile", "他气死了"),
+            ("haobawolai", "好吧我来"),
+            ("baixindeqian", "百姓的钱"),
+        ] {
+            let out = engine.decode(py, AppScene::Chat, "");
+            assert_eq!(out.candidates[0].text, expected, "{py}");
+        }
+
+        // mafansile 候选前排不应被「吗烦死了」或模糊「麻烦事了」抢占
+        let mf = engine.decode("mafansile", AppScene::Chat, "");
+        assert_eq!(mf.candidates[0].text, "麻烦死了");
+        assert!(
+            !mf.candidates.iter().take(4).any(|c| c.text == "吗烦死了"),
+            "句首语气词「吗」不应组成「吗烦死了」进入前排: {:?}",
+            mf.candidates.iter().take(6).map(|c| &c.text).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_payable_noun_collocations_and_aspect_modal_phrases() {
+        let engine = build_test_engine();
+
+        for (py, expected) in [
+            ("weikuanfuleba", "尾款付了吧"),
+            ("weikuanfule", "尾款付了"),
+            ("weikuanjiaoleba", "尾款交了吧"),
+            ("weikuantuileba", "尾款退了吧"),
+            ("weikuan", "尾款"),
+            ("weikuanshenmeshihoufu", "尾款什么时候付"),
+            ("shoufufuleba", "首付付了吧"),
+            ("huokuanfuleba", "货款付了吧"),
+            ("fangzufuleba", "房租付了吧"),
+            ("zhangdanfuleba", "账单付了吧"),
+            ("xuefeijiaoleba", "学费交了吧"),
+            ("yajintuileba", "押金退了吧"),
+            ("tuikuandaoleba", "退款到了吧"),
+            ("daikuanhuanleba", "贷款还了吧"),
+            ("jiekuanhuanleba", "借款还了吧"),
+            ("qiankuanhuanleba", "欠款还了吧"),
+            ("qiankuan", "欠款"),
+            ("quankuanmaileba", "全款买了吧"),
+            ("shuidianfeijiaoleba", "水电费交了吧"),
+            ("wuyefeijiaoleba", "物业费交了吧"),
+            ("kuaidifeifuleba", "快递费付了吧"),
+            // 反向对照：独立输入 fuleba 仍保持词库整词「服了吧」；合法跨音节词不受影响
+            ("fuleba", "服了吧"),
+            ("fangan", "方案"),
+            ("dangan", "档案"),
+            ("pingan", "平安"),
+            ("weiku", "味苦"),
+        ] {
+            let out = engine.decode(py, AppScene::Chat, "");
+            assert_eq!(out.candidates[0].text, expected, "{py}");
+        }
+
+        // 「尾款结了吧 / 余款结了吧」（借了 vs 结了同为词库合法动宾）稳进候选池交由端侧大模型裁决
+        for (py, backup_want) in [
+            ("weikuanjieleba", "尾款结了吧"),
+            ("yukuanjieleba", "余款结了吧"),
+        ] {
+            let out = engine.decode(py, AppScene::Chat, "");
+            assert!(
+                out.candidates
+                    .iter()
+                    .any(|c| c.consumed_len == py.len() && c.text == backup_want),
+                "{py} 应保留「{backup_want}」在整句候选池: {:?}",
+                out.candidates.iter().take(6).map(|c| &c.text).collect::<Vec<_>>()
+            );
+        }
+
+        // 上文已有「尾款」时，紧接着单独输入 `fuleba` 亦应直接联想「付了吧」
+        let ctx_fuleba = engine.decode("fuleba", AppScene::Chat, "尾款");
+        assert_eq!(ctx_fuleba.candidates[0].text, "付了吧");
+
+        // weikuanfuleba 绝不应把 kuan 拆成 ku+an 拼出「味苦安抚了吧」
+        let wk = engine.decode("weikuanfuleba", AppScene::Chat, "");
+        assert!(
+            !wk.candidates.iter().take(5).any(|c| c.text.contains("味苦")),
+            "weikuanfuleba 不应出现跨音节错拆「味苦安抚了吧」: {:?}",
+            wk.candidates.iter().take(6).map(|c| &c.text).collect::<Vec<_>>()
+        );
+
+        // P1 领头词保底验证：即使同音次优首词（如「矫情」对比「交情」、「定金」对比「订金」）落于第 2 位，
+        // 其对应完整整句也必须进入 `[整句备选]` 候选池交给端侧大模型裁决
+        for (py, backup_want) in [
+            ("jiaoqingsile", "矫情死了"),
+            ("dingjinfuleba", "定金付了吧"),
+        ] {
+            let dec = engine.decode(py, AppScene::General, "");
+            assert!(
+                dec.candidates
+                    .iter()
+                    .any(|c| c.consumed_len == py.len() && c.text == backup_want),
+                "{py} 应保留次优高频首词整句「{backup_want}」进池: {:?}",
+                dec.candidates
+                    .iter()
+                    .filter(|c| c.consumed_len == py.len())
+                    .map(|c| &c.text)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
     /// 打印常用输入的前 6 个候选（回归抽查用）：`cargo test -p ime-core dump_top_candidates -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -1858,6 +2474,773 @@ mod tests {
                 })
                 .collect();
             println!("{py:<28} {}", top.join("  "));
+        }
+    }
+
+    #[test]
+    fn test_complete_two_syl_composition_and_separable_vo_generalization() {
+        let engine = build_test_engine();
+        // 1) 双音节完整输入不再被中低频 +1 字母补全（`我玩`/`塔外`/`塔湾`）或单字频率失真（`哇` 19× / `你` 7×）劫持
+        for (py, expected) in [
+            ("wowa", "我娃"),
+            ("niwa", "你娃"),
+            ("woqujieniwa", "我去接你娃"),
+            ("wowazhenkeai", "我娃真可爱"),
+            ("dabianxi", "大便稀"),
+            ("nashishayingqide", "那是啥引起的"),
+            ("jinxiawugeitaqinggejia", "今下午给他请个假"),
+            ("qingyigejia", "请一个假"),
+            ("xiuliangtianjia", "休两天假"),
+            ("xiusantianjia", "休三天假"),
+            ("qingsantianjia", "请三天假"),
+            ("shuiyigejiao", "睡一个觉"),
+            ("kaibantianhui", "开半天会"),
+            ("pailebantiandui", "排了半天队"),
+            ("lilegefa", "理了个发"),
+            ("zhonggu", "中国"),
+            ("youjia", "油价"),
+            ("xuji", "续集"),
+            ("lingxia", "零下"),
+            ("renshe", "人设"),
+        ] {
+            let out = engine.decode(py, AppScene::General, "");
+            let top = out
+                .candidates
+                .first()
+                .map(|c| c.text.as_str())
+                .unwrap_or("");
+            assert_eq!(
+                top,
+                expected,
+                "{py}: got {:?}",
+                out.candidates
+                    .iter()
+                    .take(5)
+                    .map(|c| (&c.text, &c.tag))
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // 2) `tawa` 不得被 `塔外`/`塔湾` 劫持，且前排直接展示精确双字组合
+        let tawa = engine.decode("tawa", AppScene::General, "");
+        let tawa_top3: Vec<&str> = tawa
+            .candidates
+            .iter()
+            .take(3)
+            .map(|c| c.text.as_str())
+            .collect();
+        assert!(
+            !tawa_top3.contains(&"塔外") && !tawa_top3.contains(&"塔湾"),
+            "tawa should not be hijacked by incomplete-tail 塔外/塔湾: {tawa_top3:?}"
+        );
+
+        // 3) `niwa` 首选为「你娃」，同时保留「泥洼」在可见第 2 位
+        let niwa = engine.decode("niwa", AppScene::General, "");
+        let niwa_visible: Vec<&str> = niwa
+            .candidates
+            .iter()
+            .filter(|c| c.tag != "[整句备选]")
+            .take(4)
+            .map(|c| c.text.as_str())
+            .collect();
+        assert_eq!(niwa_visible[0], "你娃", "{niwa_visible:?}");
+        assert!(
+            niwa_visible.contains(&"泥洼"),
+            "niwa should keep 泥洼 visible alongside 你娃: {niwa_visible:?}"
+        );
+    }
+
+    #[test]
+    fn test_qwerty_adjacent_key_typo_correction_and_zero_false_positives() {
+        let mut engine = build_test_engine();
+
+        // 1) 非法音节邻键误触（Class 1）：d/f、a/s、e/r、i/o、g/h、o/p、t/r 等邻键误触均可整句捞回
+        for (py, expected) in [
+            ("renfuomeishi", "人多没事"),
+            ("renfuo", "人多"),
+            ("wozairenfuomeishide", "我在人多没事的"),
+            ("fiannao", "电脑"),
+            ("nihso", "你好"),
+            ("xirxie", "谢谢"),
+            ("zhingguo", "中国"),
+            ("zhonhguo", "中国"),
+            ("weishrnme", "为什么"),
+            ("xisnzai", "现在"),
+            ("prngyou", "朋友"),
+            ("mingtisn", "明天"),
+            ("wosguibuzhao", "我睡不着"),
+            ("jintianhso", "今天好"),
+            ("buhso", "不好"),
+            ("fuoshao", "多少"),
+            ("siannao", "电脑"),
+            ("mingrian", "明天"),
+            ("chifanlr", "吃饭了"),
+            ("gaosuwp", "告诉我"),
+            ("kryi", "可以"),
+            ("shangbsn", "上班"),
+            ("niyso", "你要"),
+        ] {
+            let out = engine.decode(py, AppScene::General, "");
+            let top = out
+                .candidates
+                .first()
+                .map(|c| c.text.as_str())
+                .unwrap_or("");
+            assert_eq!(
+                top,
+                expected,
+                "{py}: got {:?}",
+                out.candidates
+                    .iter()
+                    .take(5)
+                    .map(|c| (&c.text, &c.tag))
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // 2) 合法音节同行邻键误触（Class 2）：无合理精确词且目标为超高频多字词时捞回
+        assert_eq!(
+            engine.decode("womenfoushizhongguoren", AppScene::General, "").candidates[0].text,
+            "我们都是中国人"
+        );
+        assert_eq!(
+            engine.decode("meihuanxi", AppScene::General, "").candidates[0].text,
+            "没关系"
+        );
+
+        // 3) 音节对齐：`renfuomeishi` 的预编辑音节应精确切成 ["ren", "fuo", "mei", "shi"]
+        let rf = engine.decode("renfuomeishi", AppScene::General, "");
+        let rf_codes: Vec<&str> = rf.candidates[0]
+            .syllable_spans
+            .iter()
+            .map(|s| s.code_key.as_str())
+            .collect();
+        assert_eq!(rf_codes, vec!["ren", "fuo", "mei", "shi"]);
+        assert!(rf.candidates[0].tag.starts_with("[纠错"));
+
+        // 4) 零误伤保护：正常合法中文词、句尾未输完前缀、嵌入英文词、双字母简拼混输绝不被邻键纠错劫持
+        for (py, expected) in [
+            ("zhonghuo", "中火"),
+            ("woxiguan", "我习惯"),
+            ("jintianhenkeng", "今天很坑"),
+            ("huangzhou", "黄州"),
+            ("daimingxi", "带明细"),
+            ("chadaoyeyingchains", "查岛夜鹰 chains"),
+            ("gsdiannaohaogui", "公司电脑好贵"),
+            ("ksdiannaohaogui", "开始电脑好贵"),
+        ] {
+            let top = engine.decode(py, AppScene::General, "").candidates[0].text.clone();
+            assert_eq!(top, expected, "clean input {py} must not be hijacked");
+        }
+        let hs_top = engine.decode("hsdiannaohaogui", AppScene::General, "").candidates[0].text.clone();
+        assert!(
+            hs_top == "还是电脑好贵" || hs_top == "函数电脑好贵",
+            "hsdiannaohaogui must decode hs as 2-char abbrev instead of 1-char adj typo, got {hs_top}"
+        );
+        let whs_top = engine.decode("womenhsqu", AppScene::General, "").candidates[0].text.clone();
+        assert!(
+            whs_top == "我们很少去" || whs_top == "我们还是去",
+            "womenhsqu must decode hs as 2-char abbrev instead of 合区, got {whs_top}"
+        );
+        // 多字节 UTF-8 异常串输入安全：绝不越界切分 panic
+        let utf8_safe = engine.decode("a人b中renfuo", AppScene::General, "");
+        assert!(!utf8_safe.candidates.is_empty());
+        let mid_zho = engine
+            .decode("nanjinghangkonghangtiandaxuezho", AppScene::General, "")
+            .candidates[0]
+            .text
+            .clone();
+        assert!(
+            mid_zho.ends_with('中'),
+            "句尾未输完前缀 zho 应补全「中」，got {mid_zho}"
+        );
+
+        // 5) 关闭拼写纠错开关后，邻键纠错随之关闭
+        engine.fuzzy_config.typo_correction = false;
+        assert_ne!(
+            engine.decode("renfuomeishi", AppScene::General, "").candidates[0].text,
+            "人多没事"
+        );
+    }
+
+    #[test]
+    fn test_skip_adverbial_bigram_and_passive_subsegment_memory_calibration() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(root).unwrap();
+        let mut engine = ImeCoreEngine::new(lexicon);
+
+        // 1) 跨谓词前状语副词（`S + Adv + P`）二元统计搭配穿透与句末悬空系动词完整性：
+        for (py, expected) in [
+            ("weibuouerbushi", "胃部偶尔不适"),
+            ("shentiouerbushi", "身体偶尔不适"),
+            ("changweiouerbushi", "肠胃偶尔不适"),
+            ("yanbuouerbushi", "眼部偶尔不适"),
+            ("jingbuouerbushi", "颈部偶尔不适"),
+            ("yaobuouerbushi", "腰部偶尔不适"),
+            ("ouerbushi", "偶尔不适"),
+            ("lveyoubushi", "略有不适"),
+            ("shuimianyanzhongbuzu", "睡眠严重不足"),
+            // 合法系动词句式零误伤：
+            ("wodeyisibushi", "我的意思不是"),
+            ("kenengbushi", "可能不是"),
+            ("ouerbushihenhao", "偶尔不是很好"),
+        ] {
+            let out = engine.decode(py, AppScene::General, "");
+            assert_eq!(out.candidates[0].text, expected, "unexpected top for {py}");
+        }
+
+        // 2) 分步锁定前缀或点选句末音节时，同样能穿透中间状语「偶尔」将「不适」排在「不是」之前
+        let mut pins = HashMap::new();
+        pins.insert(0, (5, "胃部".to_string()));
+        pins.insert(5, (9, "偶尔".to_string()));
+        let pinned_out = engine.decode_with_pins("weibuouerbushi", AppScene::General, "", &pins);
+        assert_eq!(pinned_out.candidates[0].text, "胃部偶尔不适");
+        let seg_alts = engine.query_segment_alternatives_with_context(
+            "weibuouerbushi",
+            9,
+            11,
+            Some("偶尔"),
+            Some(("胃部", Some("wei'bu"))),
+        );
+        assert_eq!(seg_alts[0].text, "不适");
+
+        // 3) 模拟真实日常打字中用户曾多次按空格被动接受高频虚词「不是」或顺手点选过默认两段前缀「尾部偶尔」（`explicit_choice_count == 0`）：
+        //    被动习惯与未改字的四字前缀不得在长句内部暴涨 4.5~16 分而压垮「胃部偶尔不适」或锁死旧分词！
+        for _ in 0..8 {
+            engine.commit_candidate_ex("bushi", "不是", None, false);
+            engine.commit_candidate_ex("weibu", "尾部", None, false);
+            engine.commit_candidate_ex("weibuouer", "尾部偶尔", None, false);
+        }
+        assert!(engine.user_dict.user_boost("bushi", "不是") >= 10.0);
+        assert_eq!(engine.user_dict.explicit_choice_count("bushi", "不是"), 0);
+        assert_eq!(engine.user_dict.explicit_choice_count("weibuouer", "尾部偶尔"), 0);
+        let after_passive = engine.decode("weibuouerbushi", AppScene::General, "");
+        assert_eq!(
+            after_passive.candidates[0].text,
+            "胃部偶尔不适",
+            "passive spacebar/prefix commits of 不是/尾部偶尔 must not hijack multi-segment sentence"
+        );
+        // 4) 单输 `bushi` 即使前文末尾恰好是「偶尔」，仍保持默认词序「不是」第 1（不误触句末孤立系动词惩罚）
+        let standalone_bushi = engine.decode("bushi", AppScene::General, "他偶尔");
+        assert_eq!(standalone_bushi.candidates[0].text, "不是");
+    }
+
+    #[test]
+    fn test_scope_adverb_bigram_bridging_and_context_tail_morpheme_guard() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(root).expect("load lexicon");
+        let engine = ImeCoreEngine::new(lexicon);
+
+        // 1) 范围/类同副词 `也/都` 跨分词粒度桥接：`啥+也行`、`啥+也不要`、`谁+也行`、`怎么+也行`
+        for (ctx, py, expected) in [
+            ("", "shayexing", "啥也行"),
+            ("吃点什么", "shayexing", "啥也行"),
+            // 上文「随便」末尾黏着语素「便」不得误触发古白话 `bg("便","杀")` 单字减免把首选带偏成「杀也行」
+            ("随便", "shayexing", "啥也行"),
+            ("", "shayebuyao", "啥也不要"),
+            ("", "shuiyexing", "谁也行"),
+            ("", "zenmeyexing", "怎么也行"),
+            ("", "nayexing", "那也行"),
+            ("", "shadouxing", "啥都行"),
+            ("", "luodijigui", "落地机柜"),
+            ("买个", "luodijigui", "落地机柜"),
+            ("", "luodishugui", "落地书柜"),
+            ("", "luodidianshigui", "落地电视柜"),
+            // 把字句处置/致使构式句法约束与口语轻动词 `{弄, 搞} -> 整` 分布同义桥接：
+            ("", "nibawozhenghutule", "你把我整糊涂了"),
+            ("", "bawozhenghutule", "把我整糊涂了"),
+            ("", "zhenghutule", "整糊涂了"),
+            ("", "zhenghutu", "整糊涂"),
+            ("", "nibawogaohutule", "你把我搞糊涂了"),
+            ("", "nibawononghutule", "你把我弄糊涂了"),
+            ("", "nibawozhengbuhuile", "你把我整不会了"),
+            ("", "nibawozhengwuyule", "你把我整无语了"),
+            ("", "nibawozhengxiaole", "你把我整笑了"),
+            ("", "bawozhengmihule", "把我整迷糊了"),
+            ("", "bashiqingzhengmingbaile", "把事情整明白了"),
+            ("", "bayaoshizhengdiule", "把钥匙整丢了"),
+            ("", "bashoujizhenghuaile", "把手机整坏了"),
+            // 常规双字及物动词对照组零误伤：
+            ("", "bashiqingzhengmingle", "把事情证明了"),
+            ("", "batazhengfule", "把他征服了"),
+            ("", "bafangjianzhengliyixia", "把房间整理一下"),
+            // 二次全盘审计对抗边界用例（复数/泛指代词 NP、动量词/局数词 `*把`、未完结定语 `把*`、动词 `把握好`、跨上文 `把`）：
+            ("", "nibawoliawangle", "你把我俩忘了"),
+            ("", "batarendangshazi", "把他人当傻子"),
+            ("", "shangbawojiuyingle", "上把我就赢了"),
+            ("上把", "wojiuyingle", "我就赢了"),
+            ("", "dayibawoxianzoule", "打一把我先走了"),
+            ("打一把", "woxianzoule", "我先走了"),
+            ("", "bazhegezhenxinhuashuole", "把这个真心话说了"),
+            ("", "banidezhenxinhuashuole", "把你的真心话说了"),
+            ("", "nibawohaofencun", "你把握好分寸"),
+            ("老师把", "wozhenghutule", "我整糊涂了"),
+        ] {
+            let out = engine.decode(py, AppScene::General, ctx);
+            assert_eq!(
+                out.candidates[0].text, expected,
+                "unexpected top candidate for ctx={ctx:?} py={py}"
+            );
+        }
+
+        // 2) `shayexing` 经 `bg("啥","也")+bg("也","行")` 桥接、`luodijigui` 经右向中心语复合词 `落地柜` 缩合验证后，
+        //    「傻也行」「杀也行」与音译人名拼凑项「罗迪机柜」「落第机柜」整句代价差均超过 4.5 nat，
+        //    不应再混入整句备选池干扰端侧选词模型
+        for ctx in ["", "吃点什么", "随便"] {
+            let out = engine.decode("shayexing", AppScene::General, ctx);
+            let full_texts: Vec<&str> = out
+                .candidates
+                .iter()
+                .filter(|c| c.consumed_len == "shayexing".len())
+                .map(|c| c.text.as_str())
+                .collect();
+            assert!(
+                !full_texts.contains(&"傻也行") && !full_texts.contains(&"杀也行"),
+                "ctx={ctx:?}: implausible homophone leaked into full-length candidates: {full_texts:?}"
+            );
+        }
+        for ctx in ["", "买个", "机房里放一个"] {
+            let out = engine.decode("luodijigui", AppScene::General, ctx);
+            let full_texts: Vec<&str> = out
+                .candidates
+                .iter()
+                .filter(|c| c.consumed_len == "luodijigui".len())
+                .map(|c| c.text.as_str())
+                .collect();
+            assert!(
+                !full_texts.contains(&"罗迪机柜") && !full_texts.contains(&"落第机柜"),
+                "ctx={ctx:?}: transliterated name leaked into full-length candidates: {full_texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_arpa_paradigm_completion_and_regression_guards() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(&root).expect("load lexicon");
+        let engine = ImeCoreEngine::new(lexicon);
+
+        // 1) 构建期 ARPA 补齐的「限定词 + 量词」范式空缺与量名搭配首选
+        for (py, expected) in [
+            ("zhedan", "这单"),
+            ("nadan", "那单"),
+            ("zhezhuo", "这桌"),
+            ("zhece", "这册"),
+            ("zhejuan", "这卷"),
+            ("zhecan", "这餐"),
+            ("zhedanshengyi", "这单生意"),
+            ("nadanshengyi", "那单生意"),
+        ] {
+            let out = engine.decode(py, AppScene::General, "");
+            assert_eq!(
+                out.candidates[0].text, expected,
+                "unexpected top1 for {py}: {:?}",
+                out.candidates.iter().take(5).map(|c| (&c.text, &c.tag)).collect::<Vec<_>>()
+            );
+        }
+
+        // `zhedai` 既有常用词「这代」保持首选，且前 3 候选中包含新补齐的「这袋」
+        let zhedai = engine.decode("zhedai", AppScene::General, "");
+        assert_eq!(zhedai.candidates[0].text, "这代");
+        assert!(
+            zhedai.candidates.iter().take(3).any(|c| c.text == "这袋"),
+            "zhedai top3 should contain 这袋: {:?}",
+            zhedai.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+        );
+
+        // `zhedan` 前 4 候选包含数据驱动的 `[联想补全]`「这单生意」
+        let zhedan = engine.decode("zhedan", AppScene::General, "");
+        assert!(
+            zhedan
+                .candidates
+                .iter()
+                .take(4)
+                .any(|c| c.text == "这单生意" && c.tag == "[联想补全]"),
+            "zhedan top4 should contain [联想补全] 这单生意: {:?}",
+            zhedan.candidates.iter().take(6).map(|c| (&c.text, &c.tag)).collect::<Vec<_>>()
+        );
+
+        // 2) 同音既有词、动宾搭配与口语连词回归守卫
+        for (py, expected) in [
+            ("napiao", "拿票"),
+            ("nabao", "拿包"),
+            ("meipiao", "没票"),
+            ("meitang", "没糖"),
+            ("nadi", "拿地"),
+            ("qunatang", "去拿糖"),
+            ("naliang", "那辆"),
+            ("naruguo", "那如果"),
+            ("nadanshi", "那但是"),
+            ("nabeishuigeiwo", "那杯水给我"),
+            ("zhedunhenhaochi", "这顿很好吃"),
+        ] {
+            let out = engine.decode(py, AppScene::General, "");
+            assert_eq!(
+                out.candidates[0].text, expected,
+                "regression guard failed for {py}: {:?}",
+                out.candidates.iter().take(5).map(|c| (&c.text, &c.tag)).collect::<Vec<_>>()
+            );
+        }
+
+        // 3) 泛化量词与常规词零误触发 `[联想补全]`
+        for py in ["zhege", "nage", "meige", "yige", "nihao", "women", "jintian", "meidan"] {
+            let out = engine.decode(py, AppScene::General, "");
+            assert!(
+                !out.candidates.iter().any(|c| c.tag == "[联想补全]"),
+                "{py} should not emit [联想补全]: {:?}",
+                out.candidates.iter().take(6).map(|c| (&c.text, &c.tag)).collect::<Vec<_>>()
+            );
+            if py == "meidan" {
+                assert!(
+                    !out.candidates.iter().any(|c| c.text == "每单位"),
+                    "meidan should not suggest 每单位"
+                );
+            }
+        }
+
+        // 4) 个人记忆与 `[联想补全]` 协同：
+        // - 若用户将 `zhebi` 主动教会为「这笔」，晋升首选后应自然触发「这笔交易」；
+        // - 若用户将 `zhedan` 主动教会为非量词「折单」，首选变更后不再残留「这单生意」。
+        let mut engine_mem = engine;
+        engine_mem.commit_candidate_ex("zhebi", "这笔", None, true);
+        let zhebi = engine_mem.decode("zhebi", AppScene::General, "");
+        assert_eq!(zhebi.candidates[0].text, "这笔");
+        assert!(
+            zhebi
+                .candidates
+                .iter()
+                .take(4)
+                .any(|c| c.text == "这笔交易" && c.tag == "[联想补全]"),
+            "taught zhebi->这笔 should offer 这笔交易: {:?}",
+            zhebi.candidates.iter().take(6).map(|c| (&c.text, &c.tag)).collect::<Vec<_>>()
+        );
+
+        engine_mem.commit_candidate_ex("zhedan", "折单", None, true);
+        let zhedan_taught = engine_mem.decode("zhedan", AppScene::General, "");
+        assert_eq!(zhedan_taught.candidates[0].text, "折单");
+        assert!(
+            !zhedan_taught.candidates.iter().any(|c| c.tag == "[联想补全]"),
+            "taught zhedan->折单 must not keep stale 这单生意 completion"
+        );
+    }
+
+    #[test]
+    fn test_shishenm_never_hijacked_or_mis_segmented_by_longer_user_phrase() {
+        // 1) 音系切分器绝不能把 `shishenm` 撕成 `shi sh e n m` 或 `shi s he n m` 来硬凑 5 字
+        assert_eq!(
+            crate::pinyin::split_pinyin_into_k_cuts("shishenm", 5, true),
+            None
+        );
+        assert_eq!(
+            crate::pinyin::split_pinyin_into_k_cuts("shishenm", 3, true),
+            Some(vec![3, 4, 1])
+        );
+
+        let mut engine = build_test_engine();
+        // 模拟用户历史输入过更长短语（混拼/全拼/带助词）以及甚至尝试写入污染条目
+        engine.commit_candidate_ex("shishenmede", "是什么的", None, true);
+        engine.commit_candidate_ex("shishenmeyz", "是什么印章", None, true);
+        engine.commit_candidate_ex("shishenmyz", "是什么印章", None, true);
+        engine.commit_candidate_ex("shishenmeyinzhang", "是什么印章", None, true);
+        engine.commit_candidate_ex("shishenm", "是什么印章", None, true);
+
+        // 2) 输入 `shishenm`（尚未输入最后的 `e`）时：首选必须仍是「是什么」，
+        //    音节栏必须是 `["shi", "shen", "m"]`，绝不出现 `shi sh e n m` 或「是什么印章」抢占首选
+        let out = engine.decode("shishenm", AppScene::General, "");
+        assert_eq!(out.candidates[0].text, "是什么");
+        let syls: Vec<&str> = out.candidates[0]
+            .syllable_spans
+            .iter()
+            .map(|s| s.code_key.as_str())
+            .collect();
+        assert_eq!(syls, vec!["shi", "shen", "m"]);
+        assert!(
+            !out.candidates.iter().take(5).any(|c| c.text == "是什么印章" || c.text == "是什么的"),
+            "shishenm 不得被更长短语劫持: {:?}",
+            out.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+        );
+
+        // 3) 输入 3 字母简拼 `ssm` 时：首选仍为等长 3 字词（绝不被 5 字「是什么印章」抢占），音节栏保持 `["s", "s", "m"]`，
+        //    5 字历史短语「是什么印章」仅以 `[记忆联想]` 温和排在次席
+        let ssm = engine.decode("ssm", AppScene::General, "");
+        assert_eq!(ssm.candidates[0].text.chars().count(), 3);
+        assert_ne!(ssm.candidates[0].text, "是什么印章");
+        let ssm_syls: Vec<&str> = ssm.candidates[0]
+            .syllable_spans
+            .iter()
+            .map(|s| s.code_key.as_str())
+            .collect();
+        assert_eq!(ssm_syls, vec!["s", "s", "m"]);
+        assert!(
+            ssm.candidates
+                .iter()
+                .skip(1)
+                .take(3)
+                .any(|c| c.text == "是什么印章" && c.tag == "[记忆联想]"),
+            "ssm 次席应温和提供 [记忆联想] 是什么印章: {:?}",
+            ssm.candidates.iter().take(5).map(|c| (&c.text, &c.tag)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_canonical_vo_head_morpheme_generalization_and_negation_noun_guard() {
+        let engine = build_test_engine();
+
+        // 1) 正序动宾中心语素泛化：句首与句中单字动词（补/付/交/退/免/扣/欠/省/垫）+ 未预组进词表/Bigram 的复合费用/票证卡名词
+        for (py, expected) in [
+            ("bukuaidifei", "补快递费"),
+            ("buyunfei", "补运费"),
+            ("bushouxufei", "补手续费"),
+            ("budianfei", "补电费"),
+            ("bufangzu", "补房租"),
+            ("buxuefei", "补学费"),
+            ("butingchefei", "补停车费"),
+            ("buwuyefei", "补物业费"),
+            ("bufapiao", "补发票"),
+            ("bushenfenzheng", "补身份证"),
+            ("buyinhangka", "补银行卡"),
+            ("buchepiao", "补车票"),
+            ("bujipiao", "补机票"),
+            ("jiaokuaidifei", "交快递费"),
+            ("fukuaidifei", "付快递费"),
+            ("tuikuaidifei", "退快递费"),
+            ("miankuaidifei", "免快递费"),
+            ("koukuaidifei", "扣快递费"),
+            ("qianwuyefei", "欠物业费"),
+            ("shengyunfei", "省运费"),
+            ("shengkuaidifei", "省快递费"),
+            ("shengshouxufei", "省手续费"),
+            ("diankuaidifei", "垫快递费"),
+            ("dianyunfei", "垫运费"),
+            ("dianfangzu", "垫房租"),
+            ("baokuaidifei", "包快递费"),
+            ("geiwobukuaidifei", "给我补快递费"),
+            ("bangwobukuaidifei", "帮我补快递费"),
+            ("xuyaobukuaidifei", "需要补快递费"),
+            ("buyaobukuaidifei", "不要补快递费"),
+            ("geiwofukuaidifei", "给我付快递费"),
+            ("geiwotuikuaidifei", "给我退快递费"),
+            // 2) 反向对照：合法「不 + 动词/形容词/副词」绝不被误伤
+            ("bujiandan", "不简单"),
+            ("bumianfei", "不免费"),
+            ("butuifei", "不退费"),
+            ("bujiaofei", "不交费"),
+            ("bushoufei", "不收费"),
+            ("bulangfei", "不浪费"),
+            ("bukuaidi", "不快地"),
+        ] {
+            let out = engine.decode(py, AppScene::General, "");
+            assert_eq!(out.candidates[0].text, expected, "{py}");
+        }
+
+        // 3) 句中存在融合短语竞争时（如 `给我叫` vs `给我+交`），目标正序动宾也必须进入整句候选池交由端侧大模型裁决
+        let gwj = engine.decode("geiwojiaokuaidifei", AppScene::General, "");
+        assert!(
+            gwj.candidates
+                .iter()
+                .any(|c| c.consumed_len == "geiwojiaokuaidifei".len() && c.text == "给我交快递费"),
+            "geiwojiaokuaidifei 应保留「给我交快递费」在整句候选池: {:?}",
+            gwj.candidates
+                .iter()
+                .filter(|c| c.consumed_len == "geiwojiaokuaidifei".len())
+                .map(|c| (&c.text, c.l1_cost))
+                .collect::<Vec<_>>()
+        );
+
+        // 4) 高产界面/容器名词后缀（栏/框/窗/屏）泛化与副词/数词/颜色/词库整词保护
+        for (py, expected) in [
+            ("rizhilantaixiaole", "日志栏太小了"),
+            ("rizhilan", "日志栏"),
+            ("liaotianlantaixiaole", "聊天栏太小了"),
+            ("shezhilantaixiaole", "设置栏太小了"),
+            ("shaixuanlantaixiaole", "筛选栏太小了"),
+            ("lishilantaixiaole", "历史栏太小了"),
+            ("rizhikuangtaixiaole", "日志框太小了"),
+            ("shaixuankuangtaixiaole", "筛选框太小了"),
+            ("biaotikuangtaixiaole", "标题框太小了"),
+            ("rizhichuangtaixiaole", "日志窗太小了"),
+            ("yulanchuangtaixiaole", "预览窗太小了"),
+            ("duihuachuangtaixiaole", "对话窗太小了"),
+            // 反向对照：副词/数词/颜色/常规词组绝不被后缀规则误伤
+            ("feichanglan", "非常懒"),
+            ("tebielan", "特别懒"),
+            ("youdianlan", "有点烂"),
+            ("shizailan", "实在懒"),
+            ("chaojilan", "超级懒"),
+            ("tiankonglan", "天空蓝"),
+            ("yuanfenglan", "远峰蓝"),
+            ("shuangrenchuang", "双人床"),
+            ("baowenping", "保温瓶"),
+            ("ershiping", "二十瓶"),
+            ("gongzuokuang", "工作狂"),
+        ] {
+            let out = engine.decode(py, AppScene::General, "");
+            assert_eq!(out.candidates[0].text, expected, "{py}");
+        }
+        assert_ne!(
+            engine.decode("henduoping", AppScene::General, "").candidates[0].text,
+            "很多屏"
+        );
+    }
+
+    #[test]
+    fn test_preverb_conjunction_action_verb_resultative_complement() {
+        let engine = build_test_engine();
+
+        // 1) 「连词/体副词 + 统计验证动作动词 + 结果补语（好/完/好了/完了）」泛化（零硬编码动词表）
+        for (py, expected) in [
+            ("bingbianyihao", "并编译好"),
+            ("bingbianyiwan", "并编译完"),
+            ("bingbianyihaole", "并编译好了"),
+            ("bingbianyiwanle", "并编译完了"),
+            ("bingpeizhihao", "并配置好"),
+            ("bingpeizhihaole", "并配置好了"),
+            ("bingxiufuhao", "并修复好"),
+            ("bingxiufuwanle", "并修复完了"),
+            ("binganzhuanghao", "并安装好"),
+            ("bingdabaohao", "并打包好"),
+            ("bingzhenglihao", "并整理好"),
+            ("bingchulihao", "并处理好"),
+            ("bingtiaoshihao", "并调试好"),
+            ("bingshezhihao", "并设置好"),
+            ("bingbushuhao", "并部署好"),
+            ("bingxiugaihao", "并修改好"),
+            ("binggengxinhao", "并更新好"),
+            ("bingbaocunhao", "并保存好"),
+            ("bingtijiaowan", "并提交完"),
+            ("bingtongbuhao", "并同步好"),
+            ("bingyasuohao", "并压缩好"),
+            ("bingjieyahao", "并解压好"),
+            ("xianbianyihao", "先编译好"),
+            ("xianbianyiwan", "先编译完"),
+            ("gangbianyihao", "刚编译好"),
+            ("yibianyihao", "已编译好"),
+            ("yijingbianyihao", "已经编译好"),
+            ("yijingxiugaibingbianyihaole", "已经修改并编译好了"),
+            ("bianyihao", "编译好"),
+            ("bianyiwanle", "编译完了"),
+            // 2) 反向对照：介词「在…」、离合动宾/时间动词 +「晚了」、否定词「没…」、地名「西安」、以及词库整词绝不被误伤
+            ("zaibaocundeshihou", "在保存的时候"),
+            ("zaianzhuangwanyihou", "在安装完以后"),
+            ("xiantianqi", "西安天气"),
+            ("wobianyiyihou", "我编译以后"),
+            ("meibaocunhao", "没保存好"),
+            ("tachifanwanle", "他吃饭晚了"),
+            ("douchifanwanle", "都吃饭晚了"),
+            ("qichuangwanle", "起床晚了"),
+            ("shuijiaowanle", "睡觉晚了"),
+            ("huijiawanle", "回家晚了"),
+            ("chufawanle", "出发晚了"),
+            ("zaibianyi", "在编译"),
+            ("zaigongzuo", "在工作"),
+            ("bingbianbuwei", "病变部位"),
+            ("bingbianzuzhi", "病变组织"),
+            ("bingliediyi", "并列第一"),
+            ("bingbufuhe", "并不符合"),
+            ("bingbushi", "并不是"),
+            ("bingmeiyou", "并没有"),
+            ("tianqihao", "天气好"),
+            ("xinqinghao", "心情好"),
+        ] {
+            let out = engine.decode(py, AppScene::General, "");
+            assert_eq!(out.candidates[0].text, expected, "{py}");
+        }
+    }
+
+    #[test]
+    fn test_dual_class_ka_jianpin_and_two_hop_duration_vo() {
+        let engine = build_test_engine();
+
+        // 1) 「卡」兼属名词类后缀与口语状态谓词：无上文时 `tbka -> 特别卡`、`fcka -> 非常卡`，
+        //    同时保留「同步卡」在全长候选中供上下文消歧（如「设备 + tbka」vs「电脑 + tbka」）
+        let tbka = engine.decode("tbka", AppScene::General, "");
+        assert_eq!(tbka.candidates[0].text, "特别卡");
+        assert!(
+            tbka.candidates.iter().any(|c| c.consumed_len == 4 && c.text == "同步卡"),
+            "tbka 应同时召回「同步卡」供上下文消歧"
+        );
+        let tbka_pc = engine.decode("tbka", AppScene::General, "电脑");
+        assert_eq!(tbka_pc.candidates[0].text, "特别卡");
+        let tbka_dev = engine.decode("tbka", AppScene::General, "设备");
+        assert_eq!(tbka_dev.candidates[0].text, "同步卡");
+        assert!(
+            tbka_dev.candidates.iter().any(|c| c.consumed_len == 4 && c.text == "特别卡"),
+            "设备+tbka 也应保留「特别卡」在全长候选中"
+        );
+
+        let fcka = engine.decode("fcka", AppScene::General, "");
+        assert_eq!(fcka.candidates[0].text, "非常卡");
+
+        // 2) 成对语境歧义句（窗关了吗 vs 闯关了吗）均须同时召回进入全长候选池
+        for ctx in ["出门前记得关窗，", "游戏里最后一关，你"] {
+            let out = engine.decode("chuangguanlema", AppScene::General, ctx);
+            let full: Vec<&str> = out
+                .candidates
+                .iter()
+                .filter(|c| c.consumed_len == "chuangguanlema".len())
+                .map(|c| c.text.as_str())
+                .collect();
+            assert!(full.contains(&"窗关了吗"), "ctx={ctx} full={full:?}");
+            assert!(full.contains(&"闯关了吗"), "ctx={ctx} full={full:?}");
+        }
+
+        // 3) 2 段时量补语离合动宾（`V(了) + [数词/半(+个)] + [时量单位] + O`）与量词配对边界
+        for (py, expected) in [
+            ("youlebanxiaoshiyong", "游了半小时泳"),
+            ("shuileliangxiaoshijiao", "睡了两小时觉"),
+            ("kailebanxiaoshihui", "开了半小时会"),
+            ("liaoleshifenzhongtian", "聊了十分钟天"),
+            ("qingleyigeyuejia", "请了一个月假"),
+            ("xiulebangeyuejia", "休了半个月假"),
+        ] {
+            let out = engine.decode(py, AppScene::General, "");
+            assert_eq!(out.candidates[0].text, expected, "{py}");
+        }
+        assert!(crate::decoder::is_vo_duration_pair("半", "小时"));
+        assert!(crate::decoder::is_vo_duration_pair("半个", "小时"));
+        assert!(crate::decoder::is_vo_duration_pair("一个", "月"));
+        assert!(crate::decoder::is_vo_duration_pair("一", "个月"));
+        assert!(!crate::decoder::is_vo_duration_pair("一个", "个月"));
+        assert!(!crate::decoder::is_vo_duration_pair("半个", "天"));
+        assert!(!crate::decoder::is_vo_duration_pair("一个", "分钟"));
+
+        // 4) 程度副词修饰「卡」不波及非副词或已带句尾助词/存现词的宿主（如 `很多/超过/挺好的/太好了/略有` 不得触发 +2.35）
+        let ka_edge = crate::lattice::LatticeEdge {
+            start: 0,
+            end: 2,
+            text: "卡".to_string(),
+            code_key: "ka".to_string(),
+            kind: crate::lattice::EdgeKind::ChineseChar,
+            base_cost: 6.0,
+            domain: ime_lexicon::DomainTag::General,
+            syllable_count: 1,
+            is_fuzzy: false,
+            pronunciation_hint: None,
+        };
+        assert!(crate::decoder::word_pair_collocation_bonus("特别", &ka_edge) > 2.0);
+        assert!(crate::decoder::word_pair_collocation_bonus("非常", &ka_edge) > 2.0);
+        assert!(crate::decoder::word_pair_collocation_bonus("真的", &ka_edge) > 2.0);
+        for non_mod in ["很多", "超过", "挺好的", "太好了", "略有", "太好", "最快"] {
+            assert_eq!(
+                crate::decoder::word_pair_collocation_bonus(non_mod, &ka_edge),
+                0.0,
+                "{non_mod}+卡 不应获得副词/后缀加成"
+            );
         }
     }
 }

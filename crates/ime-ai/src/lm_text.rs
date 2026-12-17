@@ -25,9 +25,21 @@ pub fn normalize_for_lm_scoring(text: &str) -> String {
     }
 }
 
-/// 取上文（去除首尾空白后）的最后 [`LM_SCORE_CONTEXT_TAIL_CHARS`] 个字符
+/// 将光标前上文裁剪到当前有效语境：
+/// 若去除末尾水平空白（空格/制表符/全角空格）后以换行符（`\n` / `\r`）结尾，说明用户已回车另起新行，
+/// 上一行语境不应跨行粘连到新行输入，统一返回空串 `""`；否则原样返回（保留多行正文中的中间换行供分句锚定）。
+pub fn effective_lm_context(surrounding_context: &str) -> &str {
+    let horiz = surrounding_context.trim_end_matches(|c: char| matches!(c, ' ' | '\t' | '\u{3000}'));
+    if horiz.ends_with(['\n', '\r']) {
+        return "";
+    }
+    surrounding_context
+}
+
+/// 取上文（处理换行边界并去除首尾空白后）的最后 [`LM_SCORE_CONTEXT_TAIL_CHARS`] 个字符
 pub fn lm_context_tail(surrounding_context: &str) -> &str {
-    let trimmed = surrounding_context.trim();
+    let eff = effective_lm_context(surrounding_context);
+    let trimmed = eff.trim();
     let total = trimmed.chars().count();
     if total <= LM_SCORE_CONTEXT_TAIL_CHARS {
         return trimmed;
@@ -63,7 +75,8 @@ fn is_clause_boundary(c: char) -> bool {
 ///
 /// 不超过 48 个字符的上文原样返回，与 [`lm_context_tail`] 完全相同。
 pub fn lm_context_tail_anchored(surrounding_context: &str) -> &str {
-    let trimmed = surrounding_context.trim();
+    let eff = effective_lm_context(surrounding_context);
+    let trimmed = eff.trim();
     let total = trimmed.chars().count();
     if total <= LM_SCORE_CONTEXT_TAIL_CHARS {
         return trimmed;
@@ -96,8 +109,9 @@ pub fn lm_context_tail_anchored(surrounding_context: &str) -> &str {
 /// `"I really love "` 之后的候选 `you` 应当按 `…I really love you` 打分，而不是粘在一起的 `…loveyou`。
 /// 以汉字或标点结尾的上文不补（中文之间本来就没有空格），所以中文上文下与 [`lm_scoring_prefix`] 的差别只有窗口起点。
 pub fn lm_scoring_prefix_inprocess(surrounding_context: &str) -> String {
-    let tail = lm_context_tail_anchored(surrounding_context);
-    let ends_in_whitespace = surrounding_context.chars().next_back().is_some_and(char::is_whitespace);
+    let eff = effective_lm_context(surrounding_context);
+    let tail = lm_context_tail_anchored(eff);
+    let ends_in_whitespace = eff.chars().next_back().is_some_and(char::is_whitespace);
     let tail_ends_in_latin = tail.chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric());
     let separator = if ends_in_whitespace && tail_ends_in_latin { " " } else { "" };
     format!("{LM_SCORE_PROMPT_PREFIX}{tail}{separator}")
@@ -115,7 +129,11 @@ mod tests {
     #[test]
     fn prefix_keeps_last_48_chars_of_trimmed_context() {
         assert_eq!(lm_scoring_prefix(""), LM_SCORE_PROMPT_PREFIX);
-        assert_eq!(lm_scoring_prefix("  今天天气 \n"), format!("{LM_SCORE_PROMPT_PREFIX}今天天气"));
+        assert_eq!(lm_scoring_prefix("  今天天气 "), format!("{LM_SCORE_PROMPT_PREFIX}今天天气"));
+        // 末尾换行代表另起新行，不继承上一行上下文
+        assert_eq!(lm_scoring_prefix("  今天天气 \n"), LM_SCORE_PROMPT_PREFIX);
+        assert_eq!(lm_scoring_prefix("我想去\n"), LM_SCORE_PROMPT_PREFIX);
+        assert_eq!(lm_scoring_prefix("高中都要\r\n  "), LM_SCORE_PROMPT_PREFIX);
 
         let long: String = (0..100).map(|i| char::from_u32(0x4e00 + i).unwrap()).collect();
         let tail = lm_context_tail(&long);
@@ -143,7 +161,7 @@ mod tests {
     #[test]
     fn anchored_tail_is_identical_for_short_contexts() {
         let exact: String = "a好".repeat(24);
-        for ctx in ["", " a", "周末天气不错，我们", "  今天天气 \n", "他说：好。然后就走了", exact.as_str()] {
+        for ctx in ["", " a", "周末天气不错，我们", "  今天天气 ", "  今天天气 \n", "他说：好。然后就走了", exact.as_str()] {
             assert_eq!(lm_context_tail_anchored(ctx), lm_context_tail(ctx));
             assert_eq!(lm_scoring_prefix_inprocess(ctx), lm_scoring_prefix(ctx), "{ctx:?}");
         }
@@ -238,7 +256,8 @@ mod tests {
         let p = LM_SCORE_PROMPT_PREFIX;
         // 英文 / 数字结尾 + 空白：补回一个空格（多个空白也只补一个）
         assert_eq!(lm_scoring_prefix_inprocess("I really love "), format!("{p}I really love "));
-        assert_eq!(lm_scoring_prefix_inprocess("I really love  \n"), format!("{p}I really love "));
+        assert_eq!(lm_scoring_prefix_inprocess("I really love  \t"), format!("{p}I really love "));
+        assert_eq!(lm_scoring_prefix_inprocess("I really love  \n"), p);
         assert_eq!(lm_scoring_prefix_inprocess("版本 2 "), format!("{p}版本 2 "));
         assert_eq!(lm_scoring_text(&lm_scoring_prefix_inprocess("I really love "), "you"), format!("{p}I really love you"));
         // 没有以空白结尾：不补

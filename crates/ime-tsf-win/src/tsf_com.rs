@@ -27,6 +27,10 @@ pub const WM_APP_TSF_TIP_STATE: u32 = 0x8000 + 0x7B;
 /// 进程间窗口消息：当宿主进程内处于**可用文本输入上下文**（如游戏内已打开聊天框、未设置 `KEYBOARD_DISABLED`）
 /// 且收到 `Shift` 按下时投递给中央服务，用于区分「全屏游戏内正常操作按 Shift」与「聊天输入框内单击 Shift 切换中英」
 pub const WM_APP_TSF_SHIFT_ARMED: u32 = 0x8000 + 0x7C;
+/// 进程间窗口消息：由宿主进程内的 `ime_tsf_win.dll` 上报 `ITfUIElementMgr::BeginUIElement` 的 `pbShow` 裁决结果：
+/// `w_param`: `1` = 宿主启用了 TSF UI-Less 模式（如守望先锋等全屏游戏自行绘制候选窗，必须隐藏外部 Win32 候选窗），
+/// `0` = 宿主允许外部 Win32 候选窗显示；`l_param`: 宿主进程 `PID`
+pub const WM_APP_TSF_UI_LESS: u32 = 0x8000 + 0x7D;
 
 /// TSF 客户端与中央守护服务之间的 IPC 请求包
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +58,27 @@ pub struct TsfIpcResponse {
     /// （全屏 / 无边框游戏场景下走原生 CUAS `WM_IME_COMPOSITION`，绕开部分游戏对 `SendInput` 的拦截）
     #[serde(default)]
     pub use_tsf_commit: bool,
+    /// 当前是否处于拼音组合态（供 TSF UI-Less 模式驱动实时 `ITfComposition` 与 `ITfCandidateListUIElement`）
+    #[serde(default)]
+    pub composing: bool,
+    /// 实时行内预编辑串（如 `"ni hao"` 或已锁定前缀 + 剩余音节 `"反 zhong li"`）
+    #[serde(default)]
+    pub preedit_text: String,
+    /// 当前首选整句预览（如 `"你好"`，在不支持 `ITfUIElementSink` 的独占全屏游戏中用于行内回退提示）
+    #[serde(default)]
+    pub preedit_preview: String,
+    /// 当前可见页候选词列表（用于 `ITfCandidateListUIElement` 供游戏内自绘候选栏）
+    #[serde(default)]
+    pub candidates: Vec<String>,
+    /// 当前页内高亮候选索引
+    #[serde(default)]
+    pub selected_index: u32,
+    /// 前台窗口是否处于全屏 / 无边框全屏状态
+    #[serde(default)]
+    pub caller_fullscreen: bool,
+    /// 前台窗口是否处于 DXGI 独占全屏 (`QUNS_RUNNING_D3D_FULL_SCREEN` / `QUNS_PRESENTATION_MODE`)
+    #[serde(default)]
+    pub exclusive_fullscreen: bool,
 }
 
 #[repr(C)]
@@ -230,6 +255,58 @@ pub const IID_ITF_COMPOSITION_SINK: GUID = GUID {
     data3: 0x4B15,
     data4: [0xA2, 0x80, 0x32, 0xB8, 0x57, 0x7A, 0xCC, 0x5E],
 };
+
+// Windows TSF UI-Less Mode (`msctf.idl`): 供 DirectX 全屏游戏（如守望先锋）自绘候选框而不最小化游戏
+pub const IID_ITF_UI_ELEMENT_MGR: GUID = GUID {
+    data1: 0xEA1E_A135,
+    data2: 0x19DF,
+    data3: 0x11D7,
+    data4: [0xA6, 0xD2, 0x00, 0x06, 0x5B, 0x84, 0x43, 0x5C],
+};
+
+pub const IID_ITF_UI_ELEMENT_SINK: GUID = GUID {
+    data1: 0xEA1E_A136,
+    data2: 0x19DF,
+    data3: 0x11D7,
+    data4: [0xA6, 0xD2, 0x00, 0x06, 0x5B, 0x84, 0x43, 0x5C],
+};
+
+pub const IID_ITF_UI_ELEMENT: GUID = GUID {
+    data1: 0xEA1E_A137,
+    data2: 0x19DF,
+    data3: 0x11D7,
+    data4: [0xA6, 0xD2, 0x00, 0x06, 0x5B, 0x84, 0x43, 0x5C],
+};
+
+pub const IID_ITF_CANDIDATE_LIST_UI_ELEMENT: GUID = GUID {
+    data1: 0xEA1E_A138,
+    data2: 0x19DF,
+    data3: 0x11D7,
+    data4: [0xA6, 0xD2, 0x00, 0x06, 0x5B, 0x84, 0x43, 0x5C],
+};
+
+/// 本输入法候选列表 UI 元素的固定 GUID（`ITfUIElement::GetGUID`）
+pub const GUID_RUST_AI_CANDIDATE_UI_ELEMENT: GUID = GUID {
+    data1: 0x9F8B_0D24,
+    data2: 0x5A6C,
+    data3: 0x4E9B,
+    data4: [0xAF, 0x3D, 0x2C, 0x4E, 0x6F, 0x8B, 0x0A, 0x13],
+};
+
+pub const TF_CLUIE_DOCUMENTMGR: u32 = 0x0000_0001;
+pub const TF_CLUIE_COUNT: u32 = 0x0000_0002;
+pub const TF_CLUIE_SELECTION: u32 = 0x0000_0004;
+pub const TF_CLUIE_STRING: u32 = 0x0000_0008;
+pub const TF_CLUIE_PAGEINDEX: u32 = 0x0000_0010;
+pub const TF_CLUIE_CURRENTPAGE: u32 = 0x0000_0020;
+pub const TF_CLUIE_ALL: u32 = TF_CLUIE_DOCUMENTMGR
+    | TF_CLUIE_COUNT
+    | TF_CLUIE_SELECTION
+    | TF_CLUIE_STRING
+    | TF_CLUIE_PAGEINDEX
+    | TF_CLUIE_CURRENTPAGE;
+
+pub const E_INVALIDARG: HRESULT = -2147024809i32; // 0x80070057
 
 pub const CLSID_TF_INPUT_PROCESSOR_PROFILES: GUID = GUID {
     data1: 0x33C5_3A50,
@@ -634,6 +711,388 @@ static STATIC_COMP_SINK: StaticCompositionSink = StaticCompositionSink {
 };
 
 #[repr(C)]
+pub struct ITfUIElementMgrVtbl {
+    pub base: IUnknownVtbl,
+    pub begin_ui_element: unsafe extern "system" fn(
+        *mut ITfUIElementMgr,
+        *mut c_void,
+        *mut i32,
+        *mut u32,
+    ) -> HRESULT,
+    pub update_ui_element: unsafe extern "system" fn(*mut ITfUIElementMgr, u32) -> HRESULT,
+    pub end_ui_element: unsafe extern "system" fn(*mut ITfUIElementMgr, u32) -> HRESULT,
+    pub get_ui_element: unsafe extern "system" fn(
+        *mut ITfUIElementMgr,
+        u32,
+        *mut *mut c_void,
+    ) -> HRESULT,
+    pub enum_ui_elements: unsafe extern "system" fn(
+        *mut ITfUIElementMgr,
+        *mut *mut c_void,
+    ) -> HRESULT,
+}
+
+#[repr(C)]
+pub struct ITfUIElementMgr {
+    pub lp_vtbl: *const ITfUIElementMgrVtbl,
+}
+
+#[repr(C)]
+pub struct ITfUIElementSinkVtbl {
+    pub base: IUnknownVtbl,
+    pub begin_ui_element: unsafe extern "system" fn(*mut c_void, u32, *mut i32) -> HRESULT,
+    pub update_ui_element: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
+    pub end_ui_element: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
+}
+
+#[repr(C)]
+pub struct ITfCandidateListUIElementVtbl {
+    pub base: IUnknownVtbl,
+    // ITfUIElement (slots 3..6)
+    pub get_description: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> HRESULT,
+    pub get_guid: unsafe extern "system" fn(*mut c_void, *mut GUID) -> HRESULT,
+    pub show: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT,
+    pub is_shown: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+    // ITfCandidateListUIElement (slots 7..14)
+    pub get_updated_flags: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+    pub get_document_mgr: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+    pub get_count: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+    pub get_selection: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+    pub get_string: unsafe extern "system" fn(*mut c_void, u32, *mut *mut u16) -> HRESULT,
+    pub get_page_index: unsafe extern "system" fn(*mut c_void, *mut u32, u32, *mut u32) -> HRESULT,
+    pub set_page_index: unsafe extern "system" fn(*mut c_void, *mut u32, u32) -> HRESULT,
+    pub get_current_page: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+}
+
+struct CandidateUiData {
+    candidates: Vec<String>,
+    selection: u32,
+    doc_mgr: *mut c_void,
+}
+
+unsafe impl Send for CandidateUiData {}
+
+/// 实现 `ITfUIElement` 与 `ITfCandidateListUIElement` 的标准 COM 对象：
+/// 当全屏 DirectX 游戏（如守望先锋）通过 `ITfUIElementSink` 接管候选栏绘制（设置 `*pbShow = FALSE`）时，
+/// 游戏会经由本对象的 `GetCount` / `GetString` / `GetSelection` / `GetPageIndex` / `GetCurrentPage`
+/// 直接在游戏画面内原生绘制候选词列表，无需弹出任何外部 Win32 顶层窗口，彻底避免全屏游戏最小化！
+#[repr(C)]
+pub struct TsfCandidateListUIElementCom {
+    pub lp_vtbl: *const ITfCandidateListUIElementVtbl,
+    ref_count: AtomicU32,
+    shown: AtomicBool,
+    updated_flags: AtomicU32,
+    data: Mutex<CandidateUiData>,
+}
+
+unsafe impl Send for TsfCandidateListUIElementCom {}
+unsafe impl Sync for TsfCandidateListUIElementCom {}
+
+static CAND_UI_ELEM_VTBL: ITfCandidateListUIElementVtbl = ITfCandidateListUIElementVtbl {
+    base: IUnknownVtbl {
+        query_interface: cand_ui_qi,
+        add_ref: cand_ui_add_ref,
+        release: cand_ui_release,
+    },
+    get_description: cand_ui_get_description,
+    get_guid: cand_ui_get_guid,
+    show: cand_ui_show,
+    is_shown: cand_ui_is_shown,
+    get_updated_flags: cand_ui_get_updated_flags,
+    get_document_mgr: cand_ui_get_document_mgr,
+    get_count: cand_ui_get_count,
+    get_selection: cand_ui_get_selection,
+    get_string: cand_ui_get_string,
+    get_page_index: cand_ui_get_page_index,
+    set_page_index: cand_ui_set_page_index,
+    get_current_page: cand_ui_get_current_page,
+};
+
+impl TsfCandidateListUIElementCom {
+    pub fn new_boxed() -> *mut Self {
+        let b = Box::new(Self {
+            lp_vtbl: &CAND_UI_ELEM_VTBL,
+            ref_count: AtomicU32::new(1),
+            shown: AtomicBool::new(true),
+            updated_flags: AtomicU32::new(TF_CLUIE_ALL),
+            data: Mutex::new(CandidateUiData {
+                candidates: Vec::new(),
+                selection: 0,
+                doc_mgr: null_mut(),
+            }),
+        });
+        Box::into_raw(b)
+    }
+
+    /// 更新当前页候选词与焦点文档管理器引用（接管 `doc_mgr` 传入的 COM 引用所有权）
+    pub unsafe fn update_data(&self, candidates: Vec<String>, selection: u32, doc_mgr: *mut c_void) {
+        let old_doc_mgr = if let Ok(mut g) = self.data.lock() {
+            g.candidates = candidates;
+            g.selection = selection;
+            let prev = g.doc_mgr;
+            g.doc_mgr = doc_mgr;
+            prev
+        } else {
+            doc_mgr
+        };
+        if !old_doc_mgr.is_null() {
+            let unk_vtbl = *(old_doc_mgr as *mut *const IUnknownVtbl);
+            ((*unk_vtbl).release)(old_doc_mgr);
+        }
+        self.updated_flags.store(TF_CLUIE_ALL, Ordering::SeqCst);
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn alloc_bstr(s: &str) -> *mut u16 {
+    let utf16: Vec<u16> = s.encode_utf16().collect();
+    let ptr = if utf16.is_empty() {
+        static EMPTY_W: [u16; 1] = [0];
+        EMPTY_W.as_ptr()
+    } else {
+        utf16.as_ptr()
+    };
+    SysAllocStringLen(ptr, utf16.len() as u32)
+}
+
+#[cfg(not(target_os = "windows"))]
+unsafe fn alloc_bstr(_s: &str) -> *mut u16 {
+    null_mut()
+}
+
+unsafe extern "system" fn cand_ui_qi(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() || riid.is_null() {
+        return E_POINTER;
+    }
+    let iid = &*riid;
+    if *iid == IID_IUNKNOWN
+        || *iid == IID_ITF_UI_ELEMENT
+        || *iid == IID_ITF_CANDIDATE_LIST_UI_ELEMENT
+    {
+        *ppv = this;
+        cand_ui_add_ref(this);
+        S_OK
+    } else {
+        *ppv = null_mut();
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn cand_ui_add_ref(this: *mut c_void) -> u32 {
+    let obj = &*(this as *mut TsfCandidateListUIElementCom);
+    obj.ref_count.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+unsafe extern "system" fn cand_ui_release(this: *mut c_void) -> u32 {
+    let obj = &*(this as *mut TsfCandidateListUIElementCom);
+    let prev = obj.ref_count.fetch_sub(1, Ordering::SeqCst);
+    if prev == 1 {
+        let old_doc_mgr = if let Ok(mut g) = obj.data.lock() {
+            let p = g.doc_mgr;
+            g.doc_mgr = null_mut();
+            p
+        } else {
+            null_mut()
+        };
+        if !old_doc_mgr.is_null() {
+            let unk_vtbl = *(old_doc_mgr as *mut *const IUnknownVtbl);
+            ((*unk_vtbl).release)(old_doc_mgr);
+        }
+        drop(Box::from_raw(this as *mut TsfCandidateListUIElementCom));
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe extern "system" fn cand_ui_get_description(
+    _this: *mut c_void,
+    pbstr: *mut *mut u16,
+) -> HRESULT {
+    if pbstr.is_null() {
+        return E_POINTER;
+    }
+    *pbstr = alloc_bstr("Rust AI Pinyin Candidate List");
+    if (*pbstr).is_null() {
+        E_FAIL
+    } else {
+        S_OK
+    }
+}
+
+unsafe extern "system" fn cand_ui_get_guid(_this: *mut c_void, pguid: *mut GUID) -> HRESULT {
+    if pguid.is_null() {
+        return E_POINTER;
+    }
+    *pguid = GUID_RUST_AI_CANDIDATE_UI_ELEMENT;
+    S_OK
+}
+
+unsafe extern "system" fn cand_ui_show(this: *mut c_void, b_show: i32) -> HRESULT {
+    let obj = &*(this as *mut TsfCandidateListUIElementCom);
+    obj.shown.store(b_show != 0, Ordering::SeqCst);
+    S_OK
+}
+
+unsafe extern "system" fn cand_ui_is_shown(this: *mut c_void, pb_show: *mut i32) -> HRESULT {
+    if pb_show.is_null() {
+        return E_POINTER;
+    }
+    let obj = &*(this as *mut TsfCandidateListUIElementCom);
+    *pb_show = if obj.shown.load(Ordering::SeqCst) { 1 } else { 0 };
+    S_OK
+}
+
+unsafe extern "system" fn cand_ui_get_updated_flags(
+    this: *mut c_void,
+    pdw_flags: *mut u32,
+) -> HRESULT {
+    if pdw_flags.is_null() {
+        return E_POINTER;
+    }
+    let obj = &*(this as *mut TsfCandidateListUIElementCom);
+    *pdw_flags = obj.updated_flags.load(Ordering::SeqCst);
+    S_OK
+}
+
+unsafe extern "system" fn cand_ui_get_document_mgr(
+    this: *mut c_void,
+    ppdim: *mut *mut c_void,
+) -> HRESULT {
+    if ppdim.is_null() {
+        return E_POINTER;
+    }
+    let obj = &*(this as *mut TsfCandidateListUIElementCom);
+    let p = if let Ok(g) = obj.data.lock() {
+        if !g.doc_mgr.is_null() {
+            let unk_vtbl = *(g.doc_mgr as *mut *const IUnknownVtbl);
+            ((*unk_vtbl).add_ref)(g.doc_mgr);
+        }
+        g.doc_mgr
+    } else {
+        null_mut()
+    };
+    *ppdim = p;
+    if p.is_null() {
+        E_FAIL
+    } else {
+        S_OK
+    }
+}
+
+unsafe extern "system" fn cand_ui_get_count(this: *mut c_void, pu_count: *mut u32) -> HRESULT {
+    if pu_count.is_null() {
+        return E_POINTER;
+    }
+    let obj = &*(this as *mut TsfCandidateListUIElementCom);
+    *pu_count = obj
+        .data
+        .lock()
+        .map(|g| g.candidates.len() as u32)
+        .unwrap_or(0);
+    S_OK
+}
+
+unsafe extern "system" fn cand_ui_get_selection(this: *mut c_void, pu_index: *mut u32) -> HRESULT {
+    if pu_index.is_null() {
+        return E_POINTER;
+    }
+    let obj = &*(this as *mut TsfCandidateListUIElementCom);
+    *pu_index = obj
+        .data
+        .lock()
+        .map(|g| {
+            if g.candidates.is_empty() {
+                0
+            } else {
+                g.selection.min((g.candidates.len() - 1) as u32)
+            }
+        })
+        .unwrap_or(0);
+    S_OK
+}
+
+unsafe extern "system" fn cand_ui_get_string(
+    this: *mut c_void,
+    u_index: u32,
+    pstr: *mut *mut u16,
+) -> HRESULT {
+    if pstr.is_null() {
+        return E_POINTER;
+    }
+    let obj = &*(this as *mut TsfCandidateListUIElementCom);
+    let text = obj
+        .data
+        .lock()
+        .ok()
+        .and_then(|g| g.candidates.get(u_index as usize).cloned());
+    match text {
+        Some(s) => {
+            *pstr = alloc_bstr(&s);
+            if (*pstr).is_null() {
+                E_FAIL
+            } else {
+                S_OK
+            }
+        }
+        None => {
+            *pstr = null_mut();
+            E_FAIL
+        }
+    }
+}
+
+unsafe extern "system" fn cand_ui_get_page_index(
+    this: *mut c_void,
+    p_index: *mut u32,
+    u_size: u32,
+    pu_page_cnt: *mut u32,
+) -> HRESULT {
+    if pu_page_cnt.is_null() {
+        return E_POINTER;
+    }
+    let obj = &*(this as *mut TsfCandidateListUIElementCom);
+    let has_items = obj
+        .data
+        .lock()
+        .map(|g| !g.candidates.is_empty())
+        .unwrap_or(false);
+    let page_cnt = if has_items { 1u32 } else { 0u32 };
+    *pu_page_cnt = page_cnt;
+    if p_index.is_null() || page_cnt == 0 {
+        return S_OK;
+    }
+    if u_size < page_cnt {
+        return E_INVALIDARG;
+    }
+    *p_index = 0;
+    S_OK
+}
+
+unsafe extern "system" fn cand_ui_set_page_index(
+    _this: *mut c_void,
+    _p_index: *mut u32,
+    _u_page_cnt: u32,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "system" fn cand_ui_get_current_page(
+    _this: *mut c_void,
+    pu_page: *mut u32,
+) -> HRESULT {
+    if pu_page.is_null() {
+        return E_POINTER;
+    }
+    *pu_page = 0;
+    S_OK
+}
+
+#[repr(C)]
 pub struct ITfInputProcessorProfilesVtbl {
     pub base: IUnknownVtbl,
     pub register: unsafe extern "system" fn(*mut ITfInputProcessorProfiles, *const GUID) -> HRESULT,
@@ -777,6 +1236,8 @@ extern "system" {
 #[link(name = "oleaut32")]
 extern "system" {
     fn VariantClear(pvarg: *mut VARIANT) -> HRESULT;
+    pub fn SysAllocStringLen(str_in: *const u16, ui: u32) -> *mut u16;
+    pub fn SysFreeString(bstr_string: *mut u16);
 }
 
 #[cfg(target_os = "windows")]
@@ -887,13 +1348,20 @@ struct TsfEditSessionVtbl {
     do_edit_session: unsafe extern "system" fn(*mut TsfEditSessionCom, u32) -> HRESULT,
 }
 
+enum EditSessionAction {
+    QueryCaretOnly,
+    UpdateComposition(String),
+    CommitText(String),
+    CancelComposition,
+}
+
 #[repr(C)]
 struct TsfEditSessionCom {
     lp_vtbl: *const TsfEditSessionVtbl,
     ref_count: AtomicU32,
+    owner: *mut TsfTextServiceCom,
     context: *mut ITfContext,
-    commit_text: String,
-    query_caret_only: bool,
+    action: EditSessionAction,
     committed_via_tsf: AtomicBool,
 }
 
@@ -907,16 +1375,23 @@ static EDIT_SESSION_VTBL: TsfEditSessionVtbl = TsfEditSessionVtbl {
 };
 
 impl TsfEditSessionCom {
-    unsafe fn new_boxed(context: *mut ITfContext, commit_text: String, query_caret_only: bool) -> *mut Self {
+    unsafe fn new_boxed(
+        owner: *mut TsfTextServiceCom,
+        context: *mut ITfContext,
+        action: EditSessionAction,
+    ) -> *mut Self {
+        if !owner.is_null() {
+            tip_add_ref(owner as *mut c_void);
+        }
         if !context.is_null() {
             ((*(*context).lp_vtbl).base.add_ref)(context as *mut c_void);
         }
         let b = Box::new(Self {
             lp_vtbl: &EDIT_SESSION_VTBL,
             ref_count: AtomicU32::new(1),
+            owner,
             context,
-            commit_text,
-            query_caret_only,
+            action,
             committed_via_tsf: AtomicBool::new(false),
         });
         Box::into_raw(b)
@@ -954,10 +1429,70 @@ unsafe extern "system" fn edit_session_release(this: *mut c_void) -> u32 {
         if !obj.context.is_null() {
             ((*(*obj.context).lp_vtbl).base.release)(obj.context as *mut c_void);
         }
+        if !obj.owner.is_null() {
+            tip_release(obj.owner as *mut c_void);
+        }
         drop(Box::from_raw(this as *mut TsfEditSessionCom));
         0
     } else {
         prev - 1
+    }
+}
+
+unsafe fn query_target_range_for_composition(
+    ctx: *mut ITfContext,
+    ec: u32,
+    insert_sel: *mut ITfInsertAtSelection,
+) -> *mut ITfRange {
+    let mut target_range: *mut ITfRange = null_mut();
+    if !insert_sel.is_null() {
+        let _ = ((*(*insert_sel).lp_vtbl).insert_text_at_selection)(
+            insert_sel,
+            ec,
+            TF_IAS_QUERYONLY,
+            null(),
+            0,
+            &mut target_range,
+        );
+    }
+    if target_range.is_null() {
+        let mut sel2 = TF_SELECTION {
+            range: null_mut(),
+            style_ase: 0,
+            style_interim_char: 0,
+        };
+        let mut fetched2 = 0u32;
+        if ((*(*ctx).lp_vtbl).get_selection)(ctx, ec, TF_DEFAULT_SELECTION, 1, &mut sel2, &mut fetched2) == S_OK
+            && !sel2.range.is_null()
+        {
+            target_range = sel2.range;
+        }
+    }
+    target_range
+}
+
+unsafe fn write_text_and_move_caret(
+    ctx: *mut ITfContext,
+    ec: u32,
+    range: *mut ITfRange,
+    utf16: &[u16],
+) -> bool {
+    let ptr = if utf16.is_empty() {
+        null()
+    } else {
+        utf16.as_ptr()
+    };
+    if ((*(*range).lp_vtbl).set_text)(range, ec, 0, ptr, utf16.len() as i32) == S_OK {
+        let _ = ((*(*range).lp_vtbl).collapse)(range, ec, TF_ANCHOR_END);
+        let new_sel = TF_SELECTION {
+            range,
+            style_ase: TF_AE_NONE,
+            style_interim_char: 0,
+        };
+        let _ = ((*(*ctx).lp_vtbl).set_selection)(ctx, ec, 1, &new_sel);
+        true
+    } else {
+        false
     }
 }
 
@@ -994,138 +1529,235 @@ unsafe extern "system" fn edit_session_do(this: *mut TsfEditSessionCom, ec: u32)
         ((*(*sel.range).lp_vtbl).base.release)(sel.range as *mut c_void);
     }
 
-    if obj.query_caret_only || obj.commit_text.is_empty() {
-        return S_OK;
-    }
-
-    // 2. 优先通过标准 TSF 组合会话 (`StartComposition` -> `SetText` -> `EndComposition`) 提交文本：
-    //    在 DirectX / IMM32 游戏（如守望先锋）的 Windows CUAS 桥接层中，这会生成标准 `WM_IME_COMPOSITION(GCS_RESULTSTR)`，
-    //    与微软自带拼音完全一致，不受反作弊屏蔽 `SendInput` 影响；若宿主不支持 `ITfContextComposition` 再回退 `InsertTextAtSelection`。
-    let utf16: Vec<u16> = obj.commit_text.encode_utf16().collect();
-    if utf16.is_empty() {
-        return S_OK;
-    }
-
-    let mut insert_sel: *mut ITfInsertAtSelection = null_mut();
-    let has_insert_sel = ((*(*ctx).lp_vtbl).base.query_interface)(
-        ctx as *mut c_void,
-        &IID_ITF_INSERT_AT_SELECTION,
-        &mut insert_sel as *mut *mut _ as *mut *mut c_void,
-    ) == S_OK
-        && !insert_sel.is_null();
-
-    // 获取当前选区范围（先用 TF_IAS_QUERYONLY 获取可插入范围，失败时退回 GetSelection）
-    let mut target_range: *mut ITfRange = null_mut();
-    if has_insert_sel {
-        let _ = ((*(*insert_sel).lp_vtbl).insert_text_at_selection)(
-            insert_sel,
-            ec,
-            TF_IAS_QUERYONLY,
-            null(),
-            0,
-            &mut target_range,
-        );
-    }
-    if target_range.is_null() {
-        let mut sel2 = TF_SELECTION {
-            range: null_mut(),
-            style_ase: 0,
-            style_interim_char: 0,
-        };
-        let mut fetched2 = 0u32;
-        if ((*(*ctx).lp_vtbl).get_selection)(ctx, ec, TF_DEFAULT_SELECTION, 1, &mut sel2, &mut fetched2) == S_OK
-            && !sel2.range.is_null()
-        {
-            target_range = sel2.range;
+    match &obj.action {
+        EditSessionAction::QueryCaretOnly => return S_OK,
+        EditSessionAction::CancelComposition => {
+            if !obj.owner.is_null() {
+                if let Some(active) = take_active_composition(&*obj.owner) {
+                    if active.ctx == ctx {
+                        let mut comp_range: *mut ITfRange = null_mut();
+                        if ((*(*active.comp).lp_vtbl).get_range)(active.comp, &mut comp_range) == S_OK
+                            && !comp_range.is_null()
+                        {
+                            let _ = write_text_and_move_caret(ctx, ec, comp_range, &[]);
+                            ((*(*comp_range).lp_vtbl).base.release)(comp_range as *mut c_void);
+                        }
+                        let _ = ((*(*active.comp).lp_vtbl).end_composition)(active.comp, ec);
+                    }
+                    active.release();
+                }
+            }
+            return S_OK;
         }
-    }
+        EditSessionAction::UpdateComposition(preedit) => {
+            if obj.owner.is_null() {
+                return S_OK;
+            }
+            let owner = &*obj.owner;
+            let utf16: Vec<u16> = preedit.encode_utf16().collect();
 
-    let mut committed = false;
-    if !target_range.is_null() {
-        let mut ctx_comp: *mut ITfContextComposition = null_mut();
-        if ((*(*ctx).lp_vtbl).base.query_interface)(
-            ctx as *mut c_void,
-            &IID_ITF_CONTEXT_COMPOSITION,
-            &mut ctx_comp as *mut *mut _ as *mut *mut c_void,
-        ) == S_OK
-            && !ctx_comp.is_null()
-        {
-            let mut comp: *mut ITfComposition = null_mut();
-            let sink_ptr = (&STATIC_COMP_SINK) as *const _ as *mut c_void;
-            if ((*(*ctx_comp).lp_vtbl).start_composition)(
-                ctx_comp,
-                ec,
-                target_range,
-                sink_ptr,
-                &mut comp,
-            ) == S_OK
-                && !comp.is_null()
-            {
+            // 复用当前上下文中已活跃的 `ITfComposition`；若切换了上下文则先清理旧引用
+            let mut existing_comp: *mut ITfComposition = null_mut();
+            let mut stale_comp: Option<ActiveComposition> = None;
+            if let Ok(mut guard) = owner.active_composition.lock() {
+                if let Some(ref cur) = *guard {
+                    if cur.ctx == ctx {
+                        ((*(*cur.comp).lp_vtbl).base.add_ref)(cur.comp as *mut c_void);
+                        existing_comp = cur.comp;
+                    } else {
+                        stale_comp = guard.take();
+                    }
+                }
+            }
+            if let Some(stale) = stale_comp {
+                stale.release();
+            }
+
+            if existing_comp.is_null() {
+                let mut insert_sel: *mut ITfInsertAtSelection = null_mut();
+                let _ = ((*(*ctx).lp_vtbl).base.query_interface)(
+                    ctx as *mut c_void,
+                    &IID_ITF_INSERT_AT_SELECTION,
+                    &mut insert_sel as *mut *mut _ as *mut *mut c_void,
+                );
+                let target_range = query_target_range_for_composition(ctx, ec, insert_sel);
+                if !insert_sel.is_null() {
+                    ((*(*insert_sel).lp_vtbl).base.release)(insert_sel as *mut c_void);
+                }
+                if !target_range.is_null() {
+                    let mut ctx_comp: *mut ITfContextComposition = null_mut();
+                    if ((*(*ctx).lp_vtbl).base.query_interface)(
+                        ctx as *mut c_void,
+                        &IID_ITF_CONTEXT_COMPOSITION,
+                        &mut ctx_comp as *mut *mut _ as *mut *mut c_void,
+                    ) == S_OK
+                        && !ctx_comp.is_null()
+                    {
+                        let mut comp: *mut ITfComposition = null_mut();
+                        let sink_ptr = (&owner.comp_sink_vtbl) as *const _ as *mut c_void;
+                        if ((*(*ctx_comp).lp_vtbl).start_composition)(
+                            ctx_comp,
+                            ec,
+                            target_range,
+                            sink_ptr,
+                            &mut comp,
+                        ) == S_OK
+                            && !comp.is_null()
+                        {
+                            // 为 ActiveComposition 保存一份 AddRef 引用，同时本函数持有 comp 写完文本后释放
+                            ((*(*comp).lp_vtbl).base.add_ref)(comp as *mut c_void);
+                            ((*(*ctx).lp_vtbl).base.add_ref)(ctx as *mut c_void);
+                            let prev = if let Ok(mut guard) = owner.active_composition.lock() {
+                                guard.replace(ActiveComposition { comp, ctx })
+                            } else {
+                                Some(ActiveComposition { comp, ctx })
+                            };
+                            if let Some(old) = prev {
+                                old.release();
+                            }
+                            existing_comp = comp;
+                        }
+                        ((*(*ctx_comp).lp_vtbl).base.release)(ctx_comp as *mut c_void);
+                    }
+                    ((*(*target_range).lp_vtbl).base.release)(target_range as *mut c_void);
+                }
+            }
+
+            if !existing_comp.is_null() {
                 let mut comp_range: *mut ITfRange = null_mut();
-                let write_range = if ((*(*comp).lp_vtbl).get_range)(comp, &mut comp_range) == S_OK
+                if ((*(*existing_comp).lp_vtbl).get_range)(existing_comp, &mut comp_range) == S_OK
                     && !comp_range.is_null()
                 {
-                    comp_range
-                } else {
-                    target_range
-                };
-                if ((*(*write_range).lp_vtbl).set_text)(
-                    write_range,
-                    ec,
-                    0,
-                    utf16.as_ptr(),
-                    utf16.len() as i32,
-                ) == S_OK
-                {
-                    let _ = ((*(*write_range).lp_vtbl).collapse)(write_range, ec, TF_ANCHOR_END);
-                    let new_sel = TF_SELECTION {
-                        range: write_range,
-                        style_ase: TF_AE_NONE,
-                        style_interim_char: 0,
-                    };
-                    let _ = ((*(*ctx).lp_vtbl).set_selection)(ctx, ec, 1, &new_sel);
-                    committed = true;
-                }
-                let _ = ((*(*comp).lp_vtbl).end_composition)(comp, ec);
-                if !comp_range.is_null() {
+                    let _ = write_text_and_move_caret(ctx, ec, comp_range, &utf16);
                     ((*(*comp_range).lp_vtbl).base.release)(comp_range as *mut c_void);
                 }
-                ((*(*comp).lp_vtbl).base.release)(comp as *mut c_void);
+                ((*(*existing_comp).lp_vtbl).base.release)(existing_comp as *mut c_void);
             }
-            ((*(*ctx_comp).lp_vtbl).base.release)(ctx_comp as *mut c_void);
+            return S_OK;
         }
-        ((*(*target_range).lp_vtbl).base.release)(target_range as *mut c_void);
-    }
-
-    if !committed && has_insert_sel {
-        let mut inserted_range: *mut ITfRange = null_mut();
-        let hr_ins = ((*(*insert_sel).lp_vtbl).insert_text_at_selection)(
-            insert_sel,
-            ec,
-            0,
-            utf16.as_ptr(),
-            utf16.len() as i32,
-            &mut inserted_range,
-        );
-        if hr_ins == S_OK {
-            committed = true;
-            if !inserted_range.is_null() {
-                let _ = ((*(*inserted_range).lp_vtbl).collapse)(inserted_range, ec, TF_ANCHOR_END);
-                let new_sel = TF_SELECTION {
-                    range: inserted_range,
-                    style_ase: TF_AE_NONE,
-                    style_interim_char: 0,
-                };
-                let _ = ((*(*ctx).lp_vtbl).set_selection)(ctx, ec, 1, &new_sel);
-                ((*(*inserted_range).lp_vtbl).base.release)(inserted_range as *mut c_void);
+        EditSessionAction::CommitText(commit_text) => {
+            if commit_text.is_empty() {
+                return S_OK;
             }
+            let utf16: Vec<u16> = commit_text.encode_utf16().collect();
+            if utf16.is_empty() {
+                return S_OK;
+            }
+
+            let mut committed = false;
+
+            // 2a. 若当前已存在实时 `ITfComposition`（UI-Less 全屏游戏模式），直接用最终上屏文字替换并结束组合会话，
+            //     使 CUAS 精确生成 `WM_IME_COMPOSITION(GCS_RESULTSTR)` + `WM_IME_ENDCOMPOSITION` 且无拼音残留！
+            if !obj.owner.is_null() {
+                if let Some(active) = take_active_composition(&*obj.owner) {
+                    if active.ctx == ctx {
+                        let mut comp_range: *mut ITfRange = null_mut();
+                        if ((*(*active.comp).lp_vtbl).get_range)(active.comp, &mut comp_range) == S_OK
+                            && !comp_range.is_null()
+                        {
+                            committed = write_text_and_move_caret(ctx, ec, comp_range, &utf16);
+                            ((*(*comp_range).lp_vtbl).base.release)(comp_range as *mut c_void);
+                        }
+                        let _ = ((*(*active.comp).lp_vtbl).end_composition)(active.comp, ec);
+                    }
+                    active.release();
+                }
+            }
+
+            if !committed {
+                // 2b. 无活跃实时组合时，走一次性标准组合 (`StartComposition` -> `SetText` -> `EndComposition`)
+                //     若宿主不支持 `ITfContextComposition` 再回退 `InsertTextAtSelection`。
+                let mut insert_sel: *mut ITfInsertAtSelection = null_mut();
+                let has_insert_sel = ((*(*ctx).lp_vtbl).base.query_interface)(
+                    ctx as *mut c_void,
+                    &IID_ITF_INSERT_AT_SELECTION,
+                    &mut insert_sel as *mut *mut _ as *mut *mut c_void,
+                ) == S_OK
+                    && !insert_sel.is_null();
+
+                let target_range = query_target_range_for_composition(ctx, ec, insert_sel);
+                if !target_range.is_null() {
+                    let mut ctx_comp: *mut ITfContextComposition = null_mut();
+                    if ((*(*ctx).lp_vtbl).base.query_interface)(
+                        ctx as *mut c_void,
+                        &IID_ITF_CONTEXT_COMPOSITION,
+                        &mut ctx_comp as *mut *mut _ as *mut *mut c_void,
+                    ) == S_OK
+                        && !ctx_comp.is_null()
+                    {
+                        let mut comp: *mut ITfComposition = null_mut();
+                        let sink_ptr = (&STATIC_COMP_SINK) as *const _ as *mut c_void;
+                        if ((*(*ctx_comp).lp_vtbl).start_composition)(
+                            ctx_comp,
+                            ec,
+                            target_range,
+                            sink_ptr,
+                            &mut comp,
+                        ) == S_OK
+                            && !comp.is_null()
+                        {
+                            let mut comp_range: *mut ITfRange = null_mut();
+                            let write_range =
+                                if ((*(*comp).lp_vtbl).get_range)(comp, &mut comp_range) == S_OK
+                                    && !comp_range.is_null()
+                                {
+                                    comp_range
+                                } else {
+                                    target_range
+                                };
+                            if write_text_and_move_caret(ctx, ec, write_range, &utf16) {
+                                committed = true;
+                            }
+                            let _ = ((*(*comp).lp_vtbl).end_composition)(comp, ec);
+                            if !comp_range.is_null() {
+                                ((*(*comp_range).lp_vtbl).base.release)(comp_range as *mut c_void);
+                            }
+                            ((*(*comp).lp_vtbl).base.release)(comp as *mut c_void);
+                        }
+                        ((*(*ctx_comp).lp_vtbl).base.release)(ctx_comp as *mut c_void);
+                    }
+                    ((*(*target_range).lp_vtbl).base.release)(target_range as *mut c_void);
+                }
+
+                if !committed && has_insert_sel {
+                    let mut inserted_range: *mut ITfRange = null_mut();
+                    let hr_ins = ((*(*insert_sel).lp_vtbl).insert_text_at_selection)(
+                        insert_sel,
+                        ec,
+                        0,
+                        utf16.as_ptr(),
+                        utf16.len() as i32,
+                        &mut inserted_range,
+                    );
+                    if hr_ins == S_OK {
+                        committed = true;
+                        if !inserted_range.is_null() {
+                            let _ = ((*(*inserted_range).lp_vtbl).collapse)(
+                                inserted_range,
+                                ec,
+                                TF_ANCHOR_END,
+                            );
+                            let new_sel = TF_SELECTION {
+                                range: inserted_range,
+                                style_ase: TF_AE_NONE,
+                                style_interim_char: 0,
+                            };
+                            let _ = ((*(*ctx).lp_vtbl).set_selection)(ctx, ec, 1, &new_sel);
+                            ((*(*inserted_range).lp_vtbl).base.release)(
+                                inserted_range as *mut c_void,
+                            );
+                        }
+                    }
+                }
+
+                if has_insert_sel {
+                    ((*(*insert_sel).lp_vtbl).base.release)(insert_sel as *mut c_void);
+                }
+            }
+
+            obj.committed_via_tsf.store(committed, Ordering::SeqCst);
         }
     }
-
-    if has_insert_sel {
-        ((*(*insert_sel).lp_vtbl).base.release)(insert_sel as *mut c_void);
-    }
-    obj.committed_via_tsf.store(committed, Ordering::SeqCst);
 
     S_OK
 }
@@ -1160,16 +1792,46 @@ struct ITfThreadFocusSinkVtbl {
     on_kill_thread_focus: unsafe extern "system" fn(*mut c_void) -> HRESULT,
 }
 
+struct ActiveComposition {
+    comp: *mut ITfComposition,
+    ctx: *mut ITfContext,
+}
+
+unsafe impl Send for ActiveComposition {}
+
+impl ActiveComposition {
+    unsafe fn release(self) {
+        if !self.comp.is_null() {
+            ((*(*self.comp).lp_vtbl).base.release)(self.comp as *mut c_void);
+        }
+        if !self.ctx.is_null() {
+            ((*(*self.ctx).lp_vtbl).base.release)(self.ctx as *mut c_void);
+        }
+    }
+}
+
+struct ActiveUiElement {
+    elem: *mut TsfCandidateListUIElementCom,
+    id: u32,
+    b_show: bool,
+}
+
+unsafe impl Send for ActiveUiElement {}
+
 #[repr(C)]
 pub struct TsfTextServiceCom {
     tip_vtbl: *const ITfTextInputProcessorExVtbl,
     sink_vtbl: *const ITfKeyEventSinkVtbl,
     focus_sink_vtbl: *const ITfThreadFocusSinkVtbl,
+    comp_sink_vtbl: *const ITfCompositionSinkVtbl,
     ref_count: AtomicU32,
     thread_mgr: Mutex<*mut c_void>,
     client_id: AtomicU32,
     activated: AtomicBool,
     focus_cookie: AtomicU32,
+    active_composition: Mutex<Option<ActiveComposition>>,
+    ui_element: Mutex<Option<ActiveUiElement>>,
+    ui_less_active: AtomicBool,
 }
 
 unsafe impl Send for TsfTextServiceCom {}
@@ -1177,6 +1839,8 @@ unsafe impl Sync for TsfTextServiceCom {}
 
 const SINK_OFFSET: usize = std::mem::size_of::<*const ITfTextInputProcessorExVtbl>();
 const FOCUS_SINK_OFFSET: usize = SINK_OFFSET + std::mem::size_of::<*const ITfKeyEventSinkVtbl>();
+const COMP_SINK_OFFSET: usize =
+    FOCUS_SINK_OFFSET + std::mem::size_of::<*const ITfThreadFocusSinkVtbl>();
 
 #[inline]
 unsafe fn from_sink_ptr(p: *mut c_void) -> *mut TsfTextServiceCom {
@@ -1186,6 +1850,24 @@ unsafe fn from_sink_ptr(p: *mut c_void) -> *mut TsfTextServiceCom {
 #[inline]
 unsafe fn from_focus_sink_ptr(p: *mut c_void) -> *mut TsfTextServiceCom {
     (p as *mut u8).sub(FOCUS_SINK_OFFSET) as *mut TsfTextServiceCom
+}
+
+#[inline]
+unsafe fn from_comp_sink_ptr(p: *mut c_void) -> *mut TsfTextServiceCom {
+    (p as *mut u8).sub(COMP_SINK_OFFSET) as *mut TsfTextServiceCom
+}
+
+unsafe fn take_active_composition(obj: &TsfTextServiceCom) -> Option<ActiveComposition> {
+    obj.active_composition.lock().ok().and_then(|mut g| g.take())
+}
+
+impl TsfTextServiceCom {
+    fn has_active_composition(&self) -> bool {
+        self.active_composition
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
 }
 
 static TIP_VTBL: ITfTextInputProcessorExVtbl = ITfTextInputProcessorExVtbl {
@@ -1223,6 +1905,15 @@ static FOCUS_SINK_VTBL: ITfThreadFocusSinkVtbl = ITfThreadFocusSinkVtbl {
     on_kill_thread_focus: focus_sink_on_kill_thread_focus,
 };
 
+static TIP_COMP_SINK_VTBL: ITfCompositionSinkVtbl = ITfCompositionSinkVtbl {
+    base: IUnknownVtbl {
+        query_interface: tip_comp_sink_qi,
+        add_ref: tip_comp_sink_add_ref,
+        release: tip_comp_sink_release,
+    },
+    on_composition_terminated: tip_comp_sink_on_terminated,
+};
+
 impl TsfTextServiceCom {
     pub fn new_boxed() -> *mut Self {
         DLL_REF_COUNT.fetch_add(1, Ordering::SeqCst);
@@ -1230,11 +1921,15 @@ impl TsfTextServiceCom {
             tip_vtbl: &TIP_VTBL,
             sink_vtbl: &SINK_VTBL,
             focus_sink_vtbl: &FOCUS_SINK_VTBL,
+            comp_sink_vtbl: &TIP_COMP_SINK_VTBL,
             ref_count: AtomicU32::new(1),
             thread_mgr: Mutex::new(null_mut()),
             client_id: AtomicU32::new(0),
             activated: AtomicBool::new(false),
             focus_cookie: AtomicU32::new(u32::MAX),
+            active_composition: Mutex::new(None),
+            ui_element: Mutex::new(None),
+            ui_less_active: AtomicBool::new(false),
         });
         Box::into_raw(b)
     }
@@ -1263,6 +1958,10 @@ unsafe extern "system" fn tip_qi(
         S_OK
     } else if *iid == IID_ITF_THREAD_FOCUS_SINK {
         *ppv = (&(*obj).focus_sink_vtbl) as *const _ as *mut c_void;
+        tip_add_ref(obj as *mut c_void);
+        S_OK
+    } else if *iid == IID_ITF_COMPOSITION_SINK {
+        *ppv = (&(*obj).comp_sink_vtbl) as *const _ as *mut c_void;
         tip_add_ref(obj as *mut c_void);
         S_OK
     } else {
@@ -1328,6 +2027,180 @@ fn notify_server_shift_armed() {
             );
         }
     }
+}
+
+/// 通知中央服务当前进程是否启用了 TSF UI-Less 模式（`ui_less == true` 表示游戏自绘候选栏，绝不可弹出外部 Win32 候选窗）
+fn notify_server_ui_less_state(ui_less: bool) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let cls = to_wide("RustAiGlobalImeStatusPillV1");
+        let hwnd = FindWindowW(cls.as_ptr(), std::ptr::null());
+        if hwnd != 0 {
+            let _ = PostMessageW(
+                hwnd,
+                WM_APP_TSF_UI_LESS,
+                if ui_less { 1 } else { 0 },
+                std::process::id() as isize,
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = ui_less;
+    }
+}
+
+unsafe fn clone_thread_mgr_ref(obj: &TsfTextServiceCom) -> *mut c_void {
+    if let Ok(guard) = obj.thread_mgr.lock() {
+        let p = *guard;
+        if !p.is_null() {
+            let unk_vtbl = *(p as *mut *const IUnknownVtbl);
+            ((*unk_vtbl).add_ref)(p);
+        }
+        p
+    } else {
+        null_mut()
+    }
+}
+
+unsafe fn query_focused_doc_mgr(ptim: *mut c_void) -> *mut c_void {
+    if ptim.is_null() {
+        return null_mut();
+    }
+    let unk_vtbl = *(ptim as *mut *const IUnknownVtbl);
+    let mut tm: *mut ITfThreadMgr = null_mut();
+    let mut doc_mgr: *mut c_void = null_mut();
+    if ((*unk_vtbl).query_interface)(
+        ptim,
+        &IID_ITF_THREAD_MGR,
+        &mut tm as *mut *mut _ as *mut *mut c_void,
+    ) == S_OK
+        && !tm.is_null()
+    {
+        let _ = ((*(*tm).lp_vtbl).get_focus)(tm, &mut doc_mgr);
+        ((*(*tm).lp_vtbl).base.release)(tm as *mut c_void);
+    }
+    doc_mgr
+}
+
+/// 驱动 Windows TSF `ITfUIElementMgr` 同步当前页候选词列表：
+/// - 若宿主（如守望先锋等 DirectX 全屏游戏）注册了 `ITfUIElementSink` 并将 `*pbShow` 置为 `FALSE`，
+///   返回 `false`（UI-Less 模式），游戏将直接调用 `ITfCandidateListUIElement` 在游戏画面内部渲染候选栏；
+/// - 若为普通桌面软件，返回 `true`，继续使用中央服务渲染的高清悬浮候选窗。
+unsafe fn sync_candidate_ui_element(
+    obj: &TsfTextServiceCom,
+    candidates: &[String],
+    selected_index: u32,
+) -> bool {
+    let ptim = clone_thread_mgr_ref(obj);
+    if ptim.is_null() {
+        return true;
+    }
+    let unk_vtbl = *(ptim as *mut *const IUnknownVtbl);
+    let mut ui_mgr: *mut ITfUIElementMgr = null_mut();
+    let has_ui_mgr = ((*unk_vtbl).query_interface)(
+        ptim,
+        &IID_ITF_UI_ELEMENT_MGR,
+        &mut ui_mgr as *mut *mut _ as *mut *mut c_void,
+    ) == S_OK
+        && !ui_mgr.is_null();
+    if !has_ui_mgr {
+        ((*unk_vtbl).release)(ptim);
+        return true;
+    }
+
+    let doc_mgr = query_focused_doc_mgr(ptim);
+
+    // 1. 若已有活跃的候选 UIElement，直接刷新数据并通知 `UpdateUIElement`
+    let existing = if let Ok(guard) = obj.ui_element.lock() {
+        guard.as_ref().map(|a| {
+            cand_ui_add_ref(a.elem as *mut c_void);
+            (a.elem, a.id, a.b_show)
+        })
+    } else {
+        None
+    };
+
+    if let Some((elem, id, b_show)) = existing {
+        (*elem).update_data(candidates.to_vec(), selected_index, doc_mgr);
+        let _ = ((*(*ui_mgr).lp_vtbl).update_ui_element)(ui_mgr, id);
+        cand_ui_release(elem as *mut c_void);
+        ((*(*ui_mgr).lp_vtbl).base.release)(ui_mgr as *mut c_void);
+        ((*unk_vtbl).release)(ptim);
+        return b_show;
+    }
+
+    // 2. 首次开始组合：构造 `TsfCandidateListUIElementCom` 并调用 `BeginUIElement`
+    let elem = TsfCandidateListUIElementCom::new_boxed();
+    (*elem).update_data(candidates.to_vec(), selected_index, doc_mgr);
+    let mut b_show_int: i32 = 1;
+    let mut id: u32 = u32::MAX;
+    let hr = ((*(*ui_mgr).lp_vtbl).begin_ui_element)(
+        ui_mgr,
+        elem as *mut c_void,
+        &mut b_show_int,
+        &mut id,
+    );
+    let b_show = if hr == S_OK && id != u32::MAX {
+        let show_ext = b_show_int != 0;
+        (*elem).shown.store(true, Ordering::SeqCst);
+        let prev = if let Ok(mut guard) = obj.ui_element.lock() {
+            guard.replace(ActiveUiElement {
+                elem,
+                id,
+                b_show: show_ext,
+            })
+        } else {
+            Some(ActiveUiElement {
+                elem,
+                id,
+                b_show: show_ext,
+            })
+        };
+        if let Some(old) = prev {
+            let _ = ((*(*ui_mgr).lp_vtbl).end_ui_element)(ui_mgr, old.id);
+            cand_ui_release(old.elem as *mut c_void);
+        }
+        // 部分游戏引擎（含 DXUT `ImeUi.cpp`）在 `BeginUIElement` 中仅记录 ID 并置 `*pbShow = FALSE`，
+        // 直到 `UpdateUIElement` 才真正拉取候选字符串，因此 UI-Less 模式下立即补发一次 `UpdateUIElement`！
+        if !show_ext {
+            let _ = ((*(*ui_mgr).lp_vtbl).update_ui_element)(ui_mgr, id);
+        }
+        show_ext
+    } else {
+        cand_ui_release(elem as *mut c_void);
+        true
+    };
+
+    ((*(*ui_mgr).lp_vtbl).base.release)(ui_mgr as *mut c_void);
+    ((*unk_vtbl).release)(ptim);
+    b_show
+}
+
+/// 结束当前活跃的候选列表 UIElement（通知游戏隐藏自绘候选栏）
+unsafe fn end_candidate_ui_element(obj: &TsfTextServiceCom) {
+    let active = obj.ui_element.lock().ok().and_then(|mut g| g.take());
+    let Some(active) = active else {
+        return;
+    };
+    (*active.elem).shown.store(false, Ordering::SeqCst);
+    let ptim = clone_thread_mgr_ref(obj);
+    if !ptim.is_null() {
+        let unk_vtbl = *(ptim as *mut *const IUnknownVtbl);
+        let mut ui_mgr: *mut ITfUIElementMgr = null_mut();
+        if ((*unk_vtbl).query_interface)(
+            ptim,
+            &IID_ITF_UI_ELEMENT_MGR,
+            &mut ui_mgr as *mut *mut _ as *mut *mut c_void,
+        ) == S_OK
+            && !ui_mgr.is_null()
+        {
+            let _ = ((*(*ui_mgr).lp_vtbl).end_ui_element)(ui_mgr, active.id);
+            ((*(*ui_mgr).lp_vtbl).base.release)(ui_mgr as *mut c_void);
+        }
+        ((*unk_vtbl).release)(ptim);
+    }
+    cand_ui_release(active.elem as *mut c_void);
 }
 
 /// 从任意支持 `ITfCompartmentMgr` 的 COM 对象（`ITfThreadMgr` / `ITfDocumentMgr` / `ITfContext`）读取 `VT_I4` 隔间值
@@ -1640,6 +2513,13 @@ unsafe extern "system" fn tip_deactivate(this: *mut c_void) -> HRESULT {
     if !obj.activated.swap(false, Ordering::SeqCst) {
         return S_OK;
     }
+    // 先关闭活跃的候选 UIElement 与实时组合引用，再释放 thread_mgr
+    end_candidate_ui_element(obj);
+    if let Some(active) = take_active_composition(obj) {
+        active.release();
+    }
+    obj.ui_less_active.store(false, Ordering::SeqCst);
+
     let tid = obj.client_id.swap(0, Ordering::SeqCst);
     let focus_cookie = obj.focus_cookie.swap(u32::MAX, Ordering::SeqCst);
     let ptim = if let Ok(mut guard) = obj.thread_mgr.lock() {
@@ -1760,8 +2640,53 @@ unsafe extern "system" fn focus_sink_on_set_thread_focus(this: *mut c_void) -> H
     S_OK
 }
 
-unsafe extern "system" fn focus_sink_on_kill_thread_focus(_this: *mut c_void) -> HRESULT {
+unsafe extern "system" fn focus_sink_on_kill_thread_focus(this: *mut c_void) -> HRESULT {
     LOCAL_SHIFT_TAP_ARMED.store(false, Ordering::SeqCst);
+    let obj = &*from_focus_sink_ptr(this);
+    end_candidate_ui_element(obj);
+    S_OK
+}
+
+unsafe extern "system" fn tip_comp_sink_qi(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    tip_qi(from_comp_sink_ptr(this) as *mut c_void, riid, ppv)
+}
+
+unsafe extern "system" fn tip_comp_sink_add_ref(this: *mut c_void) -> u32 {
+    tip_add_ref(from_comp_sink_ptr(this) as *mut c_void)
+}
+
+unsafe extern "system" fn tip_comp_sink_release(this: *mut c_void) -> u32 {
+    tip_release(from_comp_sink_ptr(this) as *mut c_void)
+}
+
+unsafe extern "system" fn tip_comp_sink_on_terminated(
+    this: *mut c_void,
+    _ec_write: u32,
+    _comp: *mut ITfComposition,
+) -> HRESULT {
+    let obj = &*from_comp_sink_ptr(this);
+    if let Some(active) = take_active_composition(obj) {
+        active.release();
+    }
+    end_candidate_ui_element(obj);
+    let exe_name = current_exe_basename();
+    if !is_shell_appcontainer_host(&exe_name) {
+        let _ = send_tsf_ipc(&TsfIpcRequest {
+            op: "cancel_composition".to_string(),
+            vk: 0,
+            shift: false,
+            ctrl: false,
+            alt: false,
+            caret_x: 0,
+            caret_y: 0,
+            exe_name,
+            pid: std::process::id(),
+        });
+    }
     S_OK
 }
 
@@ -1837,13 +2762,55 @@ unsafe fn update_caret_from_context(obj: &TsfTextServiceCom, pic: *mut ITfContex
         *guard = (0, 0);
     }
     let tid = obj.client_id.load(Ordering::SeqCst);
-    let es = TsfEditSessionCom::new_boxed(pic, String::new(), true);
+    let es = TsfEditSessionCom::new_boxed(null_mut(), pic, EditSessionAction::QueryCaretOnly);
     let mut hr_session: HRESULT = S_OK;
     let _ = ((*(*pic).lp_vtbl).request_edit_session)(
         pic,
         tid,
         es as *mut c_void,
         TF_ES_SYNC | TF_ES_READ,
+        &mut hr_session,
+    );
+    edit_session_release(es as *mut c_void);
+}
+
+unsafe fn update_live_composition(obj: &TsfTextServiceCom, pic: *mut ITfContext, preedit: String) {
+    if pic.is_null() {
+        return;
+    }
+    let tid = obj.client_id.load(Ordering::SeqCst);
+    let es = TsfEditSessionCom::new_boxed(
+        obj as *const TsfTextServiceCom as *mut TsfTextServiceCom,
+        pic,
+        EditSessionAction::UpdateComposition(preedit),
+    );
+    let mut hr_session: HRESULT = S_OK;
+    let _ = ((*(*pic).lp_vtbl).request_edit_session)(
+        pic,
+        tid,
+        es as *mut c_void,
+        TF_ES_SYNC | TF_ES_READWRITE,
+        &mut hr_session,
+    );
+    edit_session_release(es as *mut c_void);
+}
+
+unsafe fn cancel_live_composition(obj: &TsfTextServiceCom, pic: *mut ITfContext) {
+    if pic.is_null() || !obj.has_active_composition() {
+        return;
+    }
+    let tid = obj.client_id.load(Ordering::SeqCst);
+    let es = TsfEditSessionCom::new_boxed(
+        obj as *const TsfTextServiceCom as *mut TsfTextServiceCom,
+        pic,
+        EditSessionAction::CancelComposition,
+    );
+    let mut hr_session: HRESULT = S_OK;
+    let _ = ((*(*pic).lp_vtbl).request_edit_session)(
+        pic,
+        tid,
+        es as *mut c_void,
+        TF_ES_SYNC | TF_ES_READWRITE,
         &mut hr_session,
     );
     edit_session_release(es as *mut c_void);
@@ -1858,12 +2825,17 @@ unsafe fn commit_text_to_context(
     if text.is_empty() {
         return;
     }
-    // 全屏 / 无边框游戏场景优先尝试原生 TSF 组合会话提交 (`StartComposition` -> `SetText` -> `EndComposition`)：
-    // Windows CUAS 会自动将其转译为标准 `WM_IME_COMPOSITION(GCS_RESULTSTR)`，彻底绕开部分游戏对 `SendInput` 的过滤；
+    // 全屏 / 无边框 / UI-Less 游戏场景优先尝试原生 TSF 组合会话提交：
+    // 若存在实时活跃 `ITfComposition` 则直接原地替换并 `EndComposition`，否则走一次性 `StartComposition -> SetText -> EndComposition`，
+    // Windows CUAS 会自动将其转译为标准 `WM_IME_COMPOSITION(GCS_RESULTSTR)`，彻底绕开反作弊对 `SendInput` 的过滤；
     // 若当前上下文不支持写锁或提交失败，再无缝回退到宿主进程内 `SendInput(KEYEVENTF_UNICODE)`。
     if use_tsf_commit && !pic.is_null() {
         let tid = obj.client_id.load(Ordering::SeqCst);
-        let es = TsfEditSessionCom::new_boxed(pic, text.clone(), false);
+        let es = TsfEditSessionCom::new_boxed(
+            obj as *const TsfTextServiceCom as *mut TsfTextServiceCom,
+            pic,
+            EditSessionAction::CommitText(text.clone()),
+        );
         let mut hr_session: HRESULT = S_OK;
         let hr = ((*(*pic).lp_vtbl).request_edit_session)(
             pic,
@@ -1889,6 +2861,44 @@ unsafe fn commit_text_to_context(
             let _ = send_unicode_from_tsf(&text_clone);
         }
     });
+}
+
+/// 统一同步 TSF 上屏、实时行内组合 (`ITfComposition`) 与 UI-Less 候选列表 (`ITfCandidateListUIElement`)
+unsafe fn sync_tsf_ui_and_composition(
+    obj: &TsfTextServiceCom,
+    pic: *mut ITfContext,
+    resp: &TsfIpcResponse,
+) {
+    if !resp.commit_text.is_empty() {
+        let force_tsf = resp.use_tsf_commit
+            || obj.has_active_composition()
+            || obj.ui_less_active.load(Ordering::SeqCst);
+        commit_text_to_context(obj, pic, resp.commit_text.clone(), force_tsf);
+    }
+
+    if resp.composing {
+        let b_show = sync_candidate_ui_element(obj, &resp.candidates, resp.selected_index);
+        let ui_less = !b_show;
+        let prev = obj.ui_less_active.swap(ui_less, Ordering::SeqCst);
+        if ui_less != prev || resp.caller_fullscreen {
+            notify_server_ui_less_state(ui_less);
+        }
+        if ui_less || resp.exclusive_fullscreen {
+            let inline_text = if ui_less {
+                resp.preedit_text.clone()
+            } else if !resp.preedit_preview.is_empty() && resp.preedit_preview != resp.preedit_text {
+                format!("{} [{}]", resp.preedit_preview, resp.preedit_text)
+            } else {
+                resp.preedit_text.clone()
+            };
+            update_live_composition(obj, pic, inline_text);
+        }
+    } else {
+        if resp.commit_text.is_empty() && obj.has_active_composition() {
+            cancel_live_composition(obj, pic);
+        }
+        end_candidate_ui_element(obj);
+    }
 }
 
 unsafe extern "system" fn sink_on_test_key_down(
@@ -1991,9 +3001,7 @@ unsafe extern "system" fn sink_on_test_key_up(
             exe_name,
             pid: std::process::id(),
         }) {
-            if !resp.commit_text.is_empty() {
-                commit_text_to_context(obj, pic, resp.commit_text, resp.use_tsf_commit);
-            }
+            sync_tsf_ui_and_composition(obj, pic, &resp);
         }
     }
     S_OK
@@ -2043,9 +3051,7 @@ unsafe extern "system" fn sink_on_key_down(
         pid: std::process::id(),
     }) {
         *pf_eaten = if resp.eaten { 1 } else { 0 };
-        if !resp.commit_text.is_empty() {
-            commit_text_to_context(obj, pic, resp.commit_text, resp.use_tsf_commit);
-        }
+        sync_tsf_ui_and_composition(obj, pic, &resp);
     } else {
         *pf_eaten = 0;
     }

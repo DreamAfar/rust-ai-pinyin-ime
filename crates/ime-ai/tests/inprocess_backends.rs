@@ -27,6 +27,9 @@ fn cand(text: &str, consumed_len: usize, score: f32) -> Candidate {
         segments: vec![text.to_string()],
         segment_spans: Vec::new(),
         syllable_spans: Vec::new(),
+        l1_colloc_bonus: 0.0,
+        l1_inferred_colloc_bonus: 0.0,
+        l1_reading_penalty: 0.0,
     }
 }
 

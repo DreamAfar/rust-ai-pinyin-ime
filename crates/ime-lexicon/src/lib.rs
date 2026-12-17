@@ -401,6 +401,7 @@ impl CompiledLexicon {
         let base_path = seed_dir.join("rime_ice.base.dict.yaml");
         let eng_path = seed_dir.join("melt_eng.dict.yaml");
         let bigram_path = seed_dir.join("wanxiang.bigram.tsv");
+        let caps_path = seed_dir.join("word_cost_caps.tsv");
 
         if base_path.exists() {
             builder.load_rime_dict_file(&base_path, 1.0, DomainTag::General)?;
@@ -410,6 +411,9 @@ impl CompiledLexicon {
         }
         if bigram_path.exists() {
             builder.load_bigram_file(&bigram_path)?;
+        }
+        if caps_path.exists() {
+            builder.load_cost_caps_file(&caps_path)?;
         }
         let compiled = builder.build();
         if rejected_images > 0 {
@@ -455,6 +459,12 @@ pub struct MultiSourceBuilder {
     /// 聚合键 `(text, syllable_key)` -> 词条
     merged_entries: HashMap<(String, String), LexiconEntry>,
     bigrams: HashMap<String, f32>,
+    /// 构建期词频代价上界校准 `(text, syllable_key)` -> max_cost（仅压低过高的原始 cost）
+    cost_caps: HashMap<(String, String), f32>,
+    /// 冻结的基线归一化参数 `(total_weight, vocab_size)`：保证追加补充词表不漂移既有词条的 cost
+    frozen_norm: Option<(f64, f64)>,
+    /// 冻结时刻已存在的词条文本集合：补充词表中凡已存在该文本（不限拼音）的词条一律跳过
+    frozen_texts: std::collections::HashSet<String>,
 }
 
 impl Default for MultiSourceBuilder {
@@ -468,7 +478,31 @@ impl MultiSourceBuilder {
         Self {
             merged_entries: HashMap::new(),
             bigrams: HashMap::new(),
+            cost_caps: HashMap::new(),
+            frozen_norm: None,
+            frozen_texts: std::collections::HashSet::new(),
         }
+    }
+
+    /// 冻结当前已加载基线词表的归一化参数与既有词条集合。
+    ///
+    /// 调用后再经 [`Self::load_rime_dict_str_supplement`] / [`Self::load_rime_dict_file_supplement`]
+    /// 追加的大规模扩展词表（如雾凇 `ext` / `tencent`）不会改变任何基线词条的 `cost`（逐比特一致）。
+    pub fn freeze_normalization(&mut self) {
+        let mut keys: Vec<(&str, &str, f64)> = self
+            .merged_entries
+            .values()
+            .map(|e| (e.text.as_str(), e.syllable_key.as_str(), e.raw_weight))
+            .collect();
+        keys.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+        let total_weight: f64 = keys.iter().map(|(_, _, w)| *w).sum::<f64>().max(1.0);
+        let vocab_size = keys.len() as f64;
+        self.frozen_norm = Some((total_weight, vocab_size));
+        self.frozen_texts = self
+            .merged_entries
+            .values()
+            .map(|e| e.text.clone())
+            .collect();
     }
 
     /// 解析带声调或无声调的拼音串，例如 `"zhong1 guo2"` -> `(["zhong", "guo"], Some([1, 2]))`
@@ -483,22 +517,24 @@ impl MultiSourceBuilder {
                 continue;
             }
             let last_char = token.chars().last().unwrap();
-            if ('1'..='5').contains(&last_char) && token.len() > 1 {
+            let raw_body = if ('1'..='5').contains(&last_char) && token.len() > 1 {
                 has_tone = true;
                 tones.push((last_char as u8) - b'0');
-                let clean = token[..token.len() - 1]
-                    .to_ascii_lowercase()
-                    .replace('ü', "v")
-                    .replace("u:", "v");
-                syllables.push(clean);
+                &token[..token.len() - 1]
             } else {
                 tones.push(5);
-                let clean = token
-                    .to_ascii_lowercase()
-                    .replace('ü', "v")
-                    .replace("u:", "v");
-                syllables.push(clean);
-            }
+                token
+            };
+            let clean = raw_body
+                .to_ascii_lowercase()
+                .replace('ü', "v")
+                .replace("u:", "v");
+            let clean = match clean.as_str() {
+                "lue" => "lve".to_string(),
+                "nue" => "nve".to_string(),
+                _ => clean,
+            };
+            syllables.push(clean);
         }
         (syllables, if has_tone { Some(tones) } else { None })
     }
@@ -597,6 +633,104 @@ impl MultiSourceBuilder {
     ) -> Result<(), LexiconError> {
         let content = std::fs::read_to_string(path)?;
         self.load_rime_dict_str(&content, source_scale, default_domain);
+        Ok(())
+    }
+
+    /// 导入补充 Rime `.dict.yaml` 词表（如 `ext` / `tencent` / `others`）：
+    /// - 凡文本已存在于 [`Self::freeze_normalization`] 冻结集合中的词条（不论拼音）一律跳过；
+    /// - 补充词表内部出现相同 `(text, syllable_key)` 时遵循 Rime「先加载者优先」保留首条，不叠加权重。
+    pub fn load_rime_dict_str_supplement(
+        &mut self,
+        content: &str,
+        source_scale: f64,
+        default_domain: DomainTag,
+    ) {
+        let mut in_header = false;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed == "---" {
+                in_header = true;
+                continue;
+            }
+            if trimmed == "..." {
+                in_header = false;
+                continue;
+            }
+            if in_header {
+                continue;
+            }
+
+            let parts: Vec<&str> = trimmed.split('\t').collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            let text = parts[0].trim();
+            if text.is_empty() || self.frozen_texts.contains(text) {
+                continue;
+            }
+            let raw_code = parts[1].trim();
+            let weight: f64 = parts
+                .get(2)
+                .and_then(|w| w.trim().trim_end_matches('%').parse::<f64>().ok())
+                .unwrap_or(100.0)
+                * source_scale;
+            let domain = parts
+                .get(3)
+                .map(|d| DomainTag::from_str_tag(d))
+                .unwrap_or(default_domain);
+
+            let (syllables, tones) = Self::normalize_pinyin_code(raw_code);
+            if syllables.is_empty() || syllables.len() > 12 {
+                continue;
+            }
+
+            let syllable_key = syllables.join("'");
+            if text.len() > MAX_FIELD_BYTES || syllable_key.len() > MAX_FIELD_BYTES {
+                continue;
+            }
+            let flat_key = syllables.join("");
+            let abbrev_key: String = syllables
+                .iter()
+                .filter_map(|s| s.chars().next())
+                .collect();
+
+            let inferred_domain = if domain != DomainTag::General {
+                domain
+            } else if is_tech_keyword(text) {
+                DomainTag::Tech
+            } else if is_academic_keyword(text) {
+                DomainTag::Academic
+            } else {
+                DomainTag::General
+            };
+
+            let key = (text.to_string(), syllable_key.clone());
+            self.merged_entries.entry(key).or_insert_with(|| LexiconEntry {
+                text: text.to_string(),
+                pinyin_syllables: syllables,
+                syllable_key,
+                flat_key,
+                abbrev_key,
+                cost: 0.0,
+                raw_weight: weight.max(1.0),
+                is_english: false,
+                domain: inferred_domain,
+                tones,
+            });
+        }
+    }
+
+    pub fn load_rime_dict_file_supplement(
+        &mut self,
+        path: impl AsRef<Path>,
+        source_scale: f64,
+        default_domain: DomainTag,
+    ) -> Result<(), LexiconError> {
+        let content = std::fs::read_to_string(path)?;
+        self.load_rime_dict_str_supplement(&content, source_scale, default_domain);
         Ok(())
     }
 
@@ -699,6 +833,76 @@ impl MultiSourceBuilder {
         Ok(())
     }
 
+    /// 导入构建期词频代价上界校准表（格式：`词条文本 \t 音节键 \t 最大cost`）
+    pub fn load_cost_caps_str(&mut self, content: &str) {
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = trimmed.split('\t').collect();
+            if parts.len() < 3 {
+                continue;
+            }
+            let text = parts[0].trim();
+            let syl_key = parts[1].trim();
+            if let Ok(cap) = parts[2].trim().parse::<f32>() {
+                if cap.is_finite() && cap > 0.0 {
+                    self.cost_caps.insert((text.to_string(), syl_key.to_string()), cap);
+                }
+            }
+        }
+    }
+
+    pub fn load_cost_caps_file(&mut self, path: impl AsRef<Path>) -> Result<(), LexiconError> {
+        let content = std::fs::read_to_string(path)?;
+        self.load_cost_caps_str(&content);
+        Ok(())
+    }
+
+    /// 导入单字词频异常值软阈值校准表（格式：`汉字 \t 权重缩放系数`）。
+    ///
+    /// 仅按系数缩放对应中文单字词条的 `raw_weight`（下限 1.0）；建议在 [`Self::freeze_normalization`]
+    /// 之后调用，使常规多字词条的归一化代价逐比特保持不变。
+    pub fn apply_char_calib_str(&mut self, content: &str) {
+        let mut factors: HashMap<&str, f64> = HashMap::new();
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let mut parts = trimmed.split('\t');
+            let (Some(ch), Some(fac_str)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let ch = ch.trim();
+            if ch.chars().count() != 1 {
+                continue;
+            }
+            if let Ok(factor) = fac_str.trim().parse::<f64>() {
+                if factor.is_finite() && factor > 0.0 {
+                    factors.insert(ch, factor);
+                }
+            }
+        }
+        if factors.is_empty() {
+            return;
+        }
+        for entry in self.merged_entries.values_mut() {
+            if !entry.is_english && entry.pinyin_syllables.len() == 1 {
+                if let Some(&factor) = factors.get(entry.text.as_str()) {
+                    entry.raw_weight = (entry.raw_weight * factor).max(1.0);
+                }
+            }
+        }
+    }
+
+    pub fn apply_char_calib_file(&mut self, path: impl AsRef<Path>) -> Result<(), LexiconError> {
+        let content = std::fs::read_to_string(path)?;
+        self.apply_char_calib_str(&content);
+        Ok(())
+    }
+
     /// 完成词频对数平滑归一化并构建全部前缀树索引，直接得到 `AIMELX03` 视图（自有内存，不落盘）
     pub fn build(self) -> CompiledLexicon {
         let parts = self.build_parts();
@@ -721,8 +925,10 @@ impl MultiSourceBuilder {
                 .cmp(&b.text)
                 .then_with(|| a.syllable_key.cmp(&b.syllable_key))
         });
-        let total_weight: f64 = entries.iter().map(|e| e.raw_weight).sum::<f64>().max(1.0);
-        let vocab_size = entries.len() as f64;
+        let (total_weight, vocab_size) = self.frozen_norm.unwrap_or_else(|| {
+            let tw = entries.iter().map(|e| e.raw_weight).sum::<f64>().max(1.0);
+            (tw, entries.len() as f64)
+        });
 
         for entry in &mut entries {
             let prob = (entry.raw_weight + 1.0) / (total_weight + vocab_size);
@@ -731,6 +937,12 @@ impl MultiSourceBuilder {
             if !entry.is_english && entry.pinyin_syllables.len() >= 2 {
                 let len_bonus = (entry.pinyin_syllables.len() as f32 - 1.0) * 1.15;
                 base_cost = (base_cost - len_bonus).max(0.5);
+            }
+            if let Some(&cap) = self
+                .cost_caps
+                .get(&(entry.text.clone(), entry.syllable_key.clone()))
+            {
+                base_cost = base_cost.min(cap);
             }
             entry.cost = base_cost;
         }
@@ -964,5 +1176,47 @@ mod tests {
             ["polish", "polished", "polishing", "polka", "Polish", "Polk"]
         );
         assert_eq!(texts_of(&lex, lex.syllable_trie().exact_lookup("ti'xu")), ["体恤", "T恤"]);
+    }
+
+    #[test]
+    fn test_frozen_normalization_preserves_base_costs_bit_identically() {
+        let base = "---\nname: base\n...\n你好\tni hao\t5000\n世界\tshi jie\t3000\n额\te\t100\n";
+        let sup = "---\nname: sup\n...\n你好\tni hao\t99999\n你好\tni hao2\t88888\n额温计\te wen ji\t100\n额温计\te wen ji\t999\n";
+
+        let mut b1 = MultiSourceBuilder::new();
+        b1.load_rime_dict_str(base, 1.0, DomainTag::General);
+        let lex_base = b1.build();
+
+        let mut b2 = MultiSourceBuilder::new();
+        b2.load_rime_dict_str(base, 1.0, DomainTag::General);
+        b2.freeze_normalization();
+        b2.load_rime_dict_str_supplement(sup, 1.0, DomainTag::General);
+        let lex_full = b2.build();
+
+        for (syl, text) in [("ni'hao", "你好"), ("shi'jie", "世界"), ("e", "额")] {
+            let base_id = lex_base
+                .syllable_trie()
+                .exact_lookup(syl)
+                .into_iter()
+                .find(|&id| lex_base.entry(id).text() == text)
+                .expect("base entry");
+            let full_id = lex_full
+                .syllable_trie()
+                .exact_lookup(syl)
+                .into_iter()
+                .find(|&id| lex_full.entry(id).text() == text)
+                .expect("full entry");
+            assert_eq!(
+                lex_base.entry(base_id).cost().to_bits(),
+                lex_full.entry(full_id).cost().to_bits(),
+                "基线词条 {text} 的 cost 必须逐比特保持不变"
+            );
+        }
+
+        // 已存在于基线的词条（任何拼音）被跳过；补充词表内部重复保留首条（权重 100 而非叠加）
+        assert!(lex_full.syllable_trie().exact_lookup("ni'hao2").is_empty());
+        let ewenji_ids = lex_full.syllable_trie().exact_lookup("e'wen'ji");
+        assert_eq!(ewenji_ids.len(), 1);
+        assert_eq!(lex_full.entry(ewenji_ids.first().unwrap()).text(), "额温计");
     }
 }

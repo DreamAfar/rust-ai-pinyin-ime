@@ -256,11 +256,30 @@ impl OpenAiCompatibleClient {
         let best_cost = first.l1_cost;
         let first_is_exact_word = first.consumed_len == max_len
             && first.segments.len() == 1
-            && !first.tag.starts_with("[纠错");
+            && !first.tag.starts_with("[纠错")
+            && first.l1_cost < 13.55;
+        let norm_letters = |s: &str| -> String {
+            s.chars()
+                .filter(|c| *c != '\'' && !c.is_whitespace())
+                .map(|c| c.to_ascii_lowercase())
+                .collect()
+        };
+        let first_letters = norm_letters(&first.preedit);
+        let input_letter_len = if first.segment_spans.is_empty() {
+            max_len
+        } else {
+            first
+                .segment_spans
+                .iter()
+                .map(|s| s.end.saturating_sub(s.start))
+                .sum()
+        };
 
         let mut out = Vec::with_capacity(4);
         for c in candidates {
-            if c.consumed_len != max_len {
+            if c.consumed_len != max_len
+                || matches!(c.tag.as_str(), "[联想补全]" | "[记忆联想]")
+            {
                 continue;
             }
             if out.is_empty() {
@@ -268,9 +287,16 @@ impl OpenAiCompatibleClient {
                 continue;
             }
             if first_is_exact_word {
-                // 若第 1 项已是完整词库词条（如「选词」「可以了」），仅允许词频接近的其他完整词条参与同音消歧，
-                // 绝不允许「可以+乐」「玄+此」这类生拼硬凑的多段碎片推翻词库整词
-                if c.segments.len() == 1 && c.l1_cost <= best_cost + 4.2 {
+                let c_letters = norm_letters(&c.preedit);
+                let is_diff_reading_same_len = !first_letters.is_empty()
+                    && first_letters.len() == input_letter_len
+                    && c_letters.len() == input_letter_len
+                    && c_letters != first_letters;
+                // 若第 1 项已是完整词库词条（如「选词」「可以了」），同读音下仅允许词频接近的其他完整词条参与消歧，
+                // 避免「可以+乐」「玄+此」等碎片推翻整词；九宫格等长异读音短语（如「萧条期」vs「西安天气」）允许参与
+                if (c.segments.len() == 1 || is_diff_reading_same_len)
+                    && c.l1_cost <= best_cost + 4.2
+                {
                     out.push(c.clone());
                 }
             } else {
@@ -380,6 +406,9 @@ impl OpenAiCompatibleClient {
                 segments: vec!["技术".to_string()],
                 segment_spans: Vec::new(),
                 syllable_spans: Vec::new(),
+                l1_colloc_bonus: 0.0,
+                l1_inferred_colloc_bonus: 0.0,
+                l1_reading_penalty: 0.0,
             },
             Candidate {
                 text: "级数".to_string(),
@@ -393,6 +422,9 @@ impl OpenAiCompatibleClient {
                 segments: vec!["级数".to_string()],
                 segment_spans: Vec::new(),
                 syllable_spans: Vec::new(),
+                l1_colloc_bonus: 0.0,
+                l1_inferred_colloc_bonus: 0.0,
+                l1_reading_penalty: 0.0,
             },
         ];
         let mut temp_client = self.clone();
@@ -600,13 +632,14 @@ impl OpenAiCompatibleClient {
         if pool.len() == 1 {
             return Ok(pool[0].text.clone());
         }
+        let eff_ctx = crate::lm_text::effective_lm_context(surrounding_context);
         let scores = Self::score_candidates_by_lm(
             root,
-            surrounding_context,
+            eff_ctx,
             &pool,
             self.config.timeout_ms.max(1500),
         )?;
-        Ok(pool[choose_by_lm_margin(&scores, !surrounding_context.trim().is_empty())]
+        Ok(pool[choose_by_lm_margin(&scores, !eff_ctx.trim().is_empty())]
             .text
             .clone())
     }

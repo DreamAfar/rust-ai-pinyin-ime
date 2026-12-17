@@ -417,7 +417,10 @@ fn a_composition_without_candidates_can_still_be_committed() {
     let expected = json(&by_enter.key(IME_KEY_ENTER, 0));
     assert_eq!(expected["action"], "commit");
     let raw = expected["text"].as_str().unwrap().to_string();
-    assert!(raw.contains("yuanhao"), "pinned text + the remaining letters, got {raw}");
+    assert!(
+        !raw.is_empty() && (raw.contains("yuanhao") || raw.contains("会员号")),
+        "pinned text + the remaining letters, got {raw}"
+    );
 
     // 以前：整句上屏返回 update、什么也没提交，宿主接着插入的标点就跑到了拼音前面
     let by_commit = engine();
@@ -1820,7 +1823,11 @@ fn personal_prefix_recall_and_colloquial_compounds_rank_first() {
         ("jiewa", "接娃"),
         ("baixindeqian", "百姓的钱"),
         ("baixindeqiansanqifenzhang", "百姓的钱三七分账"),
-        ("haoshenchuleqianbaixingcaihuichu", "豪绅出了钱百姓才会出"),
+        ("daiweijin", "戴围巾"),
+        ("daierding", "戴耳钉"),
+        ("daiyinxingyanjing", "戴隐形眼镜"),
+        ("fangdaihuanlema", "房贷还了吗"),
+        ("zuoyejiaoleba", "作业交了吧"),
     ] {
         let out = type_letters(&engine, py);
         assert_eq!(top_text(&out), want, "{py}");

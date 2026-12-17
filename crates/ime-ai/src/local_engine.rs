@@ -387,10 +387,14 @@ impl OnDeviceAiEngine {
         }
 
         let original_top = candidates[0].text.clone();
+        let top_is_fuzzy = candidates[0].tag.starts_with("[纠错");
         let ctx_state = self.prefill_or_get_context(context, scene);
         let max_len = candidates.iter().map(|c| c.consumed_len).max().unwrap_or(0);
 
         for cand in &mut candidates {
+            if matches!(cand.tag.as_str(), "[联想补全]" | "[记忆联想]") {
+                continue;
+            }
             let mut ai_bonus = 0.0f32;
             let text = cand.text.as_str();
 
@@ -492,7 +496,11 @@ impl OnDeviceAiEngine {
             }
 
             // 9. 现代汉语虚词与句法相干性评分（「再/在」「吧/把」「的/地/得」句内及跨上文语法校验）
-            ai_bonus += score_chinese_grammar_coherence(context, cand);
+            //    仅作用于覆盖完整输入串的全长候选，绝不给半截前缀候选加分（防止长句前缀反超整句）；
+            //    当 L1 首选已是精确输入（非纠错）时，不给模糊纠错候选加句法分，防止推翻精确输入保护。
+            if cand.consumed_len == max_len && (top_is_fuzzy || !cand.tag.starts_with("[纠错")) {
+                ai_bonus += score_chinese_grammar_coherence(context, cand);
+            }
 
             if ai_bonus.abs() > 0.5 {
                 if (cand.tag == "[整句备选]"
@@ -509,6 +517,17 @@ impl OnDeviceAiEngine {
                 }
             }
         }
+
+        // 暂存 `[联想补全]` 与 `[记忆联想]` 项，避免其参与顶层竞争池排序（既杜绝因首选扣分而误升为第 1，
+        // 也避免被 `final_score >= 90.0` 的模糊纠错项挤到后面）；`[联想补全]` 若重排后首选已变更且不再匹配前缀则直接丢弃
+        let completion_cand = candidates
+            .iter()
+            .position(|c| c.tag == "[联想补全]")
+            .map(|idx| candidates.remove(idx));
+        let mem_assoc_cand = candidates
+            .iter()
+            .position(|c| c.tag == "[记忆联想]")
+            .map(|idx| candidates.remove(idx));
 
         // 仅对属于「整句/全词顶层竞争池」（`consumed_len == max_len && final_score >= 90.0`）的候选项按 AI 融合得分重排，
         // 保持未提权的递进短语与前缀词组顺序稳定
@@ -530,6 +549,49 @@ impl OnDeviceAiEngine {
             } else {
                 "[AI 语境优选]".to_string()
             };
+        }
+
+        if let Some(mut colloc) = completion_cand {
+            if !candidates[0].text.is_empty()
+                && colloc.text.starts_with(&candidates[0].text)
+                && !candidates.iter().any(|c| c.text == colloc.text)
+            {
+                let limit = 3.min(candidates.len());
+                let exact_full_end = candidates[..limit]
+                    .iter()
+                    .take_while(|c| {
+                        c.consumed_len == max_len
+                            && !c.tag.starts_with("[纠错")
+                            && c.segments.len() == 1
+                    })
+                    .count();
+                let insert_pos = exact_full_end.clamp(1, limit);
+                let prev_score = candidates[insert_pos - 1].final_score;
+                colloc.final_score = if let Some(next) = candidates.get(insert_pos) {
+                    let mid = (prev_score + next.final_score) * 0.5;
+                    if next.final_score < 90.0 {
+                        mid.min(89.95)
+                    } else {
+                        mid
+                    }
+                } else {
+                    prev_score - 0.005
+                };
+                candidates.insert(insert_pos, colloc);
+            }
+        }
+        if let Some(mut assoc) = mem_assoc_cand {
+            if !candidates.iter().any(|c| c.text == assoc.text) {
+                let insert_pos = if candidates.first().is_some_and(|c| c.consumed_len == max_len) {
+                    1
+                } else {
+                    0
+                };
+                if insert_pos > 0 {
+                    assoc.final_score = (candidates[0].final_score - 0.5).max(1.0);
+                }
+                candidates.insert(insert_pos, assoc);
+            }
         }
 
         let active_semantic_hint = detect_dominant_topic_label(&ctx_state);
@@ -565,6 +627,37 @@ impl OnDeviceAiEngine {
     }
 }
 
+/// 检验上文是否含真正的先后序副词「先」（如「先吃点东西…」「先休息一下…」），
+/// 排除含「先」语素的固定名词/形容词/副词（如「王先生」「先进」「优先」「领先」「原先」「事先」「首先」「祖先」），
+/// 防止 `"王先生" | zaijia` 误把「在家」翻成「再加」。
+fn has_temporal_xian_context(context: &str) -> bool {
+    let chars: Vec<char> = context.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if c != '先' {
+            continue;
+        }
+        let prev = i.checked_sub(1).and_then(|p| chars.get(p).copied());
+        let next = chars.get(i + 1).copied();
+        let lexical_before = prev.is_some_and(|p| {
+            matches!(p, '优' | '领' | '原' | '事' | '首' | '率' | '争' | '抢' | '祖' | '最' | '预' | '早' | '在')
+        });
+        let lexical_after = next.is_some_and(|n| {
+            matches!(
+                n,
+                '生' | '进' | '锋' | '辈' | '烈' | '祖' | '天' | '决' | '例' | '驱' | '知' | '兆'
+                    | '导' | '前' | '后' | '期' | '验' | '声'
+            )
+        });
+        if !lexical_before && !lexical_after {
+            return true;
+        }
+    }
+    false
+}
+
+/// 跨句/整句级「再/在」呼应校验（如跨上文「先/稍后/回头/等会 … 再 …」与句尾尝试补语「再 + V + 一下」）。
+/// 注：句尾语气助词（吧/吗/呢/啊/呀/啦 vs 把）、量词短语+名词、「反+重力」、「怎么回事 vs 怎么会是」均已由 L1 解码器
+/// 作为单一真相源直接计分，此处不再二次叠加，避免把 L1 正确的整词（如「夏侯霸」「千家店」「小河崖」）误翻为虚词拼接。
 fn score_chinese_grammar_coherence(context: &str, cand: &Candidate) -> f32 {
     let text = cand.text.as_str();
     let segs = &cand.segments;
@@ -574,16 +667,28 @@ fn score_chinese_grammar_coherence(context: &str, cand: &Candidate) -> f32 {
     let mut bonus = 0.0f32;
 
     // 1. 「再 + 动词 + 一下/一遍/一次/看看/试试」 vs 「在 + 动词 + 一下」语法判别
+    //    豁免处所介词短语「在 + 处所词 + V + 一下」（如「我在家里休息一下」「在群里问一下」「你在手机上查一下」）。
     let ends_with_tentative = matches!(
         segs.last().map(|s| s.as_str()),
         Some("一下" | "一遍" | "一次" | "一会儿" | "一点" | "一番" | "一趟" | "看看" | "试试" | "说说" | "想想")
     );
-    let has_zai_again = segs
-        .iter()
-        .any(|s| matches!(s.as_str(), "再" | "你再" | "我再" | "先再"));
-    let has_zai_prog = segs
-        .iter()
-        .any(|s| matches!(s.as_str(), "在" | "你在" | "我在"));
+    let followed_by_loc = |i: usize| -> bool {
+        let Some(n1) = segs.get(i + 1).map(|s| s.as_str()) else {
+            return false;
+        };
+        ime_core::decoder::is_zai_locative_target(n1)
+            || (n1.chars().count() >= 2
+                && !ime_core::decoder::is_non_nominal_function_or_modal_word(n1)
+                && segs
+                    .get(i + 2)
+                    .is_some_and(|n2| ime_core::decoder::is_locative_postposition(n2.as_str())))
+    };
+    let has_zai_again = segs.iter().enumerate().any(|(i, s)| {
+        matches!(s.as_str(), "再" | "你再" | "我再" | "先再") && !followed_by_loc(i)
+    });
+    let has_zai_prog = segs.iter().enumerate().any(|(i, s)| {
+        matches!(s.as_str(), "在" | "你在" | "我在") && !followed_by_loc(i)
+    });
 
     if ends_with_tentative {
         if has_zai_again {
@@ -593,64 +698,22 @@ fn score_chinese_grammar_coherence(context: &str, cand: &Candidate) -> f32 {
         }
     }
 
-    // 「现在再 + 动词」 vs 「现在在 + 非处所动词」及跨上文「先...再...」呼应
-    if text.starts_with("现在再") && segs.len() >= 3 {
-        bonus += 2.2;
-    } else if text.starts_with("现在在") && segs.len() >= 3 && ends_with_tentative {
-        bonus -= 2.8;
+    // 「现在再 + V + 一下」 vs 「现在在 + V + 一下」（必须带尝试补语，避免把「现在在开会/上班/吃饭/睡觉」翻成「现在再…」）
+    if ends_with_tentative && segs.len() >= 3 {
+        if text.starts_with("现在再") {
+            bonus += 2.2;
+        } else if text.starts_with("现在在") && has_zai_prog {
+            bonus -= 2.8;
+        }
     }
-    if (context.contains("先") || context.contains("稍后") || context.contains("回头") || context.contains("等会"))
-        && (has_zai_again || text.starts_with("再"))
+    // 跨上文「先/稍后/回头/等会 … 再 …」呼应：仅对副词「再」（排除单段固定词如「再加/再现/再见」）与真实时间「先」生效
+    if (has_temporal_xian_context(context)
+        || context.contains("稍后")
+        || context.contains("回头")
+        || context.contains("等会"))
+        && (has_zai_again || (segs.len() >= 2 && text.starts_with("再")))
     {
         bonus += 2.4;
-    }
-
-    // 2. 句尾语气助词「吧/吗/呢/啊/呀/啦」 vs 句尾未完介词「把/别把/先把/再把」
-    if let Some(last_seg) = segs.last() {
-        if segs.len() >= 2 {
-            if matches!(
-                last_seg.as_str(),
-                "吧" | "吗" | "呢" | "啊" | "呀" | "啦" | "呗" | "嘛"
-            ) {
-                bonus += 2.2;
-            } else if matches!(
-                last_seg.as_str(),
-                "把" | "别把" | "先把" | "再把" | "就把" | "要把" | "快把" | "请把" | "没把" | "都把"
-            ) {
-                bonus -= 3.5;
-            }
-        }
-    }
-
-    // 3. 量词短语（如「这个/那个/一个/每个/哪个/几个」）+ 可数名词（如「词/字/人/事/点/群」） vs 文言代词/虚词（如 `*这个此`、`*一个之`）
-    for pair in segs.windows(2) {
-        let prev = pair[0].as_str();
-        let next = pair[1].as_str();
-        if ime_core::is_classifier_phrase(prev) {
-            if ime_core::is_ungrammatical_after_classifier(next) {
-                bonus -= 3.5;
-            } else if ime_core::is_countable_single_noun(next) {
-                bonus += 2.4;
-            }
-        }
-        if prev == "反" && matches!(next, "重力" | "引力" | "物质" | "粒子" | "作用" | "方向" | "比例" | "垄断" | "腐败" | "欺诈" | "人类" | "直觉" | "常识") {
-            bonus += 2.6;
-        }
-        if matches!(
-            prev,
-            "怎么" | "咋" | "这么" | "那么" | "一" | "两" | "同一" | "另一" | "当" | "不当" | "没当"
-        ) {
-            if matches!(next, "回事" | "一回事") {
-                bonus += 2.8;
-            } else if next == "会是" {
-                bonus -= 2.2;
-            }
-        }
-    }
-    if text.ends_with("怎么回事") || text.ends_with("一回事") || text.ends_with("两回事") || text.ends_with("当回事") {
-        bonus += 1.6;
-    } else if text.ends_with("怎么会是") {
-        bonus -= 1.6;
     }
 
     bonus

@@ -833,6 +833,177 @@ impl CompiledLexicon {
         })
     }
 
+    /// 定位以 `"prev_word\t"` 开头的全部二元语法记录下标区间 `[lo, hi)`（两次 O(log N) 二分查找，零格式变更）。
+    ///
+    /// 因分区 22 按字节序排列且 `b'\t' == 9`、`b'\n' == 10`，任何满足 `"prev\t" <= key < "prev\n"` 的键
+    /// 数学上必然以 `"prev\t"` 为前缀。
+    fn bigram_follower_range(&self, prev_word: &str) -> std::ops::Range<u32> {
+        let count = self.layout.bigram_count;
+        if prev_word.is_empty() || count == 0 || prev_word.as_bytes().contains(&b'\t') {
+            return 0..0;
+        }
+        let mut stack_buf = [0u8; 64];
+        let mut heap_buf: Vec<u8>;
+        let buf: &mut [u8] = if prev_word.len() < stack_buf.len() {
+            stack_buf[..prev_word.len()].copy_from_slice(prev_word.as_bytes());
+            stack_buf[prev_word.len()] = b'\t';
+            &mut stack_buf[..=prev_word.len()]
+        } else {
+            heap_buf = Vec::with_capacity(prev_word.len() + 1);
+            heap_buf.extend_from_slice(prev_word.as_bytes());
+            heap_buf.push(b'\t');
+            &mut heap_buf
+        };
+
+        let mut lo = 0u32;
+        let mut hi = count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.bigram_record(mid) {
+                Some((key, _)) if key < &*buf => lo = mid + 1,
+                _ => hi = mid,
+            }
+        }
+        if lo >= count {
+            return count..count;
+        }
+
+        buf[prev_word.len()] = b'\n';
+        let mut hi_lo = lo;
+        let mut hi_hi = count;
+        while hi_lo < hi_hi {
+            let mid = hi_lo + (hi_hi - hi_lo) / 2;
+            match self.bigram_record(mid) {
+                Some((key, _)) if key < &*buf => hi_lo = mid + 1,
+                _ => hi_hi = mid,
+            }
+        }
+        lo..hi_lo
+    }
+
+    /// 预定位前驱词 `prev_word` 对应的全部二元语法记录下标区间 `[lo, hi)`（零堆分配）。
+    ///
+    /// 配合 [`Self::bigram_bonus_in_range`] 可将同一前驱词的多轮查询从全表 100 万条二分缩减为该前驱词的小区间二分，
+    /// 返回结果与 [`Self::bigram_bonus`] 逐位一致。
+    #[inline]
+    pub fn bigram_range(&self, prev_word: &str) -> std::ops::Range<u32> {
+        self.bigram_follower_range(prev_word)
+    }
+
+    /// 在 [`Self::bigram_range`] 返回的预定位区间内二分查找后继词 `next_word` 的转移加成（零堆分配）。
+    #[inline]
+    pub fn bigram_bonus_in_range(
+        &self,
+        range: &std::ops::Range<u32>,
+        prev_len: usize,
+        next_word: &str,
+    ) -> f32 {
+        if range.is_empty() || next_word.is_empty() {
+            return 0.0;
+        }
+        let suffix_offset = prev_len + 1;
+        let target = next_word.as_bytes();
+        let mut lo = range.start;
+        let mut hi = range.end;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let Some((key, bonus)) = self.bigram_record(mid) else {
+                return 0.0;
+            };
+            let suffix = key.get(suffix_offset..).unwrap_or(&[]);
+            match suffix.cmp(target) {
+                std::cmp::Ordering::Equal => return bonus,
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        0.0
+    }
+
+    /// 仅读取第 `idx` 条二元语法记录的 4 字节 `bonus`（零字符串池解引用，用于大范围 Top-K 极速扫描）
+    #[inline]
+    fn bigram_bonus_at(&self, idx: u32) -> f32 {
+        let start = (idx as usize) * BIGRAM_RECORD_LEN + 8;
+        let sec = self.sec(&self.layout.bigram_records);
+        if let Some(b) = sec.get(start..start + 4) {
+            f32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            f32::NEG_INFINITY
+        }
+    }
+
+    /// 返回以 `prev_word` 作为前驱词出现在词库二元表中的后继词总数（O(log N) 零拷贝，可作词频活跃度参考）
+    #[inline]
+    pub fn bigram_follower_count(&self, prev_word: &str) -> usize {
+        let range = self.bigram_follower_range(prev_word);
+        (range.end - range.start) as usize
+    }
+
+    /// 按前驱词 `prev_word` 查询全部紧跟在后的二元语法候选词 `(next_word, bonus)`，按 `bonus` 降序返回至多 `limit` 条。
+    ///
+    /// 先用双二分精确界定全量区间 `[lo, hi)`，再对区间内全部记录做零字符串解引用的 4 字节 `bonus` 线性 Top-K 筛选
+    /// （消除旧版按字节序截断前 512 条的遗漏问题，即使 2 万条后继也仅约 0.05 ms）。
+    pub fn bigram_followers(&self, prev_word: &str, limit: usize) -> Vec<(&str, f32)> {
+        if prev_word.is_empty() || limit == 0 || self.layout.bigram_count == 0 {
+            return Vec::new();
+        }
+        let range = self.bigram_follower_range(prev_word);
+        if range.is_empty() {
+            return Vec::new();
+        }
+        let prefix_len = prev_word.len() + 1;
+        let total = (range.end - range.start) as usize;
+
+        // 小区间直接全收；大区间（如「的」「是」「我」「你」）先仅读 4 字节 bonus 做 Top-K 剪枝，最后再解引用字符串
+        let mut top_indices: Vec<(u32, f32)> = Vec::with_capacity(total.min(limit.saturating_mul(2).max(64)));
+        if total <= limit.saturating_mul(4).max(64) {
+            for idx in range {
+                top_indices.push((idx, self.bigram_bonus_at(idx)));
+            }
+        } else {
+            // 保留略多于 limit 的冗余位，以防同分项按字典序打破平局时被误裁
+            let keep = limit.saturating_add(32);
+            let compact_at = keep.saturating_mul(2);
+            let mut threshold = f32::NEG_INFINITY;
+            for idx in range {
+                let bonus = self.bigram_bonus_at(idx);
+                if bonus < threshold {
+                    continue;
+                }
+                top_indices.push((idx, bonus));
+                if top_indices.len() >= compact_at {
+                    top_indices.select_nth_unstable_by(keep - 1, |a, b| {
+                        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                    });
+                    top_indices.truncate(keep);
+                    // 注意：严格小于第 keep 名分数才跳过，相等分数保留到末尾按字符串字典序决胜
+                    threshold = top_indices
+                        .iter()
+                        .map(|&(_, b)| b)
+                        .fold(f32::INFINITY, f32::min);
+                }
+            }
+        }
+
+        let mut out: Vec<(&str, f32)> = Vec::with_capacity(top_indices.len());
+        for (idx, bonus) in top_indices {
+            let Some((key, _)) = self.bigram_record(idx) else {
+                continue;
+            };
+            if key.len() <= prefix_len || &key[..prev_word.len()] != prev_word.as_bytes() || key[prev_word.len()] != b'\t' {
+                continue;
+            }
+            if let Ok(next_word) = std::str::from_utf8(&key[prefix_len..]) {
+                if !next_word.is_empty() {
+                    out.push((next_word, bonus));
+                }
+            }
+        }
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        out.truncate(limit);
+        out
+    }
+
     /// 完整性深度校验：比对正文校验和，并逐项检查所有偏移、下标、UTF-8、cost 是否为有限值与 Trie 结构
     /// （每棵 Trie 必须是一棵所有节点都可达的树，不存在环）。
     /// 需要读完整个文件（全量词库约几十毫秒），适合在安装/拷贝词库之后执行一次，而不是每次加载都执行。

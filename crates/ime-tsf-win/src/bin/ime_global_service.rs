@@ -21,8 +21,10 @@ use ime_lexicon::CompiledLexicon;
 use ime_tsf_win::{
     activate_tsf_profile_for_current_user, ensure_appcontainer_dir_acl,
     invalidate_tsf_active_cache, is_shell_appcontainer_host, is_tsf_com_registered, send_tsf_ipc,
-    CandidateWindowViewModel, ImePersistentConfig, KeyAction, TsfIpcRequest, TsfIpcResponse,
+    smart_chinese_punctuation, win32_vk_to_punct_ascii, CandidateWindowViewModel,
+    ImePersistentConfig, KeyAction, SmartPunctuationContext, TsfIpcRequest, TsfIpcResponse,
     TsfKeySession, VirtualKey, TSF_IPC_PORT, WM_APP_TSF_SHIFT_ARMED, WM_APP_TSF_TIP_STATE,
+    WM_APP_TSF_UI_LESS,
 };
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
@@ -56,6 +58,20 @@ static LAST_SHIFT_TOGGLED_AT_MS: AtomicU64 = AtomicU64::new(0);
 static TSF_SHIFT_ARMED_AT_MS: AtomicU64 = AtomicU64::new(0);
 static TSF_SHIFT_ARMED_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static LL_HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
+/// 全局鼠标左/右键点击时间戳与本输入法自有窗口点击时间戳（零锁检测焦点点击重定位，自动清空旧标点上文）
+static LAST_GLOBAL_MOUSE_CLICK_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_OWN_UI_CLICK_MS: AtomicU64 = AtomicU64::new(0);
+/// 休眠/锁屏唤醒防误切截止时间戳（借鉴 macOS `WakeInputSourceGuard`：唤醒/解锁后 1.2 秒内屏蔽 Shift 单击误切）
+static WAKE_SUPPRESS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// 光标旁中/英切换胶囊 HUD 当前显示状态（`true` = 英，`false` = 中）
+static MODE_HUD_IS_ENGLISH: AtomicBool = AtomicBool::new(false);
+const MODE_HUD_TIMER_ID: usize = 0x5E50;
+const MODE_HUD_SIZE: i32 = 38;
+/// 最近一次由进程内 TSF DLL 上报的有效光标坐标（用于 Chrome / Electron / Office 等不暴露 Win32 Caret 的应用定位模式胶囊）
+static LAST_TSF_CARET_X: AtomicI32 = AtomicI32::new(0);
+static LAST_TSF_CARET_Y: AtomicI32 = AtomicI32::new(0);
+static LAST_TSF_CARET_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static LAST_TSF_CARET_AT_MS: AtomicU64 = AtomicU64::new(0);
 /// 状态栏是否因贴靠屏幕边缘而自动收缩为紧凑悬浮小方框
 static STATUS_COLLAPSED: AtomicBool = AtomicBool::new(false);
 
@@ -75,6 +91,51 @@ static LAST_DEACTIVATED_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::A
 static LAST_TRACKED_APP_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// 管理员权限目标进程（如 Taskmgr.exe）因 UIPI 阻止跨进程 SendInput 时，转交进程内 TSF DLL 轮询上屏的队列
 static PENDING_ELEVATED_COMMITS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// 按进程 PID 记录是否启用了 TSF UI-Less 模式（`Some(true)` = 游戏通过 `ITfUIElementSink` 自绘候选栏，绝不弹出外部 Win32 候选窗）
+static UI_LESS_BY_PID: Mutex<Option<std::collections::HashMap<u32, bool>>> = Mutex::new(None);
+
+fn set_ui_less_for_pid(pid: u32, ui_less: bool) {
+    if pid == 0 {
+        return;
+    }
+    if let Ok(mut g) = UI_LESS_BY_PID.lock() {
+        let m = g.get_or_insert_with(std::collections::HashMap::new);
+        if m.len() > 128 {
+            m.clear();
+        }
+        m.insert(pid, ui_less);
+    }
+}
+
+fn get_ui_less_for_pid(pid: u32) -> Option<bool> {
+    if pid == 0 {
+        return None;
+    }
+    UI_LESS_BY_PID
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|m| m.get(&pid).copied()))
+}
+
+/// 检测前台是否处于 DirectX 独占全屏（`QUNS_RUNNING_D3D_FULL_SCREEN = 3` / `QUNS_PRESENTATION_MODE = 4`）：
+/// 在独占全屏下显示任何外部 Win32 `HWND_TOPMOST` 窗口都会立刻触发 DWM 将游戏最小化切回桌面，因此必须绝对禁止弹窗。
+unsafe fn is_exclusive_d3d_fullscreen() -> bool {
+    let mut quns: i32 = 0;
+    if SHQueryUserNotificationState(&mut quns) == 0 {
+        return quns == 3 || quns == 4;
+    }
+    false
+}
+
+unsafe fn get_foreground_pid() -> u32 {
+    let fg = GetForegroundWindow();
+    if fg == 0 {
+        return 0;
+    }
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(fg, &mut pid);
+    pid
+}
 
 /// 检查指定 PID 的进程是否以管理员高完整性级别（Elevated / High Integrity）运行（带按 PID 内存缓存，避免高频重复打开进程令牌）
 unsafe fn is_process_elevated(pid: u32) -> bool {
@@ -494,11 +555,39 @@ unsafe fn status_bar_should_show() -> bool {
 }
 
 unsafe fn update_status_bar_visibility(hwnd_status: isize) {
+    // 窗口切焦时同步分应用中英文状态记忆（例如切到 Windows Terminal 自动切英、切回微信自动回中）
+    let fg_exe = get_foreground_exe_name();
+    let mut mode_changed_by_app_switch = false;
+    if !fg_exe.is_empty() {
+        if let Ok(mut guard) = GLOBAL_STATE.try_lock() {
+            if let Some(st) = guard.as_mut() {
+                if fg_exe != st.last_fg_exe {
+                    let prev_en = st.session.english_passthrough_mode;
+                    st.last_fg_exe = fg_exe.clone();
+                    st.session.on_foreground_process_changed(&fg_exe);
+                    st.punct_context.clear();
+                    mode_changed_by_app_switch = prev_en != st.session.english_passthrough_mode;
+                }
+            }
+        }
+    }
     let ime_active = is_ime_active_for_foreground();
     let want_status = ime_active && !is_foreground_fullscreen_app();
     let visible = IsWindowVisible(hwnd_status) != 0;
     if want_status != visible {
         ShowWindow(hwnd_status, if want_status { SW_SHOWNOACTIVATE } else { SW_HIDE });
+    } else if want_status && mode_changed_by_app_switch {
+        InvalidateRect(hwnd_status, null(), 0);
+    }
+    if !want_status {
+        if let Ok(guard) = GLOBAL_STATE.try_lock() {
+            if let Some(st) = guard.as_ref() {
+                if st.hwnd_hud != 0 && IsWindowVisible(st.hwnd_hud) != 0 {
+                    KillTimer(st.hwnd_hud, MODE_HUD_TIMER_ID);
+                    ShowWindow(st.hwnd_hud, SW_HIDE);
+                }
+            }
+        }
     }
     if !ime_active {
         // 已切换到其他输入法（如微软拼音 / 英文键盘）：清空可能残留的预编辑状态并收起候选窗；
@@ -540,6 +629,13 @@ fn mono_ms() -> u64 {
 
 /// 由低级键盘钩子在每个物理按键事件上调用，更新 Shift 单击判定状态
 unsafe fn track_shift_tap(vk: u32, is_down: bool) {
+    if mono_ms() < WAKE_SUPPRESS_UNTIL_MS.load(Ordering::Relaxed) {
+        SHIFT_DOWN_AT_MS.store(0, Ordering::Relaxed);
+        SHIFT_TAP_CLEAN.store(false, Ordering::Relaxed);
+        SHIFT_TAP_VALID_AT_MS.store(0, Ordering::Relaxed);
+        TSF_SHIFT_ARMED_AT_MS.store(0, Ordering::Relaxed);
+        return;
+    }
     let is_shift = matches!(vk, 0x10 | 0xA0 | 0xA1);
     if is_shift {
         if is_down {
@@ -571,6 +667,10 @@ unsafe fn track_shift_tap(vk: u32, is_down: bool) {
 
 /// 取走（消费）最近一次 Shift 松开的判定结果。若低级钩子未能安装，则退回到调用方自身的判断。
 fn take_valid_shift_tap() -> bool {
+    if mono_ms() < WAKE_SUPPRESS_UNTIL_MS.load(Ordering::Relaxed) {
+        SHIFT_TAP_VALID_AT_MS.store(0, Ordering::Relaxed);
+        return false;
+    }
     if !LL_HOOKS_INSTALLED.load(Ordering::Relaxed) {
         return true;
     }
@@ -578,13 +678,40 @@ fn take_valid_shift_tap() -> bool {
     at != 0 && mono_ms().saturating_sub(at) <= 800
 }
 
+/// 休眠/锁屏/唤醒时重置瞬态 Shift 状态并在 1.2 秒内抑制 Shift 单击误切
+fn arm_wake_shift_guard() {
+    WAKE_SUPPRESS_UNTIL_MS.store(mono_ms() + 1200, Ordering::Relaxed);
+    SHIFT_DOWN_AT_MS.store(0, Ordering::Relaxed);
+    SHIFT_TAP_CLEAN.store(false, Ordering::Relaxed);
+    SHIFT_TAP_VALID_AT_MS.store(0, Ordering::Relaxed);
+    TSF_SHIFT_ARMED_AT_MS.store(0, Ordering::Relaxed);
+    if let Ok(mut guard) = GLOBAL_STATE.try_lock() {
+        if let Some(st) = guard.as_mut() {
+            st.shift_tap_armed = false;
+            st.punct_context.clear();
+        }
+    }
+}
+
+/// 向主 UI 线程投递光标旁中/英切换浮层提示（全屏游戏与 UI-Less 模式下在窗口过程内静默忽略）
+unsafe fn notify_mode_hud(hwnd_hud: isize, is_english: bool) {
+    if hwnd_hud != 0 {
+        PostMessageW(hwnd_hud, WM_APP_MODE_HUD, if is_english { 1 } else { 0 }, 0);
+    }
+}
+
 /// 全局低级鼠标钩子：Shift 按住期间出现任何点击或滚轮，都说明是组合操作，取消本次 Shift 单击
 unsafe extern "system" fn low_level_mouse_proc(n_code: i32, w_param: usize, l_param: isize) -> isize {
-    if n_code >= 0
-        && matches!(w_param as u32, 0x0201 | 0x0204 | 0x0207 | 0x020A | 0x020B | 0x020E)
-        && SHIFT_DOWN_AT_MS.load(Ordering::Relaxed) != 0
-    {
-        SHIFT_TAP_CLEAN.store(false, Ordering::Relaxed);
+    if n_code >= 0 {
+        let msg = w_param as u32;
+        if matches!(msg, 0x0201 | 0x0204) {
+            LAST_GLOBAL_MOUSE_CLICK_MS.store(mono_ms(), Ordering::Relaxed);
+        }
+        if matches!(msg, 0x0201 | 0x0204 | 0x0207 | 0x020A | 0x020B | 0x020E)
+            && SHIFT_DOWN_AT_MS.load(Ordering::Relaxed) != 0
+        {
+            SHIFT_TAP_CLEAN.store(false, Ordering::Relaxed);
+        }
     }
     CallNextHookEx(0, n_code, w_param, l_param)
 }
@@ -957,6 +1084,39 @@ extern "system" {
     fn GdiFlush() -> i32;
 }
 
+/// 动态加载 `wtsapi32.dll` 注册会话锁屏/解锁通知（避免 MinGW 静态链接缺失 `libwtsapi32.a`）
+unsafe fn wts_register_session_notification(hwnd: isize, flags: u32) {
+    if hwnd == 0 {
+        return;
+    }
+    let dll = to_wide("wtsapi32.dll");
+    let h_mod = LoadLibraryW(dll.as_ptr());
+    if h_mod != 0 {
+        let p = GetProcAddress(h_mod, b"WTSRegisterSessionNotification\0".as_ptr());
+        if !p.is_null() {
+            type RegFn = unsafe extern "system" fn(isize, u32) -> i32;
+            let func: RegFn = std::mem::transmute(p);
+            let _ = func(hwnd, flags);
+        }
+    }
+}
+
+unsafe fn wts_unregister_session_notification(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    let dll = to_wide("wtsapi32.dll");
+    let h_mod = LoadLibraryW(dll.as_ptr());
+    if h_mod != 0 {
+        let p = GetProcAddress(h_mod, b"WTSUnRegisterSessionNotification\0".as_ptr());
+        if !p.is_null() {
+            type UnregFn = unsafe extern "system" fn(isize) -> i32;
+            let func: UnregFn = std::mem::transmute(p);
+            let _ = func(hwnd);
+        }
+    }
+}
+
 const WH_KEYBOARD_LL: i32 = 13;
 const LLKHF_INJECTED: u32 = 0x00000010;
 const WM_CREATE: u32 = 0x0001;
@@ -975,9 +1135,13 @@ const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONDOWN: u32 = 0x0204;
+const WM_POWERBROADCAST: u32 = 0x0218;
+const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
 const WM_APP_AI_READY: u32 = 0x8000 + 42;
 const WM_APP_TSF_SYNC: u32 = 0x8000 + 43;
 const WM_APP_OPEN_SETTINGS: u32 = 0x8000 + 45;
+const WM_APP_MODE_HUD: u32 = 0x8000 + 46;
+const WS_EX_TRANSPARENT: u32 = 0x00000020;
 
 const WS_POPUP: u32 = 0x80000000;
 const WS_CHILD: u32 = 0x40000000;
@@ -1306,6 +1470,7 @@ struct GlobalImeState {
     eaten_vks: [bool; 256],
     hwnd_cand: isize,
     hwnd_status: isize,
+    hwnd_hud: isize,
     hwnd_settings: isize,
     settings_ctrls: SettingsControls,
     cand_hover: CandHitZone,
@@ -1317,6 +1482,37 @@ struct GlobalImeState {
     dragging_cand: Option<(i32, i32)>,
     last_fg_exe: String,
     pending_tsf_commits: Vec<String>,
+    punct_context: SmartPunctuationContext,
+    last_seen_mouse_click_ms: u64,
+}
+
+impl GlobalImeState {
+    /// 若用户用鼠标点击了宿主应用的其他位置（非候选框/状态栏），清空滚动标点上下文避免跨位置误配
+    fn sync_punct_context_after_mouse(&mut self) {
+        let global_ms = LAST_GLOBAL_MOUSE_CLICK_MS.load(Ordering::Relaxed);
+        if global_ms != 0 && global_ms != self.last_seen_mouse_click_ms {
+            self.last_seen_mouse_click_ms = global_ms;
+            let own_ms = LAST_OWN_UI_CLICK_MS.load(Ordering::Relaxed);
+            if global_ms.abs_diff(own_ms) > 100 {
+                self.punct_context.clear();
+            }
+        }
+    }
+
+    fn record_passthrough_vk(&mut self, vk: u32, shift: bool, ctrl: bool, alt: bool, caps_on: bool) {
+        self.sync_punct_context_after_mouse();
+        self.punct_context
+            .record_win32_passthrough(vk, shift, ctrl, alt, caps_on);
+    }
+
+    fn record_committed_text(&mut self, text: &str) {
+        self.sync_punct_context_after_mouse();
+        self.punct_context.push_text(text);
+    }
+
+    fn use_chinese_punct_now(&self) -> bool {
+        self.chinese_punct_mode && self.session.active_scene != AppScene::CodeEditor
+    }
 }
 
 static GLOBAL_STATE: Mutex<Option<GlobalImeState>> = Mutex::new(None);
@@ -2065,27 +2261,17 @@ unsafe fn resolve_caret_screen_pos(default_pos: (i32, i32)) -> (i32, i32) {
     clamp_to_work_area(default_pos.0, default_pos.1, CAND_W, CAND_H)
 }
 
-/// 中文标点映射（当处于中文模式且开启全角标点时生效）
-fn map_chinese_punctuation(vk: u32, shift: bool) -> Option<&'static str> {
-    match (vk, shift) {
-        (0xBC, false) => Some("，"),
-        (0xBE, false) => Some("。"),
-        (0xBC, true) => Some("《"),
-        (0xBE, true) => Some("》"),
-        (0xBF, true) => Some("？"),
-        (0x31, true) => Some("！"),
-        (0x34, true) => Some("￥"),
-        (0x36, true) => Some("……"),
-        (0xBD, true) => Some("——"),
-        (0xBA, false) => Some("；"),
-        (0xBA, true) => Some("："),
-        (0x39, true) => Some("（"),
-        (0x30, true) => Some("）"),
-        (0xDB, false) => Some("【"),
-        (0xDD, false) => Some("】"),
-        (0xDC, false) => Some("、"),
-        _ => None,
-    }
+/// 上下文感知中文标点解析（数字小数 `3.14`、时间 `12:00`、主机端口 `localhost:8080`、
+/// 文件路径 `C:\Users\` / `src/main.rs`、URL 查询串与括号引号自动配对）
+fn resolve_smart_punct(
+    vk: u32,
+    shift: bool,
+    composing: bool,
+    chinese_punct_mode: bool,
+    context_before: &str,
+) -> Option<&'static str> {
+    let ascii = win32_vk_to_punct_ascii(vk, shift, composing)?;
+    Some(smart_chinese_punctuation(ascii, chinese_punct_mode, context_before))
 }
 
 // ---------------------------------------------------------------------------
@@ -2365,14 +2551,25 @@ unsafe fn sync_ui_windows() {
     let mut status_pos = (0, 0);
     let mut hwnd_cand = 0;
     let mut hwnd_status = 0;
-    let fullscreen = is_foreground_fullscreen_app();
+    let exclusive_fs = is_exclusive_d3d_fullscreen();
+    let fullscreen = exclusive_fs || is_foreground_fullscreen_app();
+    let fg_pid = get_foreground_pid();
+    let ui_less_state = get_ui_less_for_pid(fg_pid);
+    // 禁止弹出外部 Win32 候选窗的三种场景：
+    // 1. DXGI 独占全屏 (`exclusive_fs`)：任何外部 `HWND_TOPMOST` 都会把守望先锋等游戏最小化回桌面；
+    // 2. 宿主进程启用了 TSF UI-Less 模式 (`Some(true)`)：游戏已通过 `ITfCandidateListUIElement` 在游戏内自绘候选栏；
+    // 3. 全屏/无边框窗口首次按键尚未收到 DLL `BeginUIElement` 回报 (`None`)：先等待 ~0.05ms 判定结果避免抢跑弹窗最小化！
+    let suppress_cand = exclusive_fs
+        || matches!(ui_less_state, Some(true))
+        || (fullscreen && ui_less_state.is_none());
 
     if let Ok(mut guard) = GLOBAL_STATE.lock() {
         if let Some(st) = guard.as_mut() {
-            // 全屏 / 无边框游戏下保持悬浮状态栏隐藏，但绝不清空正在输入中的拼音，
-            // 当玩家在游戏内打开聊天框打字时正常显示候选窗
-            show_cand = !st.session.input_buffer.is_empty()
-                || (!fullscreen && st.session.pending_ghost_text.is_some());
+            // 全屏 / 无边框游戏下保持悬浮状态栏隐藏，但不清空正在输入中的拼音；
+            // 仅在非独占全屏且非 UI-Less 模式下才显示外部 Win32 候选窗。
+            show_cand = !suppress_cand
+                && (!st.session.input_buffer.is_empty()
+                    || (!fullscreen && st.session.pending_ghost_text.is_some()));
             if show_cand {
                 let vm = st.session.build_view_model();
                 let ghost = if st.session.input_buffer.is_empty() {
@@ -2492,7 +2689,9 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
 
     let caps_on = (GetKeyState(0x14) & 0x0001) != 0;
     let caller_elevated = is_process_elevated(req.pid);
-    let caller_fullscreen = is_foreground_fullscreen_app();
+    let caller_exclusive_fs = is_exclusive_d3d_fullscreen();
+    let caller_fullscreen = caller_exclusive_fs || is_foreground_fullscreen_app();
+    let caller_ui_less = matches!(get_ui_less_for_pid(req.pid), Some(true));
 
     let mut resp = TsfIpcResponse::default();
     let mut need_ui_sync = false;
@@ -2505,6 +2704,7 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
             if !req.exe_name.is_empty() && req.exe_name != st.last_fg_exe {
                 st.last_fg_exe = req.exe_name.clone();
                 st.session.on_foreground_process_changed(&req.exe_name);
+                st.punct_context.clear();
                 need_ui_sync = true;
             }
 
@@ -2517,6 +2717,12 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                     st.session.input_buffer.clear();
                     st.session.current_candidates.clear();
                     st.session.pending_ghost_text = None;
+                    st.punct_context.clear();
+                    resp.eaten = false;
+                    need_ui_sync = true;
+                }
+                "cancel_composition" => {
+                    st.session.cancel_composition();
                     resp.eaten = false;
                     need_ui_sync = true;
                 }
@@ -2538,19 +2744,21 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                                 resp.eaten = true;
                             } else if vk == 0x09 && st.session.pending_ghost_text.is_some() {
                                 resp.eaten = true;
-                            } else if st.chinese_punct_mode
-                                && st.session.active_scene != AppScene::CodeEditor
-                                && map_chinese_punctuation(vk, req.shift).is_some()
+                            } else if st.use_chinese_punct_now()
+                                && win32_vk_to_punct_ascii(vk, req.shift, false).is_some()
                             {
                                 resp.eaten = true;
                             } else {
                                 resp.eaten = false;
                             }
-                        } else if map_chinese_punctuation(vk, req.shift).is_some() {
+                        } else if win32_vk_to_punct_ascii(vk, req.shift, true).is_some() {
                             resp.eaten = true;
                         } else {
                             let vkey = VirtualKey::from_win32_vk_ex(vk, req.shift, req.ctrl);
                             resp.eaten = !matches!(vkey, VirtualKey::Other(_));
+                        }
+                        if !resp.eaten {
+                            st.record_passthrough_vk(vk, req.shift, req.ctrl, req.alt, caps_on);
                         }
                     }
                 }
@@ -2560,14 +2768,20 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
 
                     if req.caret_x > 5 && req.caret_y > 5 && req.caret_x != 500 && req.caret_y != 500 {
                         st.cand_pos = clamp_to_work_area(req.caret_x, req.caret_y + 8, CAND_W, CAND_H);
+                        LAST_TSF_CARET_X.store(req.caret_x, Ordering::Relaxed);
+                        LAST_TSF_CARET_Y.store(req.caret_y, Ordering::Relaxed);
+                        LAST_TSF_CARET_PID.store(req.pid, Ordering::Relaxed);
+                        LAST_TSF_CARET_AT_MS.store(mono_ms(), Ordering::Relaxed);
                     } else if st.session.input_buffer.is_empty() {
                         st.cand_pos = resolve_caret_screen_pos(st.cand_pos);
                     }
 
                     if req.ctrl && !req.alt && vk == 0x20 {
                         st.session.english_passthrough_mode = !st.session.english_passthrough_mode;
+                        st.session.record_current_app_mode();
                         st.session.input_buffer.clear();
                         st.session.current_candidates.clear();
+                        notify_mode_hud(st.hwnd_hud, st.session.english_passthrough_mode);
                         resp.eaten = true;
                         need_ui_sync = true;
                     } else if !st.session.english_passthrough_mode && !caps_on {
@@ -2581,37 +2795,41 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                                 if let KeyAction::EatAndCommit { committed_text, .. } =
                                     st.session.process_key(VirtualKey::Tab)
                                 {
+                                    st.record_committed_text(&committed_text);
                                     resp.commit_text = committed_text;
                                     resp.eaten = true;
                                     need_ui_sync = true;
                                 }
-                            } else if st.chinese_punct_mode
-                                && st.session.active_scene != AppScene::CodeEditor
-                            {
-                                if let Some(punct) = map_chinese_punctuation(vk, req.shift) {
+                            } else if st.use_chinese_punct_now() {
+                                st.sync_punct_context_after_mouse();
+                                if let Some(punct) = resolve_smart_punct(
+                                    vk,
+                                    req.shift,
+                                    false,
+                                    true,
+                                    st.punct_context.as_str(),
+                                ) {
                                     st.session.pending_ghost_text = None;
+                                    st.punct_context.push_text(punct);
                                     resp.commit_text = punct.to_string();
                                     resp.eaten = true;
                                     need_ui_sync = true;
                                 }
                             }
-                        } else if let Some(punct) = map_chinese_punctuation(vk, req.shift) {
+                        } else if win32_vk_to_punct_ascii(vk, req.shift, true).is_some() {
                             if let KeyAction::EatAndCommit { committed_text, .. } =
                                 st.session.commit_full_sentence()
                             {
-                                let out_punct = if st.chinese_punct_mode {
-                                    punct
-                                } else {
-                                    match vk {
-                                        0xBC => ",",
-                                        0xBE => ".",
-                                        0xBF => "?",
-                                        0x31 => "!",
-                                        0xBA if req.shift => ":",
-                                        0xBA => ";",
-                                        _ => punct,
-                                    }
-                                };
+                                st.record_committed_text(&committed_text);
+                                let out_punct = resolve_smart_punct(
+                                    vk,
+                                    req.shift,
+                                    true,
+                                    st.use_chinese_punct_now(),
+                                    st.punct_context.as_str(),
+                                )
+                                .unwrap_or("");
+                                st.punct_context.push_text(out_punct);
                                 resp.commit_text = format!("{}{}", committed_text, out_punct);
                                 resp.eaten = true;
                                 need_ui_sync = true;
@@ -2624,6 +2842,7 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                                     need_ui_sync = true;
                                 }
                                 KeyAction::EatAndCommit { committed_text, .. } => {
+                                    st.record_committed_text(&committed_text);
                                     resp.commit_text = committed_text;
                                     resp.eaten = true;
                                     need_ui_sync = true;
@@ -2636,6 +2855,12 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                     }
                 }
                 "key_up" => {
+                    if req.caret_x > 5 && req.caret_y > 5 && req.caret_x != 500 && req.caret_y != 500 {
+                        LAST_TSF_CARET_X.store(req.caret_x, Ordering::Relaxed);
+                        LAST_TSF_CARET_Y.store(req.caret_y, Ordering::Relaxed);
+                        LAST_TSF_CARET_PID.store(req.pid, Ordering::Relaxed);
+                        LAST_TSF_CARET_AT_MS.store(mono_ms(), Ordering::Relaxed);
+                    }
                     // TSF DLL 与全局键盘钩子双重保障单击 Shift 切换中英文，使用时间戳去重防止重复切换
                     if matches!(req.vk, 0x10 | 0xA0 | 0xA1) && take_valid_shift_tap() {
                         TSF_SHIFT_ARMED_AT_MS.store(0, Ordering::Relaxed);
@@ -2646,8 +2871,10 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                             st.shift_tap_armed = false;
                             let act = st.session.process_key(VirtualKey::Shift);
                             if let KeyAction::EatAndCommit { committed_text, .. } = act {
+                                st.record_committed_text(&committed_text);
                                 resp.commit_text = committed_text;
                             }
+                            notify_mode_hud(st.hwnd_hud, st.session.english_passthrough_mode);
                             resp.eaten = false;
                             need_ui_sync = true;
                         }
@@ -2659,14 +2886,60 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                 _ => {}
             }
 
+            // 填充实时组合与候选状态，供进程内 `ime_tsf_win.dll` 驱动 TSF UI-Less (`ITfCandidateListUIElement`)
+            // 与实时行内 `ITfComposition`（使守望先锋等全屏游戏在游戏画面内原生展示拼音和候选词而不最小化）
+            if matches!(req.op.as_str(), "key_down" | "key_up") {
+                resp.caller_fullscreen = caller_fullscreen;
+                resp.exclusive_fullscreen = caller_exclusive_fs;
+                resp.composing = !st.session.input_buffer.is_empty();
+                if resp.composing {
+                    let vm = st.session.build_view_model();
+                    let mut preedit_parts: Vec<String> = Vec::new();
+                    for (part, pinned) in &vm.full_sentence_parts {
+                        if *pinned && !part.is_empty() {
+                            preedit_parts.push(part.clone());
+                        }
+                    }
+                    let unpinned_syls: Vec<&str> = vm
+                        .syllable_spans
+                        .iter()
+                        .filter(|syl| {
+                            !st.session
+                                .pinned_segments
+                                .iter()
+                                .any(|(&s, &(e, _))| syl.start >= s && syl.end <= e)
+                        })
+                        .map(|syl| syl.code_key.as_str())
+                        .collect();
+                    if !unpinned_syls.is_empty() {
+                        preedit_parts.push(unpinned_syls.join(" "));
+                    }
+                    resp.preedit_text = if preedit_parts.is_empty() {
+                        st.session.input_buffer.clone()
+                    } else {
+                        preedit_parts.join(" ")
+                    };
+                    resp.preedit_preview = vm
+                        .full_sentence_parts
+                        .iter()
+                        .map(|(p, _)| p.as_str())
+                        .collect::<String>();
+                    resp.candidates = vm
+                        .visible_candidates
+                        .iter()
+                        .map(|c| c.text.clone())
+                        .collect();
+                    resp.selected_index = vm.selected_candidate_index as u32;
+                }
+            }
+
             // 上屏路由策略：
-            // 1. 全屏 / 无边框游戏（如守望先锋）：保留 resp.commit_text 并置 `use_tsf_commit = true`，
-            //    由游戏进程内的 ime_tsf_win.dll 通过标准 TSF 组合会话 (`StartComposition` -> `SetText` -> `EndComposition`)
-            //    原生上屏（CUAS 转译为 WM_IME_COMPOSITION，不受反作弊屏蔽 SendInput 影响，失败时自动进程内回退）；
+            // 1. 全屏 / 无边框 / UI-Less 游戏（如守望先锋）：保留 resp.commit_text 并置 `use_tsf_commit = true`，
+            //    由游戏进程内的 ime_tsf_win.dll 通过标准 TSF 组合会话原生上屏（CUAS 转译为 WM_IME_COMPOSITION）；
             // 2. 管理员高权限窗口（如 Taskmgr.exe）：保留 resp.commit_text 交由高权限进程内 DLL 上屏以绕过 UIPI；
             // 3. 常规桌面窗口：排入主线程队列，通过 SendInput(KEYEVENTF_UNICODE) 注入目标窗口。
             if !resp.commit_text.is_empty() {
-                if caller_fullscreen {
+                if caller_fullscreen || caller_ui_less {
                     resp.use_tsf_commit = true;
                 } else if !caller_elevated {
                     let txt = std::mem::take(&mut resp.commit_text);
@@ -2784,8 +3057,10 @@ unsafe extern "system" fn low_level_keyboard_proc(
                                 st.shift_tap_armed = false;
                                 let act = st.session.process_key(VirtualKey::Shift);
                                 if let KeyAction::EatAndCommit { committed_text, .. } = act {
+                                    st.record_committed_text(&committed_text);
                                     commit_on_shift_up = Some(committed_text);
                                 }
+                                notify_mode_hud(st.hwnd_hud, st.session.english_passthrough_mode);
                                 did_toggle = true;
                             }
                         }
@@ -2852,8 +3127,10 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     if take_valid_shift_tap() {
                         let act = st.session.process_key(VirtualKey::Shift);
                         if let KeyAction::EatAndCommit { committed_text, .. } = act {
+                            st.record_committed_text(&committed_text);
                             commit_on_shift_up = Some(committed_text);
                         }
+                        notify_mode_hud(st.hwnd_hud, st.session.english_passthrough_mode);
                     }
                 }
                 if st.eaten_vks[vk as usize] {
@@ -2921,20 +3198,25 @@ unsafe extern "system" fn low_level_keyboard_proc(
             if !fg_exe.is_empty() && fg_exe != st.last_fg_exe {
                 st.last_fg_exe = fg_exe.clone();
                 st.session.on_foreground_process_changed(&fg_exe);
+                st.punct_context.clear();
             }
 
             // Ctrl + Space 切换中/英模式
             if ctrl && !alt && !win_key && vk == 0x20 {
                 st.session.english_passthrough_mode = !st.session.english_passthrough_mode;
+                st.session.record_current_app_mode();
                 st.session.input_buffer.clear();
                 st.session.current_candidates.clear();
+                notify_mode_hud(st.hwnd_hud, st.session.english_passthrough_mode);
                 st.eaten_vks[vk as usize] = true;
                 eat_key = true;
             } else if alt || win_key || (ctrl && !matches!(vk, 0x25 | 0x27)) {
-                // 带有 Ctrl/Alt/Win 的快捷键（除 Ctrl+Left/Right 音节跳动外）全部原样放行
+                // 带有 Ctrl/Alt/Win 的快捷键（除 Ctrl+Left/Right 音节跳动外）全部原样放行并重置标点上下文
+                st.punct_context.clear();
                 return CallNextHookEx(0, n_code, w_param, l_param);
             } else if st.session.english_passthrough_mode || caps_on {
-                // 英文直通模式或大写锁定开启时，直接放行
+                // 英文直通模式或大写锁定开启时，记录直通字符（供切回中文后智能标点感知前文）并放行
+                st.record_passthrough_vk(vk, shift, ctrl, alt, caps_on);
                 return CallNextHookEx(0, n_code, w_param, l_param);
             } else {
                 let composing = !st.session.input_buffer.is_empty();
@@ -2956,41 +3238,50 @@ unsafe extern "system" fn low_level_keyboard_proc(
                         if let KeyAction::EatAndCommit { committed_text, .. } =
                             st.session.process_key(VirtualKey::Tab)
                         {
+                            st.record_committed_text(&committed_text);
                             text_to_send = Some(committed_text);
                             st.eaten_vks[vk as usize] = true;
                             eat_key = true;
                         }
-                    } else if st.chinese_punct_mode && st.session.active_scene != AppScene::CodeEditor {
-                        // 中文标点直接转换
-                        if let Some(punct) = map_chinese_punctuation(vk, shift) {
+                    } else if st.use_chinese_punct_now() {
+                        st.sync_punct_context_after_mouse();
+                        if let Some(punct) = resolve_smart_punct(
+                            vk,
+                            shift,
+                            false,
+                            true,
+                            st.punct_context.as_str(),
+                        ) {
                             st.session.pending_ghost_text = None;
+                            st.punct_context.push_text(punct);
                             text_to_send = Some(punct.to_string());
                             st.eaten_vks[vk as usize] = true;
                             eat_key = true;
+                        } else {
+                            st.session.pending_ghost_text = None;
+                            st.record_passthrough_vk(vk, shift, ctrl, alt, caps_on);
                         }
                     } else {
                         st.session.pending_ghost_text = None;
+                        st.record_passthrough_vk(vk, shift, ctrl, alt, caps_on);
                     }
                 } else {
                     // 当前正在拼写拼音 (composing == true)：
-                    // 若敲击常用句末标点 (，。？！；：)，自动将首选整句连同标点一并上屏！
-                    if let Some(punct) = map_chinese_punctuation(vk, shift) {
+                    // 若敲击标点键，自动将首选整句连同语境智能标点一并上屏！
+                    if win32_vk_to_punct_ascii(vk, shift, true).is_some() {
                         if let KeyAction::EatAndCommit { committed_text, .. } =
                             st.session.commit_full_sentence()
                         {
-                            let out_punct = if st.chinese_punct_mode {
-                                punct
-                            } else {
-                                match vk {
-                                    0xBC => ",",
-                                    0xBE => ".",
-                                    0xBF => "?",
-                                    0x31 => "!",
-                                    0xBA if shift => ":",
-                                    0xBA => ";",
-                                    _ => punct,
-                                }
-                            };
+                            st.record_committed_text(&committed_text);
+                            let out_punct = resolve_smart_punct(
+                                vk,
+                                shift,
+                                true,
+                                st.use_chinese_punct_now(),
+                                st.punct_context.as_str(),
+                            )
+                            .unwrap_or("");
+                            st.punct_context.push_text(out_punct);
                             text_to_send = Some(format!("{}{}", committed_text, out_punct));
                             st.eaten_vks[vk as usize] = true;
                             eat_key = true;
@@ -3003,11 +3294,14 @@ unsafe extern "system" fn low_level_keyboard_proc(
                                 eat_key = true;
                             }
                             KeyAction::EatAndCommit { committed_text, .. } => {
+                                st.record_committed_text(&committed_text);
                                 text_to_send = Some(committed_text);
                                 st.eaten_vks[vk as usize] = true;
                                 eat_key = true;
                             }
-                            KeyAction::PassThrough => {}
+                            KeyAction::PassThrough => {
+                                st.record_passthrough_vk(vk, shift, ctrl, alt, caps_on);
+                            }
                         }
                     }
                 }
@@ -3138,6 +3432,7 @@ unsafe extern "system" fn wnd_proc_cand(
             0
         }
         WM_LBUTTONDOWN => {
+            LAST_OWN_UI_CLICK_MS.store(mono_ms(), Ordering::Relaxed);
             let x = (l_param & 0xFFFF) as i16 as i32;
             let y = ((l_param >> 16) & 0xFFFF) as i16 as i32;
             let mut text_to_send: Option<String> = None;
@@ -3186,6 +3481,7 @@ unsafe extern "system" fn wnd_proc_cand(
                             if let KeyAction::EatAndCommit { committed_text, .. } =
                                 st.session.commit_full_sentence()
                             {
+                                st.record_committed_text(&committed_text);
                                 text_to_send = Some(committed_text);
                             }
                         }
@@ -3196,6 +3492,7 @@ unsafe extern "system" fn wnd_proc_cand(
                             if let KeyAction::EatAndCommit { committed_text, .. } =
                                 st.session.process_key(VirtualKey::Digit((idx + 1) as u8))
                             {
+                                st.record_committed_text(&committed_text);
                                 text_to_send = Some(committed_text);
                             }
                         }
@@ -3203,6 +3500,7 @@ unsafe extern "system" fn wnd_proc_cand(
                             if let KeyAction::EatAndCommit { committed_text, .. } =
                                 st.session.process_key(VirtualKey::Tab)
                             {
+                                st.record_committed_text(&committed_text);
                                 text_to_send = Some(committed_text);
                             }
                         }
@@ -3543,6 +3841,27 @@ unsafe extern "system" fn wnd_proc_status(
             TSF_SHIFT_ARMED_AT_MS.store(mono_ms(), Ordering::Relaxed);
             0
         }
+        WM_APP_TSF_UI_LESS => {
+            let ui_less = w_param != 0;
+            let pid = l_param as u32;
+            set_ui_less_for_pid(pid, ui_less);
+            sync_ui_windows();
+            0
+        }
+        WM_POWERBROADCAST => {
+            // 系统休眠 / 恢复时屏蔽 1.2s 内 Shift 单击误切（防止唤醒瞬间回退英文）
+            if matches!(w_param, 0x0004 | 0x0007 | 0x0012) {
+                arm_wake_shift_guard();
+            }
+            1
+        }
+        WM_WTSSESSION_CHANGE => {
+            // 锁屏 (0x7) / 解锁 (0x8) 时同样重置瞬态 Shift 状态并屏蔽 1.2s 内误切
+            if matches!(w_param, 0x7 | 0x8) {
+                arm_wake_shift_guard();
+            }
+            0
+        }
         0x0113 /* WM_TIMER */ if w_param == STATUS_AUTOHIDE_TIMER_ID => {
             // 贴边停留到时：鼠标仍悬停或正在拖动则继续等待，否则收缩为贴边小方块
             KillTimer(hwnd, STATUS_AUTOHIDE_TIMER_ID);
@@ -3728,6 +4047,7 @@ unsafe extern "system" fn wnd_proc_status(
             0
         }
         WM_LBUTTONDOWN => {
+            LAST_OWN_UI_CLICK_MS.store(mono_ms(), Ordering::Relaxed);
             let x = (l_param & 0xFFFF) as i16 as i32;
             let y = ((l_param >> 16) & 0xFFFF) as i16 as i32;
             let zone = hit_test_status(x, y);
@@ -3751,8 +4071,10 @@ unsafe extern "system" fn wnd_proc_status(
                         StatusHitZone::ToggleLangBtn => {
                             st.session.english_passthrough_mode =
                                 !st.session.english_passthrough_mode;
+                            st.session.record_current_app_mode();
                             st.session.input_buffer.clear();
                             st.session.current_candidates.clear();
+                            notify_mode_hud(st.hwnd_hud, st.session.english_passthrough_mode);
                         }
                         StatusHitZone::TogglePunctBtn => {
                             st.chinese_punct_mode = !st.chinese_punct_mode;
@@ -3880,6 +4202,146 @@ unsafe extern "system" fn wnd_proc_status(
         }
         WM_DESTROY => {
             PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+    }
+}
+
+/// 解析光标旁「中/英」模式胶囊 HUD 的屏幕坐标：
+/// 优先使用前台 Win32 Caret，其次使用同进程最近 10 秒内的 TSF 精准插入符坐标，最后回退到鼠标指针旁。
+unsafe fn resolve_hud_screen_pos() -> (i32, i32) {
+    let hwnd_fg = GetForegroundWindow();
+    let mut fg_pid: u32 = 0;
+    if hwnd_fg != 0 {
+        let tid = GetWindowThreadProcessId(hwnd_fg, &mut fg_pid);
+        if tid != 0 {
+            let mut gti: GUITHREADINFO = std::mem::zeroed();
+            gti.cb_size = std::mem::size_of::<GUITHREADINFO>() as u32;
+            if GetGUIThreadInfo(tid, &mut gti) != 0 && gti.hwnd_caret != 0 {
+                if gti.rc_caret.right > 0 || gti.rc_caret.bottom > 0 {
+                    let mut pt = POINT {
+                        x: gti.rc_caret.left,
+                        y: gti.rc_caret.bottom,
+                    };
+                    if ClientToScreen(gti.hwnd_caret, &mut pt) != 0 && pt.x > 5 && pt.y > 5 {
+                        return clamp_to_work_area(pt.x + 8, pt.y + 6, MODE_HUD_SIZE, MODE_HUD_SIZE);
+                    }
+                }
+            }
+        }
+    }
+
+    let caret_at = LAST_TSF_CARET_AT_MS.load(Ordering::Relaxed);
+    let caret_pid = LAST_TSF_CARET_PID.load(Ordering::Relaxed);
+    if caret_at != 0
+        && fg_pid != 0
+        && caret_pid == fg_pid
+        && mono_ms().saturating_sub(caret_at) <= 10_000
+    {
+        let cx = LAST_TSF_CARET_X.load(Ordering::Relaxed);
+        let cy = LAST_TSF_CARET_Y.load(Ordering::Relaxed);
+        if cx > 5 && cy > 5 {
+            return clamp_to_work_area(cx + 8, cy + 6, MODE_HUD_SIZE, MODE_HUD_SIZE);
+        }
+    }
+
+    let mut m_pt = POINT { x: 0, y: 0 };
+    if GetCursorPos(&mut m_pt) != 0 && m_pt.x > 5 && m_pt.y > 5 {
+        return clamp_to_work_area(m_pt.x + 14, m_pt.y + 18, MODE_HUD_SIZE, MODE_HUD_SIZE);
+    }
+
+    let screen_w = GetSystemMetrics(SM_CXSCREEN).max(1024);
+    let screen_h = GetSystemMetrics(SM_CYSCREEN).max(768);
+    clamp_to_work_area(
+        screen_w - MODE_HUD_SIZE - 80,
+        screen_h - MODE_HUD_SIZE - 100,
+        MODE_HUD_SIZE,
+        MODE_HUD_SIZE,
+    )
+}
+
+/// 光标旁中/英切换胶囊 HUD 窗口过程（借鉴 macOS `ModeHudPanel`：无焦点、鼠标穿透、650ms 自动隐藏；
+/// 在全屏游戏或 TSF UI-Less 模式下严格抑制弹窗，确保绝不触发游戏最小化）
+unsafe extern "system" fn wnd_proc_hud(
+    hwnd: isize,
+    msg: u32,
+    w_param: usize,
+    l_param: isize,
+) -> isize {
+    match msg {
+        0x0084 /* WM_NCHITTEST */ => -1, /* HTTRANSPARENT */
+        WM_MOUSEACTIVATE => MA_NOACTIVATE,
+        WM_ERASEBKGND => 1,
+        WM_APP_MODE_HUD => {
+            let show_hud = GLOBAL_STATE
+                .try_lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|st| st.persistent_cfg.show_mode_hud))
+                .unwrap_or(true);
+            let fg_pid = get_foreground_pid();
+            let suppress = !show_hud
+                || !status_bar_should_show()
+                || is_exclusive_d3d_fullscreen()
+                || is_foreground_fullscreen_app()
+                || matches!(get_ui_less_for_pid(fg_pid), Some(true));
+            if suppress {
+                if IsWindowVisible(hwnd) != 0 {
+                    KillTimer(hwnd, MODE_HUD_TIMER_ID);
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                return 0;
+            }
+            MODE_HUD_IS_ENGLISH.store(w_param != 0, Ordering::Relaxed);
+            let (hx, hy) = resolve_hud_screen_pos();
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                hx,
+                hy,
+                MODE_HUD_SIZE,
+                MODE_HUD_SIZE,
+                SWP_NOACTIVATE,
+            );
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            InvalidateRect(hwnd, null(), 0);
+            SetTimer(hwnd, MODE_HUD_TIMER_ID, 650, null());
+            0
+        }
+        0x0113 /* WM_TIMER */ if w_param == MODE_HUD_TIMER_ID => {
+            KillTimer(hwnd, MODE_HUD_TIMER_ID);
+            ShowWindow(hwnd, SW_HIDE);
+            0
+        }
+        WM_PAINT => {
+            let sz = MODE_HUD_SIZE;
+            let is_en = MODE_HUD_IS_ENGLISH.load(Ordering::Relaxed);
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc_screen = BeginPaint(hwnd, &mut ps);
+            let hdc = CreateCompatibleDC(hdc_screen);
+            let hbm = CreateCompatibleBitmap(hdc_screen, sz, sz);
+            let old_bm = SelectObject(hdc, hbm);
+            let f = ui_fonts();
+            let old_font = SelectObject(hdc, f.status_b);
+
+            SetBkMode(hdc, TRANSPARENT);
+            fill_rect_color(hdc, 0, 0, sz, sz, UI_BG);
+            draw_fallback_border(hdc, sz, sz);
+
+            let (glyph, col, bar_col) = if is_en {
+                ("英", UI_TEXT, rgb(100, 116, 139))
+            } else {
+                ("中", UI_ACCENT, UI_ACCENT)
+            };
+            s_text(hdc, f.status_b, col, 0, 0, sz, sz - 4, glyph, T_CENTER);
+            s_round(hdc, 11, sz - 6, sz - 11, sz - 3, 2, bar_col, bar_col);
+
+            BitBlt(hdc_screen, 0, 0, sz, sz, hdc, 0, 0, SRCCOPY);
+            SelectObject(hdc, old_font);
+            SelectObject(hdc, old_bm);
+            DeleteObject(hbm);
+            DeleteDC(hdc);
+            EndPaint(hwnd, &ps);
             0
         }
         _ => DefWindowProcW(hwnd, msg, w_param, l_param),
@@ -5254,6 +5716,7 @@ unsafe extern "system" fn wnd_proc_settings(
             0
         }
         WM_LBUTTONDOWN => {
+            LAST_OWN_UI_CLICK_MS.store(mono_ms(), Ordering::Relaxed);
             let x = (l_param & 0xFFFF) as i16 as i32;
             let y = ((l_param >> 16) & 0xFFFF) as i16 as i32;
             if let Some(idx) = nav_hit(x, y) {
@@ -5582,6 +6045,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut session = TsfKeySession::new(core, ai);
     // 全局版关闭演示用的 Ghost Text 续写，避免在真实应用里劫持 Tab 键（表单切换、代码缩进等）
     session.ghost_text_enabled = false;
+    session.per_app_english_memory = persistent_cfg.per_app_english_memory;
 
     if is_self_test {
         println!("=== [ime-global-service Self-Test] ===");
@@ -5641,6 +6105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eaten_vks: [false; 256],
             hwnd_cand: 0,
             hwnd_status: 0,
+            hwnd_hud: 0,
             hwnd_settings: 0,
             settings_ctrls: SettingsControls::default(),
             cand_hover: CandHitZone::None,
@@ -5652,6 +6117,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             dragging_cand: None,
             last_fg_exe: String::new(),
             pending_tsf_commits: Vec::new(),
+            punct_context: SmartPunctuationContext::new(),
+            last_seen_mouse_click_ms: 0,
         });
 
         let h_instance = GetModuleHandleW(null());
@@ -5692,6 +6159,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             h_icon_sm,
         };
         RegisterClassExW(&wc_status);
+
+        let hud_class = to_wide("RustAiGlobalImeModeHudV1");
+        let wc_hud = WNDCLASSEXW {
+            cb_size: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 3,
+            lpfn_wnd_proc: wnd_proc_hud,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance,
+            h_icon: h_icon_big,
+            h_cursor,
+            hbr_background: CreateSolidBrush(UI_BG),
+            lpsz_menu_name: null(),
+            lpsz_class_name: hud_class.as_ptr(),
+            h_icon_sm,
+        };
+        RegisterClassExW(&wc_hud);
 
         let settings_class = to_wide("RustAiGlobalImeSettingsWinV1");
         let wc_settings = WNDCLASSEXW {
@@ -5753,6 +6237,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             1, /* MSGFLT_ALLOW */
             std::ptr::null_mut(),
         );
+        let _ = ChangeWindowMessageFilterEx(
+            hwnd_status,
+            WM_APP_TSF_UI_LESS,
+            1, /* MSGFLT_ALLOW */
+            std::ptr::null_mut(),
+        );
+        wts_register_session_notification(hwnd_status, 0 /* NOTIFY_FOR_THIS_SESSION */);
+
+        let hwnd_hud = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+            hud_class.as_ptr(),
+            to_wide("RustAI拼音模式提示").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            MODE_HUD_SIZE,
+            MODE_HUD_SIZE,
+            0,
+            0,
+            h_instance,
+            null(),
+        );
+        enable_win11_round_corners(hwnd_hud);
 
         let settings_style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
         let mut wr = RECT {
@@ -5788,6 +6295,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(st) = guard.as_mut() {
                 st.hwnd_cand = hwnd_cand;
                 st.hwnd_status = hwnd_status;
+                st.hwnd_hud = hwnd_hud;
                 st.hwnd_settings = hwnd_settings;
                 st.session.ai.set_async_notify_callback(Arc::new(move || {
                     PostMessageW(hwnd_cand, WM_APP_AI_READY, 0, 0);
@@ -5823,6 +6331,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if mouse_hook != 0 {
             UnhookWindowsHookEx(mouse_hook);
         }
+        wts_unregister_session_notification(hwnd_status);
         if ManagedLocalLlm::is_server_running() {
             ManagedLocalLlm::stop_server();
         }
