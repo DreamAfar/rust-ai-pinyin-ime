@@ -48,6 +48,11 @@ pub struct TsfIpcRequest {
     /// 发起请求的宿主进程 ID（用于判断前台应用当前是否正在使用本输入法；旧版 DLL 不带此字段时为 0）
     #[serde(default)]
     pub pid: u32,
+    /// 光标前的宿主文本（AI 整句打字的上文）。DLL 在宿主进程内读取并随 key_down 上报，
+    /// 服务据此调用 `set_context_before_cursor`，让 PC 端模型能用宿主上文而非仅自身上屏历史。
+    /// 旧版 DLL / 非 key_down 请求不带此字段，serde default 保持兼容。
+    #[serde(default)]
+    pub text_before: String,
 }
 
 /// 星语式候选词块（跨进程 IPC 用轻量子集）。
@@ -539,12 +544,14 @@ pub struct ITfContext {
 #[repr(C)]
 pub struct ITfRangeVtbl {
     pub base: IUnknownVtbl,
-    pub get_text: *const c_void,
+    /// `ITfRange::GetText(ec, dwFlags, pchText, cchText, pcch)`：读纯文本时 dwFlags=0。
+    pub get_text: unsafe extern "system" fn(*mut ITfRange, u32, u32, *mut u16, i32, *mut i32) -> HRESULT,
     pub set_text: unsafe extern "system" fn(*mut ITfRange, u32, u32, *const u16, i32) -> HRESULT,
     pub get_formatted_text: *const c_void,
     pub get_embedded: *const c_void,
     pub insert_embedded: *const c_void,
-    pub shift_start: *const c_void,
+    /// `ITfRange::ShiftStart(ec, cchReq, pcch, pHalt)`：cchReq 为负时向左移动起点。
+    pub shift_start: unsafe extern "system" fn(*mut ITfRange, u32, i32, *mut i32, *const c_void) -> HRESULT,
     pub shift_end: *const c_void,
     pub shift_start_to_range: *const c_void,
     pub shift_end_to_range: *const c_void,
@@ -871,6 +878,9 @@ static DLL_REF_COUNT: AtomicI32 = AtomicI32::new(0);
 #[export_name = "RUST_AI_IME_ACTIVE_TIP_COUNT"]
 pub static ACTIVE_TIP_COUNT: AtomicI32 = AtomicI32::new(0);
 static LAST_CARET_RECT: Mutex<(i32, i32)> = Mutex::new((0, 0));
+/// 最近一次在宿主只读 edit session 内读到的「光标前文本」，随 key_down 上报给中央服务
+/// 作为 AI 整句打分的上文。只在宿主 GUI 线程的 edit session 内写入，读取时取快照。
+static LAST_TEXT_BEFORE: Mutex<String> = Mutex::new(String::new());
 /// 最近一次光标坐标是否来自真实插入符测量，而不是窗口兜底（win_fallback）。
 /// 兜底坐标只是「窗口左+24, 底-60」，开始菜单/WorkBuddy 拿它当真实光标会让
 /// 候选栏钉死在窗口角上，并且服务侧探到的真实坐标永远被宿主锚点压住。
@@ -1578,11 +1588,107 @@ unsafe fn query_caret_multilevel_raw(
     (None, need_retry, false)
 }
 
+/// 在宿主进程的只读 edit session 内读取「光标前文本」，供 AI 整句打分作上文。
+///
+/// 做法与读光标一致：`GetSelection` 拿到折叠的插入点 range，把起点左移最多 64 个字符，
+/// `GetText` 读出这一段。取 UTF-16 尾部 64 个码元（与引擎 `HISTORY_MAX_CHARS` 对齐），
+/// 避免长文档整段读取。任何一步失败都写空串（宁可没有上文，也不给错的）。
+unsafe fn read_text_before_cursor(ctx: *mut ITfContext, ec: u32) {
+    const CAP: usize = 64;
+    const TF_STRING_COPY: u32 = 1;
+
+    // 密码框绝不读取 / 上报：既不泄露口令，也避免把口令当 AI 上文。
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetGUIThreadInfo(id_thread: u32, pgui: *mut GuiThreadInfo2) -> i32;
+        fn GetCurrentThreadId() -> u32;
+        fn GetWindowLongW(h_wnd: isize, n_index: i32) -> i32;
+    }
+    #[repr(C)]
+    struct GuiThreadInfo2 {
+        cb_size: u32,
+        flags: u32,
+        hwnd_active: isize,
+        hwnd_focus: isize,
+        hwnd_capture: isize,
+        hwnd_menu_owner: isize,
+        hwnd_move_size: isize,
+        hwnd_caret: isize,
+        rc_caret: [i32; 4],
+    }
+    let mut gti: GuiThreadInfo2 = std::mem::zeroed();
+    gti.cb_size = std::mem::size_of::<GuiThreadInfo2>() as u32;
+    if GetGUIThreadInfo(GetCurrentThreadId(), &mut gti) != 0 && gti.hwnd_focus != 0 {
+        const GWL_STYLE: i32 = -16;
+        const ES_PASSWORD: i32 = 0x0020;
+        if (GetWindowLongW(gti.hwnd_focus, GWL_STYLE) & ES_PASSWORD) != 0 {
+            set_last_text_before("");
+            return;
+        }
+    }
+
+    let mut sel = TF_SELECTION {
+        range: null_mut(),
+        style_ase: 0,
+        style_interim_char: 0,
+    };
+    let mut fetched = 0u32;
+    if ((*(*ctx).lp_vtbl).get_selection)(ctx, ec, TF_DEFAULT_SELECTION, 1, &mut sel, &mut fetched)
+        != S_OK
+        || sel.range.is_null()
+    {
+        set_last_text_before("");
+        return;
+    }
+    // 折叠到起点（插入点），再把起点向左移动 CAP 个字符，得到光标前一小段。
+    ((*(*sel.range).lp_vtbl).collapse)(sel.range, ec, TF_ANCHOR_START);
+    let mut moved = 0i32;
+    let _ = ((*(*sel.range).lp_vtbl).shift_start)(
+        sel.range,
+        ec,
+        -(CAP as i32),
+        &mut moved,
+        null(),
+    );
+    let mut buf = vec![0u16; CAP + 4];
+    let mut copied = 0i32;
+    let hr = ((*(*sel.range).lp_vtbl).get_text)(
+        sel.range,
+        ec,
+        TF_STRING_COPY,
+        buf.as_mut_ptr(),
+        (CAP + 4) as i32,
+        &mut copied,
+    );
+    ((*(*sel.range).lp_vtbl).base.release)(sel.range as *mut c_void);
+    if hr != S_OK || copied <= 0 {
+        set_last_text_before("");
+        return;
+    }
+    let text = String::from_utf16_lossy(&buf[..copied as usize]);
+    // 只保留末尾 64 个字符（按Unicode 标量），与引擎历史窗口一致。
+    let tail: String = text.chars().rev().take(CAP).collect::<Vec<_>>().into_iter().rev().collect();
+    set_last_text_before(&tail);
+}
+
+fn set_last_text_before(text: &str) {
+    if let Ok(mut guard) = LAST_TEXT_BEFORE.lock() {
+        guard.clear();
+        guard.push_str(text);
+    }
+}
+
 unsafe extern "system" fn edit_session_do(this: *mut TsfEditSessionCom, ec: u32) -> HRESULT {
     let obj = &*this;
     let ctx = obj.context;
     if ctx.is_null() {
         return E_FAIL;
+    }
+
+    // 只读会话（量光标 / 提交前）顺带读取光标前文本，避免为上文额外发起一次 edit session。
+    // 写会话（提交上屏）此时文档正被改写，不读。
+    if obj.query_caret_only || obj.commit_text.is_empty() {
+        read_text_before_cursor(ctx, ec);
     }
 
     // 1. 查询当前选区/光标的精确屏幕坐标，照抄星语的多级锚点策略：
@@ -2236,6 +2342,7 @@ unsafe extern "system" fn tip_activate_ex(
                         caret_y: 0,
                         exe_name: String::new(),
                         pid: my_pid,
+                        text_before: String::new(),
                     }) {
                         if !resp.commit_text.is_empty() {
                             let _ = send_unicode_from_tsf(&resp.commit_text);
@@ -2257,6 +2364,7 @@ unsafe extern "system" fn tip_activate_ex(
         caret_y: 0,
         exe_name,
         pid: std::process::id(),
+        text_before: String::new(),
     })
     .is_none()
     {
@@ -2355,6 +2463,7 @@ unsafe extern "system" fn tip_deactivate(this: *mut c_void) -> HRESULT {
             caret_y: 0,
             exe_name,
             pid: std::process::id(),
+            text_before: String::new(),
         });
     }
 
@@ -2416,6 +2525,7 @@ unsafe extern "system" fn focus_sink_on_set_thread_focus(this: *mut c_void) -> H
                 caret_y: 0,
                 exe_name,
                 pid: std::process::id(),
+                text_before: String::new(),
             });
         }
     }
@@ -2453,6 +2563,7 @@ unsafe extern "system" fn sink_on_set_focus(this: *mut c_void, f_foreground: i32
                 caret_y: 0,
                 exe_name,
                 pid: std::process::id(),
+                text_before: String::new(),
             });
         }
     }
@@ -2631,6 +2742,7 @@ unsafe extern "system" fn sink_on_test_key_down(
         caret_y: 0,
         exe_name,
         pid: std::process::id(),
+        text_before: String::new(),
     }) {
         *pf_eaten = if resp.eaten { 1 } else { 0 };
     } else {
@@ -2672,6 +2784,7 @@ unsafe extern "system" fn sink_on_test_key_up(
             caret_y: 0,
             exe_name,
             pid: std::process::id(),
+            text_before: String::new(),
         }) {
             if !resp.commit_text.is_empty() {
                 commit_text_to_context(obj, pic, resp.commit_text, resp.use_tsf_commit);
@@ -2794,6 +2907,8 @@ unsafe extern "system" fn sink_on_key_down(
         caret_y,
         exe_name: exe_name.clone(),
         pid: std::process::id(),
+        // 光标前文本由本次 update_caret_from_context 的只读 edit session 顺便读出。
+        text_before: LAST_TEXT_BEFORE.lock().map(|g| g.clone()).unwrap_or_default(),
     }) {
         *pf_eaten = if resp.eaten { 1 } else { 0 };
         // 照抄星语 in-process UI：候选窗在宿主进程内创建，owner 为当前 active view，

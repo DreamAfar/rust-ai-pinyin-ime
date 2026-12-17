@@ -58,18 +58,15 @@ impl NovaLlmScorer {
     /// 按 Nova 逐字 beam 的需要放大并行序列 / logits 行数，保证 `beam_width` 条前缀分支各有 KV 序列，
     /// 且每层一次能读 `beam_width` 行 logits。
     ///
-    /// `beam_width` 传 `NovaConfig::beam_width`（星语默认 20）。前缀树每层同时活跃的是上一层的 beam 与
-    /// 本层新 append 的 beam（父节点在下一层开始前才释放），最多 `2 * beam_width` 条序列。
+    /// `beam_width` 传 `NovaConfig::beam_width`（星语默认 20，PC 与 iOS 统一）。前缀树每层同时活跃的是
+    /// 上一层的 beam 与本层新 append 的 beam（父节点在下一层开始前才释放），最多 `2 * beam_width` 条序列。
     pub fn load_for_nova(model_path: impl AsRef<Path>, beam_width: usize) -> Result<Self, LlmError> {
-        // iOS 键盘扩展内存上限很低（实测 ~177MB），beam=20/48 条序列时 logits 输出缓冲
-        // （n_outputs_max × n_vocab × 4）与 KV 都会放大加载峰值，切模型瞬间容易被 Jetsam 杀掉
-        // 而被系统切走输入法。Swift 侧已按平台传更小的 beam_width，这里再按平台收紧上限兜底。
-        #[cfg(target_os = "ios")]
-        let width = beam_width.clamp(1, 12);
-        #[cfg(not(target_os = "ios"))]
+        // PC 与 iOS 统一束宽（星语活跃敲键值 20）：候选构造只有在束宽一致时才可能一致，
+        // 平台差异只体现在内存相关参数（slots / n_ctx / threads）上，不再收紧 beam 本身。
+        // 内存峰值由 Swift 侧的分级回退（v1→Lite→off）兜底。
         let width = beam_width.clamp(1, 32);
-        // iOS 按每层实际同时活跃的序列数取 2*beam（beam=8 → 16 条，旧值 20 条）：少 4 条序列就少
-        // 4 行 logits 输出缓冲与对应序列状态。桌面与 PC 原型（n_seq_max=64）一致取不小于 32。
+        // slots 仍是纯内存参数、不影响打分结果：iOS 按每层实际同时活跃的序列数取 2*beam
+        // （beam=20 → 40 条），桌面与 PC 原型一致取 2*beam+8（beam=20 → 48 条）。
         #[cfg(target_os = "ios")]
         let slots = width.saturating_mul(2).max(16);
         #[cfg(not(target_os = "ios"))]

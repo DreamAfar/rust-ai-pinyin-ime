@@ -1028,6 +1028,134 @@ impl NovaGenerator {
             .collect()
     }
 
+    /// 用进程内打分后端给一条整句 token 序列打整句对数概率。
+    /// 语义与 HTTP 版 `sentence_logprob` 一致（逐 token 累加 logprob），但走前缀树精确 logprob。
+    fn sentence_logprob_inprocess(
+        &self,
+        scorer: &Arc<dyn NovaScorer>,
+        prefix: &[i64],
+        tokens: &[i64],
+    ) -> Option<f64> {
+        if tokens.is_empty() {
+            return Some(0.0);
+        }
+        let mut session = scorer.begin(prefix).ok()?;
+        let mut node = 0usize; // begin 建好的根节点
+        let mut total = 0.0f64;
+        for &tok in tokens {
+            let lps = session.logprob(node, &[tok]).ok()?;
+            let lp = *lps.first()?;
+            if !lp.is_finite() {
+                return None;
+            }
+            total += lp;
+            // logprob 必须先于 append 读：append 会释放父节点并产生下一行的 logits。
+            let nodes = session.append(&[(node, tok)]).ok()?;
+            node = *nodes.first()?;
+        }
+        session.release(node);
+        Some(total)
+    }
+
+    /// 进程内版本的词库整句候选重排。先验公式与 HTTP 版 `rank_word_candidates` 完全一致，
+    /// 只有 logprob 来源不同（`NovaScorer` 前缀树 vs llama-server Top-256）。
+    /// 这样进程内与 HTTP 两条打分路径产出相同结构的候选池，PC / iOS 候选不再分叉。
+    fn rank_word_candidates_inprocess(
+        &self,
+        scorer: &Arc<dyn NovaScorer>,
+        context: &str,
+        candidates: Vec<(String, f32)>,
+        syllables: &[String],
+    ) -> Vec<NovaCandidate> {
+        let min_cost = candidates
+            .iter()
+            .map(|c| c.1)
+            .fold(f32::INFINITY, f32::min);
+        // 每个音节：最常用单字的 cost + 该音节全部单字 cost 表（与 HTTP 版一致）。
+        let char_tables: Vec<(f32, HashMap<char, f32>)> = syllables
+            .iter()
+            .map(|syllable| {
+                let mut min = f32::INFINITY;
+                let mut map: HashMap<char, f32> = HashMap::new();
+                for id in self.lexicon.syllable_trie().exact_lookup(syllable).iter() {
+                    let Some(entry) = self.lexicon.get_entry(id) else {
+                        continue;
+                    };
+                    if entry.is_english() || entry.text().chars().count() != 1 {
+                        continue;
+                    }
+                    let Some(ch) = entry.text().chars().next() else {
+                        continue;
+                    };
+                    let cost = entry.cost();
+                    if cost < min {
+                        min = cost;
+                    }
+                    map.entry(ch).or_insert(cost);
+                }
+                (min, map)
+            })
+            .collect();
+        let prefix = self.gpt2_prefix_tokens(context);
+        let mut scored: Vec<(String, f64, f64)> = Vec::new();
+        for (text, cost) in candidates {
+            let Some(ids) = self.gpt2_text_tokens(&text) else {
+                continue;
+            };
+            if ids.is_empty() || ids.len() != syllables.len() {
+                continue;
+            }
+            let Some(total) = self.sentence_logprob_inprocess(scorer, &prefix, &ids) else {
+                continue;
+            };
+            let char_excess: f64 = text
+                .chars()
+                .zip(char_tables.iter())
+                .filter_map(|(ch, (min, map))| {
+                    map.get(&ch)
+                        .filter(|_| min.is_finite())
+                        .map(|c| (c - min) as f64)
+                })
+                .sum();
+            let rank = total
+                - DECODER_PRIOR_WEIGHT * (cost - min_cost) as f64
+                - CHAR_PRIOR_WEIGHT * char_excess;
+            let avg = total / text.chars().count().max(1) as f64;
+            scored.push((text, rank, avg));
+        }
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scored
+            .into_iter()
+            .map(|(text, _, score)| NovaCandidate {
+                full_score: score * text.chars().count().max(1) as f64,
+                score,
+                text,
+                syllables: Vec::new(),
+                blocks: Vec::new(),
+            })
+            .collect()
+    }
+
+    /// 统一字级 beam 与词库整句候选的合并：排序 → 按文本去重 → 截断 → 重算星语词块。
+    /// 进程内与 HTTP 两条路径都走这里，保证候选池结构一致。
+    fn merge_gpt2_candidates(
+        &self,
+        mut char_out: Vec<NovaCandidate>,
+        mut word_out: Vec<NovaCandidate>,
+        syllables: &[String],
+    ) -> Vec<NovaCandidate> {
+        for item in &mut word_out {
+            item.syllables = syllables.to_vec();
+        }
+        char_out.append(&mut word_out);
+        char_out.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let mut seen = HashSet::new();
+        char_out.retain(|c| seen.insert(c.text.clone()));
+        char_out.truncate(WORD_SENTENCE_CANDIDATES.max(self.config.beam_width));
+        attach_nova_blocks(&mut char_out, &self.lexicon, syllables);
+        char_out
+    }
+
     /// 按拼音音节生成整句候选。失败时返回空列表，调用方应回退到规则候选。
     pub fn generate(&self, context: &str, syllables: &[String]) -> Vec<NovaCandidate> {
         if self.config.engine == NovaEngine::Gpt2Charmap {
@@ -1087,17 +1215,20 @@ impl NovaGenerator {
         if syllables.len() < self.config.min_syllables || syllables.len() > self.config.max_syllables {
             return Vec::new();
         }
+        let word_candidates = self.word_sentence_candidates(syllables);
         // 进程内前缀树路径（星语式）：不依赖 llama-server，整句 beam 一次会话内完成。
+        // 与 HTTP 回退路径一样合并词库整句候选，只在打分后端上有别，候选池结构完全一致。
         if let Some(scorer) = &self.scorer {
-            return self.char_beam_inprocess(scorer, context, syllables);
+            let char_out = self.char_beam_inprocess(scorer, context, syllables);
+            let word_out =
+                self.rank_word_candidates_inprocess(scorer, context, word_candidates, syllables);
+            return self.merge_gpt2_candidates(char_out, word_out, syllables);
         }
         let prefix = self.gpt2_prefix_tokens(context);
         // 词级候选与字级 beam 共用同一份 Top-256 前缀缓存，避免重复 HTTP 请求。
         let mut cache: LogprobCache = HashMap::new();
-        let mut out = self.char_beam_candidates(&prefix, syllables, &mut cache);
-
-        let word_candidates = self.word_sentence_candidates(syllables);
-        let mut word_out = self.rank_word_candidates(
+        let char_out = self.char_beam_candidates(&prefix, syllables, &mut cache);
+        let word_out = self.rank_word_candidates(
             &prefix,
             word_candidates,
             syllables,
@@ -1105,15 +1236,7 @@ impl NovaGenerator {
             |ids, _text| ids.len() == syllables.len(),
             &mut cache,
         );
-        for item in &mut word_out {
-            item.syllables = syllables.to_vec();
-        }
-        out.append(&mut word_out);
-        out.sort_by(|a, b| b.score.total_cmp(&a.score));
-        let mut seen = HashSet::new();
-        out.retain(|c| seen.insert(c.text.clone()));
-        out.truncate(WORD_SENTENCE_CANDIDATES.max(self.config.beam_width));
-        out
+        self.merge_gpt2_candidates(char_out, word_out, syllables)
     }
 
     /// 词库里该音节最高频的一批单字（charmap 缺失时的兜底）。
@@ -1246,7 +1369,7 @@ impl NovaGenerator {
             .collect();
         out.sort_by(|a, b| b.score.total_cmp(&a.score));
         out.dedup_by(|a, b| a.text == b.text);
-        attach_nova_blocks(&mut out, &self.lexicon, syllables);
+        // 词块由 merge_gpt2_candidates 基于「字级 beam + 词级整句」完整候选池统一附加。
         out
     }
 
@@ -1388,7 +1511,7 @@ impl NovaGenerator {
             .collect();
         out.sort_by(|a, b| b.score.total_cmp(&a.score));
         out.dedup_by(|a, b| a.text == b.text);
-        attach_nova_blocks(&mut out, &self.lexicon, syllables);
+        // 词块由 merge_gpt2_candidates 基于「字级 beam + 词级整句」完整候选池统一附加。
         out
     }
 }

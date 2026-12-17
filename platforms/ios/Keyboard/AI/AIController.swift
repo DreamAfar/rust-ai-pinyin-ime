@@ -61,8 +61,8 @@ final class AIController {
     /// Nova 加载瞬间真正计入 phys_footprint 的匿名内存门槛按模型取（见 NovaModel.minimumAvailableMiB）。
     /// 不能沿用「residentMiB + 25」：权重与词表都是只读 mmap，不计入 phys_footprint
     /// （这正是从 std::fs::read 改 mmap 的意义）。真正要一次性分配的是 llama 上下文
-    /// （KV 共享前缀 / logits / 计算缓冲）与词表 HashMap，Lite 在 beam=8 / slots=20 下
-    /// 实测约 15–25MiB（现已把 iOS 上下文收到 128、slots 收到 16，12 层 v1 的分配明显更低）；
+    /// （KV 共享前缀 / logits / 计算缓冲）与词表 HashMap，Lite 在 beam=20 / slots=40 下
+    /// 实测约 15–25MiB（现已把 iOS 上下文收到 128，并行序列按 2*beam 控制，12 层 v1 的分配明显更低）；
     /// 键盘扩展上限因机型而异（iPhone 13 约 77MiB），已用 27–31MiB 时可用往往只有 40–50MiB——
     /// 因此门槛只作「系统已接近 OOM」的最后防线，不再用它预测 Nova 自身开销，否则会把本来能加载的
     /// 情况误判成内存不足而拒绝加载。门槛拦截或加载失败时按分级回退依次改试 Lite、都不行才关闭模型。
@@ -356,7 +356,7 @@ final class AIController {
                 KeyboardTrace.event("nova.loadStart",
                                     "model=\(model.id) attempt=\(attempt) avail=\(available >> 20)MiB reuse=\(reuseCached)")
                 do {
-                    // beamWidth 传 0：由 Rust 按平台取默认（iOS 8 / 桌面 20）。
+                    // beamWidth 传 0：Rust 默认 20（与 PC 统一，保证两端候选一致）。
                     let start = KeyboardTrace.now
                     if engine.isNovaLoaded { engine.unloadNovaModel() }
                     try engine.loadNovaModel(model: urls.model, charmap: urls.charmap, beamWidth: 0)
