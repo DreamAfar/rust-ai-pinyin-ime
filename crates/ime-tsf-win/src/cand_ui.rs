@@ -531,19 +531,37 @@ pub fn nova_body_logical(font_size: i32) -> i32 {
 }
 
 /// 星语 `nova_ui_font_size`：正文、字母、编号、share 四档字号（逻辑 px）。
+/// 默认主题下的字号（等价于星语 `font/size = 15` 点）。
 pub fn nova_font_sizes(font_size: i32) -> (i32, i32, i32, i32) {
-    let body = nova_body_logical(font_size);
+    nova_font_sizes_for(font_size, &CandTheme::default())
+}
+
+/// 星语主题 `font/size`（点）：>0 时按点换算成逻辑 px（96 DPI 下 1 点 = 4/3 px），
+/// 否则跟随本输入法的候选词字号（`font_size`）。
+pub fn nova_body_logical_for(font_size: i32, theme: &CandTheme) -> i32 {
+    if theme.nova_font_size.is_finite() && theme.nova_font_size > 0.0 {
+        ((theme.nova_font_size * 4.0 / 3.0).round() as i32).clamp(10, 80)
+    } else {
+        nova_body_logical(font_size)
+    }
+}
+
+/// 按主题字号计算四档字号（照搬星语 `nova_ui_font_size`：letter 0.9 / label 0.68 / share 0.62）。
+pub fn nova_font_sizes_for(font_size: i32, theme: &CandTheme) -> (i32, i32, i32, i32) {
+    let body = nova_body_logical_for(font_size, theme);
     let letter = ((body as f32 * 0.9).round() as i32).max(1);
     let label = ((body as f32 * 0.68).round() as i32).max(1);
     let share = ((body as f32 * 0.62).round() as i32).max(1);
     (body, letter, label, share)
 }
 
-/// 星语整句面板的几何常量（逻辑 px，已按正文比例换算并乘 DPI 比例）。
+/// 星语整句面板的几何常量（物理 px）。
 ///
-/// 星语主题 `font.size: 15`（点），形状常量（edge=10、chip_padding=8、column_gap=12、
-/// kShareRow=13…）也以点计；这里以 `k = 正文逻辑字号 / 15` 等比换算，行高/词块高按
-/// `ceil(body*1.5)` / `ceil(body*1.6)` 计算，保证整句面板与星语默认外观一致。
+/// 照搬 nova-ui/src/layout.cc 的常量与主题形状字段：
+/// - 主题里的 `shape/edge`、`chip_padding`、`column_gap`、`chip_radius` 以「点」计，
+///   与星语字号同一坐标系，这里按 1 点 = 4/3 逻辑 px 换算（不随字号缩放，和星语一致）；
+/// - 行高/词块高 = `ceil(正文 px * shape/row_height|chip_height)`；
+/// - 其余内部常量（share 行 13、分支缩进 16、总线间距 5、spine 偏移 10、圆角 4 等）同样是点。
 #[derive(Clone, Copy, Debug)]
 struct NovaMetrics {
     edge: i32,
@@ -556,42 +574,57 @@ struct NovaMetrics {
     alt_pad: i32,
     label_gap: i32,
     bus_gap: i32,
+    #[allow(dead_code)]
     link_h: i32,
     spine_offset: i32,
     branch_indent: i32,
+    branch_radius: i32,
     alt_spacing: i32,
     row_gap: i32,
     letters_gap: i32,
     ul_gap: i32,
     ul_h: i32,
     cursor_inset: i32,
+    /// 词块 / 字母行底板的圆角半径（物理 px，供 fill_round 的直径语义乘 2）。
+    chip_radius: i32,
+    /// 备选格圆角半径（星语 AddAlternatives 固定 5 点）。
+    alt_radius: i32,
 }
 
 impl NovaMetrics {
+    #[allow(dead_code)]
     fn new(font_size: i32, s: i32) -> Self {
-        let body_l = nova_body_logical(font_size);
-        let k = body_l as f32 / 15.0;
-        let l = |v: f32| px((v * k).round() as i32, s);
+        Self::new_for(font_size, s, &CandTheme::default())
+    }
+
+    fn new_for(font_size: i32, s: i32, theme: &CandTheme) -> Self {
+        let mut t = theme.clone();
+        t.sanitize_nova_style();
+        let body_l = nova_body_logical_for(font_size, &t);
+        let pt = |v: f32| px((v * 4.0 / 3.0).round() as i32, s);
         Self {
-            edge: l(10.0),
-            chip_pad: l(8.0),
-            col_gap: l(12.0),
-            chip_h: px((body_l as f32 * 1.6).ceil() as i32, s),
-            row_h: px((body_l as f32 * 1.5).ceil() as i32, s),
-            share_h: l(13.0),
-            alt_indent: l(16.0),
-            alt_pad: l(6.0),
-            label_gap: l(4.0),
-            bus_gap: l(5.0),
-            link_h: l(3.0),
-            spine_offset: l(10.0),
-            branch_indent: l(6.0),
-            alt_spacing: l(3.0),
-            row_gap: l(8.0),
-            letters_gap: l(6.0),
-            ul_gap: l(5.0),
-            ul_h: l(2.0),
-            cursor_inset: l(3.0),
+            edge: pt(t.nova_edge),
+            chip_pad: pt(t.nova_chip_padding),
+            col_gap: pt(t.nova_column_gap),
+            chip_h: px((body_l as f32 * t.nova_chip_height).ceil() as i32, s),
+            row_h: px((body_l as f32 * t.nova_row_height).ceil() as i32, s),
+            share_h: pt(13.0),
+            alt_indent: pt(16.0),
+            alt_pad: pt(6.0),
+            label_gap: pt(4.0),
+            bus_gap: pt(5.0),
+            link_h: pt(3.0),
+            spine_offset: pt(10.0),
+            branch_indent: pt(6.0),
+            branch_radius: pt(4.0),
+            alt_spacing: pt(3.0),
+            row_gap: pt(8.0),
+            letters_gap: pt(6.0),
+            ul_gap: pt(5.0),
+            ul_h: pt(2.0),
+            cursor_inset: pt(3.0),
+            chip_radius: pt(t.nova_chip_radius),
+            alt_radius: pt(5.0),
         }
     }
 }
@@ -610,6 +643,8 @@ pub struct CandFonts {
     pub nova_letter: Hfont,
     pub nova_label: Hfont,
     pub nova_share: Hfont,
+    /// share 文字画到透明分层位图时用的灰度抗锯齿字体（不产生 ClearType 次像素彩边）。
+    pub nova_share_mask: Hfont,
 }
 
 impl CandFonts {
@@ -634,7 +669,7 @@ impl CandFonts {
     /// 只留半个字宽（比例字体的 `i`/`m` 宽窄不一，会让编码间距忽宽忽窄、与词块对不上）。
     pub unsafe fn build(app: &OverlayAppearance, scale: i32) -> Self {
         let a = normalize_app(app);
-        let (nb, nl, nlab, nsh) = nova_font_sizes(a.font_size);
+        let (nb, nl, nlab, nsh) = nova_font_sizes_for(a.font_size, &app.theme);
         Self {
             pinyin: make_font(&a.font_family, false, px(a.preedit_font_size, scale)),
             small: make_font(&a.font_family, false, px(12, scale)),
@@ -646,7 +681,9 @@ impl CandFonts {
             nova_body: make_font(&a.font_family, false, px(nb, scale)),
             nova_letter: make_font(NOVA_MONO_FAMILY, false, px(nl, scale)),
             nova_label: make_font(NOVA_MONO_FAMILY, false, px(nlab, scale)),
-            nova_share: make_font(&a.font_family, false, px(nsh, scale)),
+            // 星语 `NOVA_FONT_SHARE` 是等宽数字（主题 `font/mono`，缺省系统等宽数字）。
+            nova_share: make_font(NOVA_MONO_FAMILY, false, px(nsh, scale)),
+            nova_share_mask: make_font_quality(NOVA_MONO_FAMILY, false, px(nsh, scale), 4),
         }
     }
 
@@ -663,6 +700,7 @@ impl CandFonts {
             self.nova_letter,
             self.nova_label,
             self.nova_share,
+            self.nova_share_mask,
         ] {
             if h != 0 {
                 DeleteObject(h);
@@ -687,10 +725,11 @@ fn layout_nova_panel<F: Fn(FontKind, &str) -> i32>(
     max_w_raw: i32,
     font_size: i32,
     upward: bool,
+    theme: &CandTheme,
     measure: &F,
 ) -> CandLayout {
-    // 与 layout.cc MakeStyle / 常量表一致：常量以星语 15pt 为基准，按正文字号等比换算再按 scale 缩放。
-    let m = NovaMetrics::new(font_size, s);
+    // 与 layout.cc MakeStyle / 常量表一致：字号与形状取自主题（星语 theme.cc 字段）。
+    let m = NovaMetrics::new_for(font_size, s, theme);
     let edge = m.edge;
     let chip_pad = m.chip_pad;
     let col_gap = m.col_gap;
@@ -924,6 +963,7 @@ pub fn layout_cand<F: Fn(FontKind, &str) -> i32>(
             max_w,
             view.appearance.font_size,
             view.upward,
+            &app.theme,
             measure,
         );
     }
@@ -1302,6 +1342,7 @@ extern "system" {
         offset: u32,
     ) -> isize;
     fn GdiFlush() -> i32;
+    fn SetViewportOrgEx(hdc: Hdc, x: i32, y: i32, old: *mut PointI) -> i32;
 }
 
 #[link(name = "user32")]
@@ -1458,13 +1499,19 @@ pub unsafe fn present_cand_layered(
     }
     let old_bm = SelectObject(mem_dc, hbm);
     std::ptr::write_bytes(bits as *mut u8, 0, (w as usize) * (h as usize) * 4);
+    // 让 paint_cand 里的文字 / 分支线可以直接把 premultiplied alpha 写进这块 DIB。
+    LAYERED_BITS.with(|c| c.set(Some((bits as *mut u32, w, h))));
     paint_cand(mem_dc, view, layout, fonts, theme, scale, false);
+    LAYERED_BITS.with(|c| c.set(None));
     GdiFlush();
-    // 纯黑像素 → alpha=0（透明），其余像素 → alpha=255（不透明，颜色保持）。
+    // 没有 alpha 的像素：纯黑 → alpha=0（透明），其余 → alpha=255（不透明，颜色保持）；
+    // 已经由蒙版合成写入 alpha 的像素（share 文字 / 分支线）保持 premultiplied alpha 不动。
     let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (w as usize) * (h as usize));
     for px in pixels.iter_mut() {
-        let rgb = *px & 0x00FF_FFFF;
-        *px = if rgb == 0 { 0 } else { 0xFF00_0000 | rgb };
+        if (*px >> 24) == 0 {
+            let rgb = *px & 0x00FF_FFFF;
+            *px = if rgb == 0 { 0 } else { 0xFF00_0000 | rgb };
+        }
     }
     let pt_dst = PointI {
         x: screen_pos.0,
@@ -1552,11 +1599,16 @@ fn wide_nul(s: &str) -> Vec<u16> {
 }
 
 unsafe fn make_font(family: &str, bold: bool, height_px: i32) -> Hfont {
+    make_font_quality(family, bold, height_px, 5)
+}
+
+/// `quality`: 5 = CLEARTYPE_QUALITY，4 = ANTIALIASED_QUALITY（灰度抗锯齿）。
+unsafe fn make_font_quality(family: &str, bold: bool, height_px: i32, quality: u8) -> Hfont {
     let mut lf: LogFontW = zeroed();
     lf.height = -height_px.max(1);
     lf.weight = if bold { 700 } else { 400 };
     lf.charset = 1; // DEFAULT_CHARSET
-    lf.quality = 5; // CLEARTYPE_QUALITY
+    lf.quality = quality;
     let face = wide_nul(family);
     for (dst, src) in lf.face_name.iter_mut().zip(face.iter()) {
         *dst = *src;
@@ -1651,14 +1703,18 @@ struct GdiPlus {
     set_smoothing_mode: unsafe extern "system" fn(*mut c_void, i32) -> i32,
     set_pixel_offset_mode: unsafe extern "system" fn(*mut c_void, i32) -> i32,
     create_path: unsafe extern "system" fn(i32, *mut *mut c_void) -> i32,
+    start_figure: unsafe extern "system" fn(*mut c_void) -> i32,
     add_path_arc: unsafe extern "system" fn(*mut c_void, f32, f32, f32, f32, f32, f32) -> i32,
     add_path_line: unsafe extern "system" fn(*mut c_void, f32, f32, f32, f32) -> i32,
+    add_path_bezier:
+        unsafe extern "system" fn(*mut c_void, f32, f32, f32, f32, f32, f32, f32, f32) -> i32,
     close_path_figure: unsafe extern "system" fn(*mut c_void) -> i32,
     delete_path: unsafe extern "system" fn(*mut c_void) -> i32,
     create_solid_fill: unsafe extern "system" fn(u32, *mut *mut c_void) -> i32,
     delete_brush: unsafe extern "system" fn(*mut c_void) -> i32,
     fill_path: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32,
     create_pen: unsafe extern "system" fn(u32, f32, i32, *mut *mut c_void) -> i32,
+    set_pen_line_join: unsafe extern "system" fn(*mut c_void, i32) -> i32,
     delete_pen: unsafe extern "system" fn(*mut c_void) -> i32,
     draw_path: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32,
     fill_ellipse: unsafe extern "system" fn(*mut c_void, *mut c_void, f32, f32, f32, f32) -> i32,
@@ -1700,14 +1756,17 @@ fn gdiplus() -> Option<&'static GdiPlus> {
             set_smoothing_mode: gp_sym(h, "GdipSetSmoothingMode")?,
             set_pixel_offset_mode: gp_sym(h, "GdipSetPixelOffsetMode")?,
             create_path: gp_sym(h, "GdipCreatePath")?,
+            start_figure: gp_sym(h, "GdipStartFigure")?,
             add_path_arc: gp_sym(h, "GdipAddPathArc")?,
             add_path_line: gp_sym(h, "GdipAddPathLine")?,
+            add_path_bezier: gp_sym(h, "GdipAddPathBezier")?,
             close_path_figure: gp_sym(h, "GdipClosePathFigure")?,
             delete_path: gp_sym(h, "GdipDeletePath")?,
             create_solid_fill: gp_sym(h, "GdipCreateSolidFill")?,
             delete_brush: gp_sym(h, "GdipDeleteBrush")?,
             fill_path: gp_sym(h, "GdipFillPath")?,
             create_pen: gp_sym(h, "GdipCreatePen1")?,
+            set_pen_line_join: gp_sym(h, "GdipSetPenLineJoin")?,
             delete_pen: gp_sym(h, "GdipDeletePen")?,
             draw_path: gp_sym(h, "GdipDrawPath")?,
             fill_ellipse: gp_sym(h, "GdipFillEllipse")?,
@@ -1894,6 +1953,451 @@ unsafe fn draw_text(
     SelectObject(hdc, old);
 }
 
+// ---------------------------------------------------------------------------
+// 透明分层位图上的 alpha 合成（整句面板的 share 文字与分支线）
+// ---------------------------------------------------------------------------
+//
+// present_cand_layered 用「纯黑 = 透明」的约定：GDI/GDI+ 直接画到 32 位 DIB 不写 alpha。
+// ClearType 文字与抗锯齿描边在黑底上会把边缘压暗成不透明的深色像素，贴到浅色桌面上
+// 就是一圈脏边 / 发虚。这里把这类元素先画成灰度覆盖蒙版（黑底白字/白线），再按目标
+// 颜色做 premultiplied-alpha 合成写进 DIB，由 present_cand_layered 保留 alpha 通道。
+
+thread_local! {
+    /// 当前正在绘制的分层 DIB：`(bits, width, height)`。仅在同一线程的 present_cand_layered 内非空。
+    static LAYERED_BITS: std::cell::Cell<Option<(*mut u32, i32, i32)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// 把一张 `mw×mh` 的灰度覆盖蒙版（每像素低字节 = 覆盖率 0..255）按 `color` 合成到
+/// 分层 DIB 的 `(bx, by)`。目标已有不透明像素时让位（星语里分支线先画、词块/备选格后盖）。
+unsafe fn composite_layered_mask(bx: i32, by: i32, mask: &[u32], mw: i32, mh: i32, color: u32) {
+    if mw <= 0 || mh <= 0 || mask.len() < (mw as usize) * (mh as usize) {
+        return;
+    }
+    let Some((bits, tw, th)) = LAYERED_BITS.with(|c| c.get()) else {
+        return;
+    };
+    if bits.is_null() || tw <= 0 || th <= 0 {
+        return;
+    }
+    // GDI 可能还攒着上一批绘制命令，先落盘再直接改 DIB 内存。
+    GdiFlush();
+    let dst = std::slice::from_raw_parts_mut(bits, (tw as usize) * (th as usize));
+    let cr = color & 0xFF;
+    let cg = (color >> 8) & 0xFF;
+    let cb = (color >> 16) & 0xFF;
+    for my in 0..mh {
+        let ty = by + my;
+        if ty < 0 || ty >= th {
+            continue;
+        }
+        for mx in 0..mw {
+            let tx = bx + mx;
+            if tx < 0 || tx >= tw {
+                continue;
+            }
+            let cov = mask[(my * mw + mx) as usize] & 0xFF;
+            if cov == 0 {
+                continue;
+            }
+            let pr = cr * cov / 255;
+            let pg = cg * cov / 255;
+            let pb = cb * cov / 255;
+            let px = &mut dst[(ty * tw + tx) as usize];
+            let da = *px >> 24;
+            let drgb = *px & 0x00FF_FFFF;
+            if da == 0 && drgb != 0 {
+                // 已画好的不透明元素（词块 / 备选格等）：不让线条盖到上面。
+                continue;
+            }
+            if da == 0 {
+                *px = (cov << 24) | (pr << 16) | (pg << 8) | pb;
+            } else {
+                let inv = 255 - cov;
+                let dr = (drgb >> 16) & 0xFF;
+                let dg = (drgb >> 8) & 0xFF;
+                let db = drgb & 0xFF;
+                let na = (cov + da * inv / 255).min(255);
+                let nr = (pr + dr * inv / 255).min(255);
+                let ng = (pg + dg * inv / 255).min(255);
+                let nb = (pb + db * inv / 255).min(255);
+                *px = (na << 24) | (nr << 16) | (ng << 8) | nb;
+            }
+        }
+    }
+}
+
+/// 临时 32 位 DIB（清黑），用来把文字 / 描边画成灰度覆盖蒙版。
+struct MaskDib {
+    dc: Hdc,
+    bm: isize,
+    old: isize,
+    bits: *mut c_void,
+    w: i32,
+    h: i32,
+}
+
+unsafe fn mask_dib_new(w: i32, h: i32) -> Option<MaskDib> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let bmi = BitmapInfo {
+        bmi_header: BitmapInfoHeader {
+            bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+            bi_width: w,
+            bi_height: -h,
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: 0,
+            bi_size_image: 0,
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        },
+        bmi_colors: [0],
+    };
+    let mut bits: *mut c_void = null_mut();
+    let bm = CreateDIBSection(0, &bmi, 0, &mut bits, 0, 0);
+    if bm == 0 || bits.is_null() {
+        return None;
+    }
+    let dc = CreateCompatibleDC(0);
+    if dc == 0 {
+        DeleteObject(bm);
+        return None;
+    }
+    let old = SelectObject(dc, bm);
+    std::ptr::write_bytes(bits as *mut u8, 0, (w as usize) * (h as usize) * 4);
+    Some(MaskDib {
+        dc,
+        bm,
+        old,
+        bits,
+        w,
+        h,
+    })
+}
+
+impl MaskDib {
+    unsafe fn pixels(&self) -> &[u32] {
+        std::slice::from_raw_parts(self.bits as *const u32, (self.w as usize) * (self.h as usize))
+    }
+    unsafe fn finish(self) {
+        SelectObject(self.dc, self.old);
+        DeleteDC(self.dc);
+        DeleteObject(self.bm);
+    }
+}
+
+/// 画在透明分层底上的文字：分层模式用灰度蒙版 + alpha 合成（无 ClearType 彩边/黑边）；
+/// 普通不透明窗口直接用 ClearType 字体画。
+unsafe fn draw_text_overlay(
+    hdc: Hdc,
+    font: Hfont,
+    mask_font: Hfont,
+    color: u32,
+    r: PRect,
+    text: &str,
+    flags: u32,
+) {
+    if text.is_empty() || r.right <= r.left || r.bottom <= r.top {
+        return;
+    }
+    if LAYERED_BITS.with(|c| c.get()).is_none() {
+        draw_text(hdc, font, color, r, text, flags);
+        return;
+    }
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    let Some(mask) = mask_dib_new(w, h) else {
+        draw_text(hdc, font, color, r, text, flags);
+        return;
+    };
+    let old = SelectObject(mask.dc, mask_font);
+    SetBkMode(mask.dc, TRANSPARENT);
+    SetTextColor(mask.dc, 0x00FF_FFFF);
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let mut rc = PRect::new(0, 0, w, h);
+    DrawTextW(
+        mask.dc,
+        wide.as_ptr(),
+        wide.len() as i32,
+        &mut rc,
+        flags | DT_NOPREFIX,
+    );
+    GdiFlush();
+    let pixels = mask.pixels();
+    composite_layered_mask(r.left, r.top, pixels, w, h, color);
+    SelectObject(mask.dc, old);
+    mask.finish();
+}
+
+/// 分支路径的一段（照搬星语 `layout.cc` 的 Move / Line / Curve）。
+#[derive(Clone, Copy, Debug)]
+enum BranchOp {
+    Move(f32, f32),
+    Line(f32, f32),
+    /// 终点 + 两个控制点（星语 `Curve(x, y, c1x, c1y, c2x, c2y)`）
+    Curve(f32, f32, f32, f32, f32, f32),
+}
+
+/// 按星语 `AddAlternatives` / `AddBranch` 生成分支路径：
+/// 主干 `Move(chip.left+branch_indent, chip 边) → Line(→bus) → Line(→spine, bus)`，
+/// 每行 `Move(spine, bus) → Line(→ y∓radius) → Curve(→ spine+radius, y) → Line(→ cell_x, y)`。
+/// 返回 `(子路径列表, 包围盒)`；包围盒为 `(min_x, min_y, max_x, max_y)`，已按描边宽度留余量。
+fn nova_branch_paths(
+    spine_x: i32,
+    bus_y: i32,
+    trunk: Option<(i32, i32)>,
+    choice_rects: &[(usize, PRect)],
+    radius: i32,
+    margin: i32,
+) -> (Vec<Vec<BranchOp>>, (i32, i32, i32, i32)) {
+    let mut paths: Vec<Vec<BranchOp>> = Vec::new();
+    let mut min_x = spine_x;
+    let mut max_x = spine_x;
+    let mut min_y = bus_y;
+    let mut max_y = bus_y;
+    let note = |x: f32, y: f32, min_x: &mut i32, max_x: &mut i32, min_y: &mut i32, max_y: &mut i32| {
+        let xi = x.round() as i32;
+        let yi = y.round() as i32;
+        *min_x = (*min_x).min(xi);
+        *max_x = (*max_x).max(xi);
+        *min_y = (*min_y).min(yi);
+        *max_y = (*max_y).max(yi);
+    };
+    if let Some((tx, ty)) = trunk {
+        let mut sub = vec![
+            BranchOp::Move(tx as f32, ty as f32),
+            BranchOp::Line(tx as f32, bus_y as f32),
+            BranchOp::Line(spine_x as f32, bus_y as f32),
+        ];
+        // 去掉重复的零长度段（chip 边正好落在总线上时）
+        sub.dedup_by(|a, b| match (a, b) {
+            (BranchOp::Line(x1, y1), BranchOp::Line(x2, y2)) => x1 == x2 && y1 == y2,
+            _ => false,
+        });
+        note(tx as f32, ty as f32, &mut min_x, &mut max_x, &mut min_y, &mut max_y);
+        note(spine_x as f32, bus_y as f32, &mut min_x, &mut max_x, &mut min_y, &mut max_y);
+        paths.push(sub);
+    }
+    for (_, rc) in choice_rects {
+        let y = (rc.top + rc.bottom) as f32 / 2.0;
+        let end_x = rc.left as f32;
+        let r = radius.min(rc.left - spine_x).max(0) as f32;
+        let spine = spine_x as f32;
+        let bus = bus_y as f32;
+        let corner_start_y = if y > bus { y - r } else { y + r };
+        let sub = vec![
+            BranchOp::Move(spine, bus),
+            BranchOp::Line(spine, corner_start_y),
+            BranchOp::Curve(spine + r, y, spine, y, spine, y),
+            BranchOp::Line(end_x, y),
+        ];
+        note(spine, bus, &mut min_x, &mut max_x, &mut min_y, &mut max_y);
+        note(spine, corner_start_y, &mut min_x, &mut max_x, &mut min_y, &mut max_y);
+        note(spine + r, y, &mut min_x, &mut max_x, &mut min_y, &mut max_y);
+        note(end_x, y, &mut min_x, &mut max_x, &mut min_y, &mut max_y);
+        paths.push(sub);
+    }
+    let bbox = (
+        min_x - margin,
+        min_y - margin,
+        max_x + margin,
+        max_y + margin,
+    );
+    (paths, bbox)
+}
+
+/// 星语分支线宽：`NSBezierPath.lineWidth = 1`（点）→ 96 DPI 下 4/3 逻辑 px，再乘 DPI 比例。
+fn branch_pen_width(s: i32) -> f32 {
+    (4.0 / 3.0) * (s.max(1) as f32) / 100.0
+}
+
+/// 把分支路径画成 GDI+ 路径并描边；`ox/oy` 为坐标平移（蒙版局部坐标用）。
+unsafe fn gp_stroke_branch_paths(
+    api: &GdiPlus,
+    hdc: Hdc,
+    paths: &[Vec<BranchOp>],
+    ox: f32,
+    oy: f32,
+    argb: u32,
+    width: f32,
+) -> bool {
+    let Some(g) = gp_graphics(api, hdc) else {
+        return false;
+    };
+    let mut path: *mut c_void = null::<c_void>() as *mut c_void;
+    if (api.create_path)(GP_FILL_ALTERNATE, &mut path) != 0 || path.is_null() {
+        (api.delete_graphics)(g);
+        return false;
+    }
+    for sub in paths {
+        if sub.len() < 2 {
+            continue;
+        }
+        let BranchOp::Move(sx, sy) = sub[0] else { continue };
+        (api.start_figure)(path);
+        let mut prev = (sx, sy);
+        for op in &sub[1..] {
+            match *op {
+                BranchOp::Move(x, y) => {
+                    prev = (x, y);
+                }
+                BranchOp::Line(x, y) => {
+                    (api.add_path_line)(
+                        path,
+                        prev.0 - ox,
+                        prev.1 - oy,
+                        x - ox,
+                        y - oy,
+                    );
+                    prev = (x, y);
+                }
+                BranchOp::Curve(x, y, c1x, c1y, c2x, c2y) => {
+                    (api.add_path_bezier)(
+                        path,
+                        prev.0 - ox,
+                        prev.1 - oy,
+                        c1x - ox,
+                        c1y - oy,
+                        c2x - ox,
+                        c2y - oy,
+                        x - ox,
+                        y - oy,
+                    );
+                    prev = (x, y);
+                }
+            }
+        }
+    }
+    let mut pen: *mut c_void = null::<c_void>() as *mut c_void;
+    if (api.create_pen)(argb, width.max(1.0), GP_UNIT_PIXEL, &mut pen) == 0 && !pen.is_null() {
+        // 星语 NSBezierPath 默认 miter 拐角
+        (api.set_pen_line_join)(pen, 0);
+        (api.draw_path)(g, pen, path);
+        (api.delete_pen)(pen);
+    }
+    (api.delete_path)(path);
+    (api.delete_graphics)(g);
+    true
+}
+
+/// 画整句面板的树叉分支（星语 `path_` 描边，细线 1 点 + 圆角拐弯）。
+unsafe fn paint_nova_branches(
+    hdc: Hdc,
+    theme: &CandTheme,
+    s: i32,
+    spine_x: i32,
+    bus_y: i32,
+    trunk: Option<(i32, i32)>,
+    choice_rects: &[(usize, PRect)],
+    radius: i32,
+) {
+    let width = branch_pen_width(s);
+    let (paths, bbox) = nova_branch_paths(
+        spine_x,
+        bus_y,
+        trunk,
+        choice_rects,
+        radius,
+        (width.ceil() as i32) + 2,
+    );
+    if paths.is_empty() {
+        return;
+    }
+    let layered = LAYERED_BITS.with(|c| c.get()).is_some();
+    if layered {
+        let (bx, by, ex, ey) = bbox;
+        let (mw, mh) = ((ex - bx).max(1), (ey - by).max(1));
+        if let Some(mask) = mask_dib_new(mw, mh) {
+            let mut drew = false;
+            if let Some(api) = gdiplus() {
+                drew = gp_stroke_branch_paths(
+                    api,
+                    mask.dc,
+                    &paths,
+                    bx as f32,
+                    by as f32,
+                    0xFFFF_FFFF,
+                    width,
+                );
+            }
+            if drew {
+                GdiFlush();
+                let pixels = mask.pixels();
+                composite_layered_mask(bx, by, pixels, mw, mh, theme.nova_branch);
+            } else {
+                // 没有 GDI+：退回实心细线
+                paint_nova_branches_fallback(
+                    hdc,
+                    theme.nova_branch,
+                    spine_x,
+                    bus_y,
+                    trunk,
+                    choice_rects,
+                    (width.round() as i32).max(1),
+                );
+            }
+            mask.finish();
+            return;
+        }
+    } else if let Some(api) = gdiplus() {
+        if gp_stroke_branch_paths(
+            api,
+            hdc,
+            &paths,
+            0.0,
+            0.0,
+            gp_argb(theme.nova_branch),
+            width,
+        ) {
+            return;
+        }
+    }
+    paint_nova_branches_fallback(
+        hdc,
+        theme.nova_branch,
+        spine_x,
+        bus_y,
+        trunk,
+        choice_rects,
+        (width.round() as i32).max(1),
+    );
+}
+
+/// 没有 GDI+ 时的实心细线兜底（直线连接，无圆角拐弯）。
+unsafe fn paint_nova_branches_fallback(
+    hdc: Hdc,
+    color: u32,
+    spine_x: i32,
+    bus_y: i32,
+    trunk: Option<(i32, i32)>,
+    choice_rects: &[(usize, PRect)],
+    thick: i32,
+) {
+    let thick = thick.max(1);
+    if let Some((tx, ty)) = trunk {
+        let (top, bottom) = if ty <= bus_y { (ty, bus_y + thick) } else { (bus_y, ty) };
+        fill_rect(hdc, tx, top, tx + thick, bottom, color);
+        let (l, r) = (tx.min(spine_x), tx.max(spine_x) + thick);
+        fill_rect(hdc, l, bus_y, r, bus_y + thick, color);
+    }
+    let mut lo = i32::MAX;
+    let mut hi = i32::MIN;
+    for (_, rc) in choice_rects {
+        let mid = (rc.top + rc.bottom) / 2;
+        lo = lo.min(mid);
+        hi = hi.max(mid);
+        fill_rect(hdc, spine_x, mid, rc.left, mid + thick, color);
+    }
+    if lo <= hi {
+        let (top, bottom) = (lo.min(bus_y), hi.max(bus_y) + thick);
+        fill_rect(hdc, spine_x, top, spine_x + thick, bottom, color);
+    }
+}
+
 fn alt_line(index: usize, item: &CandAltItem) -> String {
     format!("{}. {}  {:.0}%", index + 1, item.text, item.share * 100.0)
 }
@@ -2016,13 +2520,15 @@ unsafe fn paint_nova_panel(
     upward: bool,
     chrome: bool,
 ) {
-    let m = NovaMetrics::new(font_size, s);
+    let m = NovaMetrics::new_for(font_size, s, theme);
     let chip_pad = m.chip_pad;
-    let link_h = m.link_h;
     let share_h = m.share_h;
     let bus_gap = m.bus_gap;
     let spine_offset = m.spine_offset;
     let branch_indent = m.branch_indent;
+    let show_share = panel.chips.iter().any(|c| c.has_share)
+        || panel.choices.iter().any(|c| c.has_share);
+    let share_row = if show_share { m.share_h } else { 0 };
     // 整句面板没有整窗卡片底（星语 layout.cc: card_ = block_count == 0 && !letters_only）：
     // 只有字母行、词块、备选格各自着色，其余区域透明。
     let _ = chrome;
@@ -2063,7 +2569,8 @@ unsafe fn paint_nova_panel(
             top,
             right,
             bottom,
-            px(6, s),
+            // fill_round 的 radius 是 GDI RoundRect 的直径语义，圆角半径 = radius / 2。
+            m.chip_radius * 2,
             theme.nova_letter_bg,
             theme.nova_letter_bg,
         );
@@ -2143,7 +2650,7 @@ unsafe fn paint_nova_panel(
         } else {
             (block_color(theme, chip.color), theme.nova_chip_text)
         };
-        fill_round(hdc, rc.left, rc.top, rc.right, rc.bottom, px(6, s), bg, bg);
+        fill_round(hdc, rc.left, rc.top, rc.right, rc.bottom, m.chip_radius * 2, bg, bg);
         draw_text(
             hdc,
             fonts.nova_body,
@@ -2160,9 +2667,10 @@ unsafe fn paint_nova_panel(
             } else {
                 PRect::new(rc.left, rc.bottom, rc.right, rc.bottom + share_h)
             };
-            draw_text(
+            draw_text_overlay(
                 hdc,
                 fonts.nova_share,
+                fonts.nova_share_mask,
                 theme.nova_share,
                 share_rc,
                 &share,
@@ -2176,65 +2684,36 @@ unsafe fn paint_nova_panel(
         let first = choice_rects[0].1;
         let last = choice_rects[choice_rects.len() - 1].1;
         let spine_x = first.left - spine_offset;
-        // 向下：总线在第一个备选格上方（紧贴 chip share 下方）；向上：总线在最后一个备选格下方。
-        let bus_y = if upward {
-            last.bottom + bus_gap / 2
-        } else {
-            first.top - bus_gap / 2
-        };
-        if let Some(chip_rc) = panel.choices_chip.and_then(|ci| {
+        let chip_rc = panel.choices_chip.and_then(|ci| {
             chip_rects
                 .iter()
                 .find(|(i, _)| *i == ci)
                 .map(|(_, r)| *r)
-        }) {
-            let start_x = chip_rc.left + branch_indent;
-            if upward {
-                fill_rect(
-                    hdc,
-                    start_x,
-                    bus_y,
-                    start_x + link_h,
-                    chip_rc.top,
-                    theme.nova_branch,
-                );
-            } else {
-                fill_rect(
-                    hdc,
-                    start_x,
-                    chip_rc.bottom,
-                    start_x + link_h,
-                    bus_y + link_h,
-                    theme.nova_branch,
-                );
-            }
-            let lx = start_x.min(spine_x);
-            let rx = start_x.max(spine_x) + link_h;
-            fill_rect(hdc, lx, bus_y, rx, bus_y + link_h, theme.nova_branch);
-        }
-        let last_mid = last.top + last.height() / 2;
-        if upward {
-            fill_rect(
-                hdc,
-                spine_x,
-                last_mid,
-                spine_x + link_h,
-                bus_y + link_h,
-                theme.nova_branch,
-            );
-        } else {
-            fill_rect(
-                hdc,
-                spine_x,
-                bus_y,
-                spine_x + link_h,
-                last_mid,
-                theme.nova_branch,
-            );
-        }
+        });
+        // 总线位置照星语 `tier.Y(ChipHeight + ShareHeight + kBusGap - kBusGap/2)`：
+        // 向下在 share 行下方；向上在 share 行上方（备选列最下面一行的下侧）。
+        let bus_y = match chip_rc {
+            Some(c) if upward => c.top - share_row - bus_gap / 2,
+            Some(c) => c.bottom + share_row + bus_gap / 2,
+            None if upward => last.bottom + bus_gap / 2,
+            None => first.top - bus_gap / 2,
+        };
+        // 主干：从 chip 贴着的那条边（向下 = 底边，向上 = 顶边）走到总线，再横到 spine。
+        let trunk = chip_rc.map(|c| {
+            let start_x = c.left + branch_indent;
+            (start_x, if upward { c.top } else { c.bottom })
+        });
+        paint_nova_branches(
+            hdc,
+            theme,
+            s,
+            spine_x,
+            bus_y,
+            trunk,
+            &choice_rects,
+            m.branch_radius,
+        );
         for (ci, rc) in &choice_rects {
-            let mid = rc.top + rc.height() / 2;
-            fill_rect(hdc, spine_x, mid, rc.left, mid + link_h, theme.nova_branch);
             let Some(ch) = panel.choices.get(*ci) else { continue };
             let bg = if ch.current {
                 theme.nova_blue
@@ -2246,7 +2725,7 @@ unsafe fn paint_nova_panel(
             } else {
                 theme.nova_letter_text
             };
-            fill_round(hdc, rc.left, rc.top, rc.right, rc.bottom, px(5, s), bg, bg);
+            fill_round(hdc, rc.left, rc.top, rc.right, rc.bottom, m.alt_radius * 2, bg, bg);
             let label = format!("{}", ci + 1);
             let lw = measure_text(hdc, fonts.nova_label, &label);
             let num_color = if ch.current {
@@ -2288,9 +2767,10 @@ unsafe fn paint_nova_panel(
                 } else {
                     PRect::new(rc.left, rc.bottom, rc.right, rc.bottom + share_h)
                 };
-                draw_text(
+                draw_text_overlay(
                     hdc,
                     fonts.nova_share,
+                    fonts.nova_share_mask,
                     theme.nova_share,
                     share_rc,
                     &share,
@@ -2834,6 +3314,97 @@ fn _unused_flags() -> u32 {
     DT_SINGLELINE | DT_VCENTER
 }
 
+/// 整句面板主题预览（设置页 / 样式编辑器用）：用真正的整句面板绘制代码画一份
+/// 与星语主题编辑器相同的示例内容（五种词块语义色 + 字母行 + 焦点块备选）。
+/// `(x, y)` 是物理像素起点，`scale` 是 DPI 百分比（100 = 96 DPI），`max_w` 是物理像素宽度上限。
+/// 返回实际绘制的 `(宽, 高)`（物理像素）。
+pub unsafe fn paint_nova_theme_preview(
+    hdc: Hdc,
+    x: i32,
+    y: i32,
+    theme: &CandTheme,
+    scale: i32,
+    font_size: i32,
+    max_w: i32,
+) -> (i32, i32) {
+    let s = scale.max(1);
+    #[allow(clippy::too_many_arguments)]
+    fn chip(
+        text: &str,
+        share: f32,
+        pinned: bool,
+        corrected: bool,
+        uncertain: bool,
+        focused: bool,
+        key_start: usize,
+        key_end: usize,
+        alts: &[(&str, f32)],
+    ) -> NovaChipInput {
+        NovaChipInput {
+            text: text.to_string(),
+            share,
+            has_share: true,
+            pinned,
+            corrected,
+            uncertain,
+            focused,
+            key_start,
+            key_end,
+            alts: alts
+                .iter()
+                .map(|(t, sh)| NovaAltInput {
+                    text: (*t).to_string(),
+                    share: *sh,
+                    from: 0,
+                })
+                .collect(),
+        }
+    }
+    // 自然码：wo mf | mk tm | qu | gs yr | sj bu（与星语 NovaThemeSample.tree 同款内容）
+    let inputs = vec![
+        chip("我们", 0.46, false, false, false, false, 0, 4, &[]),
+        chip("明天", 0.27, false, true, false, false, 4, 8, &[]),
+        chip("去", 0.11, false, false, true, false, 8, 10, &[]),
+        chip("公园", 0.09, true, false, false, false, 10, 14, &[]),
+        chip(
+            "散步",
+            0.71,
+            false,
+            false,
+            false,
+            true,
+            14,
+            18,
+            &[("散布", 0.20), ("三步", 0.10)],
+        ),
+    ];
+    let letters = "womfmktmqugsyrsjbu";
+    let panel = build_nova_panel(letters, letters.len(), &inputs, &[2; 9]);
+    let mut appearance = OverlayAppearance {
+        font_size: if font_size > 0 { font_size } else { 17 },
+        theme: theme.clone(),
+        ..Default::default()
+    };
+    appearance.theme.sanitize_nova_style();
+    let view = CandView {
+        appearance: appearance.clone(),
+        nova_panel: Some(panel),
+        ..Default::default()
+    };
+    let fonts = CandFonts::build(&appearance, s);
+    let dc = MeasureDc::new(&fonts);
+    let layout = layout_cand(&view, s, max_w.max(px(120, s)), &|kind, text| {
+        dc.width(&fonts, kind, text)
+    });
+    let mut old = PointI::default();
+    SetViewportOrgEx(hdc, x, y, &mut old);
+    paint_cand(hdc, &view, &layout, &fonts, &appearance.theme, s, false);
+    SetViewportOrgEx(hdc, old.x, old.y, null::<PointI>() as *mut PointI);
+    drop(dc);
+    fonts.delete();
+    (layout.w, layout.h)
+}
+
 /// 上层把 `FontKind` 转成字体区间测量闭包时用的小工具。
 pub struct LayoutMeasurer {
     pub dc: MeasureDc,
@@ -3368,5 +3939,97 @@ mod tests {
         assert_eq!(segs.len(), 2, "折行后每行各一段");
         assert_eq!(segs[0].0.top, 30 - m.ul_gap);
         assert_eq!(segs[1].0.top, 60 - m.ul_gap);
+    }
+
+    #[test]
+    fn nova_panel_theme_font_size_and_shapes_follow_star_theme() {
+        // 默认主题（font/size=15 点，shape 默认）与旧行为一致。
+        let t = CandTheme::default();
+        assert_eq!(nova_font_sizes_for(17, &t), (20, 18, 14, 12));
+        // 主题 font/size=20 点 → 正文 26.67→27px；letter/label/share 按 0.9/0.68/0.62 缩放。
+        let mut t2 = t.clone();
+        t2.nova_font_size = 20.0;
+        assert_eq!(nova_font_sizes_for(17, &t2), (27, 24, 18, 17));
+        // 形状字段来自星语主题：点 → 4/3 逻辑 px；行高/词块高按字号倍数。
+        t2.nova_edge = 20.0;
+        t2.nova_chip_padding = 12.0;
+        t2.nova_column_gap = 4.0;
+        t2.nova_chip_radius = 10.0;
+        t2.nova_row_height = 1.5;
+        t2.nova_chip_height = 1.6;
+        let m = NovaMetrics::new_for(17, 100, &t2);
+        assert_eq!(m.edge, 27);
+        assert_eq!(m.chip_pad, 16);
+        assert_eq!(m.col_gap, 5);
+        assert_eq!(m.chip_radius, 13);
+        assert_eq!(m.chip_h, 44, "ceil(27 * 1.6)");
+        assert_eq!(m.row_h, 41, "ceil(27 * 1.5)");
+    }
+
+    #[test]
+    fn nova_branch_paths_upward_reach_every_row_from_bus() {
+        // 星语 AddBranch：每一行都从总线 (spine, bus) 起笔，向上画到该行中线再拐进备选格；
+        // 旧实现向上时只从最后一行中线画到总线，上半截 spine 整段缺失。
+        let m = NovaMetrics::new(17, 100);
+        let choices = vec![
+            (0usize, PRect::new(80, 100, 180, 130)),
+            (1, PRect::new(80, 143, 180, 173)),
+            (2, PRect::new(80, 186, 180, 216)),
+        ];
+        let spine_x = 80 - m.spine_offset;
+        let bus_y = 216 + m.bus_gap / 2; // 向上：总线在最后一行下方
+        let (paths, _bbox) = nova_branch_paths(
+            spine_x,
+            bus_y,
+            Some((24, 240)), // chip 顶边在下方
+            &choices,
+            m.branch_radius,
+            2,
+        );
+        assert_eq!(paths.len(), 1 + choices.len(), "主干 + 每行一条分支");
+        // 主干从 chip 顶边到总线再横到 spine
+        assert!(matches!(paths[0][0], BranchOp::Move(x, y) if x == 24.0 && y == 240.0));
+        assert!(matches!(paths[0].last(), Some(BranchOp::Line(x, y)) if *x == spine_x as f32 && *y == bus_y as f32));
+        for (i, (_, rc)) in choices.iter().enumerate() {
+            let sub = &paths[i + 1];
+            assert!(
+                matches!(sub[0], BranchOp::Move(x, y) if x == spine_x as f32 && y == bus_y as f32),
+                "第 {} 行分支必须从总线起笔",
+                i + 1
+            );
+            let mid = (rc.top + rc.bottom) as f32 / 2.0;
+            // 向上：先竖直走到 mid + radius，再圆角拐弯到 (spine+radius, mid)，最后横到备选格左缘
+            let BranchOp::Line(_, corner_y) = sub[1] else {
+                panic!("第二段应为竖线");
+            };
+            assert_eq!(corner_y, mid + m.branch_radius as f32);
+            assert!(matches!(sub[2], BranchOp::Curve(..)));
+            assert!(
+                matches!(sub[3], BranchOp::Line(x, y) if x == rc.left as f32 && y == mid),
+                "水平段应落在备选格左缘中线"
+            );
+        }
+    }
+
+    #[test]
+    fn layered_mask_composites_premultiplied_alpha() {
+        // 透明分层底（黑）上合成 50% 覆盖率的分支线颜色：RGB 预乘、alpha 保留覆盖率。
+        let (w, h) = (4i32, 2i32);
+        let mut buf = vec![0u32; (w * h) as usize];
+        let mask = vec![0u32, 128, 255, 0, 0, 0, 0, 0];
+        unsafe {
+            LAYERED_BITS.with(|c| c.set(Some((buf.as_mut_ptr(), w, h))));
+            composite_layered_mask(0, 0, &mask, 4, 2, 0x0080_8080);
+            LAYERED_BITS.with(|c| c.set(None));
+        }
+        // 第 1 像素 50% 覆盖：alpha=128，RGB ≈ 128*128/255 = 64
+        assert_eq!(buf[1] >> 24, 128);
+        assert_eq!((buf[1] >> 16) & 0xFF, 64);
+        assert_eq!((buf[1] >> 8) & 0xFF, 64);
+        assert_eq!(buf[1] & 0xFF, 64);
+        // 第 2 像素全不透明：alpha=255，颜色 = #808080
+        assert_eq!(buf[2], 0xFF80_8080);
+        // 其余保持透明黑
+        assert_eq!(buf[0], 0);
     }
 }

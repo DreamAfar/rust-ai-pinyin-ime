@@ -24,6 +24,7 @@ use ime_tsf_win::{
     invalidate_tsf_active_cache, is_shell_appcontainer_host, is_tsf_com_registered,
     registered_tip_dll_path, registered_tip_dll_path_x86, send_tsf_ipc,
     CandTheme, CandidateAppearance, CandidateLayout, CandidateMode, CandidateWindowViewModel, ImePersistentConfig,
+    NOVA_COLOR_FIELDS, NOVA_STYLE_FIELDS,
     KeyAction, LocalModelMode, OverlayAppearance, PreeditMode, TsfCandidateOverlay, TsfIpcRequest,
     TsfIpcResponse, TsfNovaAlternative, TsfNovaBlock,
     TsfKeySession, VirtualKey, TSF_IPC_PORT, OverlayPush, WM_APP_TSF_CANCEL_COMPOSITION,
@@ -895,6 +896,8 @@ extern "system" {
         lp_param: *const u8,
     ) -> isize;
     fn ShowWindow(h_wnd: isize, n_cmd_show: i32) -> i32;
+    fn DestroyWindow(h_wnd: isize) -> i32;
+    fn GetDlgItem(h_dlg: isize, n_id_control: i32) -> isize;
     fn MessageBoxW(h_wnd: isize, lp_text: *const u16, lp_caption: *const u16, u_type: u32) -> i32;
     /// 系统提示音：单 Delete 没删到个人记忆时响一下，让用户知道按键没被吃掉却没生效
     fn MessageBeep(u_type: u32) -> i32;
@@ -1307,6 +1310,8 @@ struct FontKey {
     family: String,
     cand: i32,
     pinyin: i32,
+    /// 整句面板正文逻辑字号：主题 `font/size` 改动后必须重建字体
+    nova: i32,
 }
 
 /// 当前生效的候选栏外观（未加载时用默认值）
@@ -1341,10 +1346,21 @@ fn overlay_appearance_from(
 
 /// 候选窗主题：读取配置目录下的 `ime_theme.json`（可选），没有就用默认 token。
 /// 按文件修改时间缓存，用户编辑主题文件后下一次重绘自动生效。
+fn nova_theme_path() -> PathBuf {
+    ImePersistentConfig::default_config_path().with_file_name("ime_theme.json")
+}
+
+static CAND_THEME_CACHE: Mutex<Option<(String, u64, CandTheme)>> = Mutex::new(None);
+
+/// 主题文件被设置界面改写后清掉缓存，下一次读取重新解析。
+fn invalidate_cand_theme_cache() {
+    if let Ok(mut g) = CAND_THEME_CACHE.lock() {
+        *g = None;
+    }
+}
+
 fn cand_theme() -> CandTheme {
-    static CACHE: Mutex<Option<(String, u64, CandTheme)>> = Mutex::new(None);
-    let path = ImePersistentConfig::default_config_path()
-        .with_file_name("ime_theme.json");
+    let path = nova_theme_path();
     let meta = std::fs::metadata(&path).ok();
     let sig = meta
         .as_ref()
@@ -1353,7 +1369,7 @@ fn cand_theme() -> CandTheme {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let pstr = path.to_string_lossy().to_string();
-    if let Ok(g) = CACHE.lock() {
+    if let Ok(g) = CAND_THEME_CACHE.lock() {
         if let Some((p, s, t)) = g.as_ref() {
             if *p == pstr && *s == sig {
                 return t.clone();
@@ -1364,10 +1380,56 @@ fn cand_theme() -> CandTheme {
         .ok()
         .and_then(|txt| CandTheme::from_json(&txt).ok())
         .unwrap_or_default();
-    if let Ok(mut g) = CACHE.lock() {
+    if let Ok(mut g) = CAND_THEME_CACHE.lock() {
         *g = Some((pstr, sig, theme.clone()));
     }
     theme
+}
+
+/// 把整句面板主题写入 `ime_theme.json`，并让字体缓存与候选窗立刻按新样式重建。
+/// 返回是否写盘成功（写盘失败时内存中的主题仍会生效）。
+fn apply_cand_theme(mut theme: CandTheme) -> bool {
+    theme.sanitize_nova_style();
+    let path = nova_theme_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let ok = std::fs::write(&path, theme.to_json()).is_ok();
+    invalidate_cand_theme_cache();
+    // 整句面板字号可能变了：旧字体句柄全部释放，下次绘制按新主题重建
+    if let Ok(mut g) = CAND_FONTS_DYN.lock() {
+        if let Some((_, _, old)) = g.take() {
+            unsafe { old.delete() };
+        }
+    }
+    if let Ok(mut g) = UI_FONTS_DYN.lock() {
+        if let Some((_, old)) = g.take() {
+            unsafe { delete_ui_fonts(&old) };
+        }
+    }
+    ok
+}
+
+/// 删除 `ime_theme.json`，整句面板回到内置默认样式。
+fn reset_cand_theme_file() -> bool {
+    let path = nova_theme_path();
+    let ok = match std::fs::remove_file(&path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    };
+    invalidate_cand_theme_cache();
+    if let Ok(mut g) = CAND_FONTS_DYN.lock() {
+        if let Some((_, _, old)) = g.take() {
+            unsafe { old.delete() };
+        }
+    }
+    if let Ok(mut g) = UI_FONTS_DYN.lock() {
+        if let Some((_, old)) = g.take() {
+            unsafe { delete_ui_fonts(&old) };
+        }
+    }
+    ok
 }
 
 /// 每条候选的注音提示（与 `candidates` 同下标）。
@@ -1465,6 +1527,7 @@ fn font_key(app: &CandidateAppearance) -> FontKey {
         family: app.font_family.clone(),
         cand: app.font_size,
         pinyin: app.preedit_font_size,
+        nova: crate::cand_ui::nova_body_logical_for(app.font_size, &cand_theme()),
     }
 }
 
@@ -1516,7 +1579,8 @@ unsafe fn build_ui_fonts(app: &CandidateAppearance) -> UiFonts {
     let mk = |h: i32, w: i32, face: &Vec<u16>| {
         CreateFontW(h, 0, 0, 0, w, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr())
     };
-    let (nb, nl, nlab, nsh) = crate::cand_ui::nova_font_sizes(app.font_size);
+    let (nb, nl, nlab, nsh) =
+        crate::cand_ui::nova_font_sizes_for(app.font_size, &cand_theme());
     UiFonts {
         pinyin: mk(-app.preedit_font_size, 400, &ui),
         small: mk(-12, 400, &ui),
@@ -1530,7 +1594,7 @@ unsafe fn build_ui_fonts(app: &CandidateAppearance) -> UiFonts {
         nova_body: mk(-nb, 400, &ui),
         nova_letter: mk(-nl, 400, &mono),
         nova_label: mk(-nlab, 400, &mono),
-        nova_share: mk(-nsh, 400, &ui),
+        nova_share: mk(-nsh, 400, &mono),
     }
 }
 
@@ -1941,13 +2005,21 @@ const ID_BTN_SCHEME_SP: isize = 1026;
 const ID_BTN_SCHEME_BASE: isize = 1100;
 /// 「候选与界面」页的子页签：排列 / 字体 / 窗口 / 预编辑 / 接入
 const ID_BTN_CANDTAB_BASE: isize = 1120;
-const CAND_TAB_COUNT: usize = 5;
+const CAND_TAB_COUNT: usize = 6;
 const CAND_TAB_LAYOUT: usize = 0;
 const CAND_TAB_FONT: usize = 1;
 const CAND_TAB_WINDOW: usize = 2;
 const CAND_TAB_PREEDIT: usize = 3;
-const CAND_TAB_ACCESS: usize = 4;
-const CAND_TAB_NAMES: [&str; CAND_TAB_COUNT] = ["模式与排列", "字体与大小", "窗口样式", "预编辑", "接入方式"];
+const CAND_TAB_NOVA: usize = 4;
+const CAND_TAB_ACCESS: usize = 5;
+const CAND_TAB_NAMES: [&str; CAND_TAB_COUNT] = [
+    "模式与排列",
+    "字体与大小",
+    "窗口样式",
+    "预编辑",
+    "整句样式",
+    "接入方式",
+];
 /// 候选词可选字体（显示名, 字体族名）
 const CAND_FONT_FAMILIES: [(&str, &str); 4] = [
     ("微软雅黑", "Microsoft YaHei UI"),
@@ -1998,6 +2070,19 @@ const ID_BTN_UNREG_TSF: isize = 1051;
 const ID_BTN_OPEN_LEX_DIR: isize = 1060;
 const ID_BTN_OPEN_DATA_DIR: isize = 1061;
 const ID_BTN_RESET_ALL: isize = 1062;
+/// 「候选与界面 → 整句样式」页的按钮
+const ID_BTN_OPEN_NOVA_EDITOR: isize = 1063;
+const ID_BTN_RESET_NOVA_THEME: isize = 1064;
+
+// ---- 整句面板样式编辑器（独立窗口）控件 ID ----
+/// 形状/字号参数 `idx` 的步进器：减 = 1300+idx*3，加 = +1，数值文本 = +2
+const ID_NOVA_STYLE_BASE: isize = 1300;
+/// 颜色色块按钮 = 1340+idx，十六进制文本 = 1380+idx
+const ID_NOVA_COLOR_BASE: isize = 1340;
+const ID_NOVA_HEX_BASE: isize = 1380;
+const ID_BTN_NOVA_RESET: isize = 1420;
+const ID_BTN_NOVA_CANCEL: isize = 1421;
+const ID_BTN_NOVA_SAVE: isize = 1422;
 
 /// 「候选与界面」页里成组出现的控件句柄（按子页签切换显隐）
 #[derive(Default, Clone, Copy)]
@@ -5906,6 +5991,21 @@ struct OpenFileNameW {
 #[link(name = "comdlg32")]
 extern "system" {
     fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+    fn ChooseColorW(lpcc: *mut ChooseColorW) -> i32;
+}
+
+/// `CHOOSECOLORW`：系统颜色选择对话框（整句面板颜色编辑用）
+#[repr(C)]
+struct ChooseColorW {
+    l_struct_size: u32,
+    hwnd_owner: isize,
+    h_instance: isize,
+    rgb_result: u32,
+    lp_cust_colors: *mut u32,
+    flags: u32,
+    l_cust_data: isize,
+    lpfn_hook: isize,
+    lp_template_name: *const u16,
 }
 
 /// 弹出系统文件选择框，挑选星语本地模型（.novaplugin 或 .gguf，按文件名/体积自动识别 Lite/Large/Ultra）。
@@ -6926,6 +7026,35 @@ unsafe fn paint_page_cand(hdc: isize, r: &SettingsRes, reg: bool) {
                 394,
                 "双拼下「原始按键」显示 xn hd，「拼音编码」显示 xian hai；全拼模式下两者相同。",
                 T_LINE,
+            );
+        }
+        CAND_TAB_NOVA => {
+            s_card(hdc, 126, 486);
+            s_text(hdc, r.f_heading, C_TEXT, IN_L, 134, IN_R, 154, "整句面板样式", T_LINE);
+            s_text(
+                hdc,
+                r.f_small,
+                C_MUTED,
+                IN_L,
+                158,
+                IN_R,
+                200,
+                "整句输入模式下，字母行、词块、备选格与分支线的字号、圆角、留白、间距和颜色都可以自定义（与星语主题字段一一对应）；也可直接编辑配置目录下的 ime_theme.json。",
+                DT_WORDBREAK,
+            );
+            // 预览底板：星语主题编辑器的预览卡用深色底（0.18 灰）
+            s_round(hdc, IN_L, 206, IN_R, 474, 12, 0x002E2E2E, C_BORDER);
+            let theme = cand_theme();
+            let app = cand_app();
+            let scale_pct = (settings_scale() * 100.0).round().max(100.0) as i32;
+            cand_ui::paint_nova_theme_preview(
+                hdc,
+                sc(IN_L + 12),
+                sc(216),
+                &theme,
+                scale_pct,
+                app.font_size,
+                sc(IN_R - IN_L - 24),
             );
         }
         _ => {
@@ -8503,7 +8632,29 @@ unsafe extern "system" fn wnd_proc_settings(
             );
             tag_tab(preedit_pinyin, CAND_TAB_PREEDIT as u8);
 
-            // 页签 4：接入方式
+            // 页签 4：整句样式
+            let open_nova = btn(
+                "编辑整句面板样式…",
+                IN_L,
+                502,
+                176,
+                34,
+                ID_BTN_OPEN_NOVA_EDITOR,
+                PAGE_CAND,
+            );
+            tag_tab(open_nova, CAND_TAB_NOVA as u8);
+            let reset_nova = btn(
+                "恢复默认整句样式",
+                IN_L + 188,
+                502,
+                152,
+                34,
+                ID_BTN_RESET_NOVA_THEME,
+                PAGE_CAND,
+            );
+            tag_tab(reset_nova, CAND_TAB_NOVA as u8);
+
+            // 页签 5：接入方式
             let mut btn_unreg_tsf = btn("切换到此模式", IN_R - 112, 150, 112, 32, ID_BTN_UNREG_TSF, PAGE_CAND);
             tag_tab(btn_unreg_tsf, CAND_TAB_ACCESS as u8);
             let mut btn_reg_tsf = btn("注册并启用", IN_R - 112, 268, 112, 32, ID_BTN_REG_TSF, PAGE_CAND);
@@ -8935,6 +9086,23 @@ unsafe extern "system" fn wnd_proc_settings(
                 ID_BTN_PREEDIT_SIZE_INC => bump_pending_app(&ctrls.cand, |a| {
                     a.preedit_font_size = a.preedit_font_size.saturating_add(1)
                 }),
+                // ---- 候选与界面：整句面板样式 ----
+                ID_BTN_OPEN_NOVA_EDITOR => {
+                    open_nova_theme_editor(hwnd);
+                }
+                ID_BTN_RESET_NOVA_THEME => {
+                    let ok = reset_cand_theme_file();
+                    sync_ui_windows();
+                    InvalidateRect(hwnd, null(), 0);
+                    set_ctrl_text(
+                        ctrls.lbl_status,
+                        if ok {
+                            "整句面板样式已恢复为默认（已删除 ime_theme.json）。"
+                        } else {
+                            "恢复默认失败：无法删除 ime_theme.json，请检查文件权限。"
+                        },
+                    );
+                }
                 ID_BTN_LOCAL_OFF => apply_local_mode_ui(&ctrls, LocalModelMode::Off),
                 ID_BTN_LOCAL_QWEN => {
                     apply_local_mode_ui(&ctrls, LocalModelMode::QwenRerank);
@@ -9343,6 +9511,504 @@ unsafe extern "system" fn wnd_proc_settings(
     }
 }
 
+// ---------------------------------------------------------------------------
+// 整句面板样式编辑器
+//
+// 照星语 `NovaThemeEditor.swift`：左列按 `NOVA_STYLE_FIELDS`（形状/字号）与
+// `NOVA_COLOR_FIELDS`（颜色）逐项编辑，右侧 `paint_nova_theme_preview` 用真正的
+// 整句面板绘制代码画与星语 `NovaThemeSample.tree` 同款示例；「保存并应用」写
+// `ime_theme.json` 并立刻刷新候选窗。
+// ---------------------------------------------------------------------------
+
+const NOVA_ED_W: i32 = 1000;
+const NOVA_ED_H: i32 = 560;
+/// 形状卡片 / 颜色卡片 / 预览卡片（逻辑坐标）
+const NOVA_ED_SHAPE_CARD: (i32, i32, i32, i32) = (16, 76, 316, 342);
+const NOVA_ED_COLOR_CARD: (i32, i32, i32, i32) = (328, 76, 628, 510);
+const NOVA_ED_PREVIEW_CARD: (i32, i32, i32, i32) = (640, 76, 984, 506);
+
+static NOVA_EDITOR_HWND: AtomicIsize = AtomicIsize::new(0);
+/// 编辑器里尚未保存的主题副本
+static NOVA_EDIT_THEME: Mutex<Option<CandTheme>> = Mutex::new(None);
+
+fn nova_edit_theme() -> CandTheme {
+    NOVA_EDIT_THEME
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(cand_theme)
+}
+
+fn store_nova_edit_theme(theme: &CandTheme) {
+    if let Ok(mut g) = NOVA_EDIT_THEME.lock() {
+        *g = Some(theme.clone());
+    }
+}
+
+fn format_nova_style_value(idx: usize, v: f32) -> String {
+    let unit = NOVA_STYLE_FIELDS.get(idx).map(|f| f.4).unwrap_or("");
+    if unit == "倍" {
+        format!("{:.2}×", v)
+    } else {
+        format!("{:.0} 点", v)
+    }
+}
+
+/// 创建编辑器子控件（只在 WM_CREATE 调一次）
+unsafe fn create_nova_editor_controls(hwnd: isize) {
+    let r = sres();
+    let h_inst = GetModuleHandleW(null());
+    let mk = |cls: &str,
+              text: &str,
+              style: u32,
+              x: i32,
+              y: i32,
+              w: i32,
+              h: i32,
+              id: isize,
+              font: isize|
+     -> isize {
+        let c_w = to_wide(cls);
+        let t_w = to_wide(text);
+        let hc = CreateWindowExW(
+            0,
+            c_w.as_ptr(),
+            t_w.as_ptr(),
+            WS_CHILD | style,
+            sc_settings(x),
+            sc_settings(y),
+            sc_settings(w),
+            sc_settings(h),
+            hwnd,
+            id,
+            h_inst,
+            null(),
+        );
+        SendMessageW(hc, WM_SETFONT, font as usize, 0);
+        hc
+    };
+
+    // 形状与字号：标签 + 「− 数值 +」步进器
+    for (i, (label, _, _, _, _)) in NOVA_STYLE_FIELDS.iter().enumerate() {
+        let y = 112 + i as i32 * 32;
+        let base = ID_NOVA_STYLE_BASE + i as isize * 3;
+        mk("STATIC", label, SS_NOPREFIX, 30, y + 4, 122, 22, 0, r.f_body);
+        mk("BUTTON", "−", BS_OWNERDRAW | WS_TABSTOP, 156, y, 28, 26, base, r.f_body);
+        mk(
+            "STATIC",
+            "",
+            SS_NOPREFIX | 0x0000_0001 /* SS_CENTER */,
+            186,
+            y + 4,
+            58,
+            22,
+            base + 2,
+            r.f_body,
+        );
+        mk("BUTTON", "+", BS_OWNERDRAW | WS_TABSTOP, 246, y, 28, 26, base + 1, r.f_body);
+    }
+
+    // 颜色：标签 + 色块按钮 + #RRGGBB
+    for (i, (label, _)) in NOVA_COLOR_FIELDS.iter().enumerate() {
+        let y = 112 + i as i32 * 30;
+        mk("STATIC", label, SS_NOPREFIX, 342, y + 3, 106, 20, 0, r.f_small);
+        mk(
+            "BUTTON",
+            "",
+            BS_OWNERDRAW | WS_TABSTOP,
+            452,
+            y,
+            40,
+            22,
+            ID_NOVA_COLOR_BASE + i as isize,
+            r.f_body,
+        );
+        mk(
+            "STATIC",
+            "",
+            SS_NOPREFIX,
+            500,
+            y + 3,
+            92,
+            20,
+            ID_NOVA_HEX_BASE + i as isize,
+            r.f_small,
+        );
+    }
+
+    // 底部按钮
+    mk("BUTTON", "恢复默认", BS_OWNERDRAW | WS_TABSTOP, 640, 522, 96, 32, ID_BTN_NOVA_RESET, r.f_body);
+    mk("BUTTON", "取消", BS_OWNERDRAW | WS_TABSTOP, 748, 522, 84, 32, ID_BTN_NOVA_CANCEL, r.f_body);
+    mk("BUTTON", "保存并应用", BS_OWNERDRAW | WS_TABSTOP, 844, 522, 140, 32, ID_BTN_NOVA_SAVE, r.f_body_bold);
+}
+
+/// 把 NOVA_EDIT_THEME 的当前值回填到编辑器控件文本
+unsafe fn refresh_nova_editor_controls(hwnd: isize) {
+    let theme = nova_edit_theme();
+    let fs = cand_app().font_size;
+    for i in 0..NOVA_STYLE_FIELDS.len() {
+        let v = theme.nova_style_value(i, fs);
+        let txt = format_nova_style_value(i, v);
+        set_ctrl_text(GetDlgItem(hwnd, (ID_NOVA_STYLE_BASE + i as isize * 3 + 2) as i32), &txt);
+    }
+    for i in 0..NOVA_COLOR_FIELDS.len() {
+        let hex = CandTheme::color_hex(theme.nova_color_at(i));
+        set_ctrl_text(GetDlgItem(hwnd, (ID_NOVA_HEX_BASE + i as isize) as i32), &hex);
+        let sw = GetDlgItem(hwnd, (ID_NOVA_COLOR_BASE + i as isize) as i32);
+        if sw != 0 {
+            InvalidateRect(sw, null(), 0);
+        }
+    }
+}
+
+unsafe fn paint_nova_editor(hwnd: isize) {
+    let prev_scale = ui_scale();
+    set_ui_scale(settings_scale());
+    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+    let hdc_screen = BeginPaint(hwnd, &mut ps);
+    let hdc = CreateCompatibleDC(hdc_screen);
+    let hbm = CreateCompatibleBitmap(hdc_screen, sc(NOVA_ED_W), sc(NOVA_ED_H));
+    let old_bm = SelectObject(hdc, hbm);
+    SetBkMode(hdc, TRANSPARENT);
+    let r = sres();
+
+    fill_rect_color(hdc, 0, 0, NOVA_ED_W, NOVA_ED_H, C_BG);
+
+    // 标题区
+    s_text(hdc, r.f_title, C_TEXT, 20, 14, NOVA_ED_W - 20, 46, "编辑整句面板样式", T_LINE);
+    s_text(
+        hdc,
+        r.f_small,
+        C_TEXT2,
+        20,
+        48,
+        NOVA_ED_W - 20,
+        70,
+        "字段与星语主题一一对应：字号与形状按「点」计，不随候选词字号缩放；修改后右侧实时预览。",
+        T_LINE,
+    );
+
+    // 形状与字号卡片
+    {
+        let (l, t, rr, b) = NOVA_ED_SHAPE_CARD;
+        s_round(hdc, l, t, rr, b, 12, C_CARD, C_BORDER);
+        s_text(hdc, r.f_heading, C_TEXT, l + 14, t + 8, rr - 14, t + 28, "形状与字号", T_LINE);
+    }
+    // 颜色卡片
+    {
+        let (l, t, rr, b) = NOVA_ED_COLOR_CARD;
+        s_round(hdc, l, t, rr, b, 12, C_CARD, C_BORDER);
+        s_text(hdc, r.f_heading, C_TEXT, l + 14, t + 8, rr - 14, t + 28, "颜色", T_LINE);
+    }
+    // 预览卡片（深色底，同星语 NovaPreviewCard）
+    {
+        let (l, t, rr, b) = NOVA_ED_PREVIEW_CARD;
+        s_round(hdc, l, t, rr, b, 12, C_CARD, C_BORDER);
+        s_text(hdc, r.f_heading, C_TEXT, l + 14, t + 8, rr - 14, t + 28, "预览", T_LINE);
+        s_round(hdc, 650, 112, 974, 496, 10, 0x002E2E2E, 0x002E2E2E);
+        let theme = nova_edit_theme();
+        let app = cand_app();
+        let scale_pct = (settings_scale() * 100.0).round().max(100.0) as i32;
+        cand_ui::paint_nova_theme_preview(
+            hdc,
+            sc(662),
+            sc(124),
+            &theme,
+            scale_pct,
+            app.font_size,
+            sc(300),
+        );
+    }
+
+    // 底栏
+    fill_rect_color(hdc, 0, 512, NOVA_ED_W, 513, C_BORDER);
+    s_text(
+        hdc,
+        r.f_small,
+        C_MUTED,
+        20,
+        524,
+        628,
+        554,
+        "提示：字号显示为候选词字号对应的默认点数；点 − / + 后固定为所选点数，「恢复默认」回到自动跟随。颜色点色块后用系统调色板选择。",
+        DT_WORDBREAK,
+    );
+
+    BitBlt(hdc_screen, 0, 0, sc(NOVA_ED_W), sc(NOVA_ED_H), hdc, 0, 0, SRCCOPY);
+    SelectObject(hdc, old_bm);
+    DeleteObject(hbm);
+    DeleteDC(hdc);
+    EndPaint(hwnd, &ps);
+    set_ui_scale(prev_scale);
+}
+
+unsafe fn nova_editor_draw_item(dis: &DRAWITEMSTRUCT) {
+    let prev_scale = ui_scale();
+    set_ui_scale(settings_scale());
+    let r = sres();
+    let hdc = dis.hdc;
+    let rc = RECT {
+        left: to_logical(dis.rc_item.left),
+        top: to_logical(dis.rc_item.top),
+        right: to_logical(dis.rc_item.right),
+        bottom: to_logical(dis.rc_item.bottom),
+    };
+    let id = dis.ctl_id as isize;
+    let pressed = dis.item_state & ODS_SELECTED != 0;
+    SetBkMode(hdc, TRANSPARENT);
+    fill_rect_struct(hdc, &rc, C_CARD);
+
+    // 颜色色块
+    if (ID_NOVA_COLOR_BASE..ID_NOVA_COLOR_BASE + NOVA_COLOR_FIELDS.len() as isize).contains(&id) {
+        let idx = (id - ID_NOVA_COLOR_BASE) as usize;
+        let theme = nova_edit_theme();
+        let col = theme.nova_color_at(idx);
+        let border = if pressed { C_ACCENT } else { C_INPUT_BORDER };
+        s_round(hdc, rc.left, rc.top, rc.right, rc.bottom, 6, col, border);
+        if pressed {
+            s_round(hdc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1, 5, col, border);
+        }
+        set_ui_scale(prev_scale);
+        return;
+    }
+
+    // 步进器「−」「+」与普通按钮
+    let is_stepper = (ID_NOVA_STYLE_BASE..ID_NOVA_STYLE_BASE + NOVA_STYLE_FIELDS.len() as isize * 3)
+        .contains(&id)
+        && ((id - ID_NOVA_STYLE_BASE) % 3) != 2;
+    let primary = id == ID_BTN_NOVA_SAVE;
+    let (fill, border, fg, font) = if is_stepper {
+        if pressed {
+            (C_PRESSED, C_INPUT_BORDER, C_TEXT, r.f_body_bold)
+        } else {
+            (C_CARD, C_INPUT_BORDER, C_TEXT, r.f_body_bold)
+        }
+    } else if primary {
+        if pressed {
+            (C_ACCENT_DARK, C_ACCENT_DARK, C_CARD, r.f_body_bold)
+        } else {
+            (C_ACCENT, C_ACCENT, C_CARD, r.f_body_bold)
+        }
+    } else if pressed {
+        (C_PRESSED, C_INPUT_BORDER, C_TEXT, r.f_body)
+    } else {
+        (C_CARD, C_INPUT_BORDER, C_TEXT, r.f_body)
+    };
+    s_round(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, fill, border);
+    let text = get_window_text_string(dis.hwnd_item);
+    s_text(hdc, font, fg, rc.left + 4, rc.top, rc.right - 4, rc.bottom, &text, T_CENTER);
+    set_ui_scale(prev_scale);
+}
+
+unsafe extern "system" fn wnd_proc_nova_editor(
+    hwnd: isize,
+    msg: u32,
+    w_param: usize,
+    l_param: isize,
+) -> isize {
+    match msg {
+        WM_CREATE => {
+            create_nova_editor_controls(hwnd);
+            refresh_nova_editor_controls(hwnd);
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            paint_nova_editor(hwnd);
+            0
+        }
+        WM_DRAWITEM => {
+            if l_param != 0 {
+                nova_editor_draw_item(&*(l_param as *const DRAWITEMSTRUCT));
+            }
+            1
+        }
+        WM_CTLCOLORSTATIC => {
+            SetBkColor(w_param as isize, C_CARD);
+            SetTextColor(w_param as isize, C_TEXT2);
+            sres().br_white
+        }
+        WM_COMMAND => {
+            let id = (w_param & 0xFFFF) as isize;
+            let notify_code = (w_param >> 16) & 0xFFFF;
+            if notify_code != BN_CLICKED && notify_code != BN_DOUBLECLICKED {
+                return 0;
+            }
+            match id {
+                // 形状/字号步进器
+                id if (ID_NOVA_STYLE_BASE
+                    ..ID_NOVA_STYLE_BASE + NOVA_STYLE_FIELDS.len() as isize * 3)
+                    .contains(&id) =>
+                {
+                    let rel = (id - ID_NOVA_STYLE_BASE) as usize;
+                    let idx = rel / 3;
+                    let which = rel % 3;
+                    if which == 2 {
+                        return 0;
+                    }
+                    let Some((_, min, max, step, _)) = NOVA_STYLE_FIELDS.get(idx).copied() else {
+                        return 0;
+                    };
+                    let mut theme = nova_edit_theme();
+                    let fs = cand_app().font_size;
+                    let cur = theme.nova_style_value(idx, fs);
+                    let delta = if which == 0 { -step } else { step };
+                    let mut next = cur + delta;
+                    next = if step < 1.0 {
+                        (next * 20.0).round() / 20.0
+                    } else {
+                        next.round()
+                    };
+                    next = next.clamp(min, max);
+                    theme.set_nova_style_value(idx, next);
+                    store_nova_edit_theme(&theme);
+                    refresh_nova_editor_controls(hwnd);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                // 颜色色块：系统调色板
+                id if (ID_NOVA_COLOR_BASE
+                    ..ID_NOVA_COLOR_BASE + NOVA_COLOR_FIELDS.len() as isize)
+                    .contains(&id) =>
+                {
+                    let idx = (id - ID_NOVA_COLOR_BASE) as usize;
+                    let mut theme = nova_edit_theme();
+                    let cur = theme.nova_color_at(idx);
+                    let mut custom: [u32; 16] = [0; 16];
+                    let mut cc = ChooseColorW {
+                        l_struct_size: std::mem::size_of::<ChooseColorW>() as u32,
+                        hwnd_owner: hwnd,
+                        h_instance: GetModuleHandleW(null()),
+                        rgb_result: cur,
+                        lp_cust_colors: custom.as_mut_ptr(),
+                        // CC_RGBINIT | CC_FULLOPEN | CC_ANYCOLOR
+                        flags: 0x0000_0001 | 0x0000_0002 | 0x0000_0100,
+                        l_cust_data: 0,
+                        lpfn_hook: 0,
+                        lp_template_name: null(),
+                    };
+                    if ChooseColorW(&mut cc) != 0 {
+                        theme.set_nova_color_at(idx, cc.rgb_result);
+                        store_nova_edit_theme(&theme);
+                        refresh_nova_editor_controls(hwnd);
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                }
+                ID_BTN_NOVA_RESET => {
+                    let mut theme = nova_edit_theme();
+                    theme.reset_nova_style_and_colors();
+                    store_nova_edit_theme(&theme);
+                    refresh_nova_editor_controls(hwnd);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                ID_BTN_NOVA_SAVE => {
+                    let theme = nova_edit_theme();
+                    let ok = apply_cand_theme(theme);
+                    sync_ui_windows();
+                    let (settings_hwnd, lbl) = GLOBAL_STATE
+                        .lock()
+                        .ok()
+                        .and_then(|g| {
+                            g.as_ref()
+                                .map(|st| (st.hwnd_settings, st.settings_ctrls.lbl_status))
+                        })
+                        .unwrap_or((0, 0));
+                    if lbl != 0 {
+                        set_ctrl_text(
+                            lbl,
+                            if ok {
+                                "整句面板样式已保存并生效（写入 ime_theme.json）。"
+                            } else {
+                                "整句面板样式已生效，但写入 ime_theme.json 失败，请检查磁盘权限。"
+                            },
+                        );
+                    }
+                    if settings_hwnd != 0 {
+                        InvalidateRect(settings_hwnd, null(), 0);
+                    }
+                    DestroyWindow(hwnd);
+                }
+                // IDCANCEL（Esc）与「取消」按钮
+                2 | ID_BTN_NOVA_CANCEL => {
+                    DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            NOVA_EDITOR_HWND.store(0, Ordering::Relaxed);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+    }
+}
+
+/// 打开（或重新聚焦）整句面板样式编辑器
+unsafe fn open_nova_theme_editor(owner: isize) {
+    let existing = NOVA_EDITOR_HWND.load(Ordering::Relaxed);
+    if existing != 0 && IsWindow(existing) != 0 {
+        store_nova_edit_theme(&cand_theme());
+        refresh_nova_editor_controls(existing);
+        InvalidateRect(existing, null(), 0);
+        ShowWindow(existing, SW_SHOW);
+        SetForegroundWindow(existing);
+        return;
+    }
+    store_nova_edit_theme(&cand_theme());
+    let class = to_wide("RustAiGlobalImeNovaEditorV1");
+    let style = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    let mut wr = RECT {
+        left: 0,
+        top: 0,
+        right: sc_settings(NOVA_ED_W),
+        bottom: sc_settings(NOVA_ED_H),
+    };
+    AdjustWindowRectEx(&mut wr, style, 0, WS_EX_APPWINDOW);
+    let (ow, oh) = (wr.right - wr.left, wr.bottom - wr.top);
+    // 以设置窗为中心
+    let mut rc_owner = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let (mut px, mut py) = (0, 0);
+    if owner != 0 && GetWindowRect(owner, &mut rc_owner) != 0 {
+        px = rc_owner.left + (rc_owner.right - rc_owner.left - ow) / 2;
+        py = rc_owner.top + (rc_owner.bottom - rc_owner.top - oh) / 2;
+    } else if let Some((pw, ph)) = primary_physical_size() {
+        px = (pw - ow) / 2;
+        py = (ph - oh) / 2;
+    }
+    let prev_dpi_ctx = set_thread_dpi_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let hwnd = CreateWindowExW(
+        WS_EX_APPWINDOW,
+        class.as_ptr(),
+        to_wide("编辑整句面板样式").as_ptr(),
+        style,
+        px.max(0),
+        py.max(0),
+        ow,
+        oh,
+        owner,
+        0,
+        GetModuleHandleW(null()),
+        null(),
+    );
+    if prev_dpi_ctx != 0 {
+        set_thread_dpi_context(prev_dpi_ctx);
+    }
+    if hwnd != 0 {
+        NOVA_EDITOR_HWND.store(hwnd, Ordering::Relaxed);
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let is_self_test = args.iter().any(|a| a == "--self-test");
@@ -9586,6 +10252,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         RegisterClassExW(&wc_settings);
 
+        let editor_class = to_wide("RustAiGlobalImeNovaEditorV1");
+        let wc_editor = WNDCLASSEXW {
+            cb_size: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 3,
+            lpfn_wnd_proc: wnd_proc_nova_editor,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance,
+            h_icon: h_icon_big,
+            h_cursor,
+            hbr_background: CreateSolidBrush(C_BG),
+            lpsz_menu_name: null(),
+            lpsz_class_name: editor_class.as_ptr(),
+            h_icon_sm,
+        };
+        RegisterClassExW(&wc_editor);
+
         // 候选窗按物理像素渲染：先把线程切到 PER_MONITOR_AWARE_V2 再创建窗口，窗口的
         // DPI 感知在创建那一刻定下来；建完立刻切回未感知上下文，状态栏与设置窗逻辑不变。
         // 否则 200% 缩放下整句面板的 1x 分层位图会被系统最近邻放大 2 倍，文字发虚带锯齿。
@@ -9738,6 +10421,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+            // 整句样式编辑器（独立顶层窗）也要支持 Tab 切换焦点、Esc 关闭
+            let editor_hwnd = NOVA_EDITOR_HWND.load(Ordering::Relaxed);
+            if editor_hwnd != 0
+                && IsWindowVisible(editor_hwnd) != 0
+                && IsDialogMessageW(editor_hwnd, &mut msg) != 0
+            {
+                continue;
+            }
             // 让设置窗口支持 Tab 切换焦点、Esc 关闭等标准对话框键盘行为
             if hwnd_settings != 0 && IsDialogMessageW(hwnd_settings, &mut msg) != 0 {
                 continue;

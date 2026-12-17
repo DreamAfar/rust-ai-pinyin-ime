@@ -115,6 +115,20 @@ pub struct CandTheme {
     /// 星语整句面板：未被词块覆盖的字母（暗灰）。
     #[serde(with = "hex_color")]
     pub nova_letter_dim: u32,
+    /// 星语主题 `font/size`（点）：整句面板正文字号。`0` 表示跟随候选词字号设置。
+    pub nova_font_size: f32,
+    /// 星语主题 `shape/chip_radius`（点）：词块、备选格、字母行底板的圆角。
+    pub nova_chip_radius: f32,
+    /// 星语主题 `shape/edge`（点）：面板四周留白。
+    pub nova_edge: f32,
+    /// 星语主题 `shape/chip_padding`（点）：词块左右留白。
+    pub nova_chip_padding: f32,
+    /// 星语主题 `shape/column_gap`（点）：词块间距。
+    pub nova_column_gap: f32,
+    /// 星语主题 `shape/row_height`：行高是字号的几倍。
+    pub nova_row_height: f32,
+    /// 星语主题 `shape/chip_height`：词块高是字号的几倍。
+    pub nova_chip_height: f32,
 }
 
 impl Default for CandTheme {
@@ -153,9 +167,48 @@ impl Default for CandTheme {
             nova_letter_bg: rgb(0x29, 0x29, 0x29),  // 字母行底同 alt_fill
             nova_letter_text: rgb(0xff, 0xff, 0xff),// primary 白
             nova_letter_dim: rgb(0x9e, 0x9e, 0x9e), // dim #9e9e9e 未覆盖字母
+            // 星语主题默认（nova-ui/src/theme.cc NovaUITheme 构造 / themes/dark.yaml）：
+            // font/size = 15 点（96 DPI 下 20px，与候选词默认字号 17px 对应）；0 = 自动。
+            nova_font_size: 0.0,
+            nova_chip_radius: 6.0,  // shape/chip_radius
+            nova_edge: 10.0,        // shape/edge
+            nova_chip_padding: 8.0, // shape/chip_padding
+            nova_column_gap: 12.0,  // shape/column_gap
+            nova_row_height: 1.5,   // shape/row_height
+            nova_chip_height: 1.6,  // shape/chip_height
         }
     }
 }
+
+/// 星语主题 `theme.cc` 的数值字段范围（编辑器/校验共用，照搬 kFields）。
+/// `(标签, 最小, 最大, 步长, 单位)`，顺序与 `CandTheme::nova_style_value` / `set_nova_style_value` 一致。
+pub const NOVA_STYLE_FIELDS: [(&str, f32, f32, f32, &str); 7] = [
+    ("字号", 10.0, 40.0, 1.0, "点"),
+    ("词块圆角", 0.0, 16.0, 1.0, "点"),
+    ("四周留白", 2.0, 30.0, 1.0, "点"),
+    ("词块左右留白", 2.0, 24.0, 1.0, "点"),
+    ("词块间距", 0.0, 40.0, 1.0, "点"),
+    ("行高", 1.1, 2.5, 0.05, "倍"),
+    ("词块高度", 1.1, 2.5, 0.05, "倍"),
+];
+
+/// 整句面板可编辑的颜色字段（照星语 `colors/*` 字段表，另含本输入法独立的字母行底色）。
+/// 顺序与 `CandTheme::nova_color_at` / `set_nova_color_at` 一致。
+pub const NOVA_COLOR_FIELDS: [(&str, &str); 13] = [
+    ("普通词块", "普通词块"),
+    ("改过的词", "Nova 结合上下文改过的词"),
+    ("拿不准的词", "多在打错键时出现"),
+    ("选过的词", "用户选过的词"),
+    ("词块上的字", "词块上的文字"),
+    ("焦点词块", "也是字母行光标的颜色"),
+    ("焦点上的字", "焦点词块上的文字"),
+    ("备选格", "备选格的底色"),
+    ("字母行底色", "原始字母行的底色"),
+    ("文字", "备选、字母行里的字"),
+    ("次要文字", "序号、没盖到的字母"),
+    ("词频比例", "词块下面的百分数"),
+    ("分支线", "备选分支连线"),
+];
 
 impl CandTheme {
     /// 从 JSON 文本解析主题；缺失字段回落到默认值。
@@ -165,6 +218,151 @@ impl CandTheme {
 
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_default()
+    }
+
+    /// 把形状/字号参数钳到星语主题允许的范围，非法值回落默认。
+    pub fn sanitize_nova_style(&mut self) {
+        let d = Self::default();
+        let fix = |v: f32, min: f32, max: f32, fallback: f32| -> f32 {
+            if !v.is_finite() {
+                fallback
+            } else {
+                v.clamp(min, max)
+            }
+        };
+        // 字号 0 = 跟随候选词字号；其余按星语范围 10..40 点。
+        self.nova_font_size = if !self.nova_font_size.is_finite() {
+            0.0
+        } else if self.nova_font_size <= 0.0 {
+            0.0
+        } else {
+            self.nova_font_size.clamp(10.0, 40.0)
+        };
+        self.nova_chip_radius = fix(self.nova_chip_radius, 0.0, 16.0, d.nova_chip_radius);
+        self.nova_edge = fix(self.nova_edge, 2.0, 30.0, d.nova_edge);
+        self.nova_chip_padding =
+            fix(self.nova_chip_padding, 2.0, 24.0, d.nova_chip_padding);
+        self.nova_column_gap = fix(self.nova_column_gap, 0.0, 40.0, d.nova_column_gap);
+        self.nova_row_height = fix(self.nova_row_height, 1.1, 2.5, d.nova_row_height);
+        self.nova_chip_height = fix(self.nova_chip_height, 1.1, 2.5, d.nova_chip_height);
+    }
+
+    /// 读取第 `idx` 个可编辑形状/字号参数（0..NOVA_STYLE_FIELDS.len()）。
+    /// 字号为 `0`（跟随候选词字号）时返回由 `candidate_font_size` 推导出的等效点数。
+    pub fn nova_style_value(&self, idx: usize, candidate_font_size: i32) -> f32 {
+        match idx {
+            0 => {
+                if self.nova_font_size > 0.0 {
+                    self.nova_font_size
+                } else {
+                    let fs = if candidate_font_size > 0 { candidate_font_size } else { 17 };
+                    let body_px = ((fs * 20 + 8) / 17).max(12) as f32;
+                    (body_px * 3.0 / 4.0).round()
+                }
+            }
+            1 => self.nova_chip_radius,
+            2 => self.nova_edge,
+            3 => self.nova_chip_padding,
+            4 => self.nova_column_gap,
+            5 => self.nova_row_height,
+            _ => self.nova_chip_height,
+        }
+    }
+
+    /// 写回第 `idx` 个形状/字号参数，按星语字段范围钳制。
+    pub fn set_nova_style_value(&mut self, idx: usize, value: f32) {
+        if !value.is_finite() {
+            return;
+        }
+        let Some((_, min, max, _, _)) = NOVA_STYLE_FIELDS.get(idx).copied() else {
+            return;
+        };
+        let v = value.clamp(min, max);
+        match idx {
+            0 => self.nova_font_size = v,
+            1 => self.nova_chip_radius = v,
+            2 => self.nova_edge = v,
+            3 => self.nova_chip_padding = v,
+            4 => self.nova_column_gap = v,
+            5 => self.nova_row_height = v,
+            6 => self.nova_chip_height = v,
+            _ => {}
+        }
+    }
+
+    /// 读取第 `idx` 个可编辑颜色（0..NOVA_COLOR_FIELDS.len()）。
+    pub fn nova_color_at(&self, idx: usize) -> u32 {
+        match idx {
+            0 => self.nova_blue,
+            1 => self.nova_purple,
+            2 => self.nova_orange,
+            3 => self.nova_green,
+            4 => self.nova_chip_text,
+            5 => self.nova_focus,
+            6 => self.nova_focus_text,
+            7 => self.nova_alt_fill,
+            8 => self.nova_letter_bg,
+            9 => self.nova_letter_text,
+            10 => self.nova_letter_dim,
+            11 => self.nova_share,
+            _ => self.nova_branch,
+        }
+    }
+
+    /// 写回第 `idx` 个可编辑颜色（`color` 为 Windows COLORREF 0x00BBGGRR）。
+    pub fn set_nova_color_at(&mut self, idx: usize, color: u32) {
+        let c = color & 0x00FF_FFFF;
+        match idx {
+            0 => self.nova_blue = c,
+            1 => self.nova_purple = c,
+            2 => self.nova_orange = c,
+            3 => self.nova_green = c,
+            4 => self.nova_chip_text = c,
+            5 => self.nova_focus = c,
+            6 => self.nova_focus_text = c,
+            7 => self.nova_alt_fill = c,
+            8 => self.nova_letter_bg = c,
+            9 => self.nova_letter_text = c,
+            10 => self.nova_letter_dim = c,
+            11 => self.nova_share = c,
+            12 => self.nova_branch = c,
+            _ => {}
+        }
+    }
+
+    /// `#RRGGBB` 文本（供编辑器显示）。
+    pub fn color_hex(color: u32) -> String {
+        format!(
+            "#{:02X}{:02X}{:02X}",
+            color & 0xFF,
+            (color >> 8) & 0xFF,
+            (color >> 16) & 0xFF
+        )
+    }
+
+    /// 把整句面板的字号/形状参数与 13 个颜色恢复为星语默认主题值（通用 token 不动）。
+    pub fn reset_nova_style_and_colors(&mut self) {
+        let d = Self::default();
+        self.nova_blue = d.nova_blue;
+        self.nova_purple = d.nova_purple;
+        self.nova_orange = d.nova_orange;
+        self.nova_green = d.nova_green;
+        self.nova_focus = d.nova_focus;
+        self.nova_chip_text = d.nova_chip_text;
+        self.nova_focus_text = d.nova_focus_text;
+        self.nova_alt_fill = d.nova_alt_fill;
+        self.nova_share = d.nova_share;
+        self.nova_branch = d.nova_branch;
+        self.nova_letter_bg = d.nova_letter_bg;
+        self.nova_letter_text = d.nova_letter_text;
+        self.nova_letter_dim = d.nova_letter_dim;
+        self.nova_font_size = d.nova_font_size;
+        self.nova_chip_radius = d.nova_chip_radius;
+        self.nova_edge = d.nova_edge;
+        self.nova_chip_padding = d.nova_chip_padding;
+        self.nova_column_gap = d.nova_column_gap;
+        self.nova_row_height = d.nova_row_height;
+        self.nova_chip_height = d.nova_chip_height;
     }
 }
 
@@ -189,5 +387,65 @@ mod tests {
     #[test]
     fn bad_hex_is_rejected() {
         assert!(CandTheme::from_json(r#"{"bg":"red"}"#).is_err());
+    }
+
+    #[test]
+    fn star_theme_shape_fields_default_and_roundtrip() {
+        let t = CandTheme::default();
+        // 星语 theme.cc 默认值（themes/dark.yaml）
+        assert_eq!(t.nova_chip_radius, 6.0);
+        assert_eq!(t.nova_edge, 10.0);
+        assert_eq!(t.nova_chip_padding, 8.0);
+        assert_eq!(t.nova_column_gap, 12.0);
+        assert_eq!(t.nova_row_height, 1.5);
+        assert_eq!(t.nova_chip_height, 1.6);
+        let mut edited = t.clone();
+        edited.nova_chip_radius = 10.0;
+        edited.nova_edge = 14.0;
+        edited.nova_font_size = 18.0;
+        let back = CandTheme::from_json(&edited.to_json()).unwrap();
+        assert_eq!(back, edited);
+        // 旧主题文件（只有颜色）仍能解析，新字段取默认
+        let old = CandTheme::from_json(r##"{"nova_blue":"#112233"}"##).unwrap();
+        assert_eq!(old.nova_edge, t.nova_edge);
+        assert_eq!(old.nova_blue, 0x332211);
+    }
+
+    #[test]
+    fn star_style_value_setters_clamp_and_font_size_auto() {
+        let mut t = CandTheme::default();
+        // 字号 0 = 跟随候选词字号：17px → 正文 20px → 15 点
+        assert_eq!(t.nova_style_value(0, 17), 15.0);
+        assert_eq!(t.nova_style_value(0, 24), 21.0);
+        t.set_nova_style_value(0, 99.0);
+        assert_eq!(t.nova_font_size, 40.0);
+        t.set_nova_style_value(1, 99.0);
+        assert_eq!(t.nova_chip_radius, 16.0);
+        t.set_nova_style_value(5, 0.1);
+        assert_eq!(t.nova_row_height, 1.1);
+        t.sanitize_nova_style();
+        assert_eq!(t.nova_chip_height, 1.6);
+        // 颜色读写
+        t.set_nova_color_at(12, 0x112233);
+        assert_eq!(t.nova_branch, 0x112233);
+        assert_eq!(t.nova_color_at(12), 0x112233);
+        assert_eq!(CandTheme::color_hex(0x332211), "#112233");
+    }
+
+    #[test]
+    fn reset_nova_style_and_colors_keeps_general_tokens() {
+        let mut t = CandTheme::default();
+        t.accent = 0x0011_2233;
+        t.nova_blue = 0x0000_FF00;
+        t.nova_branch = 0x00FF_0000;
+        t.nova_edge = 25.0;
+        t.nova_font_size = 22.0;
+        t.reset_nova_style_and_colors();
+        let d = CandTheme::default();
+        assert_eq!(t.nova_blue, d.nova_blue);
+        assert_eq!(t.nova_branch, d.nova_branch);
+        assert_eq!(t.nova_edge, d.nova_edge);
+        assert_eq!(t.nova_font_size, d.nova_font_size);
+        assert_eq!(t.accent, 0x0011_2233, "通用 token 不受重置影响");
     }
 }

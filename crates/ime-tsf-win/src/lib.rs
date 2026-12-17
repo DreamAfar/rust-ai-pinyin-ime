@@ -28,7 +28,7 @@ pub use inproc_ui::{
     OverlayPush, UI_PROTOCOL_VERSION, WM_APP_TSF_OVERLAY_PUSH, WM_APP_TSF_OVERLAY_REGISTER,
     WM_APP_TSF_UI_VERSION,
 };
-pub use cand_theme::CandTheme;
+pub use cand_theme::{CandTheme, NOVA_COLOR_FIELDS, NOVA_STYLE_FIELDS};
 
 pub use ime_session::{
     detect_scene_from_process, CandidateAppearance, CandidateLayout, CandidateMode,

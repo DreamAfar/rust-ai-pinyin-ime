@@ -189,7 +189,7 @@ struct OverlayState {
     /// 共享候选栏字体组合（拼音 / 候选 / 序号 / 整句标签 / 图标 / 箭头）。
     fonts: CandFonts,
     /// 当前字体对应的 (字体族, scale, 候选字号, 预编辑字号)；任一变化就重建字体。
-    font_key: (String, i32, i32, i32),
+    font_key: (String, i32, i32, i32, i32),
     /// 当前窗口的 DPI 百分比（96 DPI = 100）。窗口尺寸按它放大，字体和所有
     /// 绘制坐标也必须按它放大，否则高 DPI 下窗口巨大、内容却挤在左上角。
     scale: i32,
@@ -213,7 +213,7 @@ impl Default for OverlayState {
             anchor_locked: false,
             overlay: TsfCandidateOverlay::default(),
             fonts: CandFonts::default(),
-            font_key: (String::new(), 0, 0, 0),
+            font_key: (String::new(), 0, 0, 0, 0),
             scale: 100,
             layout_max_w: 0,
             layered: false,
@@ -410,6 +410,7 @@ unsafe fn refresh_fonts(state: &mut OverlayState, scale: i32) {
         scale,
         app.font_size,
         app.preedit_font_size,
+        cand_ui::nova_body_logical_for(app.font_size, &app.theme),
     );
     if state.font_key == key && state.fonts.cand != 0 {
         return;
@@ -645,7 +646,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             if let Ok(mut state) = OVERLAY.lock() {
                 unsafe { state.fonts.delete() };
                 state.fonts = CandFonts::default();
-                state.font_key = (String::new(), 0, 0, 0);
+                state.font_key = (String::new(), 0, 0, 0, 0);
                 state.hwnd = 0;
                 state.host_anchor_valid = false;
                 state.anchor_locked = false;
