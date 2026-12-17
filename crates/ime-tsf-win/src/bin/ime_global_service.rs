@@ -2737,6 +2737,29 @@ unsafe fn get_foreground_exe_name() -> String {
     exe_name
 }
 
+/// 按 PID 查询可执行文件名（取不到时返回空串）。
+unsafe fn exe_name_for_pid(pid: u32) -> String {
+    if pid == 0 {
+        return String::new();
+    }
+    let h_proc = OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+    if h_proc == 0 {
+        return String::new();
+    }
+    let mut buf = [0u16; 512];
+    let mut size = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(h_proc, 0, buf.as_mut_ptr(), &mut size);
+    CloseHandle(h_proc);
+    if ok == 0 || size == 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..size as usize])
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
 /// 当前焦点是否是 Win32 密码输入框（`ES_PASSWORD`）。是则输入法完全放行，不拦截、不记忆。
 /// 注：浏览器/Electron 等自绘控件无法通过此方式识别。
 unsafe fn focus_is_password_field() -> bool {
@@ -4829,6 +4852,16 @@ unsafe extern "system" fn wnd_proc_cand(
                         .any(|(h, v)| *h == new_hwnd && *v >= INPROC_UI_MIN_VERSION)
                 })
                 .unwrap_or(false);
+            // 开始菜单 / 搜索（SearchHost 等 AppContainer 壳层宿主）的窗口处于 DWM Immersive 带，
+            // 高于所有普通 topmost 窗口：服务浮窗一旦与面板重叠就一定被盖在背后。
+            // 这类宿主即使运行的是旧版进程内 DLL，也必须让它接管绘制（旧版只是面板样式略旧，
+            // 但位置正确且可见）；等宿主进程重启后自然换成新版 DLL。
+            let shell_host = {
+                let pid_exe = exe_name_for_pid(new_pid);
+                let fg_exe = get_foreground_exe_name();
+                is_shell_appcontainer_host(&pid_exe) || is_shell_appcontainer_host(&fg_exe)
+            };
+            let ui_supported = ui_supported || shell_host;
             if !ui_supported {
                 if let Ok(mut regs) = INPROC_REGS.lock() {
                     regs.retain(|(pid, hwnd, _)| *pid != new_pid || *hwnd != new_hwnd);

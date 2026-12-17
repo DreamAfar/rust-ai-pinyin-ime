@@ -258,6 +258,11 @@ begin
        '/F /IM "ime-global-service.exe"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'),
        '/F /IM "AI拼音输入法桌面体验台.exe"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // 开始菜单 / 搜索宿主常驻运行并映射着旧版 TSF DLL：不结束它，安装后开始菜单
+  // 仍会用旧 DLL（协议版本不匹配会被服务判为过期），候选栏无法显示在开始菜单之上。
+  // 结束它之后下次打开开始菜单会自动拉起并加载新 DLL。
+  Exec(ExpandConstant('{sys}\taskkill.exe'),
+       '/F /IM "SearchHost.exe"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
