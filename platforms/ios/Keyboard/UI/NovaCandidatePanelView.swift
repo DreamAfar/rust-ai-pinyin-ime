@@ -19,7 +19,6 @@ private func novaPercent(_ confidence: Float) -> String {
 private final class NovaChip: UIControl {
     let textLabel = UILabel()
     let shareLabel = UILabel()
-    private var focused = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -36,7 +35,6 @@ private final class NovaChip: UIControl {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func configure(_ block: IMECandidateBlock, font: UIFont, shareFont: UIFont) {
-        focused = block.focused
         textLabel.text = block.text
         textLabel.font = font
         shareLabel.text = novaPercent(block.confidence)

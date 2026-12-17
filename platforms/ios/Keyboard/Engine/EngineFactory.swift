@@ -114,6 +114,7 @@ final class PassthroughEngine: IMEEngine {
 
     func handle(_ key: IMEKey) -> IMEResult { key == .toggleChineseEnglish ? .update(.idle) : .passThrough }
     func selectCandidate(at globalIndex: Int) -> IMEResult { .passThrough }
+    func pickNovaChoice(visibleIndex: Int, start: Int, end: Int, from: Int, text: String) -> IMEResult { .passThrough }
     func candidates(from offset: Int, count: Int) -> [IMECandidate] { [] }
     func tapSyllable(at index: Int) -> IMEResult { .passThrough }
     func commitFullSentence() -> IMEResult { .passThrough }
