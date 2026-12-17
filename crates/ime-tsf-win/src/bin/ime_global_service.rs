@@ -3938,6 +3938,16 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                     let vk = req.vk;
                     st.shift_tap_armed = false;
 
+                    // 用 DLL 在宿主进程内读到的光标前文本刷新 AI 整句打分的上文。
+                    // 每次 key_down 都刷新：切换输入框 / 删除文字后能及时跟上，避免用陈旧上文。
+                    // 密码框不读文本（DLL 侧已跳过上报），这里保持会话自身历史即可。
+                    if !req.text_before.is_empty() {
+                        st.session.set_context_before_cursor(&req.text_before);
+                    } else {
+                        // 宿主确实读到空文档（如清空后的输入框）：清掉旧上文，回落到会话自身历史。
+                        st.session.clear_context_before_cursor();
+                    }
+
                     let (caret_x, caret_y) = tsf_point_to_service_coords(req.caret_x, req.caret_y);
                     let caret_valid = is_plausible_tsf_caret_point(caret_x, caret_y);
                     debug_log_caret(&format!(
@@ -10052,6 +10062,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         caret_y: 0,
                         exe_name: String::new(),
                         pid: std::process::id(),
+                        text_before: String::new(),
                     });
                     for _ in 0..30 {
                         std::thread::sleep(Duration::from_millis(50));
@@ -10075,6 +10086,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             caret_y: 0,
                             exe_name: String::new(),
                             pid: std::process::id(),
+                            text_before: String::new(),
                         });
                         let cls = to_wide("RustAiGlobalImeStatusPillV1");
                         let hwnd_existing = FindWindowW(cls.as_ptr(), null());

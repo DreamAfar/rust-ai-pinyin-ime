@@ -119,6 +119,11 @@ final class MockEngine: IMEEngine {
         }
     }
 
+    /// 假引擎不模拟星语词块：整句样式在 UI 测试里只验证切换与布局，替换动作走普通选词
+    func pickNovaChoice(visibleIndex: Int, start: Int, end: Int, from: Int, text: String) -> IMEResult {
+        selectCandidate(at: visibleIndex)
+    }
+
     func selectCandidate(at globalIndex: Int) -> IMEResult {
         guard isComposing else { return .passThrough }
         let ranked = rankedCandidates()

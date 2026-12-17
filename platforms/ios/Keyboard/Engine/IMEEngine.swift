@@ -67,6 +67,26 @@ struct IMECandidate: Decodable, Equatable {
     var pronunciationHint: String? = nil
 }
 
+/// 星语式词块的一个备选。`from` 是句内字符下标，交给引擎时要夹在所属词块的 start..end 内。
+struct IMECandidateAlternative: Decodable, Equatable {
+    let text: String
+    let confidence: Float
+    let from: Int?
+}
+
+/// 星语式词块。语义色由绑定决定，界面不要自己算置信度。
+struct IMECandidateBlock: Decodable, Equatable {
+    let text: String
+    let start: Int
+    let end: Int
+    let confidence: Float
+    let pinned: Bool
+    let focused: Bool
+    let corrected: Bool
+    let uncertain: Bool
+    var alternatives: [IMECandidateAlternative] = []
+}
+
 /// 整句预览里的一段：(文字, 是否已被用户选定锁定)。Rust 侧是元组，JSON 里是 ["文字", true]
 struct IMESentencePart: Decodable, Equatable {
     let text: String
@@ -113,6 +133,8 @@ struct IMEView: Decodable, Equatable {
     var totalCandidates = 0
     /// 当前页的候选
     var visibleCandidates: [IMECandidate] = []
+    /// 与 visibleCandidates 一一对应的星语式词块；传统候选下每项为空数组
+    var candidateBlocks: [[IMECandidateBlock]] = []
     /// 当前页内的高亮下标
     var selectedCandidateIndex = 0
     /// 实时整句预览
@@ -148,6 +170,9 @@ protocol IMEEngine: AnyObject {
     func handle(_ key: IMEKey) -> IMEResult
     /// 点选候选。index 是全部候选里的下标（pageIndex * pageSize + 页内下标，与 candidates(from:count:) 的下标一致）
     func selectCandidate(at globalIndex: Int) -> IMEResult
+    /// 选整句面板里某个词块的备选。start/end 是词块在整句里的字符区间，
+    /// from 是备选起始下标（引擎会夹到 start..end），覆盖整段时直接上屏。
+    func pickNovaChoice(visibleIndex: Int, start: Int, end: Int, from: Int, text: String) -> IMEResult
     /// 取全部候选里的 [offset, offset + count)，不改变引擎状态（不翻页）。候选栏「加载更多」用它，
     /// 引擎始终停在第 0 页，空格上屏的就是用户看到的第一个候选。超出范围的部分不返回，空闲时返回空数组
     func candidates(from offset: Int, count: Int) -> [IMECandidate]

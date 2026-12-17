@@ -7,6 +7,12 @@ protocol KeyboardViewDelegate: AnyObject {
     func keyboardView(_ keyboardView: KeyboardView, didSelectArcFanAction action: IMESettings.SwipeAction)
     /// 扇形菜单高亮格变化（换格才振一次）
     func keyboardViewDidChangeArcFanCell(_ keyboardView: KeyboardView)
+    /// 扇形候选态：高亮到某一格（0..9），控制器据此把该备选实时预览到整句上
+    func keyboardView(_ keyboardView: KeyboardView, didHighlightArcFanChoice slot: Int)
+    /// 扇形候选态：抬手落在某一格（0..9），控制器据此真正替换焦点块
+    func keyboardView(_ keyboardView: KeyboardView, didSelectArcFanChoice slot: Int)
+    /// 扇形候选态：抬手落在空格/扇环外，取消替换并还原预览
+    func keyboardViewDidCancelArcFanChoice(_ keyboardView: KeyboardView)
     /// 有键被按下（用于按键音、触感）
     func keyboardViewDidTouchDownKey(_ keyboardView: KeyboardView)
     /// 长按空格进入 / 退出触控板光标控制模式
@@ -28,6 +34,9 @@ protocol KeyboardViewDelegate: AnyObject {
 extension KeyboardViewDelegate {
     func keyboardView(_ keyboardView: KeyboardView, didSelectArcFanAction action: IMESettings.SwipeAction) {}
     func keyboardViewDidChangeArcFanCell(_ keyboardView: KeyboardView) {}
+    func keyboardView(_ keyboardView: KeyboardView, didHighlightArcFanChoice slot: Int) {}
+    func keyboardView(_ keyboardView: KeyboardView, didSelectArcFanChoice slot: Int) {}
+    func keyboardViewDidCancelArcFanChoice(_ keyboardView: KeyboardView) {}
     func keyboardView(_ keyboardView: KeyboardView, didChangeTrackpadActive active: Bool) {}
     func keyboardView(_ keyboardView: KeyboardView, didMoveCursorBy offset: Int) {}
     func keyboardView(_ keyboardView: KeyboardView, didSlideDelete steps: Int) {}
@@ -63,9 +72,12 @@ final class KeyboardView: UIView {
         var arcFanEnabled = false
         /// 扇形两圈十格各绑什么动作（内圈五格在前）
         var arcFanActions: [IMESettings.SwipeAction] = []
-        /// 扇形格子底色不透明度 0–1
-        var arcFanBackgroundAlpha: CGFloat = 0.8
-    }
+    /// 扇形格子底色不透明度 0–1
+    var arcFanBackgroundAlpha: CGFloat = 0.8
+    /// 扇形候选态：非空时十格显示焦点块的备选文字（而非动作表），最多 10 个。
+    /// 由控制器在有焦点块且候选样式为整句星语时填入；空表示普通动作菜单。
+    var arcFanTitles: [String] = []
+}
 
     weak var delegate: KeyboardViewDelegate?
     /// 放大气泡，由外层视图持有（要画到候选栏上面去）
@@ -184,7 +196,9 @@ final class KeyboardView: UIView {
             ? Self.composingTrackpadStepWidth
             : KeyboardTouchTracker.defaultTrackpadStepWidth
         // 空格弧滑：开关、判向位移（键盘高度的 20%）都随设置与布局走
-        touchTracker.arcFanEnabled = newConfig.arcFanEnabled && newConfig.arcFanActions.count == 10
+        // 候选态十格用备选标题，动作态十格用动作表；各自满十格才允许弹菜单
+        touchTracker.arcFanEnabled = newConfig.arcFanEnabled
+            && max(newConfig.arcFanActions.count, newConfig.arcFanTitles.count) == 10
         touchTracker.arcFanActivationDistance = max(20, bounds.height * 0.2)
         if rowsChanged {
             cancelAllTouches()
@@ -558,12 +572,21 @@ final class KeyboardView: UIView {
         }
         let point = outcome.arcFanPoint ?? .zero
         let cell = SpaceArcFanLayout.cell(at: point, side: side, geometry: geometry)
+        let choiceMode = !config.arcFanTitles.isEmpty
         if outcome.arcFanEndedSide != nil {
             if let cell = cell {
                 let slot = cell.ring * SpaceArcFanLayout.cellsPerRing + cell.index
-                if slot < config.arcFanActions.count {
+                if choiceMode {
+                    if slot < config.arcFanTitles.count {
+                        delegate?.keyboardView(self, didSelectArcFanChoice: slot)
+                    } else {
+                        delegate?.keyboardViewDidCancelArcFanChoice(self)
+                    }
+                } else if slot < config.arcFanActions.count {
                     delegate?.keyboardView(self, didSelectArcFanAction: config.arcFanActions[slot])
                 }
+            } else if choiceMode {
+                delegate?.keyboardViewDidCancelArcFanChoice(self)
             }
             hideArcFan()
             return
@@ -571,7 +594,17 @@ final class KeyboardView: UIView {
         // 换格才振一次：同一格内移动不重复反馈
         if cell != arcFanHighlight {
             arcFanHighlight = cell
-            if cell != nil { delegate?.keyboardViewDidChangeArcFanCell(self) }
+            if cell != nil {
+                delegate?.keyboardViewDidChangeArcFanCell(self)
+                if choiceMode {
+                    let slot = cell!.ring * SpaceArcFanLayout.cellsPerRing + cell!.index
+                    if slot < config.arcFanTitles.count {
+                        delegate?.keyboardView(self, didHighlightArcFanChoice: slot)
+                    }
+                }
+            } else if choiceMode {
+                delegate?.keyboardViewDidCancelArcFanChoice(self)
+            }
         }
         arcFanMenu.highlight(cell)
         notifyArcFanStatus()
@@ -589,6 +622,14 @@ final class KeyboardView: UIView {
             return
         }
         let slot = cell.ring * SpaceArcFanLayout.cellsPerRing + cell.index
+        if !config.arcFanTitles.isEmpty {
+            guard slot < config.arcFanTitles.count, !config.arcFanTitles[slot].isEmpty else {
+                onArcFanStatusChange?(.cancel)
+                return
+            }
+            onArcFanStatusChange?(.action(config.arcFanTitles[slot]))
+            return
+        }
         guard slot < config.arcFanActions.count,
               let title = config.arcFanActions[slot].shortTitle, !title.isEmpty else {
             onArcFanStatusChange?(.cancel)
@@ -599,7 +640,9 @@ final class KeyboardView: UIView {
 
     private func redrawArcFan() {
         guard let geometry = arcFanGeometry, let side = arcFanSide else { return }
-        let titles = config.arcFanActions.map { $0.shortTitle ?? "" }
+        let titles = config.arcFanTitles.isEmpty
+            ? config.arcFanActions.map { $0.shortTitle ?? "" }
+            : config.arcFanTitles
         arcFanMenu.configure(side: side, geometry: geometry, titles: titles,
                              backgroundAlpha: config.arcFanBackgroundAlpha,
                              highlighted: arcFanHighlight)

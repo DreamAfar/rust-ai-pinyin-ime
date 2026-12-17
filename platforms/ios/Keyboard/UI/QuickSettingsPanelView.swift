@@ -7,6 +7,8 @@ enum QuickSettingsToggle: CaseIterable {
     case typoCorrection
     case keyClickSound
     case haptics
+    /// 候选样式：经典候选栏 / 星语整句词块，点一下循环切换
+    case candidateStyle
     /// 音节栏显示拼音（关掉是显示按键）。全拼下两者一样，开了也没变化
     case syllablePinyin
     /// 空格弧形上滑扇形菜单
@@ -255,6 +257,11 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         configure(.toggle(.haptics), icon: "hand.tap", title: "触感反馈",
                   isOn: s.haptics, dimmed: s.haptics && !newState.hasFullAccess, compact: compact)
         // 全拼下按键就是拼音，这一格开着也不会有什么变化，压暗提示一下
+        // 候选样式：磁贴标题直接写当前样式，亮起表示星语整句词块
+        configure(.toggle(.candidateStyle),
+                  icon: s.candidateStyle.icon,
+                  title: s.candidateStyle.title,
+                  isOn: s.candidateStyle == .nova, dimmed: false, compact: compact)
         configure(.toggle(.syllablePinyin),
                   icon: s.syllableDisplay == .pinyin ? "textformat.abc" : "keyboard",
                   title: s.syllableDisplay == .pinyin ? "拼音音节" : "按键音节",

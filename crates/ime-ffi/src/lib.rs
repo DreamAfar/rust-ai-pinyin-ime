@@ -57,7 +57,8 @@ use std::time::{Duration, Instant, SystemTime};
 /// 4：新增 `ime_engine_forget_candidate`、`ime_engine_clear_user_dict`（删除个人记忆）
 /// 5：新增星语式进程内整句生成 `ime_engine_load_nova` / `ime_engine_unload_nova` /
 /// `ime_engine_nova_loaded`。Nova 与 LlmScorer 互斥占用同一本地模型槽位（iOS 内存限制）
-pub const IME_FFI_ABI_VERSION: i32 = 5;
+/// 6：视图 JSON 新增 `candidate_blocks`（词块与备选），新增 `ime_engine_pick_nova_choice`
+pub const IME_FFI_ABI_VERSION: i32 = 6;
 
 pub const IME_KEY_CHAR: i32 = 0;
 pub const IME_KEY_SPACE: i32 = 1;
@@ -523,6 +524,24 @@ impl ImeEngine {
         self.finish(&session, KeyAction::EatAndUpdateUi(view))
     }
 
+    /// 选整句面板里某个词块的备选：`from` 是句内字符下标，`alt_text` 是备选文字。
+    /// 覆盖整段输入时直接上屏，否则把覆盖的那段锁进 `pinned_segments` 并重算整句。
+    pub fn pick_nova_choice(
+        &self,
+        visible_idx: usize,
+        start: usize,
+        end: usize,
+        from: usize,
+        alt_text: &str,
+    ) -> String {
+        let mut session = self.session();
+        if !session.is_composing() || alt_text.is_empty() {
+            return self.finish(&session, KeyAction::PassThrough);
+        }
+        let action = session.pick_nova_choice(visible_idx, start, end, from, alt_text);
+        self.finish(&session, action)
+    }
+
     /// 把当前整句预览上屏。没有输入时放行；正在输入时一定上屏：
     /// 解码不出整句时（在已选定的多音节片段里再次改选之后可能出现「没有任何候选」），
     /// 退回「已选定的词 + 剩余字母原样上屏」，与回车相同
@@ -915,14 +934,10 @@ impl ImeEngine {
         if !Self::nova_supported() {
             return Err("当前构建未包含进程内 Nova 支持".to_string());
         }
-        // beam_width=0 表示平台默认：iOS 键盘扩展内存吃紧，用小 beam 降低加载 / 推理峰值；
-        // 桌面用星语默认的 20。iOS 上即便调用方传了更大的值，load_for_nova 也会再收紧到 12。
-        #[cfg(target_os = "ios")]
-        let default_beam = 8;
-        #[cfg(not(target_os = "ios"))]
-        let default_beam = 20;
+        // beam_width=0 表示默认：PC 与 iOS 统一用星语活跃敲键值 20，保证同一模型 + 同一上文的
+        // 候选构造在两端一致。内存峰值交给 Swift 侧的分级回退兜底，不再靠缩小 beam 省内存。
         let width = if beam_width == 0 {
-            default_beam
+            20
         } else {
             beam_width.clamp(1, 32)
         };
@@ -1470,6 +1485,38 @@ pub unsafe extern "C" fn ime_engine_tap_syllable(
 /// 忘掉第 `visible_index` 个当前页内候选对应的个人记忆（桌面上单 Delete、触屏上长按删词），
 /// 删到后按新词库重算候选。返回新视图 JSON（用 `ime_string_free` 释放）；不在组合中时返回当前视图。
 ///
+/// 选整句面板里焦点词块的备选。`visible_idx` 是当前页内候选下标，`start/end` 是词块在整句里的
+/// 字符区间，`from` 是备选起始字符下标（引擎会夹到 `start..end`），`alt_text` 必须是 UTF-8。
+/// 返回动作信封 JSON，用 `ime_string_free` 释放；参数非法或不在组合中时返回当前视图的 update。
+///
+/// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针；`alt_text` 必须是 NULL 或以 NUL 结尾的 UTF-8 字符串
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_pick_nova_choice(
+    engine: *mut ime_engine,
+    visible_idx: u32,
+    start: u32,
+    end: u32,
+    from: u32,
+    alt_text: *const c_char,
+) -> *mut c_char {
+    // SAFETY: 调用方保证指针有效
+    let Some(text) = (unsafe { borrow_str(alt_text) }) else {
+        return into_c_string(pass_json());
+    };
+    unsafe {
+        call_json(engine, pass_json, |e| {
+            e.pick_nova_choice(
+                visible_idx as usize,
+                start as usize,
+                end as usize,
+                from as usize,
+                text,
+            )
+        })
+    }
+}
+
 /// # Safety
 /// `engine` 必须是 NULL 或有效的引擎指针
 #[no_mangle]
@@ -2142,5 +2189,50 @@ mod tests {
         *lock_ignoring_poison(&callbacks.chooser) = None;
         callbacks.fire_chooser(7, &ChooserEvent::Cancel { id: 3 });
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn view_json_exposes_nova_blocks_with_alternatives() {
+        let mut vm = ime_session::CandidateWindowViewModel::default();
+        vm.candidate_blocks = vec![vec![ime_session::CandidateBlockView {
+            text: "我们".to_string(),
+            start: 0,
+            end: 2,
+            confidence: 0.8,
+            alternatives: vec![ime_session::CandidateBlockAlternative {
+                text: "咱".to_string(),
+                confidence: 0.2,
+                from: Some(1),
+            }],
+            ..Default::default()
+        }]];
+        let json: serde_json::Value =
+            serde_json::from_str(&view::view_json(&vm)).expect("view json");
+        let block = &json["candidate_blocks"][0][0];
+        assert_eq!(block["text"], "我们");
+        assert_eq!(block["alternatives"][0]["text"], "咱");
+        assert_eq!(block["alternatives"][0]["from"], 1);
+    }
+
+    #[test]
+    fn pick_nova_choice_rejects_out_of_range_without_panicking() {
+        let engine = engine();
+        type_letters(&engine, "wom");
+        let alt = CString::new("咱").unwrap();
+        let raw = unsafe {
+            ime_engine_pick_nova_choice(
+                &engine as *const ImeEngine as *mut ImeEngine,
+                99,
+                99,
+                99,
+                99,
+                alt.as_ptr(),
+            )
+        };
+        assert!(!raw.is_null());
+        let json: serde_json::Value =
+            serde_json::from_str(&unsafe { CString::from_raw(raw) }.to_string_lossy())
+                .expect("envelope json");
+        assert_eq!(json["action"], "update");
     }
 }

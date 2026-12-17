@@ -37,7 +37,11 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     /// UIScrollView / UICollectionView / SwiftUI 视图树。
     private(set) var stripIfLoaded: CompositionStripView?
     private(set) var barIfLoaded: CandidateBarView?
+    /// 星语整句候选：词块行与备选浮层。两者都按需懒加载，且只在候选样式切到「整句星语」时出现
+    private(set) var novaBarIfLoaded: NovaCandidatePanelView?
+    private(set) var novaOverlayIfLoaded: NovaChoiceOverlayView?
     private(set) var gridIfLoaded: CandidateGridView?
+    private var novaStyleActive = false
     private(set) var symbolPanelIfLoaded: SymbolPanelView?
     private(set) var settingsPanelIfLoaded: QuickSettingsPanelView?
     private(set) var voicePanelIfLoaded: VoiceInputPanelView?
@@ -114,6 +118,33 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         onCreateBar?(created)
         setNeedsLayout()
         return created
+    }
+
+    var novaBar: NovaCandidatePanelView {
+        if let existing = novaBarIfLoaded { return existing }
+        let created = NovaCandidatePanelView()
+        novaBarIfLoaded = created
+        insertSubview(created, belowSubview: preview)
+        setNeedsLayout()
+        return created
+    }
+
+    var novaOverlay: NovaChoiceOverlayView {
+        if let existing = novaOverlayIfLoaded { return existing }
+        let created = NovaChoiceOverlayView()
+        novaOverlayIfLoaded = created
+        insertSubview(created, belowSubview: preview)
+        setNeedsLayout()
+        return created
+    }
+
+    /// 候选样式切换：经典候选栏与星语词块行互斥，切回经典或离开组字态时收起备选浮层。
+    func setCandidateStyle(_ style: IMESettings.CandidateStyle, composing: Bool) {
+        novaStyleActive = style == .nova
+        let showNova = novaStyleActive && composing
+        barIfLoaded?.isHidden = showNova
+        novaBarIfLoaded?.isHidden = !showNova
+        if !showNova { novaOverlayIfLoaded?.close() }
     }
 
     var grid: CandidateGridView {
@@ -376,6 +407,19 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             height: max(0, top - editorHeight - stripHeight - 1)
         )
         barIfLoaded?.horizontalInset = barInset
+
+        // 星语词块行与经典候选栏同框同高；备选浮层盖住音节行 + 候选行，但不改变键盘高度
+        let candidateFrame = CGRect(
+            x: 0,
+            y: editorHeight + stripHeight + 1,
+            width: contentWidth,
+            height: max(0, top - editorHeight - stripHeight - 1)
+        )
+        novaBarIfLoaded?.frame = candidateFrame
+        novaBarIfLoaded?.horizontalInset = barInset
+        novaOverlayIfLoaded?.frame = CGRect(
+            x: 0, y: editorHeight, width: contentWidth, height: max(0, top - editorHeight))
+        novaOverlayIfLoaded?.horizontalInset = barInset
 
         let expandX = width - barInset - Self.edgeInset - Self.expandColumnWidth
         // 展开 / 折叠按钮也是 48×48 正方形，在顶部条里垂直居中

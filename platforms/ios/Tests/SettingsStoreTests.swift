@@ -80,6 +80,17 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertLessThan(scales[1].multiplier, scales[2].multiplier)
     }
 
+    /// 候选样式默认经典；快捷设置切到星语整句后要能写进 settings.json 再读回来
+    func testCandidateStyleDefaultsToClassicAndRoundTrips() throws {
+        let decoded = try JSONDecoder().decode(IMESettings.self, from: Data("{}".utf8))
+        XCTAssertEqual(decoded.candidateStyle, .classic)
+
+        var settings = IMESettings()
+        settings.candidateStyle = .nova
+        let data = try JSONEncoder().encode(settings)
+        XCTAssertEqual(try JSONDecoder().decode(IMESettings.self, from: data).candidateStyle, .nova)
+    }
+
     /// 音节栏默认显示按键（双拼下 `ua` 就是手指刚按下去的那个键），可切到拼音
     func testSyllableDisplayDefaultsToKeys() throws {
         let decoded = try JSONDecoder().decode(IMESettings.self, from: Data("{}".utf8))

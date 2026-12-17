@@ -122,6 +122,19 @@ final class RustEngine: IMEEngine {
         return result(ime_engine_select_candidate(handle, UInt32(clamping: globalIndex)))
     }
 
+    func pickNovaChoice(visibleIndex: Int, start: Int, end: Int, from: Int, text: String) -> IMEResult {
+        guard visibleIndex >= 0, start >= 0, end > start else { return .update(currentView()) }
+        return text.withCString { pointer in
+            result(ime_engine_pick_nova_choice(
+                handle,
+                UInt32(clamping: visibleIndex),
+                UInt32(clamping: start),
+                UInt32(clamping: end),
+                UInt32(clamping: max(start, from)),
+                pointer))
+        }
+    }
+
     func candidates(from offset: Int, count: Int) -> [IMECandidate] {
         guard offset >= 0, count > 0,
               let data = take(ime_engine_candidates(handle, UInt32(clamping: offset), UInt32(clamping: count))) else {

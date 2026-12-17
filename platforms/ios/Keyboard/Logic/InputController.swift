@@ -666,6 +666,20 @@ final class InputController {
         apply(engine.selectCandidate(at: globalIndex))
     }
 
+    /// 整句样式里点备选：把词块的字符区间和备选起点交给引擎锁段 / 上屏。
+    func pickNovaChoice(visibleIndex: Int, block: IMECandidateBlock,
+                        alternative: IMECandidateAlternative) {
+        drainPendingLetters()
+        guard let engine, engine.isComposing, block.end > block.start else { return }
+        let from = alternative.from.map { max(block.start, min($0, block.end - 1)) } ?? block.start
+        apply(engine.pickNovaChoice(
+            visibleIndex: visibleIndex,
+            start: block.start,
+            end: block.end,
+            from: from,
+            text: alternative.text))
+    }
+
     func tapSyllable(at index: Int) {
         drainPendingLetters()
         guard let engine, engine.isComposing else { return }

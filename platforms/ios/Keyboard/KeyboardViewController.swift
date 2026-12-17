@@ -763,6 +763,12 @@ final class KeyboardViewController: UIInputViewController {
     /// 打字热路径的合帧渲染闸门：`input.onChange` 高频触发，这里把它并进下一个 runloop，
     /// 让按键解码与画面重绘之间留出给触摸事件派发的空档。已排过就不再重复排队。
     private var renderScheduled = false
+    /// 整句样式里展开的备选属于哪个词块；每次输入重绘都收起，避免整句变了还留着旧备选
+    private var novaOpenedBlock: Int?
+    /// 扇形候选态：十格 → 焦点块备选的映射。render 时按当前焦点块重建，弧滑期间保持不变。
+    private var arcFanChoices: [(block: Int, alternative: IMECandidateAlternative)] = []
+    /// 扇形候选态正在预览的格（nil = 无预览），松手/取消后清空
+    private var arcFanPreviewSlot: Int?
 
     private func scheduleRender() {
         guard !renderScheduled else { return }
@@ -781,6 +787,7 @@ final class KeyboardViewController: UIInputViewController {
         let landscape = rootView.landscape
         let unfolded = rootView.unfolded
         let split = settings.splitKeyboardActive(unfolded: unfolded, landscape: landscape)
+        let novaStyleEnabled = settings.candidateStyle == .nova
 
         var config = KeyboardView.Config()
         config.page = page
@@ -800,6 +807,19 @@ final class KeyboardViewController: UIInputViewController {
         config.arcFanEnabled = settings.spaceArcFanEnabled
         config.arcFanActions = settings.spaceArcFanActions
         config.arcFanBackgroundAlpha = CGFloat(settings.spaceArcFanBackgroundPercent) / 100
+        // 扇形候选态：整句样式 + 焦点块有备选时，十格显示该块备选；空格补齐（空串格不响应）。
+        // 弧滑期间不重算：arcFanChoices 在菜单弹出后由 render 冻结，松手才用旧映射落库。
+        arcFanChoices = []
+        arcFanPreviewSlot = nil
+        if novaStyleEnabled && composing,
+           let focus = novaBlocks().enumerated().first(where: { $0.element.focused }),
+           !focus.element.alternatives.isEmpty {
+            let alts = Array(focus.element.alternatives.prefix(10))
+            arcFanChoices = alts.enumerated().map { (focus.offset, $0.element) }
+            config.arcFanTitles = alts.map { $0.text } + Array(repeating: "", count: 10 - alts.count)
+        } else {
+            config.arcFanTitles = []
+        }
         // 空格键右上角角标：中文下报当前拼音方案（全拼 / 小鹤…），英文下报「英文」。
         // 设置还没从磁盘读回来时先留空，免得把默认的全拼名闪一下再改
         config.schemeBadge = chinese ? (hasLoadedSettings ? settings.shuangpin.badgeTitle : nil) : "英文"
@@ -810,9 +830,14 @@ final class KeyboardViewController: UIInputViewController {
         config.memoryBadge = showsMemoryUsage ? KeyboardMemory.badgeText : nil
         rootView.keyboard.apply(config)
 
+        // 候选样式由快捷设置切换：经典候选栏 / 星语整句词块行，两者同框不同时可见
+        novaOpenedBlock = nil
+        rootView.setCandidateStyle(settings.candidateStyle, composing: composing)
+
         // 候选字号：候选栏和展开网格各存一份，两个都只在自己已经建出来时更新
         let candidateScale = CGFloat(settings.candidateFontScale.multiplier)
         rootView.barIfLoaded?.setFontScale(candidateScale)
+        rootView.novaBarIfLoaded?.setFontScale(candidateScale)
         rootView.gridIfLoaded?.setFontScale(candidateScale)
 
         rootView.isComposing = composing
@@ -827,7 +852,14 @@ final class KeyboardViewController: UIInputViewController {
             rootView.strip.show(
                 CompositionModel(view: input.view, display: settings.syllableDisplay),
                 landscape: landscape)
-            rootView.bar.show(pager.candidates, hasMore: pager.hasMore, landscape: landscape)
+            if novaStyleEnabled {
+                let panel = rootView.novaBar
+                panel.delegate = self
+                panel.show(novaBlocks(),
+                           landscape: landscape, openedBlock: nil)
+            } else {
+                rootView.bar.show(pager.candidates, hasMore: pager.hasMore, landscape: landscape)
+            }
             // 展开按钮只在真有候选时出现；没有候选时点开也是空的
             rootView.isExpandAvailable = !pager.candidates.isEmpty
             if rootView.isGridExpanded {
@@ -1236,7 +1268,48 @@ extension KeyboardViewController: KeyboardViewDelegate {
     }
 
     func keyboardViewDidChangeArcFanCell(_ keyboardView: KeyboardView) {
+        // 扇形菜单与整句备选浮层共用顶部空间：扇形一弹出就收起备选
+        if novaOpenedBlock != nil {
+            novaOpenedBlock = nil
+            rootView.novaOverlayIfLoaded?.close()
+            rootView.novaBarIfLoaded?.show(novaBlocks(),
+                                           landscape: rootView.landscape, openedBlock: nil)
+        }
         feedback.keyDown()
+    }
+
+    /// 扇形候选态：滑到某格 → 只把该备选临时显示到焦点词块上，不提交引擎
+    func keyboardView(_ keyboardView: KeyboardView, didHighlightArcFanChoice slot: Int) {
+        feedback.keyDown()
+        guard arcFanChoices.indices.contains(slot) else { return }
+        arcFanPreviewSlot = slot
+        let choice = arcFanChoices[slot]
+        rootView.novaBarIfLoaded?.preview(block: choice.block, text: choice.alternative.text)
+    }
+
+    /// 扇形候选态：抬手落在某格 → 还原预览，真正替换焦点块（锁段 / 上屏）
+    func keyboardView(_ keyboardView: KeyboardView, didSelectArcFanChoice slot: Int) {
+        feedback.keyDown()
+        guard arcFanChoices.indices.contains(slot) else {
+            clearArcFanPreview()
+            return
+        }
+        let choice = arcFanChoices[slot]
+        clearArcFanPreview()
+        let blocks = novaBlocks()
+        guard blocks.indices.contains(choice.block) else { return }
+        input.pickNovaChoice(visibleIndex: 0, block: blocks[choice.block],
+                             alternative: choice.alternative)
+    }
+
+    /// 扇形候选态：落在空格/取消 → 还原预览，不提交
+    func keyboardViewDidCancelArcFanChoice(_ keyboardView: KeyboardView) {
+        clearArcFanPreview()
+    }
+
+    private func clearArcFanPreview() {
+        arcFanPreviewSlot = nil
+        rootView.novaBarIfLoaded?.preview(block: nil, text: nil)
     }
 
     // MARK: - 划动动作：复制 / 剪切 / 粘贴 / 语音
@@ -1530,7 +1603,8 @@ extension KeyboardViewController: KeyboardViewDelegate {
 
 // MARK: - 候选与音节
 
-extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, CompositionStripDelegate {
+extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, CompositionStripDelegate,
+                                  NovaCandidatePanelDelegate, NovaChoiceOverlayDelegate {
     func candidateBar(_ bar: CandidateBarView, didSelect index: Int) {
         pickCandidate(at: index)
     }
@@ -1595,6 +1669,55 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
 
     func compositionStrip(_ strip: CompositionStripView, didTapSyllable index: Int) {
         input.tapSyllable(at: index)
+    }
+
+    // MARK: 星语整句候选
+
+    /// 当前首选整句的词块。非 Nova 模式没有词块数据时退化成一个整句块，面板不至于空白。
+    private func novaBlocks() -> [IMECandidateBlock] {
+        let blocks = input.view.candidateBlocks.first ?? []
+        if !blocks.isEmpty { return blocks }
+        let text = input.view.composedFullSentence
+        guard !text.isEmpty else { return [] }
+        return [IMECandidateBlock(text: text, start: 0, end: text.count, confidence: 0,
+                                  pinned: false, focused: false, corrected: false,
+                                  uncertain: false, alternatives: [])]
+    }
+
+    func novaPanel(_ panel: NovaCandidatePanelView, didTapBlock index: Int, anchorX: CGFloat) {
+        guard settings.candidateStyle == .nova else { return }
+        let blocks = novaBlocks()
+        guard blocks.indices.contains(index), !blocks[index].alternatives.isEmpty else { return }
+        feedback.keyDown()
+        novaOpenedBlock = index
+        panel.show(blocks, landscape: rootView.landscape, openedBlock: index)
+        let overlay = rootView.novaOverlay
+        overlay.delegate = self
+        overlay.show(blocks[index].alternatives, candidate: 0, block: index,
+                     highlighted: 0, landscape: rootView.landscape)
+    }
+
+    func novaChoiceOverlayDidDismiss(_ overlay: NovaChoiceOverlayView) {
+        novaOpenedBlock = nil
+        overlay.close()
+        rootView.novaBarIfLoaded?.show(novaBlocks(),
+                                       landscape: rootView.landscape, openedBlock: nil)
+    }
+
+    func novaChoiceOverlay(_ overlay: NovaChoiceOverlayView, didPick alternativeIndex: Int,
+                           candidateIndex: Int, blockIndex: Int) {
+        let blocks = novaBlocks()
+        guard blocks.indices.contains(blockIndex),
+              blocks[blockIndex].alternatives.indices.contains(alternativeIndex) else {
+            novaChoiceOverlayDidDismiss(overlay)
+            return
+        }
+        feedback.keyDown()
+        input.pickNovaChoice(visibleIndex: candidateIndex,
+                             block: blocks[blockIndex],
+                             alternative: blocks[blockIndex].alternatives[alternativeIndex])
+        novaOpenedBlock = nil
+        overlay.close()
     }
 }
 
@@ -1676,6 +1799,9 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
             if settings.haptics && !hasFullAccess {
                 panelNotice = "触感反馈需开启「允许完全访问」后生效"
             }
+        case .candidateStyle:
+            settings.candidateStyle = settings.candidateStyle == .nova ? .classic : .nova
+            panelNotice = "候选样式：\(settings.candidateStyle.title)"
         case .syllablePinyin:
             settings.syllableDisplay = settings.syllableDisplay == .pinyin ? .keys : .pinyin
         case .spaceArcFan:

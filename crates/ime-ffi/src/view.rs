@@ -5,7 +5,7 @@
 //! 宿主那边用同一套解码代码即可）。
 
 use ime_core::{Candidate, SegmentSpan};
-use ime_session::{CandidateWindowViewModel, KeyAction};
+use ime_session::{CandidateBlockView, CandidateWindowViewModel, KeyAction};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -32,6 +32,52 @@ impl<'a> CandidateOut<'a> {
     }
 }
 
+/// 星语式词块的备选：宿主据此把备选铺到浮层里，`from` 是句内字符下标，
+/// 交给 `ime_engine_pick_nova_choice` 时须夹在所属词块的 `start..end` 内。
+#[derive(Serialize)]
+struct BlockAlternativeOut<'a> {
+    text: &'a str,
+    confidence: f32,
+    from: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct CandidateBlockOut<'a> {
+    text: &'a str,
+    start: usize,
+    end: usize,
+    confidence: f32,
+    pinned: bool,
+    focused: bool,
+    corrected: bool,
+    uncertain: bool,
+    alternatives: Vec<BlockAlternativeOut<'a>>,
+}
+
+impl<'a> CandidateBlockOut<'a> {
+    fn new(block: &'a CandidateBlockView) -> Self {
+        Self {
+            text: &block.text,
+            start: block.start,
+            end: block.end,
+            confidence: block.confidence,
+            pinned: block.pinned,
+            focused: block.focused,
+            corrected: block.corrected,
+            uncertain: block.uncertain,
+            alternatives: block
+                .alternatives
+                .iter()
+                .map(|alt| BlockAlternativeOut {
+                    text: &alt.text,
+                    confidence: alt.confidence,
+                    from: alt.from,
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct ViewOut<'a> {
     visible: bool,
@@ -40,6 +86,8 @@ pub(crate) struct ViewOut<'a> {
     page_size: usize,
     total_candidates: usize,
     visible_candidates: Vec<CandidateOut<'a>>,
+    /// 与 visible_candidates 一一对应的星语式词块；传统候选下每项为空数组
+    candidate_blocks: Vec<Vec<CandidateBlockOut<'a>>>,
     selected_candidate_index: usize,
     composed_full_sentence: &'a str,
     full_sentence_parts: &'a [(String, bool)],
@@ -61,6 +109,11 @@ impl<'a> ViewOut<'a> {
             page_size: vm.page_size,
             total_candidates: vm.total_candidates,
             visible_candidates: vm.visible_candidates.iter().map(CandidateOut::new).collect(),
+            candidate_blocks: vm
+                .candidate_blocks
+                .iter()
+                .map(|blocks| blocks.iter().map(CandidateBlockOut::new).collect())
+                .collect(),
             selected_candidate_index: vm.selected_candidate_index,
             composed_full_sentence: &vm.composed_full_sentence,
             full_sentence_parts: &vm.full_sentence_parts,

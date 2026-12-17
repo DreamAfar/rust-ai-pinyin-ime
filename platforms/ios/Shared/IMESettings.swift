@@ -16,6 +16,26 @@ struct IMESettings: Codable, Equatable {
         case nova
     }
 
+    /// 候选样式。经典：横向候选栏；星语整句：词块 + 置信度 + 按需备选浮层。
+    enum CandidateStyle: String, Codable, CaseIterable {
+        case classic
+        case nova
+
+        var title: String {
+            switch self {
+            case .classic: return "经典候选"
+            case .nova: return "整句星语"
+            }
+        }
+
+        var icon: String {
+            switch self {
+            case .classic: return "textformat.abc"
+            case .nova: return "sparkles.rectangle.stack"
+            }
+        }
+    }
+
     /// 双拼方案。`none` 是全拼，其余七个方案的键位表与 Windows 版同源
     /// （`crates/ime-core/src/shuangpin.rs`），`rawValue` 就是 Rust 侧 `ShuangpinScheme::parse`
     /// 认识的 id，改这里要同步改那边。
@@ -326,6 +346,8 @@ struct IMESettings: Codable, Equatable {
     var toolbarPhrase = true
     /// 候选词字号（小 / 标准 / 大）
     var candidateFontScale: CandidateFontScale = .medium
+    /// 候选样式：经典候选栏 / 星语整句词块。默认维持原有的经典样式
+    var candidateStyle: CandidateStyle = .classic
     /// 字母键上划动作。默认「数字与符号」—— 这是键盘一直以来的行为，别改默认值
     var swipeUpAction: SwipeAction = .numbersAndSymbols
     /// 字母键下划动作。默认无：向下划本来是用来「滑到下一行换键」的，绑了动作就换不了键
@@ -370,6 +392,7 @@ struct IMESettings: Codable, Equatable {
         toolbarClipboard = c.value(.toolbarClipboard) ?? d.toolbarClipboard
         toolbarPhrase = c.value(.toolbarPhrase) ?? d.toolbarPhrase
         candidateFontScale = c.value(.candidateFontScale) ?? d.candidateFontScale
+        candidateStyle = c.value(.candidateStyle) ?? d.candidateStyle
         swipeUpAction = c.value(.swipeUpAction) ?? d.swipeUpAction
         swipeDownAction = c.value(.swipeDownAction) ?? d.swipeDownAction
         syllableDisplay = c.value(.syllableDisplay) ?? d.syllableDisplay

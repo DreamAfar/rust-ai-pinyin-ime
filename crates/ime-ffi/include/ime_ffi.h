@@ -31,7 +31,9 @@ extern "C" {
 //    正在输入时整句上屏一定上屏、光标键不再 pass；load_llm 先卸载已有模型；拼音串有长度上限
 // 3：新增 ime_engine_voice_vocabulary、ime_engine_correct_voice_text
 // 4：新增 ime_engine_forget_candidate、ime_engine_clear_user_dict（删除个人记忆）
-#define IME_FFI_ABI_VERSION 5
+// 5：新增 ime_engine_load_nova / unload_nova / nova_loaded（进程内星语整句生成）
+// 6：视图 JSON 新增 candidate_blocks（词块与备选），新增 ime_engine_pick_nova_choice
+#define IME_FFI_ABI_VERSION 6
 
 typedef struct ime_engine ime_engine;
 
@@ -70,6 +72,12 @@ void ime_engine_free(ime_engine *engine);
 char *ime_engine_key(ime_engine *engine, int32_t kind, uint32_t value);
 // 点选候选，global_index 是全部候选里的下标（与 ime_engine_candidates 的下标一致）
 char *ime_engine_select_candidate(ime_engine *engine, uint32_t global_index);
+// 选整句面板里某个词块的备选：visible_index 是当前页内候选下标，start/end 是词块在整句里的字符区间，
+// from 是备选起始字符下标（引擎夹到 start..end），alt_text 是 UTF-8 备选文字。
+// 覆盖整段输入时直接上屏，否则锁住这一段继续组句。返回动作信封 JSON。
+char *ime_engine_pick_nova_choice(ime_engine *engine, uint32_t visible_index,
+                                  uint32_t start, uint32_t end, uint32_t from,
+                                  const char *alt_text);
 // 点击预编辑栏的第 index 个音节；再点一次同一个音节回到整句。
 // 在点的音节上选字之后回到整句（选到句尾且整句都已选定时直接上屏）；点着已选定的音节按退格，撤销那里的选字
 char *ime_engine_tap_syllable(ime_engine *engine, uint32_t index);
