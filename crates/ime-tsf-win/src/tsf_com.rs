@@ -55,6 +55,9 @@ pub struct TsfIpcRequest {
 pub struct TsfNovaAlternative {
     pub text: String,
     pub confidence: f32,
+    /// 备选起始音节（句内字符下标）；旧版服务不带此字段时为 None（与词块同起点）。
+    #[serde(default)]
+    pub from: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

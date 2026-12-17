@@ -32,7 +32,7 @@ use ime_tsf_win::{
 };
 use ime_tsf_win::cand_ui::{
     build_nova_panel, map_word_range_to_keys, CandAltItem, CandAltView, CandCandidate, CandFonts,
-    CandLayout, CandSentence, CandSyllable, CandView, NovaChipInput, SpotKind,
+    CandLayout, CandSentence, CandSyllable, CandView, NovaAltInput, NovaChipInput, SpotKind,
 };
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
@@ -62,7 +62,7 @@ static INPROC_REGS: Mutex<Vec<(u32, isize, u64)>> = Mutex::new(Vec::new());
 static INPROC_UI_VERSIONS: Mutex<Vec<(isize, usize)>> = Mutex::new(Vec::new());
 /// 仍加载着旧版 DLL 的宿主 PID：服务不把候选数据回传/推送给它，由服务浮窗负责绘制。
 static STALE_INPROC_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-const INPROC_UI_MIN_VERSION: usize = 2;
+const INPROC_UI_MIN_VERSION: usize = 3;
 /// 宿主进程内 DLL 已上报过本次组合的真实锚点；钩子路径不得再用顶部居中覆盖它。
 static INPROC_ANCHOR_VALID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 壳层宿主（开始菜单 / 搜索）等 DLL 真实锚点的起始时刻（mono_ms）。
@@ -1335,6 +1335,7 @@ fn overlay_candidate_blocks(vm: &CandidateWindowViewModel) -> Vec<Vec<TsfNovaBlo
                         .map(|a| TsfNovaAlternative {
                             text: a.text.clone(),
                             confidence: a.confidence,
+                            from: a.from,
                         })
                         .collect(),
                     pinned: b.pinned,
@@ -1440,6 +1441,7 @@ unsafe fn build_ui_fonts(app: &CandidateAppearance) -> UiFonts {
         app.font_family.clone()
     };
     let ui = to_wide(&family);
+    let mono = to_wide(crate::cand_ui::NOVA_MONO_FAMILY);
     let icon = to_wide("Segoe MDL2 Assets");
     let sym = to_wide("Segoe UI Symbol");
     let mk = |h: i32, w: i32, face: &Vec<u16>| {
@@ -1457,8 +1459,8 @@ unsafe fn build_ui_fonts(app: &CandidateAppearance) -> UiFonts {
         status: mk(-14, 400, &ui),
         status_b: mk(-16, 700, &ui),
         nova_body: mk(-nb, 400, &ui),
-        nova_letter: mk(-nl, 400, &ui),
-        nova_label: mk(-nlab, 400, &ui),
+        nova_letter: mk(-nl, 400, &mono),
+        nova_label: mk(-nlab, 400, &mono),
         nova_share: mk(-nsh, 400, &ui),
     }
 }
@@ -2036,7 +2038,8 @@ struct NovaAltMenu {
     start: usize,
     end: usize,
     title: String,
-    alts: Vec<(String, f32)>,
+    /// (备选文本, 置信度, 备选起始音节)：选中后只固定 `from..from+字数` 这一段。
+    alts: Vec<(String, f32, usize)>,
 }
 
 struct GlobalImeState {
@@ -2999,8 +3002,15 @@ fn nova_panel_geometry(vm: &CandidateWindowViewModel) -> (String, usize, Vec<usi
     let mut letters = String::new();
     let mut syllable_key_lens: Vec<usize> = Vec::with_capacity(vm.syllable_spans.len());
     for span in &vm.syllable_spans {
-        let n = span.code_key.chars().count();
-        letters.push_str(&span.code_key);
+        // 只取原始按键字母：`code_key` 可能带分隔符 `'`（或个别候选按词拼接），
+        // 分隔符若混进字母行会让每格宽度、音节起点和词块按键区间整体错位。
+        let key: String = span
+            .code_key
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic())
+            .collect();
+        let n = key.chars().count();
+        letters.push_str(&key);
         syllable_key_lens.push(n);
     }
     let cursor_char = vm
@@ -3057,7 +3067,11 @@ fn build_nova_panel_from_vm(
                 alts: b
                     .alternatives
                     .iter()
-                    .map(|a| (a.text.clone(), a.confidence))
+                    .map(|a| NovaAltInput {
+                        text: a.text.clone(),
+                        share: a.confidence,
+                        from: a.from.unwrap_or(b.start),
+                    })
                     .collect(),
             }
         })
@@ -3107,9 +3121,10 @@ fn apply_nova_panel_digit(st: &mut GlobalImeState, digit: usize) -> NovaPanelDig
         return NovaPanelDigitOutcome::Handled;
     };
     let text = choice.text.clone();
+    let from = choice.from;
     match st
         .session
-        .pick_nova_choice(cand_idx, block.start, block.end, &text)
+        .pick_nova_choice(cand_idx, block.start, block.end, from, &text)
     {
         KeyAction::EatAndCommit { committed_text, .. } => NovaPanelDigitOutcome::Commit(committed_text),
         _ => NovaPanelDigitOutcome::Handled,
@@ -3193,7 +3208,7 @@ fn build_cand_view(
         items: menu
             .alts
             .iter()
-            .map(|(text, share)| CandAltItem {
+            .map(|(text, share, _)| CandAltItem {
                 text: text.clone(),
                 share: *share,
             })
@@ -3782,10 +3797,10 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                         } else if (0x31..=0x39).contains(&vk) {
                             let idx = (vk - 0x31) as usize;
                             if let Some(menu) = st.nova_alt_menu.take() {
-                                if let Some((text, _)) = menu.alts.get(idx).cloned() {
+                                if let Some((text, _, from)) = menu.alts.get(idx).cloned() {
                                     if let KeyAction::EatAndCommit { committed_text, .. } = st
                                         .session
-                                        .pick_nova_choice(menu.visible_idx, menu.start, menu.end, &text)
+                                        .pick_nova_choice(menu.visible_idx, menu.start, menu.end, from, &text)
                                     {
                                         resp.commit_text = committed_text;
                                     }
@@ -4996,7 +5011,13 @@ unsafe extern "system" fn wnd_proc_cand(
                                         alts: block
                                             .alternatives
                                             .iter()
-                                            .map(|a| (a.text.clone(), a.confidence))
+                                            .map(|a| {
+                                                (
+                                                    a.text.clone(),
+                                                    a.confidence,
+                                                    a.from.unwrap_or(block.start),
+                                                )
+                                            })
                                             .collect(),
                                     });
                                 }
@@ -5004,10 +5025,10 @@ unsafe extern "system" fn wnd_proc_cand(
                         }
                         CandHitZone::NovaAlt(idx) => {
                             if let Some(menu) = st.nova_alt_menu.take() {
-                                if let Some((text, _)) = menu.alts.get(idx).cloned() {
+                                if let Some((text, _, from)) = menu.alts.get(idx).cloned() {
                                     if let KeyAction::EatAndCommit { committed_text, .. } = st
                                         .session
-                                        .pick_nova_choice(menu.visible_idx, menu.start, menu.end, &text)
+                                        .pick_nova_choice(menu.visible_idx, menu.start, menu.end, from, &text)
                                     {
                                         text_to_send = Some(committed_text);
                                     }
@@ -5037,7 +5058,13 @@ unsafe extern "system" fn wnd_proc_cand(
                                         alts: block
                                             .alternatives
                                             .iter()
-                                            .map(|a| (a.text.clone(), a.confidence))
+                                            .map(|a| {
+                                                (
+                                                    a.text.clone(),
+                                                    a.confidence,
+                                                    a.from.unwrap_or(block.start),
+                                                )
+                                            })
                                             .collect(),
                                     });
                                 }
@@ -5088,15 +5115,21 @@ unsafe extern "system" fn wnd_proc_cand(
                                     alts: block
                                         .alternatives
                                         .iter()
-                                        .map(|a| (a.text.clone(), a.confidence))
+                                        .map(|a| {
+                                            (
+                                                a.text.clone(),
+                                                a.confidence,
+                                                a.from.unwrap_or(block.start),
+                                            )
+                                        })
                                         .collect(),
                                 })
                             });
                             if let Some(menu) = menu {
-                                if let Some((text, _)) = menu.alts.get(idx).cloned() {
+                                if let Some((text, _, from)) = menu.alts.get(idx).cloned() {
                                     if let KeyAction::EatAndCommit { committed_text, .. } = st
                                         .session
-                                        .pick_nova_choice(menu.visible_idx, menu.start, menu.end, &text)
+                                        .pick_nova_choice(menu.visible_idx, menu.start, menu.end, from, &text)
                                     {
                                         text_to_send = Some(committed_text);
                                     }

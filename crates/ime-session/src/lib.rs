@@ -362,6 +362,11 @@ impl VirtualKey {
 pub struct CandidateBlockAlternative {
     pub text: String,
     pub confidence: f32,
+    /// 备选起始音节（句内字符下标）。`None` 表示与所属词块同起点。
+    /// 选中后备选只固定 `from .. from + 备选字数` 这一段：单字备选只换光标处那个字，
+    /// 更长的组词（如「候选字」）会连后面一块一起替换（星语 `alt.from`/`alt.to`）。
+    #[serde(default)]
+    pub from: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -687,6 +692,7 @@ fn to_candidate_block_views(
                     .map(|a| CandidateBlockAlternative {
                         text: a.text.clone(),
                         confidence: a.confidence as f32,
+                        from: None,
                     })
                     .collect(),
                 pinned,
@@ -712,6 +718,9 @@ pub struct KeySession {
     nova_notify: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// 当前生效的内置本地模型模式（设置保存后由 `apply_persistent_config` 同步）。
     pub local_model_mode: LocalModelMode,
+    /// 候选栏显示模式（由持久化配置同步）。整句模式下光标移到句中音节时保留整句候选与
+    /// 词块，只按星语规则切换焦点块并展开该块的备选，而不是把候选列表换成局部音节候选。
+    pub candidate_mode: CandidateMode,
     pub english_passthrough_mode: bool,
     pub input_buffer: String,
     /// 当前拼音光标在 `input_buffer` 中的字节位置 (`0..=input_buffer.len()`)
@@ -727,6 +736,9 @@ pub struct KeySession {
     pub current_candidates: Vec<Candidate>,
     /// 本轮 Nova 候选的星语式词块，按候选文本索引；`build_view_model` 把它挂到可见候选上。
     nova_blocks_by_text: HashMap<String, Vec<CandidateBlockView>>,
+    /// 整句模式下当前焦点块（光标左侧音节所在词块）的备选文本，由 `recompute_candidates`
+    /// 按星语 `alternatives` 规则生成，`build_view_model` 把它填进焦点块的 `alternatives`。
+    nova_focus_alts: Vec<CandidateBlockAlternative>,
     pub current_page: usize,
     pub page_size: usize,
     /// 当前页面中由上下方向键选中的高亮候选词下标 (`0..page_size`)
@@ -779,6 +791,7 @@ impl KeySession {
             nova: None,
             nova_notify: None,
             local_model_mode: LocalModelMode::Off,
+            candidate_mode: CandidateMode::Traditional,
             english_passthrough_mode: false,
             input_buffer: String::new(),
             cursor_pos: 0,
@@ -788,6 +801,7 @@ impl KeySession {
             had_auto_prefix_lock: false,
             current_candidates: Vec::new(),
             nova_blocks_by_text: HashMap::new(),
+            nova_focus_alts: Vec::new(),
             current_page: 0,
             page_size: 5,
             selected_candidate_index: 0,
@@ -1124,6 +1138,34 @@ impl KeySession {
             .or(Some(self.last_syllable_spans.len() - 1))
     }
 
+    /// 整句模式下的焦点音节：照搬星语 `focused_index` —— 光标**左侧**那个字母所在的音节
+    /// （光标停在哪两个音节之间，焦点就是前一个音节所在的词块）。光标在句尾且未进入
+    /// 音节模式时没有焦点（由总览块显示备选）。光标在最左端时焦点落在第一个音节。
+    pub fn sentence_focus_syllable(&self) -> Option<usize> {
+        if self.input_buffer.is_empty() || self.last_syllable_spans.is_empty() {
+            return None;
+        }
+        if self.touch_syllable_editing && self.touch_edit_range.is_some() {
+            return None;
+        }
+        if !self.cursor_syllable_mode && self.cursor_pos >= self.input_buffer.len() {
+            return None;
+        }
+        let pos = self
+            .cursor_pos
+            .saturating_sub(1)
+            .min(self.input_buffer.len().saturating_sub(1));
+        self.last_syllable_spans
+            .iter()
+            .position(|s| s.start <= pos && pos < s.end)
+            .or_else(|| {
+                self.last_syllable_spans
+                    .iter()
+                    .rposition(|s| s.start <= pos)
+            })
+            .or(Some(0))
+    }
+
     /// 触屏模式下，当前高亮的是用户自己点的音节（不是选完字自动跳过去的，也不是改拼音后推出来的）
     fn on_tapped_syllable(&self) -> bool {
         self.touch_syllable_editing
@@ -1189,13 +1231,16 @@ impl KeySession {
         self.recompute_candidates();
     }
 
-    /// 星语式快速替换：把第 `visible_idx` 条候选的第 `[start, end)` 个字符块
-    /// 锁成 `alt_text`，后续整句重算会保留这个选择（等价于星语 `NOVA_ACTION_PIN`）。
+    /// 星语式快速替换：把第 `visible_idx` 条候选的词块锁成 `alt_text`，后续整句重算会保留这个选择
+    /// （等价于星语 `NOVA_ACTION_PIN`）。`from` 是备选起始音节（`start..end` 内的字符下标），
+    /// 备选只覆盖 `from .. from + alt_text 字数` 个音节（星语 `alt.from`/`alt.to`）：
+    /// 光标音节的单字备选只换那一个字，更长的组词（如「候选字」）连后面词块一起替换。
     pub fn replace_nova_block(
         &mut self,
         visible_idx: usize,
         start: usize,
         end: usize,
+        from: usize,
         alt_text: &str,
     ) -> bool {
         let global = self.current_page * self.page_size + visible_idx;
@@ -1206,15 +1251,21 @@ impl KeySession {
         if start >= end || end > char_len || cand.syllable_spans.len() != char_len {
             return false;
         }
+        let alt_len = alt_text.chars().count();
+        if alt_len == 0 || alt_len > 8 {
+            return false;
+        }
+        let from = if from >= start && from < end { from } else { start };
+        let eff_end = (from + alt_len).min(char_len);
+        if eff_end <= from {
+            return false;
+        }
         let (Some(first), Some(last)) = (
-            cand.syllable_spans.get(start),
-            cand.syllable_spans.get(end - 1),
+            cand.syllable_spans.get(from),
+            cand.syllable_spans.get(eff_end - 1),
         ) else {
             return false;
         };
-        if alt_text.chars().count() == 0 || alt_text.chars().count() > 8 {
-            return false;
-        }
         let (s, e) = (first.start, last.end);
         if self.sentence_before_pins.is_empty() {
             self.sentence_before_pins = cand.text.clone();
@@ -1224,8 +1275,11 @@ impl KeySession {
         self.pinned_segments.insert(s, (e, alt_text.to_string()));
         self.current_page = 0;
         self.selected_candidate_index = 0;
-        self.cursor_pos = self.input_buffer.len();
-        self.cursor_syllable_mode = false;
+        // 照搬星语 choose：焦点在句中时选完备选留在原位，继续改后续音节；
+        // 光标本来就在句尾（无焦点，如总览块/点击备选）时保持无焦点。
+        if self.cursor_pos >= self.input_buffer.len() {
+            self.cursor_syllable_mode = false;
+        }
         self.full_sentence_selected = false;
         self.recompute_candidates();
         true
@@ -1233,12 +1287,13 @@ impl KeySession {
 
     /// 整句面板按数字键（或点击备选格）选备选，语义照搬星语 `choose()`：
     /// 备选覆盖整段输入（如单字/单音节词的备选列）时直接上屏该备选；
-    /// 只覆盖句子中某一块时把它锁成该词块继续组句（等价 `NOVA_ACTION_PIN`）。
+    /// 只覆盖句子中某一段时把它锁成该段继续组句（等价 `NOVA_ACTION_PIN`）。
     pub fn pick_nova_choice(
         &mut self,
         visible_idx: usize,
         start: usize,
         end: usize,
+        from: usize,
         alt_text: &str,
     ) -> KeyAction {
         let global = self.current_page * self.page_size + visible_idx;
@@ -1246,10 +1301,14 @@ impl KeySession {
             return KeyAction::EatAndUpdateUi(self.build_view_model());
         };
         let char_len = cand.text.chars().count();
-        if alt_text.is_empty() {
+        let alt_len = alt_text.chars().count();
+        if alt_len == 0 {
             return KeyAction::EatAndUpdateUi(self.build_view_model());
         }
-        if start == 0 && end >= char_len {
+        let from = if from >= start && from < end { from } else { start };
+        // 星语：备选从整段输入开头起、正好覆盖整段输入（alt.from == 0 且 alt.to == #input）
+        // 时直接上屏该备选；否则只固定它覆盖的那一段继续组句。
+        if from == 0 && alt_len == char_len {
             let code = self.input_buffer.clone();
             let record_code = self.memory_code_for(&code, &cand.syllable_spans);
             let text = alt_text.to_string();
@@ -1266,7 +1325,7 @@ impl KeySession {
                 ghost_text: ghost,
             };
         }
-        self.replace_nova_block(visible_idx, start, end, alt_text);
+        self.replace_nova_block(visible_idx, start, end, from, alt_text);
         KeyAction::EatAndUpdateUi(self.build_view_model())
     }
 
@@ -1702,6 +1761,27 @@ impl KeySession {
                 if self.input_buffer.is_empty() {
                     return KeyAction::PassThrough;
                 }
+                // 整句模式照搬星语 `nova_tree_keys.lua`（action == "letter", step < 0）：
+                // ← 每次只移动一个字母编码；没有焦点时先落到最后一个字母前（#input - 1），
+                // 焦点块由 `sentence_focus_syllable` 按光标左侧字母所在音节决定，逐音节往左移。
+                if self.candidate_mode == CandidateMode::Sentence {
+                    let len = self.input_buffer.len();
+                    let target = if self.cursor_syllable_mode {
+                        self.cursor_pos.min(len).saturating_sub(1)
+                    } else {
+                        len.saturating_sub(1)
+                    };
+                    self.cursor_pos = target.min(len);
+                    self.touch_edit_range = None;
+                    self.cursor_syllable_mode = true;
+                    self.cursor_auto_advanced = false;
+                    self.last_op_was_pinyin_edit = false;
+                    self.full_sentence_selected = false;
+                    self.current_page = 0;
+                    self.selected_candidate_index = 0;
+                    self.recompute_candidates();
+                    return KeyAction::EatAndUpdateUi(self.build_view_model());
+                }
                 // ← 键按整个音节向前跳，并总是停在音节最前端（如 `wo|shi` → `wo|shi` 的 `|shi` → `|wo`）；
                 // 触屏原处改写某段拼音时蓝框高亮落在 `[edit_start, edit_end)`，从 `edit_start` 向左跨到前一个音节
                 let pos = if let Some((edit_start, _)) = self.touch_edit_range {
@@ -1732,6 +1812,25 @@ impl KeySession {
             VirtualKey::Right => {
                 if self.input_buffer.is_empty() {
                     return KeyAction::PassThrough;
+                }
+                // 整句模式照搬星语（action == "letter"）：没有焦点时 → 不动作；
+                // 有焦点时每次向右移动一个字母，移出句尾后取消焦点。
+                if self.candidate_mode == CandidateMode::Sentence {
+                    if !self.cursor_syllable_mode {
+                        return KeyAction::EatAndUpdateUi(self.build_view_model());
+                    }
+                    let len = self.input_buffer.len();
+                    let was_at_end = self.cursor_pos >= len;
+                    self.cursor_pos = (self.cursor_pos + 1).min(len);
+                    self.cursor_syllable_mode = !was_at_end;
+                    self.touch_edit_range = None;
+                    self.last_op_was_pinyin_edit = false;
+                    self.cursor_auto_advanced = false;
+                    self.full_sentence_selected = false;
+                    self.current_page = 0;
+                    self.selected_candidate_index = 0;
+                    self.recompute_candidates();
+                    return KeyAction::EatAndUpdateUi(self.build_view_model());
                 }
                 // → 键逐个字母向后移动，便于在音节内部精确改错
                 if self.cursor_pos < self.input_buffer.len() {
@@ -2003,6 +2102,8 @@ impl KeySession {
     pub fn recompute_candidates(&mut self) {
         self.cursor_pos = self.cursor_pos.min(self.input_buffer.len());
         self.nova_blocks_by_text.clear();
+        self.nova_focus_alts.clear();
+        let sentence_mode = self.candidate_mode == CandidateMode::Sentence;
         let context: &str = self
             .host_context
             .as_deref()
@@ -2065,7 +2166,12 @@ impl KeySession {
             let nova_gpt2_mode =
                 self.local_model_mode == LocalModelMode::NovaGpt2 || self.nova.is_some();
             // 词块视图要的 pinned/focused 是字符下标；这里先把输入的字节区间换算成音节序号。
-            let active_syllable = self.active_syllable_index();
+            // 整句模式焦点照搬星语：光标左侧音节所在词块，而不是光标右侧音节。
+            let active_syllable = if sentence_mode {
+                self.sentence_focus_syllable()
+            } else {
+                self.active_syllable_index()
+            };
             let pinned_char_ranges: Vec<(usize, usize)> = self
                 .pinned_segments
                 .iter()
@@ -2195,8 +2301,14 @@ impl KeySession {
             self.last_syllable_spans.clear();
         }
 
-        // 若光标移动到了某个拼音音节上，则候选词列表自动联动为该音节起始的候选词（与主流输入法一致）
-        if let Some(syl_idx) = self.active_syllable_index() {
+        // 若光标移动到了某个拼音音节上，则候选词列表自动联动为该音节起始的候选词（与主流输入法一致）。
+        // 整句模式下不替换整句候选：保留星语整句与词块，只按焦点块生成备选（星语 focused_index 语义）。
+        let cursor_focus_syllable = if sentence_mode {
+            self.sentence_focus_syllable()
+        } else {
+            self.active_syllable_index()
+        };
+        if let Some(syl_idx) = cursor_focus_syllable {
             if let Some(syl_span) = self.last_syllable_spans.get(syl_idx).cloned() {
                 let prev_entry: Option<(usize, String)> = if syl_span.start > 0 {
                     self.pinned_segments
@@ -2262,7 +2374,8 @@ impl KeySession {
                 // 当用户已选定至少一个词块（`!self.pinned_segments.is_empty()`）、当前音节之前已无未选音节（`first_unpinned >= syl_span.start`）
                 // 且当前音节之后仍有音节时，将从当前音节直到句尾的合成句（如选定「我来」后的「测试一下」，或先选定后方音节跳回句首后的完整合成句）排在第 1 位，
                 // 其后依次为当前音节起始的多字词组与单字。
-                if syl_span.end < n
+                if !sentence_mode
+                    && syl_span.end < n
                     && !self.pinned_segments.is_empty()
                     && self.first_unpinned_offset() >= syl_span.start
                 {
@@ -2377,7 +2490,161 @@ impl KeySession {
                         }
                     }
                 }
-                if !local_cands.is_empty() {
+                if sentence_mode {
+                    // 星语 `alternatives` / `char_alternatives`（nova_sentences.lua）：
+                    //   1. 焦点块多字且光标不在块尾：先列光标音节的同音单字（只换这一个字，
+                    //      非块尾时允许选当前字本身把词拆开），最多 4 个；
+                    //   2. 同长度词（从块首音节起，最多 4 个，用于重切分）；
+                    //   3. 更短长度：块长-1..1，每个长度 1 个；
+                    //   4. 更长长度：块长+1..=3 音节，每个长度 1 个（如「候选」→「候选字」，
+                    //      跨到后面词块一起组词供选择）；
+                    //   5. 再补同长度词到总共 6 个（MAX_ALTS）。
+                    // 每个备选记录自己的起始音节 `from`：选中后只固定 `from..from+字数` 这一段。
+                    let mut alts: Vec<CandidateBlockAlternative> = Vec::new();
+                    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                    let first_cand = l2.candidates.first();
+                    let first_text = first_cand.map(|c| c.text.clone()).unwrap_or_default();
+                    let first_blocks = first_cand.map(|c| {
+                        self.nova_blocks_by_text
+                            .get(&c.text)
+                            .cloned()
+                            .filter(|b| !b.is_empty())
+                            .unwrap_or_else(|| fallback_blocks_from_candidate(c))
+                    });
+                    let focus_block = first_blocks.as_ref().and_then(|bs| {
+                        bs.iter()
+                            .find(|b| syl_idx >= b.start && syl_idx < b.end)
+                            .cloned()
+                    });
+                    let total_syls = self.last_syllable_spans.len();
+                    let block_start = focus_block
+                        .as_ref()
+                        .map(|b| b.start)
+                        .unwrap_or(syl_idx)
+                        .min(total_syls.saturating_sub(1));
+                    let block_end = focus_block
+                        .as_ref()
+                        .map(|b| b.end)
+                        .unwrap_or(syl_idx + 1)
+                        .clamp(block_start + 1, total_syls.max(1));
+                    let block_len = block_end.saturating_sub(block_start).max(1);
+                    if !first_text.is_empty() {
+                        seen.insert(first_text.clone());
+                    }
+                    // 光标是否正好停在焦点块末尾（星语 `whole`）：块尾时不列光标音节单字，整词优先。
+                    let block_end_byte = self
+                        .last_syllable_spans
+                        .get(block_end.saturating_sub(1))
+                        .map(|s| s.end)
+                        .unwrap_or(self.input_buffer.len());
+                    let whole = self.cursor_pos == block_end_byte;
+                    let block_chars: Vec<char> = first_text.chars().collect();
+                    if !whole && block_len > 1 && syl_idx >= block_start && syl_idx < block_end {
+                        let current = block_chars
+                            .get(syl_idx - block_start)
+                            .map(|c| c.to_string())
+                            .unwrap_or_default();
+                        let allow_current = syl_idx < block_end - 1;
+                        let mut has_current = false;
+                        let mut char_alts: Vec<String> = Vec::new();
+                        for c in &local_cands {
+                            if char_alts.len() >= 4 {
+                                break;
+                            }
+                            if c.text.chars().count() != 1 || c.text.chars().any(|ch| ch.is_ascii()) {
+                                continue;
+                            }
+                            if !allow_current && c.text == current {
+                                continue;
+                            }
+                            if c.text == current {
+                                has_current = true;
+                            }
+                            if !char_alts.iter().any(|t| t == &c.text) {
+                                char_alts.push(c.text.clone());
+                            }
+                        }
+                        if allow_current
+                            && !has_current
+                            && !current.is_empty()
+                            && !char_alts.iter().any(|t| t == &current)
+                        {
+                            if char_alts.len() >= 4 {
+                                char_alts.truncate(3);
+                            }
+                            char_alts.push(current.clone());
+                        }
+                        for text in char_alts {
+                            // 星语：光标音节就是块首音节时，把单字备选记入 seen，避免同长度词重复。
+                            if syl_idx == block_start {
+                                seen.insert(text.clone());
+                            }
+                            alts.push(CandidateBlockAlternative {
+                                text,
+                                confidence: 0.0,
+                                from: Some(syl_idx),
+                            });
+                        }
+                    }
+                    // 从块首音节起的词（同长度 / 更短 / 更长），对应星语 `words_from(block.first)`。
+                    if let Some(bs) = self.last_syllable_spans.get(block_start).cloned() {
+                        let block_cands = self.core.query_segment_alternatives_with_context(
+                            &self.input_buffer,
+                            bs.start,
+                            bs.end,
+                            None,
+                            None,
+                        );
+                        let mut by_len: std::collections::HashMap<usize, Vec<String>> =
+                            std::collections::HashMap::new();
+                        for c in &block_cands {
+                            if c.text.is_empty() || c.text == first_text {
+                                continue;
+                            }
+                            // 过滤纯 ASCII 的原样字母候选（晶格里的原始按键边），面板只列汉字词。
+                            if c.text.chars().any(|ch| ch.is_ascii()) {
+                                continue;
+                            }
+                            let len = c.text.chars().count();
+                            if len == 0 || len > 3 || block_start + len > total_syls {
+                                continue;
+                            }
+                            let slot = by_len.entry(len).or_default();
+                            if slot.len() < 12 && !slot.iter().any(|t| t == &c.text) {
+                                slot.push(c.text.clone());
+                            }
+                        }
+                        let mut add =
+                            |len: usize, limit: usize, alts: &mut Vec<CandidateBlockAlternative>| {
+                                let mut added = 0usize;
+                                if let Some(list) = by_len.get(&len) {
+                                    for text in list {
+                                        if added >= limit || alts.len() >= 6 {
+                                            break;
+                                        }
+                                        if !seen.insert(text.clone()) {
+                                            continue;
+                                        }
+                                        alts.push(CandidateBlockAlternative {
+                                            text: text.clone(),
+                                            confidence: 0.0,
+                                            from: Some(block_start),
+                                        });
+                                        added += 1;
+                                    }
+                                }
+                            };
+                        add(block_len, 4, &mut alts);
+                        for other in (1..block_len).rev() {
+                            add(other, 1, &mut alts);
+                        }
+                        for other in (block_len + 1)..=3 {
+                            add(other, 1, &mut alts);
+                        }
+                        add(block_len, 6, &mut alts);
+                    }
+                    self.nova_focus_alts = alts;
+                } else if !local_cands.is_empty() {
                     self.current_candidates = local_cands;
                     self.last_ai_hint = format!(
                         "光标位于音节 '{}' (第 {}/{} 音节) —— 可继续向后选词，或按退格撤销锁定/修改拼音",
@@ -2510,6 +2777,7 @@ impl KeySession {
         let mut cfg = cfg.clone();
         cfg.normalize_model_mode();
         self.local_model_mode = cfg.local_model_mode;
+        self.candidate_mode = cfg.candidate_mode;
         if cfg.local_model_mode != LocalModelMode::NovaGpt2 {
             // 切到 Qwen / 关闭时，彻底卸载 Nova 调度器，避免旧后台结果与缓存继续改候选。
             if let Some(nova) = self.nova.take() {
@@ -3006,10 +3274,46 @@ impl KeySession {
                 .map(|(_, c)| CandidateBlockAlternative {
                     text: c.text.clone(),
                     confidence: 0.0,
+                    from: None,
                 })
                 .collect();
             if !alts.is_empty() {
                 candidate_blocks[i][0].alternatives = alts;
+            }
+        }
+        // 整句模式：按星语 focused_index 语义标记焦点块（光标左侧音节所在词块），
+        // 并把该块的备选换成焦点音节/焦点块对应的候选，按左方向键时焦点从右往左逐块移动。
+        // 备选允许比词块更长（如「候选」→「候选字」，选中会连后面一块一起替换），
+        // 不再按块长过滤；只去重并限制最多 6 个（星语 MAX_ALTS）。
+        if self.candidate_mode == CandidateMode::Sentence {
+            if let Some(focus_syl) = self.sentence_focus_syllable() {
+                for blocks in candidate_blocks.iter_mut() {
+                    for b in blocks.iter_mut() {
+                        b.focused = focus_syl >= b.start && focus_syl < b.end;
+                    }
+                    if self.nova_focus_alts.is_empty() {
+                        continue;
+                    }
+                    let Some(fb) = blocks.iter_mut().find(|b| b.focused) else {
+                        continue;
+                    };
+                    let current = fb.text.clone();
+                    let mut seen = std::collections::HashSet::new();
+                    seen.insert(current.clone());
+                    let mut alts: Vec<CandidateBlockAlternative> = Vec::new();
+                    for alt in &self.nova_focus_alts {
+                        if alt.text.is_empty() || !seen.insert(alt.text.clone()) {
+                            continue;
+                        }
+                        alts.push(alt.clone());
+                        if alts.len() >= 6 {
+                            break;
+                        }
+                    }
+                    if !alts.is_empty() {
+                        fb.alternatives = alts;
+                    }
+                }
             }
         }
 
@@ -3775,7 +4079,7 @@ mod tests {
             ],
             syllable_spans: syllable_spans.clone(),
         }];
-        assert!(session.replace_nova_block(0, 0, 1, "您"));
+        assert!(session.replace_nova_block(0, 0, 1, 0, "您"));
         assert_eq!(
             session.pinned_segments.get(&0).map(|(end, text)| (*end, text.as_str())),
             Some((2, "您")),
@@ -3803,7 +4107,7 @@ mod tests {
             segment_spans: vec![SegmentSpan::plain(0, 2, "是", "ui")],
             syllable_spans: vec![SegmentSpan::plain(0, 2, "是", "ui")],
         }];
-        let act = session.pick_nova_choice(0, 0, 1, "事");
+        let act = session.pick_nova_choice(0, 0, 1, 0, "事");
         assert_eq!(
             act,
             KeyAction::EatAndCommit {
@@ -6415,5 +6719,123 @@ mod tests {
             !session.core.user_dict.custom_words.contains_key("ceui"),
             "不能把双拼原始按键写进用户词库"
         );
+    }
+
+    /// 整句模式按 ←：照搬星语 nova_tree_keys/focused_index：
+    /// ← 每次只移动一个字母编码，焦点落在光标左侧字母所在音节对应的词块，
+    /// 从右往左逐音节移动，并在焦点块上展开备选；整句候选本身保持不变。
+    #[test]
+    fn sentence_mode_left_arrow_focuses_block_left_of_cursor() {
+        let mut session = new_test_session();
+        session.set_shuangpin(ShuangpinScheme::Xiaohe);
+        session.candidate_mode = CandidateMode::Sentence;
+        type_str(&mut session, "tadehzxrzihc");
+        assert_eq!(session.last_syllable_spans.len(), 6);
+
+        // 光标在句尾：没有焦点（总览块模式）。
+        let vm_end = session.build_view_model();
+        assert_eq!(vm_end.active_syllable_index, None);
+        let first_end = &vm_end.candidate_blocks[0];
+        assert!(
+            first_end.iter().all(|b| !b.focused),
+            "句尾不应有焦点块: {first_end:?}"
+        );
+
+        // 第一次 ←：光标落到最后一个字母 c 前（h|c），光标左侧字母 h 属于 hc(5)，
+        // 焦点块是覆盖 hc 的词块（星语截图里是「好」，备选是 hao 的同音字）。
+        session.process_key(VirtualKey::Left);
+        assert_eq!(session.cursor_pos, 11, "← 一次只移动一个字母");
+        let vm1 = session.build_view_model();
+        assert_eq!(vm1.active_syllable_index, Some(5));
+        let fb1 = vm1.candidate_blocks[0]
+            .iter()
+            .find(|b| b.focused)
+            .expect("应按光标左侧字母所在音节聚焦一个词块");
+        assert!(
+            fb1.start <= 5 && fb1.end > 5,
+            "焦点块应覆盖 hc(5)，实际 {:?}",
+            fb1
+        );
+        assert!(!fb1.alternatives.is_empty(), "焦点块应展开备选");
+        assert!(
+            session.current_candidates.iter().any(|c| c.text.chars().count() == 6),
+            "整句模式不应把候选列表替换成局部音节候选: {:?}",
+            session
+                .current_candidates
+                .iter()
+                .map(|c| c.text.as_str())
+                .take(5)
+                .collect::<Vec<_>>()
+        );
+
+        // 第二次 ←：光标到 i|h（pos 10），左侧字母 i 属于 zi(4) → 焦点「字」。
+        session.process_key(VirtualKey::Left);
+        assert_eq!(session.cursor_pos, 10);
+        let vm2 = session.build_view_model();
+        let fb2 = vm2.candidate_blocks[0]
+            .iter()
+            .find(|b| b.focused)
+            .expect("第二次 ← 应有焦点块");
+        assert!(
+            fb2.start <= 4 && fb2.end > 4,
+            "焦点块应覆盖 zi(4)，实际 {:?}",
+            fb2
+        );
+        assert!(
+            fb2.start <= 4 && fb2.end > 4,
+            "焦点块应覆盖 zi(4)，实际 {:?}",
+            fb2
+        );
+
+        // 第三次 ←：光标到 z|i（pos 9），仍在 zi 音节内 → 焦点块不变。
+        session.process_key(VirtualKey::Left);
+        assert_eq!(session.cursor_pos, 9);
+        let vm3 = session.build_view_model();
+        let fb3 = vm3.candidate_blocks[0]
+            .iter()
+            .find(|b| b.focused)
+            .expect("第三次 ← 应有焦点块");
+        assert_eq!(
+            (fb3.start, fb3.end),
+            (fb2.start, fb2.end),
+            "同一音节内移动字母，焦点块不变"
+        );
+
+        // 第四次 ←：光标到 r|z（pos 8），左侧字母 r 属于 xr(3) → 焦点「候选」(hz+xr)。
+        session.process_key(VirtualKey::Left);
+        assert_eq!(session.cursor_pos, 8);
+        let vm4 = session.build_view_model();
+        let fb4 = vm4.candidate_blocks[0]
+            .iter()
+            .find(|b| b.focused)
+            .expect("第四次 ← 应有焦点块");
+        assert!(
+            fb4.start <= 3 && fb4.end > 3,
+            "焦点块应覆盖 xr(3)，实际 {:?}",
+            fb4
+        );
+        assert_ne!(
+            (fb3.start, fb3.end),
+            (fb4.start, fb4.end),
+            "焦点应从 zi 词块左移到覆盖 xr 的词块"
+        );
+        // 焦点块备选：可以包含比词块更长的组词（如「候选」→「候选字」），
+        // 每个备选带自己的起始音节（光标音节单字 from = 光标音节，组词 from = 块首音节）。
+        assert!(
+            fb4.alternatives.iter().any(|a| a.text.chars().count() > 2),
+            "焦点块备选应包含跨到后面词块的更长组词: {:?}",
+            fb4.alternatives
+        );
+        assert!(
+            fb4.alternatives.iter().any(|a| a.text.chars().count() == 1),
+            "焦点块备选应包含更短的单字（重新切分）: {:?}",
+            fb4.alternatives
+        );
+
+        // 回到句尾：焦点消失。
+        session.process_key(VirtualKey::End);
+        let vm_end2 = session.build_view_model();
+        assert_eq!(vm_end2.active_syllable_index, None);
+        assert!(vm_end2.candidate_blocks[0].iter().all(|b| !b.focused));
     }
 }

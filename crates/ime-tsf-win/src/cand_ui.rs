@@ -298,6 +298,17 @@ pub struct NovaChoice {
     pub has_share: bool,
     /// 当前用上下键选中的备选（蓝底）。
     pub current: bool,
+    /// 备选起始音节（句内字符下标）：选中后只固定 `from..from+字数` 这一段。
+    pub from: usize,
+}
+
+/// 词块备选输入：`from` 是备选起始音节（句内字符下标），
+/// 光标音节单字备选指向光标音节，组词备选指向块首音节。
+#[derive(Clone, Debug, Default)]
+pub struct NovaAltInput {
+    pub text: String,
+    pub share: f32,
+    pub from: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -331,7 +342,7 @@ pub struct NovaChipInput {
     /// 该块覆盖的按键字符起止（用于字母行下划线对齐）。
     pub key_start: usize,
     pub key_end: usize,
-    pub alts: Vec<(String, f32)>,
+    pub alts: Vec<NovaAltInput>,
 }
 
 /// 语义 flags → 星语颜色（nova-ui/src/model.cc 的 `nova_ui_block_color`）。
@@ -436,13 +447,13 @@ pub fn build_nova_panel(
         .map(|b| {
             b.alts
                 .iter()
-                .enumerate()
-                .map(|(_i, (text, share))| NovaChoice {
-                    text: text.clone(),
-                    share: *share,
+                .map(|a| NovaChoice {
+                    text: a.text.clone(),
+                    share: a.share,
                     has_share: b.has_share,
                     // 默认不铺蓝；只有上下键换词时才高亮（星语 block.current）。
                     current: false,
+                    from: a.from,
                 })
                 .collect::<Vec<_>>()
         })
@@ -507,6 +518,9 @@ pub enum FontKind {
     /// 整句面板词频 share（星语 `NOVA_FONT_SHARE`）
     NovaShare,
 }
+
+/// 星语整句面板字母行 / 备选编号使用的等宽字体（对应主题 `font/mono` 留空时的系统等宽字体）。
+pub const NOVA_MONO_FAMILY: &str = "Consolas";
 
 /// 整句面板的正文逻辑字号：把本输入法的 `font_size`（px，默认 17）换算成
 /// 星语主题默认的 15pt（96 DPI 下 20 逻辑 px）。整句面板的字号、行高、词块高都从它派生；
@@ -616,6 +630,8 @@ impl CandFonts {
     }
 
     /// 按外观设置 + DPI 比例创建整套物理像素字体（空串族名回落微软雅黑 UI）。
+    /// 星语主题 `font/mono`：字母行与备选编号用系统等宽字体，保证每格等宽、音节间
+    /// 只留半个字宽（比例字体的 `i`/`m` 宽窄不一，会让编码间距忽宽忽窄、与词块对不上）。
     pub unsafe fn build(app: &OverlayAppearance, scale: i32) -> Self {
         let a = normalize_app(app);
         let (nb, nl, nlab, nsh) = nova_font_sizes(a.font_size);
@@ -628,8 +644,8 @@ impl CandFonts {
             icon: make_font("Segoe MDL2 Assets", false, px(12, scale)),
             arrow: make_font("Segoe UI Symbol", false, px(10, scale)),
             nova_body: make_font(&a.font_family, false, px(nb, scale)),
-            nova_letter: make_font(&a.font_family, false, px(nl, scale)),
-            nova_label: make_font(&a.font_family, false, px(nlab, scale)),
+            nova_letter: make_font(NOVA_MONO_FAMILY, false, px(nl, scale)),
+            nova_label: make_font(NOVA_MONO_FAMILY, false, px(nlab, scale)),
             nova_share: make_font(&a.font_family, false, px(nsh, scale)),
         }
     }
@@ -1936,9 +1952,56 @@ unsafe fn draw_candidate_text(
     x
 }
 
+/// 星语 layout.cc `AddLetters` 的词块下划线：**每个词块单独一条**，从块首字母左缘画到
+/// 块末字母右缘（盖住块内音节间隙），不跨到相邻词块；焦点块用焦点色。
+/// 字母折行时按行切成多段。返回 `(矩形, 是否焦点块, 块语义色)`。
+fn nova_underline_segments(
+    panel: &NovaPanelView,
+    letter_rects: &[(usize, PRect)],
+    m: &NovaMetrics,
+    s: i32,
+) -> Vec<(PRect, bool, CandBlockColor)> {
+    let mut out = Vec::new();
+    for chip in &panel.chips {
+        if chip.key_end <= chip.key_start {
+            continue;
+        }
+        // 同一块可能折成多行：按行（top 相同）合并该块字母的左右边界。
+        let mut rows: Vec<(i32, PRect)> = Vec::new();
+        for &(idx, rc) in letter_rects {
+            if idx < chip.key_start || idx >= chip.key_end {
+                continue;
+            }
+            if let Some(last) = rows.last_mut() {
+                if last.0 == rc.top {
+                    last.1.left = last.1.left.min(rc.left);
+                    last.1.right = last.1.right.max(rc.right);
+                    last.1.bottom = last.1.bottom.max(rc.bottom);
+                    continue;
+                }
+            }
+            rows.push((rc.top, rc));
+        }
+        for (_, bbox) in rows {
+            let left = bbox.left + px(1, s);
+            let right = bbox.right - px(1, s);
+            if right <= left {
+                continue;
+            }
+            let top = bbox.bottom - m.ul_gap;
+            out.push((
+                PRect::new(left, top, right, top + m.ul_h),
+                chip.focused,
+                chip.color,
+            ));
+        }
+    }
+    out
+}
+
 /// 画星语整句面板：字母行 + 词块 chip 行 + 焦点块备选分支。
 /// 几何全部来自 layout 生成的 spots，保证与命中检测严格一致。
-/// 画星语整句面板，严格照 nova-ui/src/layout.cc 的输出列表：
+/// 严格照 nova-ui/src/layout.cc 的输出列表：
 /// 深色字母行（同色下划线 + 黄光标）→ 彩色词块 chip（下方 share%）→
 /// 总览/焦点块的分支备选格（深灰 + 编号 + 文字）。
 /// 所有几何来自 layout 生成的 spots，与命中检测严格一致。
@@ -2020,43 +2083,15 @@ unsafe fn paint_nova_panel(
                 T_CENTER,
             );
         }
-        // 词块同色下划线：同一行、同色、连续的覆盖字母画成一条线（盖住音节间空隙）。
-        let mut run: Option<(PRect, i32, CandBlockColor)> = None;
-        for (idx, rc) in &letter_rects {
-            let Some(letter) = panel.letters.get(*idx) else { continue };
-            let cov = letter.covered;
-            let color = letter.color;
-            let joins = cov
-                && run
-                    .as_ref()
-                    .is_some_and(|(r, _, c)| r.top == rc.top && *c == color);
-            if !joins {
-                if let Some((first, last_right, c)) = run.take() {
-                    fill_rect(
-                        hdc,
-                        first.left + px(1, s),
-                        first.bottom - m.ul_gap,
-                        last_right - px(1, s),
-                        first.bottom - m.ul_gap + m.ul_h,
-                        block_color(theme, c),
-                    );
-                }
-                if cov {
-                    run = Some((*rc, rc.right, color));
-                }
-            } else if let Some((first, _, c)) = run {
-                run = Some((first, rc.right, c));
-            }
-        }
-        if let Some((first, last_right, c)) = run {
-            fill_rect(
-                hdc,
-                first.left + px(1, s),
-                first.bottom - m.ul_gap,
-                last_right - px(1, s),
-                first.bottom - m.ul_gap + m.ul_h,
-                block_color(theme, c),
-            );
+        // 词块下划线：照星语 AddLetters 每个词块单独一段（块内音节间隙被盖住，
+        // 相邻词块之间留空），焦点块为焦点色；不再把同色相邻块合并成一长条。
+        for (rc, focused, color) in nova_underline_segments(panel, &letter_rects, &m, s) {
+            let line = if focused {
+                theme.nova_focus
+            } else {
+                block_color(theme, color)
+            };
+            fill_rect(hdc, rc.left, rc.top, rc.right, rc.bottom, line);
         }
         // 黄色光标竖线：落在光标字母左缘；在音节边界时画在空隙正中。
         let cur = panel.cursor.min(panel.letters.len());
@@ -3065,7 +3100,10 @@ mod tests {
                 uncertain: false,
                 key_start: 4,
                 key_end: 6,
-                alts: vec![("会".into(), 0.31), ("惠".into(), 0.12)],
+                alts: vec![
+                    NovaAltInput { text: "会".into(), share: 0.31, from: 0 },
+                    NovaAltInput { text: "惠".into(), share: 0.12, from: 0 },
+                ],
             },
         ];
         // 双拼按键串：阿=a* 敏=m* 回=h*
@@ -3108,7 +3146,10 @@ mod tests {
             uncertain: false,
             key_start: 0,
             key_end: 2,
-            alts: vec![("一".into(), 0.5), ("已".into(), 0.2)],
+            alts: vec![
+                NovaAltInput { text: "一".into(), share: 0.5, from: 0 },
+                NovaAltInput { text: "已".into(), share: 0.2, from: 0 },
+            ],
         }];
         let panel = build_nova_panel("yi", 2, &inputs, &[2]);
         // 单块短词：无焦点但总览备选常显。
@@ -3155,7 +3196,11 @@ mod tests {
             uncertain: false,
             key_start: 0,
             key_end: 2,
-            alts: vec![("商".into(), 0.3), ("伤".into(), 0.2), ("尚".into(), 0.1)],
+            alts: vec![
+                NovaAltInput { text: "商".into(), share: 0.3, from: 0 },
+                NovaAltInput { text: "伤".into(), share: 0.2, from: 0 },
+                NovaAltInput { text: "尚".into(), share: 0.1, from: 0 },
+            ],
         }];
         let panel = build_nova_panel("uh", 2, &inputs, &[2]);
         assert_eq!(panel.choices.len(), 3);
@@ -3251,5 +3296,77 @@ mod tests {
         assert_eq!(nova_block_color(false, true, true), CandBlockColor::Purple);
         assert_eq!(nova_block_color(false, false, true), CandBlockColor::Orange);
         assert_eq!(nova_block_color(false, false, false), CandBlockColor::Blue);
+    }
+
+    #[test]
+    fn nova_underline_is_per_chip_and_focus_colored() {
+        let inputs = vec![
+            NovaChipInput {
+                text: "候选".into(),
+                focused: false,
+                key_start: 0,
+                key_end: 4,
+                ..Default::default()
+            },
+            NovaChipInput {
+                text: "编码".into(),
+                focused: true,
+                corrected: true,
+                key_start: 4,
+                key_end: 8,
+                ..Default::default()
+            },
+        ];
+        let panel = build_nova_panel("hzxrbmma", 8, &inputs, &[2, 2, 2, 2]);
+        let m = NovaMetrics::new(17, 100);
+        // 8 个等宽字母格，每格 20px；音节之间留 10px 间隙（模拟单行）。
+        let mut x = 0;
+        let mut rects = Vec::new();
+        for (i, l) in panel.letters.iter().enumerate() {
+            if i > 0 && l.syllable_start {
+                x += 10;
+            }
+            rects.push((i, PRect::new(x, 0, x + 20, 30)));
+            x += 20;
+        }
+        let segs = nova_underline_segments(&panel, &rects, &m, 100);
+        assert_eq!(segs.len(), 2, "两个词块各自一段下划线，不能合并成一长条");
+        assert!(!segs[0].1, "普通块下划线用块色");
+        assert_eq!(segs[0].2, CandBlockColor::Blue);
+        assert_eq!(segs[0].0.left, rects[0].1.left + 1);
+        assert_eq!(segs[0].0.right, rects[3].1.right - 1, "块内音节间隙被盖住");
+        assert!(segs[1].1, "焦点块下划线用焦点色");
+        assert_eq!(segs[1].0.left, rects[4].1.left + 1, "相邻块从自己首字母起画");
+        assert_eq!(segs[1].0.right, rects[7].1.right - 1);
+        assert!(
+            segs[0].0.right < segs[1].0.left,
+            "相邻词块之间留空，不能连成一条线"
+        );
+        assert_eq!(segs[0].0.top, 30 - m.ul_gap);
+        assert_eq!(segs[0].0.height(), m.ul_h);
+    }
+
+    #[test]
+    fn nova_underline_splits_when_letters_wrap_rows() {
+        let inputs = vec![NovaChipInput {
+            text: "候选".into(),
+            focused: false,
+            key_start: 0,
+            key_end: 4,
+            ..Default::default()
+        }];
+        let panel = build_nova_panel("hzxr", 4, &inputs, &[2, 2]);
+        let m = NovaMetrics::new(17, 100);
+        // 前两个字母在第 0 行，后两个折到第 1 行。
+        let rects = vec![
+            (0, PRect::new(0, 0, 20, 30)),
+            (1, PRect::new(30, 0, 50, 30)),
+            (2, PRect::new(0, 30, 20, 60)),
+            (3, PRect::new(30, 30, 50, 60)),
+        ];
+        let segs = nova_underline_segments(&panel, &rects, &m, 100);
+        assert_eq!(segs.len(), 2, "折行后每行各一段");
+        assert_eq!(segs[0].0.top, 30 - m.ul_gap);
+        assert_eq!(segs[1].0.top, 60 - m.ul_gap);
     }
 }

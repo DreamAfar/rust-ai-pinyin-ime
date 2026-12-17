@@ -49,7 +49,7 @@ pub const WM_APP_TSF_OVERLAY_REGISTER: u32 = 0x8000 + 0x7F;
 /// 服务会改用自己的浮窗接管显示，避免旧 DLL 继续画白色不透明候选栏。
 pub const WM_APP_TSF_UI_VERSION: u32 = 0x8000 + 0x7D;
 /// 当前 DLL 的候选窗 UI 协议版本：2 = 整句面板透明逐像素 alpha 分层窗。
-pub const UI_PROTOCOL_VERSION: usize = 2;
+pub const UI_PROTOCOL_VERSION: usize = 3;
 
 const MONITOR_DEFAULTTONEAREST: u32 = 0x0000_0002;
 
@@ -366,11 +366,15 @@ fn build_view(o: &TsfCandidateOverlay, upward: bool) -> CandView {
                         uncertain: b.uncertain,
                         key_start: ks,
                         key_end: ke,
-                        alts: b
-                            .alternatives
-                            .iter()
-                            .map(|a| (a.text.clone(), a.confidence))
-                            .collect(),
+                    alts: b
+                        .alternatives
+                        .iter()
+                        .map(|a| cand_ui::NovaAltInput {
+                            text: a.text.clone(),
+                            share: a.confidence,
+                            from: a.from.unwrap_or(b.start),
+                        })
+                        .collect(),
                     }
                 })
                 .collect();
