@@ -78,6 +78,9 @@ final class KeyView: UIView {
         /// 键帽右上角的小角标（空格键显示当前输入方案，如「全拼」「小鹤」）
         var cornerBadge: String? = nil
         var cornerBadgeFontSize: CGFloat = 9.5
+        /// 键帽左上角的小角标（空格键显示当前模型短名，如「Qwen」「GPT-2」「Lite」；没开就不显示）
+        var topLeadingBadge: String? = nil
+        var topLeadingBadgeFontSize: CGFloat = 9.5
         /// 键帽左下角的小角标（空格键在调试开关打开时显示解码/上文耗时，如「解码1.2ms·上文38ms」）
         var bottomCornerBadge: String? = nil
         var bottomCornerBadgeFontSize: CGFloat = 8.5
@@ -91,6 +94,7 @@ final class KeyView: UIView {
     private let label = UILabel()
     private let icon = UIImageView()
     private let cornerLabel = UILabel()
+    private let topLeadingLabel = UILabel()
     private let bottomCornerLabel = UILabel()
     private let trailingBottomLabel = UILabel()
     private(set) var face: Face?
@@ -109,6 +113,7 @@ final class KeyView: UIView {
             label.alpha = alpha
             icon.alpha = alpha
             cornerLabel.alpha = alpha
+            topLeadingLabel.alpha = alpha
             bottomCornerLabel.alpha = alpha
             trailingBottomLabel.alpha = alpha
         }
@@ -147,6 +152,12 @@ final class KeyView: UIView {
         cornerLabel.baselineAdjustment = .alignCenters
         cornerLabel.isHidden = true
 
+        topLeadingLabel.textAlignment = .left
+        topLeadingLabel.adjustsFontSizeToFitWidth = true
+        topLeadingLabel.minimumScaleFactor = 0.7
+        topLeadingLabel.baselineAdjustment = .alignCenters
+        topLeadingLabel.isHidden = true
+
         bottomCornerLabel.textAlignment = .left
         bottomCornerLabel.adjustsFontSizeToFitWidth = true
         bottomCornerLabel.minimumScaleFactor = 0.7
@@ -164,6 +175,7 @@ final class KeyView: UIView {
         addSubview(label)
         addSubview(icon)
         addSubview(cornerLabel)
+        addSubview(topLeadingLabel)
         addSubview(bottomCornerLabel)
         addSubview(trailingBottomLabel)
 
@@ -206,6 +218,8 @@ final class KeyView: UIView {
             || newFace.symbolName != face?.symbolName
             || newFace.cornerBadge != face?.cornerBadge
             || newFace.cornerBadgeFontSize != face?.cornerBadgeFontSize
+            || newFace.topLeadingBadge != face?.topLeadingBadge
+            || newFace.topLeadingBadgeFontSize != face?.topLeadingBadgeFontSize
             || newFace.bottomCornerBadge != face?.bottomCornerBadge
             || newFace.bottomCornerBadgeFontSize != face?.bottomCornerBadgeFontSize
             || newFace.trailingBottomBadge != face?.trailingBottomBadge
@@ -229,6 +243,13 @@ final class KeyView: UIView {
         cornerLabel.isHidden = newFace.cornerBadge == nil
         if let badge = newFace.cornerBadge {
             cornerLabel.font = KeyTypography.font(ofSize: newFace.cornerBadgeFontSize, weight: .medium, for: badge)
+        }
+
+        topLeadingLabel.text = newFace.topLeadingBadge
+        topLeadingLabel.isHidden = newFace.topLeadingBadge == nil
+        if let badge = newFace.topLeadingBadge {
+            topLeadingLabel.font = KeyTypography.font(
+                ofSize: newFace.topLeadingBadgeFontSize, weight: .medium, for: badge)
         }
 
         bottomCornerLabel.text = newFace.bottomCornerBadge
@@ -302,6 +323,18 @@ final class KeyView: UIView {
                                        width: badgeWidth, height: badgeHeight)
         } else {
             cornerLabel.frame = .zero
+        }
+        if let badge = face?.topLeadingBadge {
+            let size = (badge as NSString).size(withAttributes: [
+                .font: KeyTypography.font(
+                    ofSize: face?.topLeadingBadgeFontSize ?? 9.5, weight: .medium, for: badge),
+            ])
+            let badgeWidth = min(bounds.width * 0.5, ceil(size.width) + 2)
+            let badgeHeight = ceil(size.height)
+            let top: CGFloat = bounds.height < 36 ? 1.5 : 3
+            topLeadingLabel.frame = CGRect(x: 4, y: top, width: badgeWidth, height: badgeHeight)
+        } else {
+            topLeadingLabel.frame = .zero
         }
         if let badge = face?.bottomCornerBadge {
             let size = (badge as NSString).size(withAttributes: [

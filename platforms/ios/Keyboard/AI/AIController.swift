@@ -512,6 +512,30 @@ final class AIController {
         }
     }
 
+    /// 空格键左上角角标：当前实际在用的模型短名（Qwen / GPT-2 / Lite）。
+    /// AI 关闭、模型未加载成功时不显示；Apple 端侧模型不属于这三个，只有它回退到本地模型时才显示 Qwen。
+    var activeModelBadge: String? {
+        switch settings.aiMode {
+        case .off:
+            return nil
+        case .apple:
+            // Apple 端侧模型不是这三个短名之一；它回退到本地模型时才显示 Qwen
+            switch appleRoute {
+            case .localFallback:
+                return localLoader.state == .loaded ? "Qwen" : nil
+            default:
+                return nil
+            }
+        case .local:
+            return localLoader.state == .loaded ? "Qwen" : nil
+        case .nova:
+            guard novaState == .loaded else { return nil }
+            let id = loadedNovaModelID ?? attemptedNovaModelID
+            return NovaModel.find(id)?.badgeShortName
+                ?? NovaModel.resolved(preferenceID: settings.novaModelID).badgeShortName
+        }
+    }
+
     /// 给用户看的一句话状态。Apple 模式按 apply() 时定下的路线写，不实时读 Apple 端侧模型的可用性
     var statusText: String {
         switch settings.aiMode {

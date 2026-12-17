@@ -14,6 +14,10 @@ final class CompositionStripView: UIView {
     private let sentenceLabel = UILabel()
     private var model: CompositionModel?
     private var landscape = false
+    /// 整句星语模式下词块行已经展示整句，音节行右侧的这句灰色预览就冗余了，藏掉省空间
+    var showsSentence = true {
+        didSet { if showsSentence != oldValue { layoutContent() } }
+    }
 
     var horizontalInset: CGFloat = 0 {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
@@ -78,18 +82,23 @@ final class CompositionStripView: UIView {
             x += width + 1
         }
 
-        // 整句预览：选定的字用强调色，其余灰色
-        let sentence = NSMutableAttributedString()
-        for part in model.sentence {
-            let color = part.pinned ? KeyboardTheme.pinnedText : KeyboardTheme.secondaryText
-            sentence.append(NSAttributedString(string: part.text, attributes: [.font: font, .foregroundColor: color]))
+        // 整句预览：选定的字用强调色，其余灰色。整句星语模式下由词块行承担，这里不显示
+        let sentenceVisible = showsSentence && !model.sentence.isEmpty
+        if sentenceVisible {
+            let sentence = NSMutableAttributedString()
+            for part in model.sentence {
+                let color = part.pinned ? KeyboardTheme.pinnedText : KeyboardTheme.secondaryText
+                sentence.append(NSAttributedString(string: part.text, attributes: [.font: font, .foregroundColor: color]))
+            }
+            sentenceLabel.attributedText = sentence
+            sentenceLabel.accessibilityLabel = "整句预览：" + sentence.string
+            let sentenceWidth = ceil(sentence.size().width)
+            sentenceLabel.frame = CGRect(x: x + 10, y: 0, width: sentenceWidth, height: height)
         }
-        sentenceLabel.attributedText = sentence
-        sentenceLabel.accessibilityLabel = "整句预览：" + sentence.string
-        let sentenceWidth = ceil(sentence.size().width)
-        sentenceLabel.isHidden = sentence.length == 0
-        sentenceLabel.frame = CGRect(x: x + 10, y: 0, width: sentenceWidth, height: height)
-        let contentWidth = sentence.length == 0 ? x + 8 : x + 10 + sentenceWidth + 8
+        sentenceLabel.isHidden = !sentenceVisible
+        let contentWidth = sentenceVisible
+            ? x + 10 + ceil(sentenceLabel.attributedText?.size().width ?? 0) + 8
+            : x + 8
         scrollView.contentSize = CGSize(width: contentWidth, height: height)
 
         // 让当前选中或正在句中改写的音节露出来；在句尾正常输入时停在末尾（刚打的字母处）

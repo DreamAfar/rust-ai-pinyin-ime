@@ -3,6 +3,12 @@ import UIKit
 /// 星语整句候选的词块行。候选行高度不变，词块横向滚动；点词块把该块的备选交给浮层。
 protocol NovaCandidatePanelDelegate: AnyObject {
     func novaPanel(_ panel: NovaCandidatePanelView, didTapBlock index: Int, anchorX: CGFloat)
+    /// 点音节局部候选（此时面板画的是候选表，不是整句词块）：下标即 pager 里的候选下标
+    func novaPanel(_ panel: NovaCandidatePanelView, didSelectLocalCandidate index: Int)
+}
+
+extension NovaCandidatePanelDelegate {
+    func novaPanel(_ panel: NovaCandidatePanelView, didSelectLocalCandidate index: Int) {}
 }
 
 /// 备选浮层：盖住音节行 + 候选行，键盘高度不变。点空白处收起，点格子选备选。
@@ -19,6 +25,8 @@ private func novaPercent(_ confidence: Float) -> String {
 private final class NovaChip: UIControl {
     let textLabel = UILabel()
     let shareLabel = UILabel()
+    /// 局部音节选词时没有模型置信度，隐藏百分数，只留候选文字
+    var showsShare = true
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -39,25 +47,25 @@ private final class NovaChip: UIControl {
         textLabel.font = font
         shareLabel.text = novaPercent(block.confidence)
         shareLabel.font = shareFont
-        let fg = block.focused ? KeyboardTheme.novaFocusText : KeyboardTheme.keyText
+        // 照 Windows 端 cand_ui.rs 的 nova_block_color + theme.cc：pinned→绿、corrected→紫、
+        // uncertain→橙、普通→蓝；focused 单独用黄底黑字（不改语义色，只覆盖绘制底色）。
+        // 饱和底色配白字（nova_chip_text），share 是白字半透明，不再是深灰。
+        let fg = block.focused ? KeyboardTheme.novaFocusText : KeyboardTheme.novaChipText
         textLabel.textColor = fg
-        shareLabel.textColor = block.focused
-            ? KeyboardTheme.novaFocusText.withAlphaComponent(0.75)
-            : KeyboardTheme.novaShareText
+        shareLabel.textColor = fg.withAlphaComponent(0.8)
         if block.focused {
             backgroundColor = KeyboardTheme.novaFocusFill
         } else if block.pinned {
-            backgroundColor = KeyboardTheme.novaPinned
+            backgroundColor = KeyboardTheme.novaGreen
         } else if block.corrected {
-            backgroundColor = KeyboardTheme.novaCorrected
+            backgroundColor = KeyboardTheme.novaPurple
         } else if block.uncertain {
-            backgroundColor = KeyboardTheme.novaUncertain
+            backgroundColor = KeyboardTheme.novaOrange
         } else {
-            backgroundColor = KeyboardTheme.novaChip
+            backgroundColor = KeyboardTheme.novaBlue
         }
-        layer.borderColor = block.focused
-            ? KeyboardTheme.novaFocusFill.cgColor
-            : KeyboardTheme.separator.cgColor
+        // 饱和底色不需要描边；focus 用同色边避免毛边
+        layer.borderColor = backgroundColor?.cgColor
         accessibilityLabel = "\(block.text)，置信度 \(novaPercent(block.confidence))"
         setNeedsLayout()
     }
@@ -65,16 +73,17 @@ private final class NovaChip: UIControl {
     static func preferredWidth(for block: IMECandidateBlock, font: UIFont, shareFont: UIFont) -> CGFloat {
         let textWidth = (block.text as NSString).size(withAttributes: [.font: font]).width
         let shareWidth = (novaPercent(block.confidence) as NSString).size(withAttributes: [.font: shareFont]).width
-        return max(56, ceil(max(textWidth, shareWidth)) + 16)
+        // 手机上空间紧：左右各 5pt 内边距（原来 8pt），最小宽 42（原来 56）
+        return max(42, ceil(max(textWidth, shareWidth)) + 10)
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         let h = bounds.height
-        let showShare = h >= 30
-        textLabel.frame = CGRect(x: 4, y: showShare ? 1 : 0, width: bounds.width - 8,
+        let showShare = showsShare && h >= 30
+        textLabel.frame = CGRect(x: 3, y: showShare ? 1 : 0, width: bounds.width - 6,
                                  height: showShare ? h - 13 : h)
-        shareLabel.frame = CGRect(x: 4, y: h - 13, width: bounds.width - 8, height: 12)
+        shareLabel.frame = CGRect(x: 3, y: h - 13, width: bounds.width - 6, height: 12)
         shareLabel.isHidden = !showShare
     }
 }
@@ -85,6 +94,8 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
     private let scroll = TouchCancellingScrollView()
     private var chips: [NovaChip] = []
     private var blocks: [IMECandidateBlock] = []
+    /// 点音节改字时面板改画候选文字表（不是首选整句的词块）
+    private var localCandidateTexts: [String]?
     private var landscape = false
     private var fontScale: CGFloat = 1
     private var openedBlock: Int?
@@ -118,8 +129,10 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
 
     /// `openedBlock` 是正在展开备选的词块下标；同一次 render 里保留它，避免点开后立刻被重绘关掉
     func show(_ newBlocks: [IMECandidateBlock], landscape newLandscape: Bool, openedBlock: Int?) {
-        let changed = blocks != newBlocks || landscape != newLandscape || openedBlock != self.openedBlock
+        let changed = localCandidateTexts != nil || blocks != newBlocks || landscape != newLandscape
+            || openedBlock != self.openedBlock
             || (previewBlock != nil && previewBlock != openedBlock)
+        localCandidateTexts = nil
         blocks = newBlocks
         landscape = newLandscape
         self.openedBlock = openedBlock
@@ -127,6 +140,18 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
             previewBlock = nil
             previewText = nil
         }
+        if changed { setNeedsLayout() }
+    }
+
+    /// 点音节改字时显示整张候选表：无百分数、点格按 pager 下标选词。
+    func showLocalCandidates(_ texts: [String], landscape newLandscape: Bool) {
+        let changed = localCandidateTexts != texts || landscape != newLandscape
+        localCandidateTexts = texts
+        blocks = []
+        landscape = newLandscape
+        openedBlock = nil
+        previewBlock = nil
+        previewText = nil
         if changed { setNeedsLayout() }
     }
 
@@ -143,7 +168,8 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
         let inset = horizontalInset
         let frame = bounds.insetBy(dx: inset, dy: 0)
         if scroll.frame != frame { scroll.frame = frame }
-        while chips.count < blocks.count {
+        let count = localCandidateTexts?.count ?? blocks.count
+        while chips.count < count {
             let chip = NovaChip()
             chip.addTarget(self, action: #selector(chipTapped(_:)), for: .touchUpInside)
             scroll.addSubview(chip)
@@ -154,34 +180,50 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
         let height = max(1, bounds.height - 4)
         var x: CGFloat = 8
         for (i, chip) in chips.enumerated() {
-            guard i < blocks.count else {
+            guard i < count else {
                 chip.isHidden = true
                 continue
             }
             chip.isHidden = false
-            let block = blocks[i]
             let shown: IMECandidateBlock
-            if i == previewBlock, let text = previewText {
-                shown = IMECandidateBlock(text: text, start: block.start, end: block.end,
-                                          confidence: block.confidence, pinned: block.pinned,
-                                          focused: block.focused, corrected: block.corrected,
-                                          uncertain: block.uncertain, alternatives: block.alternatives)
+            if let texts = localCandidateTexts {
+                let text = texts[i]
+                shown = IMECandidateBlock(text: text, start: 0, end: text.count, confidence: 0,
+                                          pinned: false, focused: false, corrected: false,
+                                          uncertain: false, alternatives: [])
+                chip.showsShare = false
             } else {
-                shown = block
+                let block = blocks[i]
+                if i == previewBlock, let text = previewText {
+                    shown = IMECandidateBlock(text: text, start: block.start, end: block.end,
+                                              confidence: block.confidence, pinned: block.pinned,
+                                              focused: block.focused, corrected: block.corrected,
+                                              uncertain: block.uncertain,
+                                              alternatives: block.alternatives)
+                } else {
+                    shown = block
+                }
+                chip.showsShare = true
             }
             chip.configure(shown, font: font, shareFont: shareFont)
             let width = NovaChip.preferredWidth(for: shown, font: font, shareFont: shareFont)
             chip.frame = CGRect(x: x, y: 2, width: width, height: height)
-            chip.layer.opacity = openedBlock == nil || openedBlock == i ? 1 : 0.55
-            x += width + 6
+            chip.layer.opacity = localCandidateTexts == nil && openedBlock != nil && openedBlock != i
+                ? 0.55 : 1
+            // 块间距由 6 压到 3，同样的宽度能多放一两个词块
+            x += width + 3
         }
-        scroll.contentSize = CGSize(width: max(scroll.bounds.width, x + 8), height: scroll.bounds.height)
+        scroll.contentSize = CGSize(width: max(scroll.bounds.width, x + 5), height: scroll.bounds.height)
     }
 
     @objc private func chipTapped(_ chip: NovaChip) {
-        guard let index = chips.firstIndex(of: chip), blocks.indices.contains(index) else { return }
+        guard let index = chips.firstIndex(of: chip) else { return }
         feedbackLight()
-        delegate?.novaPanel(self, didTapBlock: index, anchorX: chip.frame.midX)
+        if localCandidateTexts != nil {
+            delegate?.novaPanel(self, didSelectLocalCandidate: index)
+        } else if blocks.indices.contains(index) {
+            delegate?.novaPanel(self, didTapBlock: index, anchorX: chip.frame.midX)
+        }
     }
 
     /// 面板自己不持有音频 / 触感对象，点词块的反馈由控制器统一给；这里只留扩展点避免 UIKit 警告
@@ -194,14 +236,13 @@ private final class NovaChoiceButton: UIControl {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        layer.cornerRadius = 8
+        // 与普通候选块同款圆角/描边，不再是大号卡片
+        layer.cornerRadius = 6
         layer.borderWidth = 0.5
-        layer.borderColor = KeyboardTheme.separator.cgColor
-        backgroundColor = KeyboardTheme.novaChoiceFill
+        layer.borderColor = KeyboardTheme.novaBlue.cgColor
+        backgroundColor = KeyboardTheme.novaBlue
         textLabel.textAlignment = .center
         shareLabel.textAlignment = .center
-        textLabel.textColor = KeyboardTheme.keyText
-        shareLabel.textColor = KeyboardTheme.novaShareText
         addSubview(textLabel)
         addSubview(shareLabel)
     }
@@ -213,7 +254,12 @@ private final class NovaChoiceButton: UIControl {
         textLabel.font = font
         shareLabel.text = novaPercent(alternative.confidence)
         shareLabel.font = shareFont
-        backgroundColor = selected ? KeyboardTheme.novaChoiceSelected : KeyboardTheme.novaChoiceFill
+        // 照主词块行：普通蓝底白字，focus 黄底黑字，间距和边框也一致
+        let fg = selected ? KeyboardTheme.novaFocusText : KeyboardTheme.novaChipText
+        textLabel.textColor = fg
+        shareLabel.textColor = fg.withAlphaComponent(0.8)
+        backgroundColor = selected ? KeyboardTheme.novaFocusFill : KeyboardTheme.novaBlue
+        layer.borderColor = backgroundColor?.cgColor
         accessibilityLabel = "\(alternative.text)，置信度 \(novaPercent(alternative.confidence))"
         setNeedsLayout()
     }
@@ -221,13 +267,17 @@ private final class NovaChoiceButton: UIControl {
     static func preferredWidth(for alternative: IMECandidateAlternative, font: UIFont, shareFont: UIFont) -> CGFloat {
         let textWidth = (alternative.text as NSString).size(withAttributes: [.font: font]).width
         let shareWidth = (novaPercent(alternative.confidence) as NSString).size(withAttributes: [.font: shareFont]).width
-        return max(60, ceil(max(textWidth, shareWidth)) + 18)
+        return max(42, ceil(max(textWidth, shareWidth)) + 10)
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        textLabel.frame = CGRect(x: 4, y: 4, width: bounds.width - 8, height: bounds.height - 24)
-        shareLabel.frame = CGRect(x: 4, y: bounds.height - 19, width: bounds.width - 8, height: 14)
+        let h = bounds.height
+        let showShare = h >= 30
+        textLabel.frame = CGRect(x: 3, y: showShare ? 1 : 0, width: bounds.width - 6,
+                                 height: showShare ? h - 13 : h)
+        shareLabel.frame = CGRect(x: 3, y: h - 13, width: bounds.width - 6, height: 12)
+        shareLabel.isHidden = !showShare
     }
 }
 
@@ -242,9 +292,21 @@ final class NovaChoiceOverlayView: UIView, UIScrollViewDelegate {
     private var blockIndex = 0
     private var highlightedIndex = 0
     private var landscape = false
+    private var fontScale: CGFloat = 1
+
+    /// 候选行高度，由根视图同步；备选按钮只占这一行，不再铺满音节行 + 候选行。
+    var rowHeight: CGFloat = 40 {
+        didSet { if rowHeight != oldValue { setNeedsLayout() } }
+    }
 
     var horizontalInset: CGFloat = 0 {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
+    }
+
+    func setFontScale(_ scale: CGFloat) {
+        guard scale != fontScale else { return }
+        fontScale = scale
+        setNeedsLayout()
     }
 
     override init(frame: CGRect) {
@@ -289,15 +351,19 @@ final class NovaChoiceOverlayView: UIView, UIScrollViewDelegate {
     override func layoutSubviews() {
         super.layoutSubviews()
         let inset = horizontalInset
+        // 浮层仍盖住音节行 + 候选行，但备选按钮只占候选行那一条，和普通候选块同高同宽。
+        let candidateHeight = min(max(0, rowHeight), bounds.height)
+        let buttonHeight = max(1, candidateHeight - 4)
+        let buttonY = max(0, bounds.height - candidateHeight + 2)
         // 右侧留一条「收起」热区：滚动视图铺满时点空白只会滚，关不掉浮层
         let closeWidth: CGFloat = 48
         let frame = CGRect(x: inset, y: 0,
                            width: max(0, bounds.width - inset * 2 - closeWidth),
                            height: bounds.height)
         if scroll.frame != frame { scroll.frame = frame }
-        dismissButton.frame = CGRect(x: frame.maxX, y: 0,
+        dismissButton.frame = CGRect(x: frame.maxX, y: bounds.height - candidateHeight,
                                      width: max(0, bounds.width - frame.maxX),
-                                     height: bounds.height)
+                                     height: candidateHeight)
         while buttons.count < alternatives.count {
             let index = buttons.count
             let button = NovaChoiceButton()
@@ -310,9 +376,9 @@ final class NovaChoiceOverlayView: UIView, UIScrollViewDelegate {
             scroll.addSubview(button)
             buttons.append(button)
         }
-        let font = UIFont.systemFont(ofSize: landscape ? 14 : 16, weight: .medium)
+        // 字号、内边距、间距全部对齐 NovaChip，保证一行能放下同样多的候选项。
+        let font = UIFont.systemFont(ofSize: (landscape ? 15 : 17) * fontScale, weight: .medium)
         let shareFont = UIFont.monospacedDigitSystemFont(ofSize: landscape ? 9 : 10, weight: .regular)
-        let height = max(1, bounds.height - 8)
         var x: CGFloat = 8
         for (i, button) in buttons.enumerated() {
             guard i < alternatives.count else {
@@ -323,9 +389,9 @@ final class NovaChoiceOverlayView: UIView, UIScrollViewDelegate {
             button.configure(alternatives[i], font: font, shareFont: shareFont,
                              selected: i == highlightedIndex)
             let width = NovaChoiceButton.preferredWidth(for: alternatives[i], font: font, shareFont: shareFont)
-            button.frame = CGRect(x: x, y: 4, width: width, height: height)
-            x += width + 6
+            button.frame = CGRect(x: x, y: buttonY, width: width, height: buttonHeight)
+            x += width + 3
         }
-        scroll.contentSize = CGSize(width: max(scroll.bounds.width, x + 8), height: scroll.bounds.height)
+        scroll.contentSize = CGSize(width: max(scroll.bounds.width, x + 5), height: scroll.bounds.height)
     }
 }

@@ -28,8 +28,6 @@ enum QuickSettingsToggle: CaseIterable {
 protocol QuickSettingsPanelDelegate: AnyObject {
     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didSelectAIMode mode: IMESettings.AIMode)
     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didToggle item: QuickSettingsToggle)
-    /// 在星语 Nova 模式里切换内置模型（Lite ↔ GPT-2 v1）
-    func quickSettingsPanelDidTapNovaModel(_ panel: QuickSettingsPanelView)
     func quickSettingsPanelDidTapScheme(_ panel: QuickSettingsPanelView)
     func quickSettingsPanelDidTapOpenApp(_ panel: QuickSettingsPanelView)
     /// 用户点了两次「清空记忆」确认：清空全部个人记忆（系统词库不受影响）
@@ -60,7 +58,6 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
     /// 面板上的一格
     private enum Item {
         case mode(IMESettings.AIMode)
-        case novaModel
         case scheme
         case toggle(QuickSettingsToggle)
         case clearMemory
@@ -215,19 +212,12 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
                   isOn: s.aiMode == .local && newState.hasDownloadedLocalModel,
                   dimmed: !newState.hasDownloadedLocalModel, compact: compact,
                   emphasized: s.aiMode == .local && newState.hasDownloadedLocalModel)
-        let novaReady = NovaModel.resolved(preferenceID: s.novaModelID).isReady
-        configure(.mode(.nova), icon: "sparkles.rectangle.stack", title: "星语 Nova",
-                  isOn: s.aiMode == .nova, dimmed: !novaReady, compact: compact,
+        let nova = NovaModel.resolved(preferenceID: s.novaModelID)
+        // 标题带上当前模型短名，点这颗磁贴就在 Lite ↔ GPT-2 间轮换
+        configure(.mode(.nova), icon: "sparkles.rectangle.stack",
+                  title: "星语 Nova · \(nova.badgeShortName)",
+                  isOn: s.aiMode == .nova, dimmed: !nova.isReady, compact: compact,
                   emphasized: s.aiMode == .nova)
-        // 当前在用星语 Nova 时才出现：点一下在已内置的模型间轮换（Lite ↔ GPT-2 12 层），
-        // 自签键盘没有 App Group 也能切；标题直接写当前模型名。
-        if s.aiMode == .nova {
-            let selectedNova = NovaModel.resolved(preferenceID: s.novaModelID)
-            let novaCount = NovaModel.all.filter(\.isReady).count
-            configure(.novaModel, icon: "arrow.triangle.2.circlepath",
-                      title: selectedNova.tileTitle,
-                      isOn: novaCount > 1, dimmed: novaCount < 2, compact: compact)
-        }
         configure(.mode(.off), icon: "bolt.slash", title: "关闭 AI",
                   isOn: s.aiMode == .off, dimmed: false, compact: compact, emphasized: s.aiMode == .off)
 
@@ -310,7 +300,6 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
     private func itemKey(_ item: Item) -> String {
         switch item {
         case .mode(let mode): return "mode.\(mode.rawValue)"
-        case .novaModel: return "novaModel"
         case .scheme: return "scheme"
         case .toggle(let item): return "toggle.\(item)"
         case .clearMemory: return "clearMemory"
@@ -350,8 +339,6 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         switch item {
         case .mode(let mode):
             delegate?.quickSettingsPanel(self, didSelectAIMode: mode)
-        case .novaModel:
-            delegate?.quickSettingsPanelDidTapNovaModel(self)
         case .scheme:
             delegate?.quickSettingsPanelDidTapScheme(self)
         case .toggle(let toggle):
@@ -404,7 +391,6 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
     /// 展开内屏与横屏直接切换当前键盘布局，竖屏用来预设横屏默认是整排还是分离
     private func currentItems() -> [Item] {
         var items: [Item] = [.mode(.apple), .mode(.local), .mode(.nova), .mode(.off)]
-        if state.settings.aiMode == .nova { items.append(.novaModel) }
         // 候选样式紧跟方案：打字时最常想切的就是它，别埋到第二页去
         items.append(contentsOf: [.scheme, .toggle(.candidateStyle), .toggle(.splitKeyboard)])
         items.append(contentsOf: [

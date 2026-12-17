@@ -144,7 +144,11 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     func setCandidateStyle(_ style: IMESettings.CandidateStyle) {
         let changed = novaStyleActive != (style == .nova)
         novaStyleActive = style == .nova
-        if changed { updateVisibility() }
+        if changed {
+            updateVisibility()
+            // 展开按钮列只在整句模式下让出，切样式要重排候选区宽度
+            setNeedsLayout()
+        }
     }
 
     var grid: CandidateGridView {
@@ -235,6 +239,9 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         didSet {
             guard isGridExpanded != oldValue else { return }
             barIfLoaded?.setExpanded(isGridExpanded)
+            // 展开网格时收起整句备选浮层：它盖在音节行 + 候选行上，和网格里的「全部候选」
+            // 同时在屏会留下两层文字，折叠回来那一瞬就表现成候选栏重叠。
+            if isGridExpanded { novaOverlayIfLoaded?.close() }
             updateExpandButton()
             updateVisibility()
         }
@@ -384,8 +391,11 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         let stripHeight = Self.stripHeight(landscape: landscape)
         let width = bounds.width
         // 展开按钮那一列（含右侧内缩和安全区）从候选区里整个让出来：
-        // 两者不重叠，就不存在「谁在上谁在下、谁的触摸被谁吃掉」的歧义
-        let expandColumn = Self.expandColumnWidth + Self.edgeInset + barInset
+        // 两者不重叠，就不存在「谁在上谁在下、谁的触摸被谁吃掉」的歧义。
+        // 整句星语模式没有展开按钮，候选区占满整宽，能多显示一两个词块。
+        let expandColumn = novaStyleActive
+            ? Self.edgeInset + barInset
+            : Self.expandColumnWidth + Self.edgeInset + barInset
         let contentWidth = max(0, width - expandColumn)
 
         if editorHeight > 0 {
@@ -420,6 +430,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         novaOverlayIfLoaded?.frame = CGRect(
             x: 0, y: editorHeight, width: contentWidth, height: max(0, top - editorHeight))
         novaOverlayIfLoaded?.horizontalInset = barInset
+        // 备选按钮只落在候选行那一条，字号/高度跟 NovaChip 一致，别再铺满整个浮层。
+        novaOverlayIfLoaded?.rowHeight = candidateFrame.height
 
         let expandX = width - barInset - Self.edgeInset - Self.expandColumnWidth
         // 展开 / 折叠按钮也是 48×48 正方形，在顶部条里垂直居中
@@ -556,8 +568,9 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         barIfLoaded?.isHidden = !isComposing || novaStyleActive
         novaBarIfLoaded?.isHidden = !isComposing || !novaStyleActive
         if !isComposing || !novaStyleActive { novaOverlayIfLoaded?.close() }
-        // 展开按钮只在组合态、且真有候选时出现
-        let showExpand = isComposing && isExpandAvailable
+        // 展开按钮只在组合态、经典候选样式、且真有候选时出现。
+        // 整句模式下额外再挡一层：即使 isExpandAvailable 因异步时序残留为 true，也不能冒出来。
+        let showExpand = isComposing && isExpandAvailable && !novaStyleActive
         expandButton.isHidden = !showExpand
         expandSeparator.isHidden = !showExpand
         if showGrid { _ = grid }

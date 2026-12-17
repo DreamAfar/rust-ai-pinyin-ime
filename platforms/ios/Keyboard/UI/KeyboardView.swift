@@ -61,6 +61,8 @@ final class KeyboardView: UIView {
         var isComposing = false
         /// 空格键右上角角标：当前输入方案（中英文模式下都可给，nil 表示不显示）
         var schemeBadge: String? = nil
+        /// 空格键左上角角标：当前生效的 AI 模型短名（Qwen / GPT-2 / Lite）；AI 关闭或未加载成功时不显示
+        var modelBadge: String? = nil
         /// 空格键左下角角标：调试读数（解码/上文耗时），仅调试开关打开时非 nil
         var diagnosticBadge: String? = nil
         /// 空格键右下角角标：键盘内存占用（如「34/77MB」），仅调试开关打开时非 nil。
@@ -101,6 +103,8 @@ final class KeyboardView: UIView {
 
     private(set) var config = Config()
     private(set) var isConfigured = false
+    /// 空格弧滑是否正在展开。弧滑期间冻结候选态标题，避免异步重绘把候选换成动作。
+    var isArcFanActive: Bool { arcFanGeometry != nil }
     private var rows: [[KeySpec]] = []
     private var splitRows: [SplitRowSpec] = []
     private var specs: [KeySpec] = []
@@ -181,24 +185,38 @@ final class KeyboardView: UIView {
         }
     }
 
+    /// 候选态十格标题更新：点开某个词块时同步扇形菜单，不重建按键区。
+    func setArcFanTitles(_ titles: [String]) {
+        guard config.arcFanTitles != titles else { return }
+        config.arcFanTitles = titles
+        touchTracker.arcFanEnabled = config.arcFanEnabled
+            && max(config.arcFanActions.count, config.arcFanTitles.count) == 10
+    }
+
     func apply(_ newConfig: Config, force: Bool = false) {
         let forceBuild = force || !isConfigured
-        guard forceBuild || newConfig != config else { return }
+        var effective = newConfig
+        // 弧滑过程中收到的异步重绘（AI 结果、内存读数等）不能把候选标题清空；
+        // 保留旧标题直到松手，否则扇形菜单会中途变回动作表。
+        if isArcFanActive, effective.arcFanTitles.isEmpty, !config.arcFanTitles.isEmpty {
+            effective.arcFanTitles = config.arcFanTitles
+        }
+        guard forceBuild || effective != config else { return }
         let rowsChanged = forceBuild
-            || newConfig.page != config.page
-            || newConfig.showsGlobe != config.showsGlobe
-            || newConfig.split != config.split
-            || newConfig.swipes != config.swipes
-            || (newConfig.page != .letters && newConfig.chineseMode != config.chineseMode)
+            || effective.page != config.page
+            || effective.showsGlobe != config.showsGlobe
+            || effective.split != config.split
+            || effective.swipes != config.swipes
+            || (effective.page != .letters && effective.chineseMode != config.chineseMode)
         isConfigured = true
-        config = newConfig
-        touchTracker.trackpadStepWidth = newConfig.isComposing
+        config = effective
+        touchTracker.trackpadStepWidth = effective.isComposing
             ? Self.composingTrackpadStepWidth
             : KeyboardTouchTracker.defaultTrackpadStepWidth
         // 空格弧滑：开关、判向位移（键盘高度的 20%）都随设置与布局走
         // 候选态十格用备选标题，动作态十格用动作表；各自满十格才允许弹菜单
-        touchTracker.arcFanEnabled = newConfig.arcFanEnabled
-            && max(newConfig.arcFanActions.count, newConfig.arcFanTitles.count) == 10
+        touchTracker.arcFanEnabled = effective.arcFanEnabled
+            && max(effective.arcFanActions.count, effective.arcFanTitles.count) == 10
         touchTracker.arcFanActivationDistance = max(20, bounds.height * 0.2)
         if rowsChanged {
             cancelAllTouches()
@@ -229,6 +247,7 @@ final class KeyboardView: UIView {
             if spec.action == .space, !newConfig.split || spaceOrdinal == 0 {
                 // 分离键盘有两个空格键，角标只挂在左边那个
                 face.cornerBadge = newConfig.schemeBadge
+                face.topLeadingBadge = newConfig.modelBadge
                 face.bottomCornerBadge = newConfig.diagnosticBadge
                 face.trailingBottomBadge = newConfig.memoryBadge
             }

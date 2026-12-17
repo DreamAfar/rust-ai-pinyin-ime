@@ -47,15 +47,17 @@ enum KeyboardTheme {
     /// 扇形菜单未高亮格的底色：浅色模式是带白色调的半透明底，深色模式保持功能键深灰
     static let arcFanCell = dynamic(light: .white, dark: rgb(70, 70, 74))
 
-    // 星语整句候选：语义色与 Windows 端 theme.cc 同源，只按绑定取色，界面不算置信度
-    static let novaChip = dynamic(light: rgb(238, 238, 242), dark: rgb(58, 58, 62))
-    static let novaPinned = dynamic(light: rgb(225, 238, 255), dark: rgb(36, 62, 96))
-    static let novaCorrected = dynamic(light: rgb(238, 228, 255), dark: rgb(62, 44, 92))
-    static let novaUncertain = dynamic(light: rgb(255, 236, 214), dark: rgb(92, 62, 34))
-    static let novaFocusFill = dynamic(light: rgb(255, 214, 64), dark: rgb(214, 166, 32))
-    static let novaFocusText = dynamic(light: rgb(40, 34, 10), dark: rgb(24, 20, 6))
+    // 星语整句候选：语义色与 Windows 端 cand_theme.rs 同源（nova_block_color + theme.cc）：
+    // pinned→绿、corrected→紫、uncertain→橙、普通→蓝、focused→黄底黑字；饱和底色 + 白字。
+    // 界面只按 flag 取色，不用置信度算颜色。
+    static let novaBlue = dynamic(light: rgb(0x2f, 0x6f, 0xde), dark: rgb(0x3f, 0x82, 0xf0))
+    static let novaPurple = dynamic(light: rgb(0x7b, 0x48, 0xd8), dark: rgb(0x93, 0x62, 0xea))
+    static let novaOrange = dynamic(light: rgb(0xd2, 0x66, 0x24), dark: rgb(0xe0, 0x7d, 0x38))
+    static let novaGreen = dynamic(light: rgb(0x1f, 0x9d, 0x6b), dark: rgb(0x2c, 0xb4, 0x7c))
+    static let novaChipText = dynamic(light: .white, dark: .white)
+    static let novaFocusFill = dynamic(light: rgb(0xf5, 0xc5, 0x18), dark: rgb(0xe6, 0xb6, 0x12))
+    static let novaFocusText = dynamic(light: rgb(0x01, 0x01, 0x01), dark: rgb(0x14, 0x10, 0x04))
     static let novaOverlayFill = dynamic(light: rgb(248, 248, 252), dark: rgb(42, 42, 46))
     static let novaChoiceFill = dynamic(light: .white, dark: rgb(70, 70, 74))
-    static let novaChoiceSelected = dynamic(light: rgb(220, 236, 255), dark: rgb(52, 84, 128))
     static let novaShareText = dynamic(light: rgb(120, 120, 128), dark: rgb(158, 158, 166))
 }

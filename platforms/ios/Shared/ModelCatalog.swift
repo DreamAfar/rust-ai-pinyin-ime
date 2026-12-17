@@ -128,6 +128,11 @@ struct NovaModel {
         self.id == NovaModel.gpt2V1.id ? "Nova-1 12层" : "Nova Lite"
     }
 
+    /// 空格键左上角角标用的最短名（对应本地模型 Qwen）
+    var badgeShortName: String {
+        self.id == NovaModel.gpt2V1.id ? "GPT-2" : "Lite"
+    }
+
     /// 星语 v1 原始 `gpt2.gguf`：12 层 GPT-2（Q8_0），比 Lite 大 45 MB，内存和耗时都更高。
     /// 原文件带 `ent.*`/`seg.*` 附加头，必须先裁掉才能被 llama.cpp 主线加载
     /// （CI 用 `nova-strip-gpt2` 现场裁剪，产物 111,465,824 字节）。

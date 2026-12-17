@@ -16,12 +16,12 @@ final class KeyboardViewController: UIInputViewController {
     private var ai: AIController {
         if let existing = aiStorage { return existing }
         let created = AIController()
-        created.onStatusChange = { [weak self] status in
+        created.onStatusChange = { [weak self] _ in
             guard let self else { return }
             let loadedNow = created.localLoader.state == .loaded
             let localJustLoaded = loadedNow && !self.localModelWasLoaded
             self.localModelWasLoaded = loadedNow
-            self.aiStatus = status
+            // AI 状态只用来触发重绘（刷新模型角标）；长文本不再上工具栏
             if localJustLoaded, self.input.isComposing {
                 self.input.requestAIRefresh()
             }
@@ -85,7 +85,6 @@ final class KeyboardViewController: UIInputViewController {
     private var settings = IMESettings()
     private var hasLoadedSettings = false
     private var documentID: UUID?
-    private var aiStatus = ""
     private var panelNotice: String?
     /// 浮动提示条：划动动作被挡下时（没开完全访问、没选中文字、剪贴板是空的）用它说话。
     /// 键盘扩展里弹不出 UIAlertController，只能自己在键盘上方浮一行字
@@ -769,6 +768,8 @@ final class KeyboardViewController: UIInputViewController {
     private var arcFanChoices: [(block: Int, alternative: IMECandidateAlternative)] = []
     /// 扇形候选态正在预览的格（nil = 无预览），松手/取消后清空
     private var arcFanPreviewSlot: Int?
+    /// 触屏点音节后引擎已按「4 单字 + 2 词」重排，这里保留展示下标 → pager 下标的 1:1 映射
+    private var novaLocalCandidateIndices: [Int] = []
 
     private func scheduleRender() {
         guard !renderScheduled else { return }
@@ -807,22 +808,23 @@ final class KeyboardViewController: UIInputViewController {
         config.arcFanEnabled = settings.spaceArcFanEnabled
         config.arcFanActions = settings.spaceArcFanActions
         config.arcFanBackgroundAlpha = CGFloat(settings.spaceArcFanBackgroundPercent) / 100
-        // 扇形候选态：整句样式 + 焦点块有备选时，十格显示该块备选；空格补齐（空串格不响应）。
-        // 弧滑期间不重算：arcFanChoices 在菜单弹出后由 render 冻结，松手才用旧映射落库。
-        arcFanChoices = []
-        arcFanPreviewSlot = nil
-        if novaStyleEnabled && composing,
-           let focus = novaBlocks().enumerated().first(where: { $0.element.focused }),
-           !focus.element.alternatives.isEmpty {
-            let alts = Array(focus.element.alternatives.prefix(10))
-            arcFanChoices = alts.enumerated().map { (focus.offset, $0.element) }
-            config.arcFanTitles = alts.map { $0.text } + Array(repeating: "", count: 10 - alts.count)
+        // 扇形候选态：整句样式 + 有备选的词块时，十格显示该块备选；空格补齐（空串格不响应）。
+        // 弧滑期间不重算：config/arcFanChoices 都保留弹菜单那一刻的映射，松手才落库。
+        if rootView.keyboard.isArcFanActive {
+            config.arcFanTitles = rootView.keyboard.config.arcFanTitles
+        } else if novaStyleEnabled && composing {
+            config.arcFanTitles = rebuildArcFanChoices()
+            arcFanPreviewSlot = nil
         } else {
+            arcFanChoices = []
+            arcFanPreviewSlot = nil
             config.arcFanTitles = []
         }
         // 空格键右上角角标：中文下报当前拼音方案（全拼 / 小鹤…），英文下报「英文」。
         // 设置还没从磁盘读回来时先留空，免得把默认的全拼名闪一下再改
         config.schemeBadge = chinese ? (hasLoadedSettings ? settings.shuangpin.badgeTitle : nil) : "英文"
+        // 当前模型短名挂空格左上角；AI 没开/没加载成功时 AIController 返回 nil（短名与工具栏解耦）
+        config.modelBadge = ai.activeModelBadge
         // 空格键左下角角标：调试开关打开时显示解码/上文耗时。
         // 内存读数挂在**右下角**（见 `memoryBadge`）：它每秒都在变，而工具栏在打字时会被候选栏顶掉，
         // 空格键是唯一始终可见的地方。
@@ -838,6 +840,7 @@ final class KeyboardViewController: UIInputViewController {
         let candidateScale = CGFloat(settings.candidateFontScale.multiplier)
         rootView.barIfLoaded?.setFontScale(candidateScale)
         rootView.novaBarIfLoaded?.setFontScale(candidateScale)
+        rootView.novaOverlayIfLoaded?.setFontScale(candidateScale)
         rootView.gridIfLoaded?.setFontScale(candidateScale)
 
         rootView.isComposing = composing
@@ -849,19 +852,31 @@ final class KeyboardViewController: UIInputViewController {
             // 工具面板不再因为开始打字就被关掉：它只占按键区，组合态下由显隐逻辑自己藏起来，
             // 选完字回到空闲态就原样回来（以前这里直接清空，打个拼音面板就没了）
             let pager = input.pager
+            rootView.strip.showsSentence = !novaStyleEnabled
             rootView.strip.show(
                 CompositionModel(view: input.view, display: settings.syllableDisplay),
                 landscape: landscape)
             if novaStyleEnabled {
                 let panel = rootView.novaBar
                 panel.delegate = self
-                panel.show(novaBlocks(),
-                           landscape: landscape, openedBlock: nil)
+                if input.view.activeSyllableIndex != nil {
+                    // 点音节改字：整句词块语义不适用，改画该音节的整张候选表，隐藏无意义的 0%。
+                    rootView.novaOverlayIfLoaded?.close()
+                    novaLocalCandidateIndices = Array(pager.candidates.indices)
+                    let texts = pager.candidates.map(\.text)
+                    panel.showLocalCandidates(texts, landscape: landscape)
+                } else {
+                    novaLocalCandidateIndices = []
+                    panel.show(novaBlocks(),
+                               landscape: landscape, openedBlock: nil)
+                }
             } else {
                 rootView.bar.show(pager.candidates, hasMore: pager.hasMore, landscape: landscape)
             }
-            // 展开按钮只在真有候选时出现；没有候选时点开也是空的
-            rootView.isExpandAvailable = !pager.candidates.isEmpty
+            // 整句星语模式没有展开候选按钮（词块行已够用，也让出宽度显示更多词块）；
+            // 经典模式才按「真有候选」出现。从经典切过来时若网格还开着，先收起避免叠层残留。
+            if novaStyleEnabled && rootView.isGridExpanded { setGridExpanded(false) }
+            rootView.isExpandAvailable = !novaStyleEnabled && !pager.candidates.isEmpty
             if rootView.isGridExpanded {
                 rootView.grid.show(pager.candidates, hasMore: pager.hasMore, landscape: landscape)
             }
@@ -882,7 +897,9 @@ final class KeyboardViewController: UIInputViewController {
         // 内存读数不在这一行：它挂在空格键右下角（见 `config.memoryBadge`）
         var statusIsTransient = true
         let mode = chinese ? "中文" : "英文"
-        var status = aiStatus.isEmpty ? mode : "\(mode) · \(aiStatus)"
+        // AI 模型状态（「AI 选词 · 星语 Nova-1（12 层）（进程内）」等）太长，不再占工具栏；
+        // 当前模型短名改挂空格左上角（见 config.modelBadge）。
+        var status = mode
         if let note = lexiconNote { status = "\(mode) · \(note)" }
         if rootView.keyboard.isTrackpadActive {
             status = "左右滑动移动光标"
@@ -1684,6 +1701,31 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
                                   uncertain: false, alternatives: [])]
     }
 
+    /// 选择扇形候选要改的词块，并重建十格映射。iOS 整句样式由 UI 驱动，引擎仍是传统模式，
+    /// 所以这里不能只等 `block.focused`：优先用户展开的块，其次引擎焦点块，再退到不确定块/最后一块。
+    @discardableResult
+    private func rebuildArcFanChoices(preferredBlock: Int? = nil) -> [String] {
+        let blocks = novaBlocks()
+        var target: Int?
+        if let preferredBlock, blocks.indices.contains(preferredBlock),
+           !blocks[preferredBlock].alternatives.isEmpty {
+            target = preferredBlock
+        } else if let idx = blocks.firstIndex(where: { $0.focused && !$0.alternatives.isEmpty }) {
+            target = idx
+        } else if let idx = blocks.firstIndex(where: { $0.uncertain && !$0.alternatives.isEmpty }) {
+            target = idx
+        } else if let idx = blocks.lastIndex(where: { !$0.alternatives.isEmpty }) {
+            target = idx
+        }
+        guard let idx = target else {
+            arcFanChoices = []
+            return []
+        }
+        let alts = Array(blocks[idx].alternatives.prefix(10))
+        arcFanChoices = alts.enumerated().map { (idx, $0.element) }
+        return alts.map(\.text) + Array(repeating: "", count: 10 - alts.count)
+    }
+
     func novaPanel(_ panel: NovaCandidatePanelView, didTapBlock index: Int, anchorX: CGFloat) {
         guard settings.candidateStyle == .nova else { return }
         let blocks = novaBlocks()
@@ -1695,6 +1737,17 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         overlay.delegate = self
         overlay.show(blocks[index].alternatives, candidate: 0, block: index,
                      highlighted: 0, landscape: rootView.landscape)
+        // 展开哪一块，空格扇形就切到哪一块的备选；不必等下一次 render。
+        rootView.keyboard.setArcFanTitles(rebuildArcFanChoices(preferredBlock: index))
+    }
+
+    /// 点音节局部候选：面板此时画的是候选表，下标直接交给 pager 选词。
+    func novaPanel(_ panel: NovaCandidatePanelView, didSelectLocalCandidate index: Int) {
+        guard settings.candidateStyle == .nova, input.view.activeSyllableIndex != nil,
+              novaLocalCandidateIndices.indices.contains(index) else { return }
+        feedback.keyDown()
+        // 引擎已按触屏点音节的规则重排过，展示与 pager 一一对应。
+        input.selectCandidate(at: novaLocalCandidateIndices[index])
     }
 
     func novaChoiceOverlayDidDismiss(_ overlay: NovaChoiceOverlayView) {
@@ -1702,6 +1755,7 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         overlay.close()
         rootView.novaBarIfLoaded?.show(novaBlocks(),
                                        landscape: rootView.landscape, openedBlock: nil)
+        rootView.keyboard.setArcFanTitles(rebuildArcFanChoices())
     }
 
     func novaChoiceOverlay(_ overlay: NovaChoiceOverlayView, didPick alternativeIndex: Int,
@@ -1718,6 +1772,7 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
                              alternative: blocks[blockIndex].alternatives[alternativeIndex])
         novaOpenedBlock = nil
         overlay.close()
+        rootView.keyboard.setArcFanTitles(rebuildArcFanChoices())
     }
 }
 
@@ -1760,6 +1815,16 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
                 panelNotice = "当前构建未内置可用的星语 Nova 模型"
                 render()
                 return
+            }
+            // 4 个模式开关保持互斥；再点一次「星语 Nova」就在内置的两个模型间轮换，
+            // 与本地模型开关「已选中再点换下一个」同一套手感，不再单列一个模型磁贴。
+            if settings.aiMode == .nova {
+                let available = NovaModel.all.filter(\.isReady)
+                if available.count > 1 {
+                    let current = NovaModel.resolved(preferenceID: settings.novaModelID)
+                    let idx = available.firstIndex(where: { $0.id == current.id }) ?? 0
+                    settings.novaModelID = available[(idx + 1) % available.count].id
+                }
             }
             settings.aiMode = .nova
 
@@ -1825,29 +1890,6 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
         settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
         input.apply(settings)
         feedback.configure(settings: settings, hasFullAccess: hasFullAccess)
-        render()
-    }
-
-    /// 快捷面板里在已内置的星语 Nova 模型间轮换（Lite ↔ GPT-2 12 层）。
-    /// 模型文件都在键盘 bundle 里，不依赖 App Group；切换后写键盘自己的设置并让引擎按新模型重载。
-    func quickSettingsPanelDidTapNovaModel(_ panel: QuickSettingsPanelView) {
-        feedback.keyDown()
-        panelNotice = nil
-        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
-        let available = NovaModel.all.filter(\.isReady)
-        guard available.count > 1 else {
-            panelNotice = "当前构建只内置了 \(available.first?.shortTitle ?? "一个 Nova 模型")"
-            render()
-            return
-        }
-        let current = NovaModel.resolved(preferenceID: settings.novaModelID)
-        let idx = available.firstIndex(where: { $0.id == current.id }) ?? 0
-        let next = available[(idx + 1) % available.count]
-        settings.novaModelID = next.id
-        settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
-        input.apply(settings)
-        ai.apply(settings)
-        panelNotice = "Nova 模型：\(next.shortTitle)"
         render()
     }
 
