@@ -9574,7 +9574,7 @@ unsafe fn create_nova_editor_controls(hwnd: isize) {
             0,
             c_w.as_ptr(),
             t_w.as_ptr(),
-            WS_CHILD | style,
+            WS_CHILD | WS_VISIBLE | style,
             sc_settings(x),
             sc_settings(y),
             sc_settings(w),
@@ -9824,8 +9824,23 @@ unsafe extern "system" fn wnd_proc_nova_editor(
             1
         }
         WM_CTLCOLORSTATIC => {
+            // 数值与十六进制文本用正文色，字段标签用次要文字色
+            let child = l_param as isize;
+            let mut is_value = false;
+            for i in 0..NOVA_STYLE_FIELDS.len() {
+                if child != 0
+                    && child == GetDlgItem(hwnd, (ID_NOVA_STYLE_BASE + i as isize * 3 + 2) as i32)
+                {
+                    is_value = true;
+                }
+            }
+            for i in 0..NOVA_COLOR_FIELDS.len() {
+                if child != 0 && child == GetDlgItem(hwnd, (ID_NOVA_HEX_BASE + i as isize) as i32) {
+                    is_value = true;
+                }
+            }
             SetBkColor(w_param as isize, C_CARD);
-            SetTextColor(w_param as isize, C_TEXT2);
+            SetTextColor(w_param as isize, if is_value { C_TEXT } else { C_TEXT2 });
             sres().br_white
         }
         WM_COMMAND => {
