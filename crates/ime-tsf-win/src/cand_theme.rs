@@ -129,6 +129,9 @@ pub struct CandTheme {
     pub nova_row_height: f32,
     /// 星语主题 `shape/chip_height`：词块高是字号的几倍。
     pub nova_chip_height: f32,
+    /// 是否在词块和展开备选格右侧显示模型概率（share）。
+    /// 关闭后 share 不占位，整句面板更紧凑。旧主题文件缺省为开启。
+    pub show_share: bool,
 }
 
 impl Default for CandTheme {
@@ -176,6 +179,7 @@ impl Default for CandTheme {
             nova_column_gap: 12.0,  // shape/column_gap
             nova_row_height: 1.5,   // shape/row_height
             nova_chip_height: 1.6,  // shape/chip_height
+            show_share: true,
         }
     }
 }

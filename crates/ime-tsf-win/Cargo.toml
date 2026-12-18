@@ -24,7 +24,8 @@ path = "src/bin/ime_installer.rs"
 ime-lexicon = { path = "../ime-lexicon" }
 ime-core = { path = "../ime-core" }
 ime-ai = { path = "../ime-ai", features = ["managed-llm"] }
-ime-llm = { path = "../ime-llm", features = ["llama-dlopen"] }
+# nova-tree 只在运行时 dlopen 垫片，没装 DLL 时 build_nova_generator 自动回退 llama.cpp。
+ime-llm = { path = "../ime-llm", features = ["llama-dlopen", "nova-tree"] }
 ime-session = { path = "../ime-session" }
 serde.workspace = true
 serde_json.workspace = true

@@ -885,6 +885,10 @@ pub struct KeySession {
     pub cursor_pos: usize,
     /// 是否处于单音节光标聚焦选词状态（移动左右键或点击音节时激活，回到句尾时归零）
     pub cursor_syllable_mode: bool,
+    /// 点击预编辑栏音节时显式指定的焦点音节。整句模式的光标是「左侧字母」语义，
+    /// 点音节把光标放到音节起点会落到前一个音节上；这个覆盖值让「点 ua 就改 ua」。
+    /// 方向键移动、回到句尾、清空输入时清除，键盘逐字母导航仍走原来的星语语义。
+    pub explicit_focus_syllable: Option<usize>,
     /// 当前光标是否因选定前缀词而自动推进至下一个未锁定音节（若是，继续输入新拼音字母时应追加到句尾，而非插入在光标处）
     pub cursor_auto_advanced: bool,
     /// 最近一次操作是否为在句中直接修改拼音字母（若是，按空格可直接将修正后的整句上屏）
@@ -959,6 +963,7 @@ impl KeySession {
             input_buffer: String::new(),
             cursor_pos: 0,
             cursor_syllable_mode: false,
+            explicit_focus_syllable: None,
             cursor_auto_advanced: false,
             last_op_was_pinyin_edit: false,
             had_auto_prefix_lock: false,
@@ -1313,6 +1318,16 @@ impl KeySession {
         if self.touch_syllable_editing && self.touch_edit_range.is_some() {
             return None;
         }
+        // 点击音节时光标落在该音节起点，而整句焦点按「光标左侧字母」算会落到前一个
+        // 音节（点 ua 却在改 li）。点击路径显式记住目标音节，优先用覆盖值。
+        // 一旦改了拼音（音节切分会变），覆盖值失效，回到光标语义。
+        if !self.last_op_was_pinyin_edit {
+            if let Some(idx) = self.explicit_focus_syllable {
+                if idx < self.last_syllable_spans.len() {
+                    return Some(idx);
+                }
+            }
+        }
         if !self.cursor_syllable_mode && self.cursor_pos >= self.input_buffer.len() {
             return None;
         }
@@ -1387,6 +1402,13 @@ impl KeySession {
         }
         self.touch_edit_range = None;
         self.cursor_syllable_mode = true;
+        // 整句模式点音节：显式记住目标音节，否则「光标左侧字母」会把焦点算到前一个音节，
+        // 表现为「点 ua 却只出 li/前一块的备选，ua 没法改」。方向键导航会清掉这个覆盖值。
+        self.explicit_focus_syllable = if self.candidate_mode == CandidateMode::Sentence {
+            Some(syl_idx.min(self.last_syllable_spans.len().saturating_sub(1)))
+        } else {
+            None
+        };
         // 触屏点音节改字：本轮局部候选按「4 单字 + 2 词 + 其余原序」重排（键盘方向键不触发）。
         self.touch_pick_reorder = true;
         self.cursor_auto_advanced = false;
@@ -1501,6 +1523,7 @@ impl KeySession {
         self.cursor_pos = self.input_buffer.len();
         self.touch_edit_range = None;
         self.cursor_syllable_mode = false;
+        self.explicit_focus_syllable = None;
         self.cursor_auto_advanced = false;
         self.last_op_was_pinyin_edit = false;
         self.had_auto_prefix_lock = false;
@@ -1608,6 +1631,7 @@ impl KeySession {
         self.cursor_pos = 0;
         self.touch_edit_range = None;
         self.cursor_syllable_mode = false;
+        self.explicit_focus_syllable = None;
         self.touch_pick_reorder = false;
         self.cursor_auto_advanced = false;
         self.last_op_was_pinyin_edit = false;
@@ -1942,6 +1966,8 @@ impl KeySession {
                     self.cursor_pos = target.min(len);
                     self.touch_edit_range = None;
                     self.cursor_syllable_mode = true;
+                    // 方向键回到「光标左侧字母」语义，清掉点音节的显式焦点。
+                    self.explicit_focus_syllable = None;
                     self.cursor_auto_advanced = false;
                     self.last_op_was_pinyin_edit = false;
                     self.full_sentence_selected = false;
@@ -1992,6 +2018,14 @@ impl KeySession {
                     self.cursor_pos = (self.cursor_pos + 1).min(len);
                     self.cursor_syllable_mode = !was_at_end;
                     self.touch_edit_range = None;
+                    // 点选焦点只在光标仍停留在该音节「内部」时有效；方向键走出这个音节后
+                    // 回到星语「光标左侧字母」语义。注意右边界是开区间：cursor == sp.end
+                    // 时左侧字母已属于下一个音节，不能再多保留一步（回归测试曾抓到这个
+                    // 差一错误：点 ua 后按两次 → 到 pos=6 焦点仍卡在 ua）。
+                    self.explicit_focus_syllable = self.explicit_focus_syllable.filter(|&i| {
+                        self.last_syllable_spans.get(i)
+                            .is_some_and(|sp| self.cursor_pos > sp.start && self.cursor_pos < sp.end)
+                    });
                     self.last_op_was_pinyin_edit = false;
                     self.cursor_auto_advanced = false;
                     self.full_sentence_selected = false;
@@ -2728,6 +2762,16 @@ impl KeySession {
                             .find(|b| syl_idx >= b.start && syl_idx < b.end)
                             .cloned()
                     });
+                    // 词库负责补齐备选条目，但 share 必须沿用 Nova 对同一写法的打分。
+                    // 光标移动 / 翻页会重建 focus alts，这里若把 confidence 写成 0，
+                    // UI 上整列概率就全变 0%。先把模型词块已有的置信度按文本索引起来。
+                    let mut alt_conf: std::collections::HashMap<String, f32> =
+                        std::collections::HashMap::new();
+                    if let Some(fb) = &focus_block {
+                        for a in &fb.alternatives {
+                            alt_conf.entry(a.text.clone()).or_insert(a.confidence);
+                        }
+                    }
                     let total_syls = self.last_syllable_spans.len();
                     let block_start = focus_block
                         .as_ref()
@@ -2791,9 +2835,10 @@ impl KeySession {
                             if syl_idx == block_start {
                                 seen.insert(text.clone());
                             }
+                            let confidence = alt_conf.get(&text).copied().unwrap_or(0.0);
                             alts.push(CandidateBlockAlternative {
                                 text,
-                                confidence: 0.0,
+                                confidence,
                                 from: Some(syl_idx),
                             });
                         }
@@ -2837,9 +2882,11 @@ impl KeySession {
                                         if !seen.insert(text.clone()) {
                                             continue;
                                         }
+                                        let confidence =
+                                            alt_conf.get(text).copied().unwrap_or(0.0);
                                         alts.push(CandidateBlockAlternative {
                                             text: text.clone(),
-                                            confidence: 0.0,
+                                            confidence,
                                             from: Some(block_start),
                                         });
                                         added += 1;
@@ -2854,6 +2901,42 @@ impl KeySession {
                             add(other, 2, &mut alts);
                         }
                         add(block_len, NOVA_ALT_POOL_MAX, &mut alts);
+                    }
+                    // 星语 `all_alternatives` 的 whole 分支：光标停在块尾（选中的是整词）时，
+                    // 同长词列完后再补「块首音节单字」（星语 `more_chars(block.first)` +
+                    // WHOLE_CHAR_RESERVE），否则停到块尾就只剩整词，前面那个字再也改不到。
+                    // 放在组词之后，保持「整词在前、单字在后」的星语顺序。
+                    if whole && block_len > 1 {
+                        if let Some(first_span) = self.last_syllable_spans.get(block_start).cloned() {
+                            let first_cands = self.core.query_segment_alternatives_with_context(
+                                &self.input_buffer,
+                                first_span.start,
+                                first_span.end,
+                                None,
+                                None,
+                            );
+                            let current = block_chars.first().map(|c| c.to_string()).unwrap_or_default();
+                            for c in &first_cands {
+                                if alts.len() >= NOVA_ALT_POOL_MAX {
+                                    break;
+                                }
+                                if c.text.chars().count() != 1 || c.text.chars().any(|ch| ch.is_ascii()) {
+                                    continue;
+                                }
+                                if c.text == current {
+                                    continue;
+                                }
+                                if alts.iter().any(|a| a.text == c.text && a.from == Some(block_start)) {
+                                    continue;
+                                }
+                                let confidence = alt_conf.get(&c.text).copied().unwrap_or(0.0);
+                                alts.push(CandidateBlockAlternative {
+                                    text: c.text.clone(),
+                                    confidence,
+                                    from: Some(block_start),
+                                });
+                            }
+                        }
                     }
                     // 整串拼音换了焦点块时回到第 1 页，避免停在新块的越界页上。
                     self.nova_alt_page = 0;
@@ -7319,5 +7402,241 @@ mod tests {
             texts.iter().position(|t| t == "十大").is_some_and(|i| i >= 4),
             "「十大」不该再压在单字前: {texts:?}"
         );
+    }
+
+    // =====================================================================
+    // 输入 / 编码焦点 / 候选显示 回归集
+    //
+    // 这一组固化真机上反复出现、且已修复的问题，防止后续改动重新引入：
+    //   R1 点预编辑栏音节 → 焦点必须是「点的那个音节」而不是它左边那个
+    //      （整句焦点按「光标左侧字母」算，点音节时光标落在音节起点会错位）。
+    //   R2 句中改完前一个音节再点下一个音节 → 下一个音节的备选不能丢。
+    //   R3 光标停在词块末尾（星语 whole）→ 仍要保留块首音节单字备选。
+    //   R4 方向键走出点选音节 / 回句尾 / 清空输入 → 显式焦点覆盖值必须失效。
+    //   R5 方向键移动 / 翻页重建焦点备选 → 模型置信度（概率%）不能被清零。
+    // =====================================================================
+
+    /// R1 + R2：句中改字。点 `li` 聚焦 `li`、点 `ua` 聚焦 `ua`；改完 `li` 再点
+    /// `ua` 仍要拿到 `ua` 的单字备选。历史 bug：点 ua 焦点落在 li，或改完 li 后
+    /// ua 位置只剩整词，导致无法逐字修改。
+    #[test]
+    fn regression_click_syllable_focus_and_mid_sentence_repick() {
+        let mut s = new_test_session();
+        s.set_shuangpin(ShuangpinScheme::Xiaohe);
+        s.candidate_mode = CandidateMode::Sentence;
+        type_str(&mut s, "taliuanihao");
+        assert_eq!(s.last_syllable_spans.len(), 6);
+        assert_eq!(&s.input_buffer[2..4], "li");
+        assert_eq!(&s.input_buffer[4..6], "ua");
+
+        // 点 li（光标落在 li 起点）：焦点必须是 li，不是左边的 ta。
+        s.click_pinyin_syllable(1, None);
+        assert_eq!(s.sentence_focus_syllable(), Some(1));
+        let li_alts: Vec<&str> = s.nova_focus_alts.iter().map(|a| a.text.as_str()).collect();
+        assert!(
+            li_alts.iter().any(|t| *t == "立"),
+            "li 的备选应含「立」: {li_alts:?}"
+        );
+        // 前 4 个应是 li 的同音单字，不是前一个音节 ta 的字。
+        assert!(
+            li_alts[..4].iter().all(|t| matches!(*t, "力" | "理" | "李" | "立")),
+            "点 li 的前 4 个应是 li 单字: {:?}",
+            &li_alts[..4]
+        );
+
+        // 改 li → 立（pin 该段）。
+        let block = s.build_view_model().candidate_blocks[0]
+            .iter()
+            .find(|b| b.focused)
+            .cloned()
+            .expect("应有焦点块");
+        let choice = s.nova_focus_alts.iter()
+            .find(|a| a.text == "立")
+            .cloned()
+            .expect("li 备选应含「立」");
+        s.pick_nova_choice(0, block.start, block.end, choice.from.unwrap_or(1), "立");
+        assert!(
+            !s.pinned_segments.is_empty(),
+            "改选 li 应锁定该段，实际 pins={:?}",
+            s.pinned_segments
+        );
+
+        // 再点 ua：焦点必须是 ua，且仍能改 ua 的单字。
+        s.click_pinyin_syllable(2, None);
+        assert_eq!(s.sentence_focus_syllable(), Some(2));
+        let ua_alts: Vec<&str> = s.nova_focus_alts.iter().map(|a| a.text.as_str()).collect();
+        assert!(
+            ua_alts.iter().any(|t| *t == "啥" || *t == "傻" || *t == "杀"),
+            "改完 li 后点 ua 仍应有 ua 的同音单字: {ua_alts:?}"
+        );
+    }
+
+    /// R3：光标停在块尾（星语 whole）时仍要有首音节单字可选，不能整列只剩整词。
+    /// 历史 bug：光标移到词块尾部就只列同长整词，块首那个字再也改不到。
+    #[test]
+    fn regression_block_end_keeps_single_char_alternatives() {
+        let mut s = new_test_session();
+        s.set_shuangpin(ShuangpinScheme::Xiaohe);
+        s.candidate_mode = CandidateMode::Sentence;
+        type_str(&mut s, "taliuanihao");
+        // 光标停在 li 末尾（同时是 ua 起点）：焦点仍是覆盖 li 的块，且处于块尾。
+        s.cursor_pos = 4;
+        s.cursor_syllable_mode = true;
+        s.recompute_candidates();
+        let alts: Vec<&str> = s.nova_focus_alts.iter().map(|a| a.text.as_str()).collect();
+        assert!(
+            alts.iter().any(|t| *t == "他" || *t == "她" || *t == "它"),
+            "块尾应保留块首音节单字（星语 more_chars(block.first)）: {alts:?}"
+        );
+    }
+
+    /// R4a：方向键走出点选音节后，显式焦点覆盖值必须失效，回到星语「光标左侧字母」语义。
+    /// 历史 bug（本轮引入显式焦点时的风险点）：点 ua 后按 → 若覆盖值一直卡住，
+    /// 焦点不会跟着光标走到下一个音节，用户会觉得「光标动了但候选不变」。
+    #[test]
+    fn regression_explicit_focus_cleared_when_arrow_leaves_syllable() {
+        let mut s = new_test_session();
+        s.set_shuangpin(ShuangpinScheme::Xiaohe);
+        s.candidate_mode = CandidateMode::Sentence;
+        type_str(&mut s, "taliuanihao");
+        assert_eq!(&s.input_buffer[4..6], "ua"); // ua = 音节 2，区间 [4..6)
+
+        s.click_pinyin_syllable(2, None); // 点 ua → 显式焦点=2，光标落在 ua 起点 4
+        assert_eq!(s.sentence_focus_syllable(), Some(2));
+        assert_eq!(s.cursor_pos, 4);
+
+        s.process_key(VirtualKey::Right); // → pos=5，仍在 ua 内，覆盖值应保留
+        assert_eq!(s.sentence_focus_syllable(), Some(2), "光标还在 ua 内时焦点不应跳走");
+
+        s.process_key(VirtualKey::Right); // → pos=6，光标离开 ua 区间，覆盖值应失效
+        assert_eq!(s.cursor_pos, 6);
+        assert_eq!(s.explicit_focus_syllable, None, "走出点选音节后显式焦点应清空");
+        // pos=6 时左侧字母 pos=5 仍属 ua，按星语义焦点仍是 ua(2)（不是失效就算下一音节）。
+        assert_eq!(s.sentence_focus_syllable(), Some(2), "左侧字母仍属 ua，焦点保持 ua(2)");
+
+        s.process_key(VirtualKey::Right); // → pos=7，左侧字母 pos=6 属于 ni
+        assert_eq!(s.cursor_pos, 7);
+        assert_eq!(s.sentence_focus_syllable(), Some(3), "焦点应随左侧字母进入 ni(3)");
+    }
+
+    /// R4b：回句尾 / 清空输入时必须清掉显式焦点。
+    /// 历史 bug：点过音节后回句尾，残留的焦点会让总览块仍被误标 focused，
+    /// 下一句输入也可能继承上一句的焦点音节。
+    #[test]
+    fn regression_explicit_focus_cleared_on_end_and_reset() {
+        let mut s = new_test_session();
+        s.set_shuangpin(ShuangpinScheme::Xiaohe);
+        s.candidate_mode = CandidateMode::Sentence;
+        type_str(&mut s, "taliuanihao");
+        s.click_pinyin_syllable(2, None);
+        assert_eq!(s.sentence_focus_syllable(), Some(2));
+
+        s.return_cursor_to_end(); // End / 鼠标点句尾
+        assert_eq!(s.explicit_focus_syllable, None, "回句尾应清显式焦点");
+        assert_eq!(s.sentence_focus_syllable(), None, "句尾无焦点（总览块模式）");
+        let vm = s.build_view_model();
+        assert!(
+            vm.candidate_blocks[0].iter().all(|b| !b.focused),
+            "句尾不应有 focused 块: {:?}",
+            vm.candidate_blocks[0]
+        );
+
+        // 再点一个音节后清空输入，焦点同样不能残留到下一句。
+        s.click_pinyin_syllable(1, None);
+        assert_eq!(s.sentence_focus_syllable(), Some(1));
+        s.reset_input_state();
+        assert_eq!(s.explicit_focus_syllable, None, "清空输入应清显式焦点");
+    }
+
+    /// R4c：点选音节后直接改拼音（切分会变），显式焦点必须失效回到光标语义。
+    /// 历史 bug：改拼音后音节下标已变，若还沿用旧的显式焦点会高亮错音节。
+    #[test]
+    fn regression_explicit_focus_invalid_after_pinyin_edit() {
+        let mut s = new_test_session();
+        s.set_shuangpin(ShuangpinScheme::Xiaohe);
+        s.candidate_mode = CandidateMode::Sentence;
+        type_str(&mut s, "taliuanihao");
+        s.click_pinyin_syllable(2, None); // 点 ua → 覆盖值=2
+        assert_eq!(s.sentence_focus_syllable(), Some(2));
+
+        // 模拟改拼音：置位编辑标记后，即使覆盖值还在也必须忽略它。
+        s.last_op_was_pinyin_edit = true;
+        // 光标在 ua 起点 4，左侧字母属于 li(1)，应回到光标语义而非仍是 ua(2)。
+        assert_ne!(
+            s.sentence_focus_syllable(),
+            Some(2),
+            "改拼音后不应再沿用旧的点选焦点"
+        );
+    }
+
+    /// R5：方向键移动 / 翻页重建焦点备选时，词库补齐的备选必须沿用 Nova 已算出的
+    /// 置信度，不能硬编码成 0。历史 bug：光标一移动、一翻页，整列概率就全变 0%。
+    /// 走真实 Nova 路径（FixedNovaScorer + write_fixed_nova_model），先取一条带模型分
+    /// 的备选，反复移动光标 + 翻页重建，断言同一写法的置信度不丢。
+    #[test]
+    fn regression_focus_alts_refill_confidence_after_cursor_move_and_page() {
+        use ime_ai::{NovaConfig, NovaEngine, NovaGenerator};
+        use std::time::{Duration, Instant};
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent().unwrap().parent().unwrap().to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(root).unwrap();
+        let pairs = [("na", '那'), ("shi", '是'), ("yong", '用'), ("qi", '起'), ("lai", '来')];
+        let (model_path, charmap_path) = write_fixed_nova_model("alt-conf", &pairs);
+        let cfg = NovaConfig {
+            enabled: true,
+            engine: NovaEngine::Gpt2Charmap,
+            model_path: model_path.to_string_lossy().to_string(),
+            charmap_path: charmap_path.to_string_lossy().to_string(),
+            prompt_prefix: String::new(),
+            ..NovaConfig::default()
+        };
+        let generator = NovaGenerator::new(cfg, &lexicon)
+            .unwrap()
+            .with_scorer(Arc::new(FixedNovaScorer));
+        let _ = std::fs::remove_file(&model_path);
+        let _ = std::fs::remove_file(&charmap_path);
+
+        let mut s = KeySession::new(
+            ImeCoreEngine::new(lexicon),
+            DualModeAiOrchestrator::default(),
+        );
+        s.local_model_mode = LocalModelMode::NovaGpt2;
+        s.candidate_mode = CandidateMode::Sentence;
+        s.set_nova_generator(Some(generator));
+        type_str(&mut s, "nashiyongqilai");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while s.nova_result_pending() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        s.refresh_candidates_after_ai();
+
+        // 光标落在首音节，取一条带模型置信度的备选作为基准。
+        s.cursor_pos = 1;
+        s.cursor_syllable_mode = true;
+        s.recompute_candidates();
+        let seed = s.nova_focus_alts.iter()
+            .find(|a| a.confidence > 0.0)
+            .cloned()
+            .unwrap_or_else(|| panic!("模型就绪后焦点备选应有非零置信度: {:?}", s.nova_focus_alts));
+
+        // 光标在同一音节内左右移动 + 翻页：每次重建后，同一写法的置信度必须保留，
+        // 不能像历史 bug 那样被词库补齐逻辑覆盖成 0%。
+        for _ in 0..3 {
+            s.process_key(VirtualKey::Left);
+            s.recompute_candidates();
+            s.process_key(VirtualKey::Right);
+            s.recompute_candidates();
+            s.process_key(VirtualKey::PageDown);
+            let kept = s.nova_focus_alts.iter()
+                .find(|a| a.text == seed.text)
+                .map(|a| a.confidence)
+                .unwrap_or(0.0);
+            assert!(
+                (kept - seed.confidence).abs() < 1e-6,
+                "写法 {} 的置信度在移动/翻页后应保持 {}，实际 {}；全部备选={:?}",
+                seed.text, seed.confidence, kept, s.nova_focus_alts
+            );
+        }
     }
 }

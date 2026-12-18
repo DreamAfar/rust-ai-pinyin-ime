@@ -347,6 +347,7 @@ fn build_view(o: &TsfCandidateOverlay, upward: bool) -> CandView {
             });
         ci.map(|idx| {
             let blocks = &o.candidate_blocks[idx];
+            let show_share = o.appearance.theme.show_share;
             let inputs: Vec<NovaChipInput> = blocks
                 .iter()
                 .enumerate()
@@ -359,7 +360,7 @@ fn build_view(o: &TsfCandidateOverlay, upward: bool) -> CandView {
                     NovaChipInput {
                         text: b.text.clone(),
                         share: b.confidence,
-                        has_share: b.confidence > 0.0,
+                        has_share: show_share && b.confidence > 0.0,
                         pinned: b.pinned,
                         focused,
                         corrected: b.corrected,

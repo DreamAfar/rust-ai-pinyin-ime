@@ -16,7 +16,7 @@ use ime_ai::{
     AiPolicy, AiProvider, BuiltinModelTier, DualModeAiOrchestrator, ManagedLocalLlm,
     NovaConfig, NovaEngine, NovaGenerator, NovaModelTier, OpenAiCompatibleClient, MANAGED_LLM_BASE_URL,
 };
-use ime_llm::NovaLlmScorer;
+use ime_llm::{NovaLlmScorer, NovaTreeScorer};
 use ime_core::{AppScene, ImeCoreEngine, ShuangpinScheme};
 use ime_lexicon::CompiledLexicon;
 use ime_tsf_win::{
@@ -2073,6 +2073,8 @@ const ID_BTN_RESET_ALL: isize = 1062;
 /// 「候选与界面 → 整句样式」页的按钮
 const ID_BTN_OPEN_NOVA_EDITOR: isize = 1063;
 const ID_BTN_RESET_NOVA_THEME: isize = 1064;
+/// 「整句样式」页：显示 / 隐藏词块和备选格右侧的模型概率。
+const ID_CHK_NOVA_SHOW_SHARE: isize = 1065;
 
 // ---- 整句面板样式编辑器（独立窗口）控件 ID ----
 /// 形状/字号参数 `idx` 的步进器：减 = 1300+idx*3，加 = +1，数值文本 = +2
@@ -2115,6 +2117,7 @@ struct CandCtrls {
     show_preedit: isize,
     preedit_raw: isize,
     preedit_pinyin: isize,
+    nova_show_share: isize,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -3220,6 +3223,8 @@ fn build_nova_panel_from_vm(
     let ci = nova_panel_cand_idx(vm)?;
     let blocks = vm.candidate_blocks.get(ci)?;
     let (letters, cursor_char, key_lens, key_ranges) = nova_panel_geometry(vm);
+    // 「整句样式 → 显示概率」关掉后，词块和备选格都不画 share，也不再为它留宽度/行高。
+    let show_share = cand_theme().show_share;
     let inputs: Vec<NovaChipInput> = blocks
         .iter()
         .enumerate()
@@ -3231,7 +3236,7 @@ fn build_nova_panel_from_vm(
             NovaChipInput {
                 text: b.text.clone(),
                 share: b.confidence,
-                has_share: b.confidence > 0.0,
+                has_share: show_share && b.confidence > 0.0,
                 pinned: b.pinned,
                 focused,
                 corrected: b.corrected,
@@ -6311,12 +6316,45 @@ fn build_nova_generator(config: &NovaConfig, lexicon: &CompiledLexicon) -> Resul
     let mut generator = NovaGenerator::new(config.clone(), lexicon)?;
     NOVA_INPROC_ACTIVE.store(false, Ordering::Relaxed);
 
-    if config.engine != NovaEngine::Gpt2Charmap || !NovaLlmScorer::is_supported() {
+    if config.engine != NovaEngine::Gpt2Charmap {
         return Ok(generator);
     }
     let Some(model_path) = ManagedLocalLlm::nova_model_path(config) else {
         return Ok(generator);
     };
+    let requested = std::env::var("IME_NOVA_BACKEND")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+
+    // 星语完整 156 张量模型优先走 tree_lm；没装 nova_tree_shim.dll 时自动回退 llama.cpp。
+    if requested != "llama" {
+        // 4096 兼顾一句内跨击键复用与跨句子不频繁清空。
+        match NovaTreeScorer::load(&model_path, 0, 4096) {
+            Ok(scorer) => {
+                eprintln!(
+                    "[nova] in-process backend=tree_lm model={} vocab={} ent={} seg={}",
+                    model_path.display(),
+                    scorer.vocab_size(),
+                    scorer.has_ent(),
+                    scorer.has_seg()
+                );
+                generator.set_scorer(Some(Arc::new(scorer) as Arc<dyn ime_ai::NovaScorer>));
+                NOVA_INPROC_ACTIVE.store(true, Ordering::Relaxed);
+                return Ok(generator);
+            }
+            Err(e) => {
+                if requested == "tree" {
+                    return Err(e);
+                }
+                eprintln!("[nova] tree_lm unavailable, fallback to llama.cpp: {e}");
+            }
+        }
+    }
+
+    if !NovaLlmScorer::is_supported() {
+        return Ok(generator);
+    }
     match NovaLlmScorer::load_for_nova(&model_path, config.beam_width) {
         Ok(scorer) => {
             generator.set_scorer(Some(Arc::new(scorer) as Arc<dyn ime_ai::NovaScorer>));
@@ -7318,6 +7356,7 @@ fn is_toggle_id(id: isize) -> bool {
             | ID_CHK_N_L
             | ID_CHK_F_H
             | ID_CHK_SHOW_PREEDIT
+            | ID_CHK_NOVA_SHOW_SHARE
     )
 }
 
@@ -7873,6 +7912,7 @@ unsafe fn sync_cand_controls(ctrls: &CandCtrls, app: &CandidateAppearance) {
     set_toggle(ctrls.show_preedit, app.show_preedit);
     set_toggle(ctrls.preedit_pinyin, app.preedit_mode == PreeditMode::Pinyin);
     set_toggle(ctrls.preedit_raw, app.preedit_mode == PreeditMode::RawKeys);
+    set_toggle(ctrls.nova_show_share, cand_theme().show_share);
 
     set_ctrl_text(ctrls.page_size_val, &format!("{} 个", app.page_size));
     set_ctrl_text(ctrls.font_size_val, &format!("{} px", app.font_size));
@@ -8643,6 +8683,16 @@ unsafe extern "system" fn wnd_proc_settings(
             tag_tab(preedit_pinyin, CAND_TAB_PREEDIT as u8);
 
             // 页签 4：整句样式
+            let chk_nova_show_share = btn(
+                "显示概率\n关闭后词块和备选格都不显示百分比",
+                IN_L,
+                452,
+                IN_R - IN_L,
+                44,
+                ID_CHK_NOVA_SHOW_SHARE,
+                PAGE_CAND,
+            );
+            tag_tab(chk_nova_show_share, CAND_TAB_NOVA as u8);
             let open_nova = btn(
                 "编辑整句面板样式…",
                 IN_L,
@@ -8697,6 +8747,7 @@ unsafe extern "system" fn wnd_proc_settings(
             cand.show_preedit = chk_show_preedit;
             cand.preedit_raw = preedit_raw;
             cand.preedit_pinyin = preedit_pinyin;
+            cand.nova_show_share = chk_nova_show_share;
             let _ = (&mut layout_h, &mut layout_v, &mut chk_show_preedit, &mut preedit_raw, &mut preedit_pinyin, &mut btn_unreg_tsf, &mut btn_reg_tsf);
 
             // ---- 第 3 页：词库 ----
@@ -8930,6 +8981,21 @@ unsafe extern "system" fn wnd_proc_settings(
                                 "预编辑区已关闭，候选窗只显示候选词，点击「保存设置」后生效。"
                             },
                         );
+                    }
+                    if id == ID_CHK_NOVA_SHOW_SHARE {
+                        let mut theme = cand_theme();
+                        theme.show_share = get_toggle(h);
+                        apply_cand_theme(theme);
+                        sync_ui_windows();
+                        set_ctrl_text(
+                            ctrls.lbl_status,
+                            if get_toggle(h) {
+                                "整句面板概率显示已开启。"
+                            } else {
+                                "整句面板概率显示已关闭，面板更紧凑。"
+                            },
+                        );
+                        InvalidateRect(hwnd, null(), 0);
                     }
                 }
                 return 0;

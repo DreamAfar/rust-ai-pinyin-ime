@@ -747,11 +747,12 @@ fn layout_nova_panel<F: Fn(FontKind, &str) -> i32>(
     };
     let mut spots: Vec<CandSpot> = Vec::new();
 
-    // 是否有 share 行：任一 chip 或备选带 share 就给整行留高，保持对齐。
-    let show_share = panel.chips.iter().any(|c| c.has_share)
-        || panel.choices.iter().any(|c| c.has_share);
+    // 词块 chip 下方的 share 仍占一行（show_share/share_row 保持）。
+    // 展开备选格的 share 改为画在文字同一行的右侧，不再单独占一行，
+    // 因此备选行高只需 row_h + 一点间距，整列缩短近一半。
+    let show_share = panel.chips.iter().any(|c| c.has_share);
     let share_row = if show_share { share_h } else { 0 };
-    let alt_row_h = row_h + if show_share { share_h } else { m.alt_spacing };
+    let alt_row_h = row_h + m.alt_spacing;
 
     let mut y = edge;
     let mut content_right = 0;
@@ -809,15 +810,20 @@ fn layout_nova_panel<F: Fn(FontKind, &str) -> i32>(
     }
 
     let choices_chip = panel.choices_chip.filter(|i| *i < panel.chips.len());
+    // 百分比文本宽度：share 画在备选格同一行右侧，需要给最宽的「100%」留位。
+    let share_text_w = measure(FontKind::NovaShare, "100%");
     let choice_w = {
         // layout.cc MakeAlt：width = kAltPadding*2 + ceil(label_width) + kLabelGap + ceil(text_width)
+        // 右侧 share 额外占 label_gap + share_text_w（仅该格带 share 时）。
         let mut w = 0;
         for (ci, ch) in panel.choices.iter().enumerate() {
             let label = format!("{}", ci + 1);
+            let share_w = if ch.has_share { m.label_gap + share_text_w } else { 0 };
             let cell = alt_pad * 2
                 + measure(FontKind::NovaLabel, &label)
                 + m.label_gap
-                + measure(FontKind::NovaBody, &ch.text);
+                + measure(FontKind::NovaBody, &ch.text)
+                + share_w;
             w = w.max(cell);
         }
         w
@@ -1970,7 +1976,15 @@ thread_local! {
 
 /// 把一张 `mw×mh` 的灰度覆盖蒙版（每像素低字节 = 覆盖率 0..255）按 `color` 合成到
 /// 分层 DIB 的 `(bx, by)`。目标已有不透明像素时让位（星语里分支线先画、词块/备选格后盖）。
-unsafe fn composite_layered_mask(bx: i32, by: i32, mask: &[u32], mw: i32, mh: i32, color: u32) {
+unsafe fn composite_layered_mask(
+    bx: i32,
+    by: i32,
+    mask: &[u32],
+    mw: i32,
+    mh: i32,
+    color: u32,
+    over_fill: bool,
+) {
     if mw <= 0 || mh <= 0 || mask.len() < (mw as usize) * (mh as usize) {
         return;
     }
@@ -2007,7 +2021,21 @@ unsafe fn composite_layered_mask(bx: i32, by: i32, mask: &[u32], mw: i32, mh: i3
             let da = *px >> 24;
             let drgb = *px & 0x00FF_FFFF;
             if da == 0 && drgb != 0 {
-                // 已画好的不透明元素（词块 / 备选格等）：不让线条盖到上面。
+                if !over_fill {
+                    // 已画好的不透明元素（词块 / 备选格等）：不让线条盖到上面。
+                    continue;
+                }
+                // 备选格里的 share：GDI 已把底层画成深灰但 alpha 仍为 0，
+                // present_cand_layered 稍后会统一把这个像素标成不透明。
+                // 这里直接把文字混进底层 RGB，alpha 保持 0 交给后续处理。
+                let br = drgb & 0xFF;
+                let bg = (drgb >> 8) & 0xFF;
+                let bb = (drgb >> 16) & 0xFF;
+                let cov_i = cov as i32;
+                let nr = br as i32 + (cr as i32 - br as i32) * cov_i / 255;
+                let ng = bg as i32 + (cg as i32 - bg as i32) * cov_i / 255;
+                let nb = bb as i32 + (cb as i32 - bb as i32) * cov_i / 255;
+                *px = (nr as u32 & 0xFF) | ((ng as u32 & 0xFF) << 8) | ((nb as u32 & 0xFF) << 16);
                 continue;
             }
             if da == 0 {
@@ -2100,6 +2128,7 @@ unsafe fn draw_text_overlay(
     r: PRect,
     text: &str,
     flags: u32,
+    over_fill: bool,
 ) {
     if text.is_empty() || r.right <= r.left || r.bottom <= r.top {
         return;
@@ -2128,7 +2157,7 @@ unsafe fn draw_text_overlay(
     );
     GdiFlush();
     let pixels = mask.pixels();
-    composite_layered_mask(r.left, r.top, pixels, w, h, color);
+    composite_layered_mask(r.left, r.top, pixels, w, h, color, over_fill);
     SelectObject(mask.dc, old);
     mask.finish();
 }
@@ -2327,7 +2356,7 @@ unsafe fn paint_nova_branches(
             if drew {
                 GdiFlush();
                 let pixels = mask.pixels();
-                composite_layered_mask(bx, by, pixels, mw, mh, theme.nova_branch);
+                composite_layered_mask(bx, by, pixels, mw, mh, theme.nova_branch, false);
             } else {
                 // 没有 GDI+：退回实心细线
                 paint_nova_branches_fallback(
@@ -2526,8 +2555,9 @@ unsafe fn paint_nova_panel(
     let bus_gap = m.bus_gap;
     let spine_offset = m.spine_offset;
     let branch_indent = m.branch_indent;
-    let show_share = panel.chips.iter().any(|c| c.has_share)
-        || panel.choices.iter().any(|c| c.has_share);
+    // 与 layout_nova_panel 保持一致：只有词块 chip 的 share 独占一行；
+    // 展开备选格的 share 画在同一行右侧，不再计入 share_row。
+    let show_share = panel.chips.iter().any(|c| c.has_share);
     let share_row = if show_share { m.share_h } else { 0 };
     // 整句面板没有整窗卡片底（星语 layout.cc: card_ = block_count == 0 && !letters_only）：
     // 只有字母行、词块、备选格各自着色，其余区域透明。
@@ -2675,6 +2705,7 @@ unsafe fn paint_nova_panel(
                 share_rc,
                 &share,
                 T_CENTER,
+                false,
             );
         }
     }
@@ -2734,6 +2765,19 @@ unsafe fn paint_nova_panel(
                 theme.nova_letter_dim
             };
             let text_left = rc.left + m.alt_pad + lw + m.label_gap;
+            // share 画在备选文字同一行的右侧：先量出百分比宽度，正文区域相应收窄，
+            // 避免长候选文字和百分比重叠；整列不再为每项多留一行 share_h。
+            let share_text = if ch.has_share {
+                Some(format!("{:.0}%", ch.share * 100.0))
+            } else {
+                None
+            };
+            let share_w = share_text
+                .as_deref()
+                .map(|t| measure_text(hdc, fonts.nova_share, t))
+                .unwrap_or(0);
+            let share_reserve = if share_w > 0 { m.label_gap + share_w } else { 0 };
+            let body_right = (rc.right - m.alt_pad - share_reserve).max(text_left);
             draw_text(
                 hdc,
                 fonts.nova_label,
@@ -2751,31 +2795,29 @@ unsafe fn paint_nova_panel(
                 hdc,
                 fonts.nova_body,
                 fg,
-                PRect::new(
-                    text_left,
-                    rc.top,
-                    rc.right - m.alt_pad,
-                    rc.bottom,
-                ),
+                PRect::new(text_left, rc.top, body_right, rc.bottom),
                 &ch.text,
                 T_LINE,
             );
-            if ch.has_share {
-                let share = format!("{:.0}%", ch.share * 100.0);
-                let share_rc = if upward {
-                    PRect::new(rc.left, rc.top - share_h, rc.right, rc.top)
-                } else {
-                    PRect::new(rc.left, rc.bottom, rc.right, rc.bottom + share_h)
-                };
-                draw_text_overlay(
-                    hdc,
-                    fonts.nova_share,
-                    fonts.nova_share_mask,
-                    theme.nova_share,
-                    share_rc,
-                    &share,
-                    T_CENTER,
-                );
+            if let Some(share) = share_text {
+                if share_w > 0 {
+                    let share_rc = PRect::new(
+                        (rc.right - m.alt_pad - share_w).max(text_left),
+                        rc.top,
+                        rc.right - m.alt_pad,
+                        rc.bottom,
+                    );
+                    draw_text_overlay(
+                        hdc,
+                        fonts.nova_share,
+                        fonts.nova_share_mask,
+                        theme.nova_share,
+                        share_rc,
+                        &share,
+                        T_LINE_FULL,
+                        true,
+                    );
+                }
             }
         }
     }
@@ -4019,7 +4061,7 @@ mod tests {
         let mask = vec![0u32, 128, 255, 0, 0, 0, 0, 0];
         unsafe {
             LAYERED_BITS.with(|c| c.set(Some((buf.as_mut_ptr(), w, h))));
-            composite_layered_mask(0, 0, &mask, 4, 2, 0x0080_8080);
+            composite_layered_mask(0, 0, &mask, 4, 2, 0x0080_8080, false);
             LAYERED_BITS.with(|c| c.set(None));
         }
         // 第 1 像素 50% 覆盖：alpha=128，RGB ≈ 128*128/255 = 64
@@ -4031,5 +4073,32 @@ mod tests {
         assert_eq!(buf[2], 0xFF80_8080);
         // 其余保持透明黑
         assert_eq!(buf[0], 0);
+    }
+
+    #[test]
+    fn layered_mask_share_can_blend_over_gdi_filled_cell() {
+        // GDI 画出的深灰备选格在收尾前 alpha=0、RGB 非 0；share 需要以 over_fill 混合进去。
+        let (w, h) = (2i32, 1i32);
+        let mask = vec![0u32, 255];
+        let mut buf = vec![0u32, 0x0029_2929];
+        unsafe {
+            LAYERED_BITS.with(|c| c.set(Some((buf.as_mut_ptr(), w, h))));
+            composite_layered_mask(0, 0, &mask, w, h, 0x0080_8080, true);
+            LAYERED_BITS.with(|c| c.set(None));
+        }
+        assert_eq!(buf[0], 0, "透明底不应被文字外的像素影响");
+        assert_eq!(
+            buf[1], 0x0080_8080,
+            "share 应混进备选格底层 RGB，alpha 留给收尾统一设置"
+        );
+
+        // 分支线仍用 false：遇到已画好的格底要让位，不覆盖。
+        let mut buf = vec![0u32, 0x0029_2929];
+        unsafe {
+            LAYERED_BITS.with(|c| c.set(Some((buf.as_mut_ptr(), w, h))));
+            composite_layered_mask(0, 0, &mask, w, h, 0x0080_8080, false);
+            LAYERED_BITS.with(|c| c.set(None));
+        }
+        assert_eq!(buf[1], 0x0029_2929);
     }
 }
