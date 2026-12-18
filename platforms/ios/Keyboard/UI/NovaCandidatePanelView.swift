@@ -73,6 +73,9 @@ private final class NovaChip: UIControl {
         layer.borderColor = KeyboardTheme.separator.cgColor
         textLabel.textAlignment = .center
         shareLabel.textAlignment = .center
+        // 对齐音节栅格后单音节块约 25pt，"100%" 在 10pt 下略超宽，允许百分数自适应缩小
+        shareLabel.adjustsFontSizeToFitWidth = true
+        shareLabel.minimumScaleFactor = 0.65
         addSubview(textLabel)
         addSubview(shareLabel)
     }
@@ -116,7 +119,6 @@ private final class NovaChip: UIControl {
             ? (novaPercent(block.confidence) as NSString).size(withAttributes: [.font: shareFont]).width
             : 0
         // 手机上空间紧：左右各 5pt 内边距（原来 8pt），最小宽 42（原来 56）
-        // 两行模式隐藏百分数，宽度只按文字算，同样宽度能多放一两个词块
         return max(42, ceil(max(textWidth, shareWidth)) + 10)
     }
 
@@ -142,9 +144,7 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
     private var landscape = false
     private var fontScale: CGFloat = 1
     private var openedBlock: Int?
-    /// 长句折成两行：两行各占一半高度，放不下百分数，自动隐藏置信度
-    private var twoLine = false
-    /// 音节 ↔ 词块映射：单行模式下词块宽度按覆盖的音节 chip 宽度对齐
+    /// 音节 ↔ 词块映射：词块宽度按覆盖的音节 chip 宽度对齐
     private var alignment = NovaBlockAlignment(blocks: [], syllableCount: 0)
     private var syllableWidths: [CGFloat] = []
     /// 点音节时临时高亮对应词块；引擎自己的 focused 仍然优先
@@ -179,18 +179,16 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
 
     /// `openedBlock` 是正在展开备选的词块下标；同一次 render 里保留它，避免点开后立刻被重绘关掉
     func show(_ newBlocks: [IMECandidateBlock], landscape newLandscape: Bool, openedBlock: Int?,
-              twoLine newTwoLine: Bool = false,
               alignment newAlignment: NovaBlockAlignment? = nil,
               syllableWidths newWidths: [CGFloat] = []) {
         let changed = localCandidateTexts != nil || blocks != newBlocks || landscape != newLandscape
-            || openedBlock != self.openedBlock || twoLine != newTwoLine
+            || openedBlock != self.openedBlock
             || syllableWidths != newWidths
             || (previewBlock != nil && previewBlock != openedBlock)
         localCandidateTexts = nil
         blocks = newBlocks
         landscape = newLandscape
         self.openedBlock = openedBlock
-        twoLine = newTwoLine
         alignment = newAlignment ?? NovaBlockAlignment(blocks: newBlocks, syllableCount: 0)
         syllableWidths = newWidths
         if previewBlock != nil && previewBlock != openedBlock {
@@ -201,13 +199,11 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
     }
 
     /// 点音节改字时显示整张候选表：无百分数、点格按 pager 下标选词。
-    func showLocalCandidates(_ texts: [String], landscape newLandscape: Bool,
-                             twoLine newTwoLine: Bool = false) {
-        let changed = localCandidateTexts != texts || landscape != newLandscape || twoLine != newTwoLine
+    func showLocalCandidates(_ texts: [String], landscape newLandscape: Bool) {
+        let changed = localCandidateTexts != texts || landscape != newLandscape
         localCandidateTexts = texts
         blocks = []
         landscape = newLandscape
-        twoLine = newTwoLine
         alignment = NovaBlockAlignment(blocks: [], syllableCount: 0)
         syllableWidths = []
         alignedFocusBlock = nil
@@ -266,18 +262,16 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
             scroll.addSubview(chip)
             chips.append(chip)
         }
-        // 两行模式把候选区高度一分为二：一行放不下百分数，直接隐藏；字号也收一档。
-        let totalHeight = max(1, bounds.height - 4)
-        let rowGap: CGFloat = twoLine ? 2 : 0
-        let rowHeight = twoLine ? max(1, (totalHeight - rowGap) / 2) : totalHeight
-        let fontSize: CGFloat = twoLine ? (landscape ? 13 : 14) : (landscape ? 15 : 17)
+        let rowHeight = max(1, bounds.height - 4)
+        let fontSize: CGFloat = landscape ? 15 : 17
         let font = UIFont.systemFont(ofSize: fontSize * fontScale, weight: .medium)
         let shareFont = UIFont.monospacedDigitSystemFont(ofSize: landscape ? 9 : 10, weight: .regular)
-        let shareVisible = !twoLine && localCandidateTexts == nil
-        let availWidth = scroll.bounds.width
+        let shareVisible = localCandidateTexts == nil
+        // 有音节宽度数据时整行按音节栅格对齐：起点同为 8，块宽 = 覆盖音节宽度和 + 音节间隙数，
+        // 块间也用同样的 1pt 间隙。没有对齐数据时才退回按文字宽度 + 3pt 间距排布。
+        let alignedMode = shareVisible && !syllableWidths.isEmpty
+        let gap: CGFloat = alignedMode ? 1 : 3
         var x: CGFloat = 8
-        var y: CGFloat = 2
-        var maxRowWidth: CGFloat = 0
         for (i, chip) in chips.enumerated() {
             guard i < count else {
                 chip.isHidden = true
@@ -307,29 +301,21 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
                            forceFocus: i == alignedFocusBlock)
             var width = NovaChip.preferredWidth(for: shown, font: font, shareFont: shareFont,
                                                 showsShare: shareVisible)
-            // 单行模式：词块宽度取它覆盖的音节 chip 宽度之和，列才能和音节行对齐。
-            // 两行模式换行后列本身就对不上，保持按文字宽度排布。
-            if !twoLine, localCandidateTexts == nil, let range = alignment.syllables(forBlock: i),
+            // 严格按音节栅格定位：块宽 = 它覆盖的那些音节 chip 宽度之和 + 音节间隙数（1pt/个）。
+            // 不能用 max(width, aligned)：preferredWidth 的 42pt 最小宽会把单音节块撑大，逐块累积错位。
+            if alignedMode, let range = alignment.syllables(forBlock: i),
                range.upperBound <= syllableWidths.count {
                 var aligned: CGFloat = 0
                 for s in range.lowerBound..<range.upperBound { aligned += syllableWidths[s] }
                 aligned += CGFloat(range.upperBound - range.lowerBound - 1)
-                width = max(width, aligned)
+                width = aligned
             }
-            // 两行模式下按可用宽度折行；第三行起仍落在第二行里横向滚动，超出不再撑高键盘
-            if twoLine && x > 8 && x + width + 3 > availWidth - 8 {
-                maxRowWidth = max(maxRowWidth, x - 3)
-                x = 8
-                y = 2 + rowHeight + rowGap
-            }
-            chip.frame = CGRect(x: x, y: y, width: width, height: rowHeight)
+            chip.frame = CGRect(x: x, y: 2, width: width, height: rowHeight)
             chip.layer.opacity = localCandidateTexts == nil && openedBlock != nil && openedBlock != i
                 ? 0.55 : 1
-            // 块间距由 6 压到 3，同样的宽度能多放一两个词块
-            x += width + 3
+            x += width + gap
         }
-        maxRowWidth = max(maxRowWidth, x - 3)
-        scroll.contentSize = CGSize(width: max(scroll.bounds.width, maxRowWidth + 8),
+        scroll.contentSize = CGSize(width: max(scroll.bounds.width, x + 5),
                                     height: scroll.bounds.height)
     }
 

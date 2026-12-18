@@ -867,13 +867,11 @@ final class KeyboardViewController: UIInputViewController {
                     rootView.novaOverlayIfLoaded?.close()
                     novaLocalCandidateIndices = Array(pager.candidates.indices)
                     let texts = pager.candidates.map(\.text)
-                    panel.showLocalCandidates(texts, landscape: landscape,
-                                              twoLine: settings.novaCandidateTwoLine)
+                    panel.showLocalCandidates(texts, landscape: landscape)
                 } else {
                     novaLocalCandidateIndices = []
                     panel.show(blocks,
                                landscape: landscape, openedBlock: nil,
-                               twoLine: settings.novaCandidateTwoLine,
                                alignment: alignment, syllableWidths: widths)
                     panel.highlightBlock(forSyllable: nil)
                 }
@@ -1300,7 +1298,6 @@ extension KeyboardViewController: KeyboardViewDelegate {
             let (alignment, widths) = novaAlignmentAndWidths()
             rootView.novaBarIfLoaded?.show(novaBlocks(),
                                            landscape: rootView.landscape, openedBlock: nil,
-                                           twoLine: settings.novaCandidateTwoLine,
                                            alignment: alignment, syllableWidths: widths)
         }
         feedback.keyDown()
@@ -1755,7 +1752,6 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         novaOpenedBlock = index
         let (alignment, widths) = novaAlignmentAndWidths()
         panel.show(blocks, landscape: rootView.landscape, openedBlock: index,
-                   twoLine: settings.novaCandidateTwoLine,
                    alignment: alignment, syllableWidths: widths)
         // 反向高亮：词块覆盖的音节在编码行里用淡蓝底标出，并滚到可见处
         if let range = panel.coveredSyllables(forBlock: index), let first = range.min() {
@@ -1786,7 +1782,6 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         let (alignment, widths) = novaAlignmentAndWidths()
         rootView.novaBarIfLoaded?.show(novaBlocks(),
                                        landscape: rootView.landscape, openedBlock: nil,
-                                       twoLine: settings.novaCandidateTwoLine,
                                        alignment: alignment, syllableWidths: widths)
         rootView.keyboard.setArcFanTitles(rebuildArcFanChoices())
     }
@@ -1900,9 +1895,6 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
         case .candidateStyle:
             settings.candidateStyle = settings.candidateStyle == .nova ? .classic : .nova
             panelNotice = "候选样式：\(settings.candidateStyle.title)"
-        case .candidateTwoLine:
-            settings.novaCandidateTwoLine.toggle()
-            panelNotice = settings.novaCandidateTwoLine ? "候选两行：开（隐藏概率）" : "候选两行：关"
         case .syllablePinyin:
             settings.syllableDisplay = settings.syllableDisplay == .pinyin ? .keys : .pinyin
         case .spaceArcFan:

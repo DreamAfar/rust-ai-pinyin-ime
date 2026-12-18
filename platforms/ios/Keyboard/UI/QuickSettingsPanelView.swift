@@ -9,8 +9,6 @@ enum QuickSettingsToggle: CaseIterable {
     case haptics
     /// 候选样式：经典候选栏 / 星语整句词块，点一下循环切换
     case candidateStyle
-    /// 星语整句词块：长句折成两行（自动隐藏百分数，腾出高度）
-    case candidateTwoLine
     /// 音节栏显示拼音（关掉是显示按键）。全拼下两者一样，开了也没变化
     case syllablePinyin
     /// 空格弧形上滑扇形菜单
@@ -266,12 +264,6 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
                   icon: s.candidateStyle.icon,
                   title: s.candidateStyle.title,
                   isOn: s.candidateStyle == .nova, dimmed: false, compact: compact)
-        // 两行候选只在星语整句样式下有意义；磁贴标题直接写状态，关掉时压暗
-        configure(.toggle(.candidateTwoLine),
-                  icon: "rectangle.split.2x1",
-                  title: "两行候选",
-                  isOn: s.novaCandidateTwoLine,
-                  dimmed: s.candidateStyle != .nova, compact: compact)
         configure(.toggle(.syllablePinyin),
                   icon: s.syllableDisplay == .pinyin ? "textformat.abc" : "keyboard",
                   title: s.syllableDisplay == .pinyin ? "拼音音节" : "按键音节",
@@ -416,11 +408,7 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         var items: [Item] = [.mode(.apple), .mode(.local), .mode(.nova), .mode(.off)]
         if state.settings.aiMode == .nova { items.append(.restartModel) }
         // 候选样式紧跟方案：打字时最常想切的就是它，别埋到第二页去
-        items.append(contentsOf: [.scheme, .toggle(.candidateStyle)])
-        if state.settings.candidateStyle == .nova {
-            items.append(.toggle(.candidateTwoLine))
-        }
-        items.append(.toggle(.splitKeyboard))
+        items.append(contentsOf: [.scheme, .toggle(.candidateStyle), .toggle(.splitKeyboard)])
         items.append(contentsOf: [
             .toggle(.emoji), .toggle(.typoCorrection), .toggle(.keyClickSound),
             .toggle(.haptics), .toggle(.syllablePinyin), .toggle(.spaceArcFan),
