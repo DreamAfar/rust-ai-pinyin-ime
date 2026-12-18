@@ -1079,6 +1079,10 @@ impl ImeEngine {
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
+        // 记录 tree_lm 失败原因：若 llama.cpp 回退也失败，把两段错误一起返回，
+        // 便于从 trace.log 的 nova.loadFailed 一眼看出是垫片缺失还是模型张量不兼容。
+        #[allow(unused_mut)]
+        let mut tree_err: Option<String> = None;
         #[cfg(feature = "nova-tree")]
         if requested != "llama" {
             let cap = env::var("IME_NOVA_TREE_CAP")
@@ -1112,6 +1116,7 @@ impl ImeEngine {
                         return Err(e);
                     }
                     eprintln!("[nova] tree_lm 不可用，回退 llama.cpp: {e}");
+                    tree_err = Some(e);
                 }
             }
         }
@@ -1123,7 +1128,10 @@ impl ImeEngine {
         // 若同目录存在裁剪版就自动切过去；现在 iOS 只内置完整版，llama 回退会拒载，属已知取舍。
         let llama_path = llama_compatible_model_path(model_path);
         let scorer = Arc::new(
-            NovaLlmScorer::load_for_nova(&llama_path, beam_width).map_err(|e| e.to_string())?,
+            NovaLlmScorer::load_for_nova(&llama_path, beam_width).map_err(|e| match &tree_err {
+                Some(tree) => format!("tree_lm 加载失败（{tree}）；llama.cpp 回退也失败（{e}）"),
+                None => e.to_string(),
+            })?,
         );
         let weak = Arc::downgrade(&scorer);
         Ok(Arc::new(NovaScorerHandle {

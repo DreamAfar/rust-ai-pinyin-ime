@@ -67,7 +67,8 @@ struct TreeApi {
 unsafe impl Send for TreeApi {}
 unsafe impl Sync for TreeApi {}
 
-static API: OnceLock<Result<TreeApi, String>> = OnceLock::new();
+static API: OnceLock<TreeApi> = OnceLock::new();
+static API_INIT: Mutex<()> = Mutex::new(());
 
 #[cfg(windows)]
 const SHIM_FILE: &str = "nova_tree_shim.dll";
@@ -185,10 +186,61 @@ fn load_api_from_global() -> Option<TreeApi> {
     build_api(&global, None).ok()
 }
 
+/// Apple 上 tree_lm 垫片编在 `AIPinyinAux.framework` 里（不单独发 `.dylib`）。
+///
+/// `.nova` 模式下键盘不会主动调用 Swift 的 `AuxBridgeLoader`，首次加载模型时框架还没被加载，
+/// 全局符号表里自然取不到 `nova_tree_*`；而 Swift 的 `Bundle.load()` 也不保证 RTLD_GLOBAL。
+/// 这里按与 `llama.rs` 相同的候选路径直接 dlopen 框架，再从该句柄按名取符号。
+#[cfg(target_vendor = "apple")]
+fn load_api_from_aux_framework() -> Option<TreeApi> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut add = |p: PathBuf| {
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
+    if let Ok(exe) = env::current_exe() {
+        // 键盘扩展位于 AIPinyin.app/PlugIns/AIPinyinKeyboard.appex/AIPinyinKeyboard
+        if let Some(app) = exe
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+        {
+            add(app.join("Frameworks/AIPinyinAux.framework/AIPinyinAux"));
+        }
+        if let Some(dir) = exe.parent() {
+            add(dir.join("Frameworks/AIPinyinAux.framework/AIPinyinAux"));
+        }
+    }
+    add(PathBuf::from("@rpath/AIPinyinAux.framework/AIPinyinAux"));
+    add(PathBuf::from(
+        "@executable_path/../../Frameworks/AIPinyinAux.framework/AIPinyinAux",
+    ));
+    add(PathBuf::from(
+        "@executable_path/Frameworks/AIPinyinAux.framework/AIPinyinAux",
+    ));
+    for path in candidates {
+        let lib = match unsafe { Library::new(&path) } {
+            Ok(lib) => lib,
+            Err(_) => continue,
+        };
+        if let Ok(mut api) = build_api(&lib, None) {
+            api._lib = Some(lib); // 持有句柄，防止符号函数指针悬空
+            return Some(api);
+        }
+    }
+    None
+}
+
 fn load_api(model_path: &Path) -> Result<TreeApi, String> {
     #[cfg(target_vendor = "apple")]
-    if let Some(api) = load_api_from_global() {
-        return Ok(api);
+    {
+        if let Some(api) = load_api_from_global() {
+            return Ok(api);
+        }
+        if let Some(api) = load_api_from_aux_framework() {
+            return Ok(api);
+        }
     }
 
     let mut last = String::new();
@@ -211,9 +263,19 @@ fn load_api(model_path: &Path) -> Result<TreeApi, String> {
 }
 
 fn api(model_path: &Path) -> Result<&'static TreeApi, String> {
-    API.get_or_init(|| load_api(model_path))
-        .as_ref()
-        .map_err(Clone::clone)
+    if let Some(api) = API.get() {
+        return Ok(api);
+    }
+    // 加载失败不写缓存：例如首次调用时 AIPinyinAux.framework 尚未按需加载，
+    // 后续重试（下一次加载模型）仍应能成功。
+    let _guard = API_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(api) = API.get() {
+        return Ok(api);
+    }
+    let loaded = load_api(model_path)?;
+    let _ = API.set(loaded);
+    API.get()
+        .ok_or_else(|| "tree_lm 垫片初始化失败".to_string())
 }
 
 fn err_message(err: &[u8]) -> String {
