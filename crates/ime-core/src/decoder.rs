@@ -177,6 +177,57 @@ impl Default for DecoderConfig {
     }
 }
 
+/// 把用户词的召回查询键与写入键对齐。
+///
+/// 个人词库写入时，`ime-session::memory_code_for` 会把双拼按键解成全拼音节并以 `'`
+/// 连接（如 `liuaxbqu` -> `li'sha'xin'qu`，normalize 后为 `lishaxinqu`），因为晶格边的
+/// `code_key` 也是全拼、boost 查询要用它。但 decoder 召回用户词时手里只有双拼原始码
+/// `liuaxbqu`，若直接拿它查 `top_user_records` 就永远查不到 `lishaxinqu`——双拼下自造词
+/// 写进去却召不回来。这里把双拼码也解回全拼，两种键都试一遍：全拼键命中新写入的词，
+/// 原始键兼容历史数据（老版本可能存过双拼码）。
+fn user_record_lookup_keys(
+    input: &str,
+    start: usize,
+    end: usize,
+    scheme: ShuangpinScheme,
+) -> Vec<String> {
+    let raw = &input[start..end];
+    let mut keys = vec![UserDict::normalize_key(raw)];
+    if scheme != ShuangpinScheme::None {
+        if let Some(syls) = decode_shuangpin_slice(input, start, end, scheme) {
+            let full = syls
+                .iter()
+                .map(|(_, _, p)| p.as_str())
+                .collect::<Vec<_>>()
+                .join("'");
+            let full_key = UserDict::normalize_key(&full);
+            if !full_key.is_empty() && !keys.contains(&full_key) {
+                keys.push(full_key);
+            }
+        }
+    }
+    keys
+}
+
+/// 用写入/召回对齐的键查个人词表，去重后返回。双拼下会同时尝试全拼键与原始按键键。
+fn top_user_records_aligned(
+    user_dict: &UserDict,
+    input: &str,
+    start: usize,
+    end: usize,
+    scheme: ShuangpinScheme,
+) -> Vec<crate::user_dict::UserWordRecord> {
+    let mut out: Vec<crate::user_dict::UserWordRecord> = Vec::new();
+    for key in user_record_lookup_keys(input, start, end, scheme) {
+        for rec in user_dict.top_user_records(&key) {
+            if !out.iter().any(|r| r.text == rec.text) {
+                out.push(rec);
+            }
+        }
+    }
+    out
+}
+
 pub struct BilingualDecoder;
 
 impl BilingualDecoder {
@@ -328,7 +379,9 @@ impl BilingualDecoder {
                     if !is_whole_input && (crate::pinyin::is_valid_syllable(raw_slice) || raw_slice.len() <= 1) {
                         continue;
                     }
-                    let mut user_recs = user_dict.top_user_records(raw_slice);
+                    let mut user_recs = top_user_records_aligned(
+                        user_dict, &lattice.input, i, end_pos, lattice.shuangpin,
+                    );
                     // 前缀补全 / 简拼召回：这些记录的编码**比本次输入更长**，是「敲了半个词就把整个词
                     // 捞出来」的那条路。双拼下要单独把关（见下面 char_cnt 的守卫），所以记下它们的身份
                     let mut recalled_texts = HashSet::new();
@@ -2130,7 +2183,9 @@ impl BilingualDecoder {
         // 个人输入记忆首选晋升（User Memory Top Promotion）：
         // 若用户针对当前完整编码高频输入或主动选择过某个字词句，或输入简拼匹配到历史全拼输入过的词条，直接将其置顶！
         if pinned_segments.is_empty() {
-            let mut user_recs = user_dict.top_user_records(&lattice.input);
+            let mut user_recs = top_user_records_aligned(
+                user_dict, &lattice.input, 0, n, lattice.shuangpin,
+            );
             let mut jianpin_set = HashSet::new();
             for jrec in user_dict
                 .top_jianpin_records(&lattice.input)

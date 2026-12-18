@@ -7639,4 +7639,37 @@ mod tests {
             );
         }
     }
+
+    /// 双拼自造词写进去必须能召回：写入键是全拼（memory_code_for），召回键曾经是双拼原始码，
+    /// 导致词库外的自造词写进去却永远召不回。这里用真实的 decoder 解码验证双拼自造词重新输入后冒出来。
+    #[test]
+    fn shuangpin_custom_word_is_recalled_after_commit() {
+        let mut s = session_with(ShuangpinScheme::Xiaohe);
+        // 前置：没有个人记忆时，词库本身不该给出「立沙新区」
+        type_keys(&mut s, "liuaxbqu");
+        let baseline = s.build_view_model();
+        assert!(
+            !baseline.visible_candidates.iter().any(|c| c.text == "立沙新区"),
+            "前置条件：词库本身不该有「立沙新区」"
+        );
+        s.process_key(VirtualKey::Escape);
+
+        // 教一个词库外的双拼自造词：键与写入侧一致（全拼 ' 连接、normalize）
+        s.core.user_dict.record_commit("li'sha'xin'qu", "立沙新区", None);
+        assert!(
+            s.core.user_dict.top_user_records("lishaxinqu")
+                .iter().any(|r| r.text == "立沙新区"),
+            "写入键应为全拼 normalize 形式"
+        );
+
+        // 重新输入同样的双拼码：decoder 召回必须把双拼码解回全拼键才能查到
+        type_keys(&mut s, "liuaxbqu");
+        let vm = s.build_view_model();
+        let texts: Vec<&str> = vm.visible_candidates.iter().map(|c| c.text.as_str()).collect();
+        assert!(
+            texts.iter().any(|t| *t == "立沙新区"),
+            "双拼自造词应被召回，实际候选={texts:?}"
+        );
+    }
+
 }
