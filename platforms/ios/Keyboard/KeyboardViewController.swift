@@ -1914,6 +1914,23 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
         render()
     }
 
+    func quickSettingsPanelDidTapRestartModel(_ panel: QuickSettingsPanelView) {
+        feedback.keyDown()
+        panelNotice = nil
+        guard ai.restartNova() else {
+            panelNotice = "只有星语 Nova 模式需要重启模型"
+            render()
+            return
+        }
+        panelNotice = "正在重启星语 Nova 模型…"
+        render()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+            guard let self, self.panelNotice == "正在重启星语 Nova 模型…" else { return }
+            self.panelNotice = nil
+            self.render()
+        }
+    }
+
     func quickSettingsPanelDidTapOpenApp(_ panel: QuickSettingsPanelView) {
         feedback.keyDown()
         // 已开启完全访问时由面板上的原生 SwiftUI Link 直接跳转 aipinyin://settings；未开启时原位提示

@@ -74,6 +74,10 @@ targets:
       - Auxiliary
       - Shared/AuxBridgeProtocol.swift
       - path: ../../crates/ime-llm/shim/ime_llm_shim.cpp
+      # 星语 tree_lm 前缀树后端（完整 156 张量 GGUF）。与 llama.cpp 一起按需加载，
+      # 导出 nova_tree_* 供 Rust 侧从 RTLD_DEFAULT 解析；tree_lm.h 是 header-only，
+      # 由 shim/vendor/tree_lm.h 提供（自包含，仅依赖 ggml 头 + Accelerate）。
+      - path: ../../crates/ime-llm/shim/nova_tree_shim.cpp
     dependencies:
       - framework: ../../third_party/llama/ImeLlama.xcframework
         embed: false
@@ -98,12 +102,16 @@ targets:
         DEAD_CODE_STRIPPING: YES
         HEADER_SEARCH_PATHS:
           - "$(SRCROOT)/../../crates/ime-llm/shim"
+          - "$(SRCROOT)/../../crates/ime-llm/shim/vendor"
           - "$(SRCROOT)/../../third_party/llama/include"
         OTHER_LDFLAGS:
           - "-lc++"
           - "-framework"
           - "Accelerate"
+          # 强制保留两组 C ABI 符号：DEAD_CODE_STRIPPING 会剥掉未被 ObjC/Swift 直接引用的
+          # 导出函数，Rust 侧 dlopen 后按符号名解析会找不到。
           - "-Wl,-u,_ime_llm_abi_version,-u,_ime_llm_load,-u,_ime_llm_resolve_limits,-u,_ime_llm_free,-u,_ime_llm_release_context,-u,_ime_llm_restore_context,-u,_ime_llm_context_released,-u,_ime_llm_n_vocab,-u,_ime_llm_n_ctx,-u,_ime_llm_n_batch,-u,_ime_llm_n_seq_max,-u,_ime_llm_n_outputs_max,-u,_ime_llm_n_threads,-u,_ime_llm_set_abort_callback,-u,_ime_llm_tokenize,-u,_ime_llm_kv_clear,-u,_ime_llm_kv_seq_rm,-u,_ime_llm_kv_seq_cp,-u,_ime_llm_decode,-u,_ime_llm_logprobs,-u,_ime_llm_phys_footprint"
+          - "-Wl,-u,_nova_tree_abi_version,-u,_nova_tree_load,-u,_nova_tree_free,-u,_nova_tree_reset,-u,_nova_tree_epoch,-u,_nova_tree_vocab_size,-u,_nova_tree_has_ent,-u,_nova_tree_has_seg,-u,_nova_tree_token,-u,_nova_tree_token_id,-u,_nova_tree_begin,-u,_nova_tree_root,-u,_nova_tree_free_session,-u,_nova_tree_append,-u,_nova_tree_logprob,-u,_nova_tree_set_cancel"
       configs:
         Release:
           DEPLOYMENT_POSTPROCESSING: YES
@@ -136,9 +144,14 @@ targets:
       - path: Resources/nova-1-lite.gguf
         optional: true
         buildPhase: resources
-      # 星语 v1 原始 gpt2.gguf 的裁剪版（12 层，约 106MB）：仅测试用，
+      # 星语 v1 原始 gpt2.gguf 的完整 156 张量版（12 层，约 110MiB）：默认走 tree_lm 前缀树，
       # build-rust.sh 在设置 NOVA_GPT2_MODEL 时才拷入；不内置时 App 里该模型置灰，键盘回退 Lite。
       - path: Resources/nova-1-gpt2.gguf
+        optional: true
+        buildPhase: resources
+      # 裁剪 148 张量版：仅 tree_lm 加载失败、回退 llama.cpp 时使用（llama 不认 ent/seg 辅助头）。
+      # build-rust.sh 在设置 NOVA_GPT2_STRIPPED_MODEL 时才拷入；缺失时 llama 只能加载旧版单模型包。
+      - path: Resources/nova-1-gpt2-stripped.gguf
         optional: true
         buildPhase: resources
     preBuildScripts:

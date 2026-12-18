@@ -196,10 +196,12 @@ jobs:
           echo "NOVA_LITE_MODEL=$RUNNER_TEMP/nova-1-lite.gguf" >> "$GITHUB_ENV"
           du -h "$RUNNER_TEMP/nova-1-lite.gguf"
 
-      # 星语 v1 原始 gpt2.gguf（12 层）→ 裁掉 ent/seg 附加头 → 内置进键盘 bundle（与 Lite 一样）。
-      # 独立步骤放在 build-rust.sh 之前：用宿主 cargo 跑 ime-ai 的 nova-strip-gpt2，
+      # 星语 v1 原始 gpt2.gguf（12 层，完整 156 张量，含 ent/seg 辅助头）：
+      # iOS 默认走 tree_lm 后端（完整张量直读，与 PC 同款前缀树），因此内置**完整版**而非裁剪版。
+      # 同时保留裁剪版（148 张量）作 nova-1-gpt2-stripped.gguf，供 llama.cpp 回退路径加载。
+      # 独立步骤放在 build-rust.sh 之前：裁剪用宿主 cargo 跑 ime-ai 的 nova-strip-gpt2，
       # 裁剪逻辑与桌面端导入星语 v1 模型完全同一份代码。
-      - name: 取并裁剪星语 Nova-1 GPT-2 模型（v1 gpt2.gguf → 内置键盘）
+      - name: 取星语 Nova-1 GPT-2 完整模型 + 裁剪备选（v1 gpt2.gguf → 内置键盘）
         run: |
           set -euo pipefail
           set +e
@@ -216,16 +218,18 @@ jobs:
             echo "error: 原始 gpt2.gguf SHA-256 不符（$actual_raw）" >&2
             exit 1
           fi
+          # 完整 156 张量版：tree_lm 后端专用（默认），保留原始文件名 nova-1-gpt2.gguf。
+          echo "NOVA_GPT2_MODEL=$RUNNER_TEMP/gpt2.raw.gguf" >> "$GITHUB_ENV"
+          du -h "$RUNNER_TEMP/gpt2.raw.gguf"
+          # 裁剪 148 张量版：llama.cpp 回退路径用，另存一个文件名。
           cargo run --release -q -p ime-ai --features managed-llm --bin nova-strip-gpt2 -- \
-            "$RUNNER_TEMP/gpt2.raw.gguf" "$RUNNER_TEMP/nova-1-gpt2.gguf"
-          rm -f "$RUNNER_TEMP/gpt2.raw.gguf"
-          actual_stripped="$(shasum -a 256 "$RUNNER_TEMP/nova-1-gpt2.gguf" | cut -d' ' -f1)"
+            "$RUNNER_TEMP/gpt2.raw.gguf" "$RUNNER_TEMP/nova-1-gpt2-stripped.gguf"
+          actual_stripped="$(shasum -a 256 "$RUNNER_TEMP/nova-1-gpt2-stripped.gguf" | cut -d' ' -f1)"
           if [ "$actual_stripped" != "$NOVA_GPT2_STRIPPED_SHA256" ]; then
-            echo "error: 裁剪后的 nova-1-gpt2.gguf SHA-256 不符（$actual_stripped）" >&2
+            echo "error: 裁剪后的模型 SHA-256 不符（$actual_stripped）" >&2
             exit 1
           fi
-          echo "NOVA_GPT2_MODEL=$RUNNER_TEMP/nova-1-gpt2.gguf" >> "$GITHUB_ENV"
-          du -h "$RUNNER_TEMP/nova-1-gpt2.gguf"
+          echo "NOVA_GPT2_STRIPPED_MODEL=$RUNNER_TEMP/nova-1-gpt2-stripped.gguf" >> "$GITHUB_ENV"
 
       - name: 编译 Rust 引擎并打包 ImeFFI.xcframework
         run: zsh platforms/ios/scripts/build-rust.sh

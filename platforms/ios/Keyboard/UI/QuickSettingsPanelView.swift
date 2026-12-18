@@ -33,6 +33,12 @@ protocol QuickSettingsPanelDelegate: AnyObject {
     /// 用户点了两次「清空记忆」确认：清空全部个人记忆（系统词库不受影响）
     func quickSettingsPanelDidTapClearMemory(_ panel: QuickSettingsPanelView)
     func quickSettingsPanelDidTouchDownLink(_ panel: QuickSettingsPanelView)
+    /// 星语 Nova 掉线后手动重启模型
+    func quickSettingsPanelDidTapRestartModel(_ panel: QuickSettingsPanelView)
+}
+
+extension QuickSettingsPanelDelegate {
+    func quickSettingsPanelDidTapRestartModel(_ panel: QuickSettingsPanelView) {}
 }
 
 /// 点击工具栏齿轮后，在按键区原位展开的快捷配置面板（不改变键盘高度、不跳出宿主应用）。
@@ -60,6 +66,7 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         case mode(IMESettings.AIMode)
         case scheme
         case toggle(QuickSettingsToggle)
+        case restartModel
         case clearMemory
         case openApp
     }
@@ -220,6 +227,11 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
                   emphasized: s.aiMode == .nova)
         configure(.mode(.off), icon: "bolt.slash", title: "关闭 AI",
                   isOn: s.aiMode == .off, dimmed: false, compact: compact, emphasized: s.aiMode == .off)
+        // Nova 模式下给一个手动重启入口：自动退避重试失败后还能一键重载，不必收起键盘
+        if s.aiMode == .nova {
+            configure(.restartModel, icon: "arrow.triangle.2.circlepath", title: "重启模型",
+                      isOn: false, dimmed: !nova.isReady, compact: compact)
+        }
 
         // 方案切换排在最前面：没有 App Group 权限时这是键盘内唯一能改输入方案的地方。
         // 标题直接写当前方案名（全拼 / 小鹤双拼 …）—— 去掉副标题之后，
@@ -302,6 +314,7 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         case .mode(let mode): return "mode.\(mode.rawValue)"
         case .scheme: return "scheme"
         case .toggle(let item): return "toggle.\(item)"
+        case .restartModel: return "restartModel"
         case .clearMemory: return "clearMemory"
         case .openApp: return "openApp"
         }
@@ -343,6 +356,8 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
             delegate?.quickSettingsPanelDidTapScheme(self)
         case .toggle(let toggle):
             delegate?.quickSettingsPanel(self, didToggle: toggle)
+        case .restartModel:
+            delegate?.quickSettingsPanelDidTapRestartModel(self)
         case .openApp:
             delegate?.quickSettingsPanelDidTapOpenApp(self)
         case .clearMemory:
@@ -391,6 +406,7 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
     /// 展开内屏与横屏直接切换当前键盘布局，竖屏用来预设横屏默认是整排还是分离
     private func currentItems() -> [Item] {
         var items: [Item] = [.mode(.apple), .mode(.local), .mode(.nova), .mode(.off)]
+        if state.settings.aiMode == .nova { items.append(.restartModel) }
         // 候选样式紧跟方案：打字时最常想切的就是它，别埋到第二页去
         items.append(contentsOf: [.scheme, .toggle(.candidateStyle), .toggle(.splitKeyboard)])
         items.append(contentsOf: [

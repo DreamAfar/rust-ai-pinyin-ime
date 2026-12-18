@@ -1015,10 +1015,10 @@ final class AIWiringTests: XCTestCase {
         ai.apply(makeNovaSettings())
 
         let deadline = Date().addingTimeInterval(8)
-        while Date() < deadline, ai.statusText != "内存不足，AI 选词已关闭" {
+        while Date() < deadline, ai.statusText != "内存不足，正在恢复…" {
             try? await Task.sleep(for: .milliseconds(20))
         }
-        XCTAssertEqual(ai.statusText, "内存不足，AI 选词已关闭")
+        XCTAssertEqual(ai.statusText, "内存不足，正在恢复…")
         XCTAssertNil(engine.loadedNovaModel)
         XCTAssertFalse(engine.isNovaLoaded)
         XCTAssertTrue(engine.novaEvents.isEmpty, "内存门槛拦住时两个模型都不应尝试加载")
@@ -1049,13 +1049,14 @@ final class AIWiringTests: XCTestCase {
         XCTAssertEqual(ai.statusText, "AI 选词 · 星语 Nova-1（12 层）（进程内）")
     }
 
-    /// 内存警告取消在途的 Nova 加载，本次显示期回到关闭模型状态，下次呼出再按分级链重试
-    func testNovaMemoryWarningCancelsLoadAndClosesModelForThisAppearance() async {
+    /// 内存警告取消在途的 Nova 加载，本次显示期进入可重试态；下一次按键且内存够时自动重载
+    func testNovaMemoryWarningCancelsLoadAndArmsRetry() async {
         let files = makeNovaTestFiles()
         let engine = RecordingEngine()
         let ai = AIController(
             chooser: AppleModelChooser(model: FakeChoiceModel()),
             coldLocalLoadDelay: 0.2,
+            novaRetryBaseDelay: 0.01,
             availableMemory: { .max },
             novaChain: { _ in [NovaModel.gpt2V1, NovaModel.lite] },
             novaFiles: { model in
@@ -1069,10 +1070,53 @@ final class AIWiringTests: XCTestCase {
         ai.apply(settings, deferColdLocalLoad: true)
         XCTAssertEqual(ai.statusText, "正在加载 星语 Nova-1（12 层）…")
         ai.didReceiveMemoryWarning()
-        XCTAssertEqual(ai.statusText, "内存不足，AI 选词已关闭")
+        XCTAssertEqual(ai.statusText, "正在恢复 星语 Nova-1（12 层）…")
         // 等过冷加载延迟，确认被取消的加载不会把模型装上
         try? await Task.sleep(for: .milliseconds(350))
         XCTAssertNil(engine.loadedNovaModel)
         XCTAssertTrue(engine.novaEvents.isEmpty)
+
+        // 内存恢复 + 下一次按键（键盘控制器每次字母键都会调这个方法）
+        ai.restoreLocalModelIfYielded()
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline, engine.loadedNovaModel == nil {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(engine.loadedNovaModel, files.gpt2,
+                       "内存恢复后应自动重试并加载首选模型")
+        XCTAssertFalse(ai.statusText.contains("正在恢复"))
+    }
+
+    /// 手动重启不依赖冷却：立刻卸掉旧 backend 并按当前模型重新加载
+    func testNovaManualRestartReloadsImmediately() async {
+        let files = makeNovaTestFiles()
+        let engine = RecordingEngine()
+        let ai = AIController(
+            chooser: AppleModelChooser(model: FakeChoiceModel()),
+            coldLocalLoadDelay: 0,
+            novaRetryBaseDelay: 0.01,
+            availableMemory: { .max },
+            novaChain: { _ in [NovaModel.lite] },
+            novaFiles: { _ in (files.lite, files.charmap) },
+            cachedNovaModel: { _ in false }
+        )
+        ai.attach(engine)
+        ai.apply(makeNovaSettings())
+        let firstLoad = Date().addingTimeInterval(3)
+        while Date() < firstLoad, engine.loadedNovaModel == nil {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(engine.loadedNovaModel, files.lite)
+        XCTAssertEqual(engine.novaEvents.filter { if case .load = $0 { return true } else { return false } }.count, 1)
+
+        XCTAssertTrue(ai.restartNova())
+        let secondLoad = Date().addingTimeInterval(3)
+        while Date() < secondLoad,
+              engine.novaEvents.filter({ if case .load = $0 { return true } else { return false } }).count < 2 {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(engine.loadedNovaModel, files.lite)
+        XCTAssertTrue(engine.novaEvents.contains(.unload), "手动重启要先卸掉旧 backend")
+        XCTAssertEqual(engine.novaEvents.filter { if case .load = $0 { return true } else { return false } }.count, 2)
     }
 }

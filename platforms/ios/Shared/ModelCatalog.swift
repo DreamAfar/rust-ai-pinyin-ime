@@ -134,7 +134,8 @@ struct NovaModel {
     }
 
     /// 星语 v1 原始 `gpt2.gguf`：12 层 GPT-2（Q8_0），比 Lite 大 45 MB，内存和耗时都更高。
-    /// 原文件带 `ent.*`/`seg.*` 附加头，必须先裁掉才能被 llama.cpp 主线加载
+    /// 内置的是完整 156 张量原版（含 `ent.*`/`seg.*` 辅助头），由 tree_lm 前缀树后端直读，
+    /// 与 PC 端同款；仅在 tree_lm 加载失败回退 llama.cpp 时才改用裁剪版 `nova-1-gpt2-stripped.gguf`
     /// （CI 用 `nova-strip-gpt2` 现场裁剪，产物 111,465,824 字节）。
     static let gpt2V1 = NovaModel(
         id: "nova-1-gpt2",
@@ -143,7 +144,7 @@ struct NovaModel {
         charmapFileName: "nova-gpt2-v1-charmap.tsv",
         residentMiB: 112,
         minimumAvailableMiB: 32,
-        note: "12 层 GPT-2（v1 裁剪版），更占内存、更慢，仅用于真机对比测试；需构建时内置 nova-1-gpt2.gguf"
+        note: "12 层 GPT-2（完整 156 张量，tree_lm 前缀树），更占内存、更慢，仅用于真机对比测试；需构建时内置 nova-1-gpt2.gguf"
     )
 
     static let all: [NovaModel] = [lite, gpt2V1]

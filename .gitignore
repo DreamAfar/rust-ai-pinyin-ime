@@ -26,6 +26,7 @@
 user_dict*.json
 ime_config*.json
 *.log
+/nova_eval_tree_out.tsv
 
 # 本地 AI 协作工具的工作目录（项目记忆、会话日志），不进版本库
 .workbuddy-ai/

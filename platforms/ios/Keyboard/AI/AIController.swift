@@ -50,6 +50,14 @@ final class AIController {
     private var novaFallbackFromID: String?
     /// Nova 加载代次：每次重新调度、卸载或收到内存警告都加一，过期的异步检查 / 加载结果据此丢弃
     private var novaGeneration: UInt64 = 0
+    /// 掉线后的自动重试：首次 1 秒，之后 3/10 秒，三次失败后停到收起键盘或手动重启。
+    private var novaRetryNotBefore: Date?
+    private var novaRetryCount = 0
+    private var novaLastFailureReason: String?
+    /// 冷启动或从后台重载本地模型时，等待键盘滑入动画与 InputUI 握手完成后再启动加载（秒）
+    private let coldLocalLoadDelay: TimeInterval
+    /// 首次自动重试延迟，测试可注入（真机 1 秒）
+    private let novaRetryBaseDelay: TimeInterval
     /// 当前可用内存（字节），测试可注入
     private let availableMemory: () -> UInt64
     /// Nova 模式按顺序尝试的模型链（首选 + 回退），测试可注入
@@ -69,12 +77,11 @@ final class AIController {
     /// 每次判定都会把实测可用内存写进 trace.log，便于真机继续校准。
     /// `apply(..., deferColdLocalLoad: true)` 在引擎尚未创建前调用时暂存，等紧随其后的 `attach(_:)` 生效
     private var pendingDeferColdLocalLoad = false
-    /// 冷启动或从后台重载本地模型时，等待键盘滑入动画与 InputUI 握手完成后再启动加载（秒）
-    private let coldLocalLoadDelay: TimeInterval
 
     init(chooser: AppleModelChooser, localLoader: LocalModelLoader = LocalModelLoader(),
          localModelURL: @escaping (IMESettings) -> URL? = { ModelCatalog.find($0.localModelID)?.localURL },
          coldLocalLoadDelay: TimeInterval = 0.35,
+         novaRetryBaseDelay: TimeInterval = 1,
          availableMemory: @escaping () -> UInt64 = LocalModelLoader.systemAvailableMemory,
          novaChain: @escaping (String?) -> [NovaModel] = { NovaModel.loadChain(preferenceID: $0) },
          novaFiles: @escaping (NovaModel) -> (model: URL, charmap: URL)? = { model in
@@ -89,6 +96,7 @@ final class AIController {
         self.localLoader = localLoader
         self.localModelURL = localModelURL
         self.coldLocalLoadDelay = coldLocalLoadDelay
+        self.novaRetryBaseDelay = novaRetryBaseDelay
         self.availableMemory = availableMemory
         self.novaChain = novaChain
         self.novaFiles = novaFiles
@@ -138,6 +146,7 @@ final class AIController {
         pendingDeferColdLocalLoad = false
         deferredLocalLoadWorkItem?.cancel()
         deferredLocalLoadWorkItem = nil
+        clearNovaRetryState()
         chooser.reset()
         novaGeneration &+= 1
         if let engine, engine.isNovaLoaded {
@@ -155,7 +164,11 @@ final class AIController {
     /// `deferColdLocalLoad == true` 时，若本地模型尚未常驻进程（需冷加载），等待键盘弹出动画完成（~300ms）后再启动后台加载，
     /// 避免刚呼出键盘瞬间抢占 CPU/I/O 与内存余量导致系统切回自带输入法
     func apply(_ newSettings: IMESettings, deferColdLocalLoad: Bool = false) {
+        let previous = settings
         settings = newSettings
+        if newSettings.aiMode != previous.aiMode || newSettings.novaModelID != previous.novaModelID {
+            clearNovaRetryState()
+        }
         applyGeneration &+= 1
         probeTask?.cancel()
         probeTask = nil
@@ -242,7 +255,7 @@ final class AIController {
 
     // MARK: - 星语 Nova（进程内逐字 beam，分级回退）
 
-    private enum NovaAttemptFailure {
+    private enum NovaAttemptFailure: Equatable {
         case missing
         case lowMemory
         case loadFailed
@@ -261,6 +274,40 @@ final class AIController {
             case .lowMemory: return .skippedLowMemory
             case .loadFailed: return .failed
             }
+        }
+    }
+
+    /// 清掉自动重试状态。切模式 / 换模型 / 收起键盘 / 手动重启 / 加载成功时都调用。
+    private func clearNovaRetryState() {
+        novaRetryNotBefore = nil
+        novaRetryCount = 0
+        novaLastFailureReason = nil
+    }
+
+    /// 第一次掉线：等待一小段时间再试，避开内存警告刚发生时的余量抖动。
+    private func armNovaRetry(reason: String) {
+        novaLastFailureReason = reason
+        if novaRetryNotBefore == nil {
+            novaRetryCount = 0
+            novaRetryNotBefore = Date().addingTimeInterval(novaRetryBaseDelay)
+            KeyboardTrace.event("nova.retryArmed", "reason=\(reason) delay=\(Int(novaRetryBaseDelay * 1000))ms")
+        } else {
+            escalateNovaRetry(reason: reason)
+        }
+    }
+
+    /// 重试前后又失败：退避到 3 / 10 秒，第三次后停到收起键盘或手动重启，避免反复分配把内存顶爆。
+    private func escalateNovaRetry(reason: String) {
+        novaLastFailureReason = reason
+        novaRetryCount += 1
+        if novaRetryCount >= 3 {
+            novaRetryNotBefore = nil
+            KeyboardTrace.event("nova.retryStopped", "reason=\(reason) attempts=\(novaRetryCount)")
+            statusChanged()
+        } else {
+            let delay = novaRetryCount == 1 ? 3.0 : 10.0
+            novaRetryNotBefore = Date().addingTimeInterval(delay)
+            KeyboardTrace.event("nova.retryDelayed", "reason=\(reason) delay=\(Int(delay))s")
         }
     }
 
@@ -373,6 +420,7 @@ final class AIController {
                             return
                         }
                         if ok {
+                            self.clearNovaRetryState()
                             self.loadedNovaModelID = model.id
                             self.attemptedNovaModelID = model.id
                             self.novaFallbackFromID = model.id == preferred.id ? nil : preferred.id
@@ -416,11 +464,14 @@ final class AIController {
         novaFallbackFromID = nil
         novaState = failure.finalState
         KeyboardTrace.event("nova.off", "model=\(failedModel.id) reason=\(failure.traceReason)")
+        // 文件缺失重试也没用；内存不足和加载失败都安排一次自动重试。
+        if failure != .missing { armNovaRetry(reason: failure.traceReason) }
         statusChanged()
     }
 
     private func unloadNova(into engine: IMEEngine) {
         novaGeneration &+= 1
+        clearNovaRetryState()
         if novaState != .idle || engine.isNovaLoaded {
             engine.unloadNovaModel()
         }
@@ -461,13 +512,33 @@ final class AIController {
             }
         case .nova:
             // 已在加载 / 已加载（包含回退到 Lite）：不要每次击键都重新调度，否则会反复卸载
-            // 回退模型重试大模型；只有空闲时才补一次加载。
-            if !engine.isNovaLoaded, novaState == .idle {
-                scheduleNovaLoad(into: engine, deferIfCold: false)
+            // 回退模型重试大模型。只有「完全没模型」且冷却/内存都满足时才补一次加载。
+            guard !engine.isNovaLoaded else { return }
+            guard novaState == .idle || novaState == .failed || novaState == .skippedLowMemory else { return }
+            guard let notBefore = novaRetryNotBefore, Date() >= notBefore else { return }
+
+            let preferred = novaChain(settings.novaModelID).first ?? .lite
+            guard let urls = novaFiles(preferred) else { return }
+            let needBytes = UInt64(preferred.minimumAvailableMiB) * 1024 * 1024
+            let reuseCached = cachedNovaModel(urls.model)
+            if !reuseCached && availableMemory() < needBytes {
+                escalateNovaRetry(reason: "memoryGate")
+                return
             }
+            scheduleNovaLoad(into: engine, deferIfCold: false)
         case .off:
             break
         }
+    }
+
+    /// 手动重启 Nova：快捷设置里的「重启模型」磁贴走这里。卸载当前 backend 后按设置重新加载。
+    @discardableResult
+    func restartNova() -> Bool {
+        guard settings.aiMode == .nova, let engine else { return false }
+        KeyboardTrace.event("nova.manualRestart", "model=\(settings.novaModelID ?? "default")")
+        unloadNova(into: engine)
+        scheduleNovaLoad(into: engine, deferIfCold: false)
+        return true
     }
 
     func keyboardWillHide() {
@@ -484,6 +555,7 @@ final class AIController {
         loadedNovaModelID = nil
         attemptedNovaModelID = nil
         novaFallbackFromID = nil
+        clearNovaRetryState()
         // loading / skippedLowMemory / failed 等状态在收起时一并归零，下次呼出按当前内存重新判定。
         novaState = .idle
     }
@@ -502,8 +574,10 @@ final class AIController {
         attemptedNovaModelID = nil
         novaFallbackFromID = nil
         if settings.aiMode == .nova, novaWasActive {
-            // 内存警告时不再硬加载（包括在途的回退加载）：本次显示期关掉模型，下次呼出再按分级链重试
-            novaState = .skippedLowMemory
+            // 内存警告时立刻卸载，但不再「本次显示期彻底关掉」：等余量恢复后由下一次按键自动重试。
+            clearNovaRetryState()
+            novaState = .idle
+            armNovaRetry(reason: "memoryWarning")
             statusChanged()
         } else {
             let wasActive = novaState != .idle
@@ -581,9 +655,16 @@ final class AIController {
                 return "AI 选词 · \(active.shortTitle)（进程内）"
             case .loading: return "正在加载 \(active.shortTitle)…"
             case .missing: return "\(preferred.shortTitle) 模型未内置，AI 选词已关闭"
-            case .failed: return "\(active.shortTitle) 加载失败，AI 选词已关闭"
-            case .skippedLowMemory: return "内存不足，AI 选词已关闭"
-            case .idle: return "\(preferred.shortTitle) 未加载"
+            case .failed:
+                return novaRetryNotBefore != nil
+                    ? "\(active.shortTitle) 加载失败，正在恢复…"
+                    : "\(active.shortTitle) 加载失败，AI 选词已关闭"
+            case .skippedLowMemory:
+                return novaRetryNotBefore != nil ? "内存不足，正在恢复…" : "内存不足，AI 选词已关闭"
+            case .idle:
+                if novaRetryNotBefore != nil { return "正在恢复 \(active.shortTitle)…" }
+                if novaRetryCount >= 3 { return "内存紧张，\(active.shortTitle) 暂时停用" }
+                return "\(preferred.shortTitle) 未加载"
             }
         }
     }

@@ -22,10 +22,14 @@ LEXICON="${IME_LEXICON:-$ROOT/data/compiled/merged_lexicon.bin}"
 # cargo 会把新库写到别处，打包的却是这里的旧库，所以固定下来
 export CARGO_TARGET_DIR="$ROOT/target"
 
-FEATURES=(--features llama-dlopen)
+# llama-dlopen：上游候选打分的进程内 llama.cpp 后端（按需从 AIPinyinAux.framework 加载）
+# nova-tree：星语 tree_lm 前缀树后端，完整 156 张量模型；默认优先它，失败回退 llama.cpp。
+# 两者都编进 AIPinyinAux.framework（见 platforms/ios/project.yml），Rust 侧用 RTLD_DEFAULT 取符号。
+FEATURES=(--features llama-dlopen,nova-tree)
 for arg in "$@"; do
     case "$arg" in
-        --no-llama) FEATURES=() ;;
+        --no-llama) FEATURES=(--features nova-tree) ;;
+        --no-tree) FEATURES=(--features llama-dlopen) ;;
         *) echo "未知参数: $arg" >&2; exit 2 ;;
     esac
 done
@@ -71,16 +75,26 @@ if [[ -n "$NOVA_LITE_MODEL" && -f "$NOVA_LITE_MODEL" ]]; then
 else
     echo "  跳过 nova-1-lite.gguf（设置 NOVA_LITE_MODEL=<gguf 路径> 可内置进 bundle）"
 fi
-# nova-1-gpt2.gguf 是星语 v1 原始 12 层 gpt2.gguf 的裁剪版（111,465,824 字节，约 106MiB）：
-# 必须先用 `nova-strip-gpt2` 去掉 llama.cpp 不认识的 ent/seg 附加头（见 .github/workflows/ios-ipa.yml）。
-# 仅用于真机对比测试；设置 NOVA_GPT2_MODEL=<裁剪后的 gguf 路径> 才随键盘内置。
+# nova-1-gpt2.gguf 是星语 v1 原始 12 层 gpt2.gguf 的**完整 156 张量版**（111,465,824 字节，约 106MiB），
+# 含 ent/seg 辅助头：默认 tree_lm 后端直读完整张量（与 PC 同款），因此内置原版不裁剪。
+# 设置 NOVA_GPT2_MODEL=<完整 gguf 路径> 才随键盘内置（CI 见 .github/workflows/ios-ipa.yml）。
 NOVA_GPT2_MODEL="${NOVA_GPT2_MODEL:-}"
 if [[ -n "$NOVA_GPT2_MODEL" && -f "$NOVA_GPT2_MODEL" ]]; then
     cp "$NOVA_GPT2_MODEL" "$IOS_DIR/Resources/nova-1-gpt2.gguf.tmp"
     mv -f "$IOS_DIR/Resources/nova-1-gpt2.gguf.tmp" "$IOS_DIR/Resources/nova-1-gpt2.gguf"
-    echo "  已内置 nova-1-gpt2.gguf ($(du -h "$IOS_DIR/Resources/nova-1-gpt2.gguf" | cut -f1))"
+    echo "  已内置 nova-1-gpt2.gguf 完整版 ($(du -h "$IOS_DIR/Resources/nova-1-gpt2.gguf" | cut -f1))"
 else
-    echo "  跳过 nova-1-gpt2.gguf（设置 NOVA_GPT2_MODEL=<裁剪后的 gguf 路径> 可内置测试）"
+    echo "  跳过 nova-1-gpt2.gguf（设置 NOVA_GPT2_MODEL=<完整 gguf 路径> 可内置测试）"
+fi
+# 裁剪 148 张量版（去掉 llama.cpp 不认识的 ent/seg 头）作为 llama.cpp 回退路径的后备文件。
+# tree_lm 加载失败时回退 llama.cpp，此时需要这份裁剪版，避免完整版触发 wrong-number-of-tensors。
+NOVA_GPT2_STRIPPED_MODEL="${NOVA_GPT2_STRIPPED_MODEL:-}"
+if [[ -n "$NOVA_GPT2_STRIPPED_MODEL" && -f "$NOVA_GPT2_STRIPPED_MODEL" ]]; then
+    cp "$NOVA_GPT2_STRIPPED_MODEL" "$IOS_DIR/Resources/nova-1-gpt2-stripped.gguf.tmp"
+    mv -f "$IOS_DIR/Resources/nova-1-gpt2-stripped.gguf.tmp" "$IOS_DIR/Resources/nova-1-gpt2-stripped.gguf"
+    echo "  已内置 nova-1-gpt2-stripped.gguf（llama 回退用，$(du -h "$IOS_DIR/Resources/nova-1-gpt2-stripped.gguf" | cut -f1))"
+else
+    echo "  跳过 nova-1-gpt2-stripped.gguf（设置 NOVA_GPT2_STRIPPED_MODEL 可内置 llama 回退版）"
 fi
 
 echo "== 3/4 构建静态库（iOS $IPHONEOS_DEPLOYMENT_TARGET，${FEATURES[*]:-不含 llama}）"
