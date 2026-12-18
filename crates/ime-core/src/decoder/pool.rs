@@ -1,8 +1,6 @@
 //! 候选池构建、段级去垄断、前缀与单字组装及后置排序策略
 
-use super::coherence::{
-    active_line_before_cursor, effective_bigram_bonus, skip_adverbial_bigram_bonus,
-};
+use super::coherence::{effective_bigram_bonus, skip_adverbial_bigram_bonus};
 use super::lex_classes::{
     is_non_copula_clause_final_modifier, is_prepredicate_modifier_adverb,
     reading_emission_penalty, separable_vo_bonus_from_code,
@@ -24,7 +22,6 @@ pub(super) fn collect_full_candidates(
 ) -> (Vec<Candidate>, HashSet<String>) {
     let lattice = ctx.lattice;
     let lexicon = ctx.lexicon;
-    let surrounding_context = ctx.surrounding_context;
     let config = ctx.config;
     let pinned_segments = ctx.pinned_segments;
     let n = ctx.n;
@@ -43,15 +40,49 @@ pub(super) fn collect_full_candidates(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     let best_full_cost = full_states.first().map(|s| s.cost).unwrap_or(0.0);
-    let max_multi_seg_built = if is_t9 { 96usize } else { 80usize };
+    let max_multi_seg_built = if is_t9 { 112usize } else { 80usize };
+    let cost_window = if is_t9 { 15.5f32 } else { 14.0f32 };
+    // T9 模式下，句尾 `full_states` 在应用 `clause_end_support` 前可能被少数高频读音的变体填满前 96 席；
+    // 按完整读音指纹每读音先限 6 席，确保多条不同读音的合理句式都能到达句尾支撑与候选池筛选。
+    if is_t9 && full_states.len() > max_multi_seg_built {
+        let mut reading_counts: std::collections::HashMap<u64, u8> =
+            std::collections::HashMap::with_capacity(64);
+        let mut primary: Vec<BeamState> = Vec::with_capacity(full_states.len());
+        let mut overflow: Vec<BeamState> = Vec::new();
+        for st in full_states {
+            let is_single = st.edges.iter().filter(|e| !e.text.is_empty()).count() <= 1;
+            if is_single {
+                primary.push(st);
+                continue;
+            }
+            if st.cost > best_full_cost + cost_window {
+                continue;
+            }
+            let mut h = 0xcbf29ce484222325u64;
+            for e in &st.edges {
+                if !e.text.is_empty() {
+                    h = super::fnv1a_pair("", &e.code_key) ^ h.rotate_left(7);
+                }
+            }
+            let cnt = reading_counts.entry(h).or_insert(0);
+            if *cnt < 6 {
+                *cnt += 1;
+                primary.push(st);
+            } else if overflow.len() < max_multi_seg_built {
+                overflow.push(st);
+            }
+        }
+        primary.extend(overflow);
+        full_states = primary;
+    }
     let mut multi_seg_built = 0usize;
-    let active_context = active_line_before_cursor(surrounding_context).trim_end();
+    let active_context = ctx.active_context;
     let mut end_adjusted = false;
 
     for st in full_states {
         let is_single_edge = st.edges.iter().filter(|e| !e.text.is_empty()).count() <= 1;
         if !is_single_edge
-            && (st.cost > best_full_cost + 14.0 || multi_seg_built >= max_multi_seg_built)
+            && (st.cost > best_full_cost + cost_window || multi_seg_built >= max_multi_seg_built)
         {
             continue;
         }
@@ -549,33 +580,78 @@ pub(super) fn filter_and_diversify_sentences(
             }
         }
         let mut single_seg_rest: Vec<(usize, Candidate)> = Vec::new();
-        let mut multi_or_other: Vec<(Option<(u16, usize)>, Candidate)> = Vec::new();
+        let mut multi_same_seg: Vec<((u16, usize), Candidate)> = Vec::new();
+        let mut diff_seg_other: Vec<Candidate> = Vec::new();
         let mut deferred_pool: Vec<Candidate> = Vec::new();
+        let mut round1a_pending: Vec<(usize, Candidate)> = Vec::new();
+        let best_preedit = candidates.first().map(|c| c.preedit.as_str()).unwrap_or("");
         for cand in standard_pool {
             if alt_sentences.iter().any(|c| c.text == cand.text) {
                 continue;
             }
             match compute_diff_mask(&cand) {
                 Some((_, _, Some(si))) => {
-                    if single_seg_counts[si] == 0
-                        && alt_sentences.iter().filter(|c| c.tag == "[整句备选]").count()
-                            < max_backup_sentences
-                    {
+                    if single_seg_counts[si] == 0 {
                         single_seg_counts[si] = 1;
-                        alt_sentences.push(cand);
+                        round1a_pending.push((si, cand));
                     } else {
                         single_seg_rest.push((si, cand));
                     }
                 }
                 Some((mask, diff_cnt, None)) => {
-                    multi_or_other.push((Some((mask, diff_cnt)), cand));
+                    // T9 下同切分但 2 段以上读音不同且带显式语法/语境间接证据的候选（如 `还+下雨+了` vs `改+下午+了`），
+                    // 归入异构保底池参与前 7 席竞争；无语法证据的同切分多段笛卡尔积（如 `外卖+该种+许可`）留在 `multi_same_seg`，
+                    // 避免挤占真正跨切分改期/口语句（如 `外卖+改+中午+了`）的保底席位。
+                    if is_t9 && cand.preedit.as_str() != best_preedit && cand.l1_inferred_colloc_bonus > 0.0 {
+                        diff_seg_other.push(cand);
+                    } else {
+                        multi_same_seg.push(((mask, diff_cnt), cand));
+                    }
                 }
                 None => {
-                    multi_or_other.push((None, cand));
+                    diff_seg_other.push(cand);
                 }
             }
         }
-        let single_seg_ceiling = max_backup_sentences.saturating_sub(2);
+        // 在大模型前 7 席备选预算（对应 `SCORING_POOL_MAX = 8`，并扣除已在 `candidates` 或 `[分词备选]` 中占用的席位）内，
+        // 为异构切分/跨边界候选（`diff_seg_other`，如 T9 的 `外卖+改+中午+了`、`航班+改+周六+了`、`快递+咋+寄件`，
+        // 以及全拼的 `面试+改+下周+了`、`快递+咋+寄件`）保底预留席位，彻底杜绝同切分同音变体占满前 8 评分池。
+        let already_full_in_pool = candidates.len().saturating_sub(1)
+            + alt_sentences.iter().filter(|c| c.tag != "[整句备选]").count();
+        let front_budget: usize = 7usize
+            .saturating_sub(already_full_in_pool)
+            .min(max_backup_sentences);
+        let diff_seg_reserve: usize = if diff_seg_other.is_empty() {
+            0
+        } else if is_t9 {
+            diff_seg_other.len().min(3)
+        } else {
+            diff_seg_other.len().min(1)
+        };
+        let exact_ref_cost = best_exact
+            .as_ref()
+            .map(|&(rc, _, _, _)| rc.min(best_cost + 3.0))
+            .unwrap_or(best_cost);
+        // 1a. 每段最优单段同音替换（全拼保留全部段；T9 若存在异构切分则把前 7 席内的单段配额压至 `front_budget - diff_seg_reserve`）
+        let round1a_front_cap = if is_t9 && diff_seg_reserve > 0 {
+            front_budget.saturating_sub(diff_seg_reserve)
+        } else {
+            max_backup_sentences
+        };
+        let mut round1a_overflow: Vec<Candidate> = Vec::new();
+        for (_, cand) in round1a_pending {
+            if alt_sentences.iter().filter(|c| c.tag == "[整句备选]").count() < round1a_front_cap {
+                alt_sentences.push(cand);
+            } else {
+                round1a_overflow.push(cand);
+            }
+        }
+        // 1b. 同切分其余单段同音替换（受前 7 席内为异构切分与多段联合替换预留的额度约束）
+        let single_seg_ceiling = if is_t9 {
+            front_budget.saturating_sub(diff_seg_reserve)
+        } else {
+            max_backup_sentences.saturating_sub(2.max(diff_seg_reserve))
+        };
         let mut single_seg_deferred: Vec<Candidate> = Vec::new();
         for (si, cand) in single_seg_rest {
             if alt_sentences.iter().filter(|c| c.tag == "[整句备选]").count() >= single_seg_ceiling {
@@ -597,12 +673,7 @@ pub(super) fn filter_and_diversify_sentences(
             single_seg_counts[si] += 1;
             alt_sentences.push(cand);
         }
-        // 第 1c 轮：高置信单段同音替补优先于多段笛卡尔积（如 `形式/形势/行使/行驶` 均距首选 <= 1.0 分时，
-        // 绝不能被 `+2.4 ~ +4.4` 的多段错字组合挤出 8 槽打分池）；同时固定为第 2 轮多段联合替换（如 `公立+…+住校`）预留至少 2 席。
-        let exact_ref_cost = best_exact
-            .as_ref()
-            .map(|&(rc, _, _, _)| rc.min(best_cost + 3.0))
-            .unwrap_or(best_cost);
+        // 1c. 高置信单段同音替补（距首选 <= 1.0 分，如 `形式/形势/行使/行驶`）在 `single_seg_ceiling` 内优先
         for cand in single_seg_deferred {
             if cand.l1_cost <= exact_ref_cost + 1.0
                 && alt_sentences.iter().filter(|c| c.tag == "[整句备选]").count() < single_seg_ceiling
@@ -614,26 +685,71 @@ pub(super) fn filter_and_diversify_sentences(
                 deferred_pool.push(cand);
             }
         }
-        for (mask_info, cand) in multi_or_other {
+        // 2a. 异构切分/跨边界候选优先落位前 7 席保底配额（优先具备句尾/语境间接证据的合理句式，并按读音去垄断防止单一异构读音包揽）
+        let mut diff_seg_overflow: Vec<Candidate> = Vec::new();
+        if diff_seg_reserve > 0 {
+            // 将带显式间接证据（如改期 `改+时间+了`、`咋+寄件`、`名词+里+吧`）且代价在容差内的异构候选排到前面，
+            // 避免被 `孩子女租客` / `还扎皱了` 这类无语义异构词抢光前 3 席
+            diff_seg_other.sort_by(|a, b| {
+                // 按证据强度连续排序（强语境/改期/口语动宾间接证据 > 偶发单边低分搭配 > 无证据异构词），
+                // 避免 `还扎许可` (colloc=1.6) 与 `改下午了` (inf=4.3) 拿同一档固定偏移。
+                let a_eff = a.l1_cost
+                    - (a.l1_inferred_colloc_bonus * 1.15 + a.l1_colloc_bonus.min(2.0));
+                let b_eff = b.l1_cost
+                    - (b.l1_inferred_colloc_bonus * 1.15 + b.l1_colloc_bonus.min(2.0));
+                a_eff.total_cmp(&b_eff)
+            });
+            let mut diff_reading_seen: HashSet<String> = HashSet::new();
+            let mut diff_picked = 0usize;
+            for cand in diff_seg_other {
+                if alt_sentences.iter().any(|c| c.text == cand.text) {
+                    continue;
+                }
+                let reading_key = if is_t9 {
+                    cand.preedit.clone()
+                } else {
+                    cand.segment_spans
+                        .iter()
+                        .map(|s| s.end.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                if diff_picked < diff_seg_reserve
+                    && alt_sentences.iter().filter(|c| c.tag == "[整句备选]").count()
+                        < max_backup_sentences
+                    && diff_reading_seen.insert(reading_key)
+                {
+                    alt_sentences.push(cand);
+                    diff_picked += 1;
+                } else {
+                    diff_seg_overflow.push(cand);
+                }
+            }
+        }
+        // 2b. 同切分多段联合替换（同一组多段下标 mask 限流 1 席，防笛卡尔积占满池）
+        for ((mask, diff_cnt), cand) in multi_same_seg {
             if alt_sentences.iter().filter(|c| c.tag == "[整句备选]").count() >= max_backup_sentences {
                 break;
             }
             if alt_sentences.iter().any(|c| c.text == cand.text) {
                 continue;
             }
-            if let Some((mask, diff_cnt)) = mask_info {
-                if diff_cnt >= 2 {
-                    let m_cnt = multi_mask_counts.entry(mask).or_insert(0);
-                    if *m_cnt >= 1 {
-                        deferred_pool.push(cand);
-                        continue;
-                    }
-                    *m_cnt += 1;
+            if diff_cnt >= 2 {
+                let m_cnt = multi_mask_counts.entry(mask).or_insert(0);
+                if *m_cnt >= 1 {
+                    deferred_pool.push(cand);
+                    continue;
                 }
+                *m_cnt += 1;
             }
             alt_sentences.push(cand);
         }
-        for cand in deferred_pool {
+        // 3. 未满 `max_backup_sentences` 时依次补回溢出项（T9 前 7 之后仍保留完整备选）
+        for cand in round1a_overflow
+            .into_iter()
+            .chain(diff_seg_overflow)
+            .chain(deferred_pool)
+        {
             if alt_sentences.iter().filter(|c| c.tag == "[整句备选]").count() >= max_backup_sentences {
                 break;
             }
@@ -646,7 +762,7 @@ pub(super) fn filter_and_diversify_sentences(
             // 将前 6 条高置信备选整句标为 `[重码整句]` 放于前 6 个常用字之后可见，消除「规则路径下翻到底也找不到」的可见性盲区
             let mut visible_t9_alts = 0usize;
             for alt in &mut alt_sentences {
-                if alt.tag == "[整句备选]" && visible_t9_alts < 6 && alt.l1_cost <= best_cost + 5.2 {
+                if alt.tag == "[整句备选]" && visible_t9_alts < 6 && alt.l1_cost <= best_cost + 5.8 {
                     alt.tag = "[重码整句]".to_string();
                     visible_t9_alts += 1;
                 }

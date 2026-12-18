@@ -252,10 +252,31 @@ impl ImeCoreEngine {
         pinned_segments: &HashMap<usize, (usize, String)>,
         locked_syllables: &HashMap<usize, (usize, String)>,
     ) -> DecodeOutput {
+        let empty_anchors = HashMap::new();
+        self.decode_t9_with_pins_and_anchors(
+            input,
+            scene,
+            surrounding_context,
+            pinned_segments,
+            locked_syllables,
+            &empty_anchors,
+        )
+    }
+
+    /// 执行九宫格（T9 2–9 数字键）L1 解码，额外支持前缀音节软锚定偏好（防止改选中间音节时前缀汉字漂移）
+    pub fn decode_t9_with_pins_and_anchors(
+        &self,
+        input: &str,
+        scene: AppScene,
+        surrounding_context: &str,
+        pinned_segments: &HashMap<usize, (usize, String)>,
+        locked_syllables: &HashMap<usize, (usize, String)>,
+        t9_soft_anchors: &HashMap<usize, (usize, String)>,
+    ) -> DecodeOutput {
         let start = Instant::now();
         let lattice = self.get_or_build_t9_lattice(input, locked_syllables);
         let lattice_edge_count: usize = lattice.edges_from.iter().map(|v| v.len()).sum();
-        let candidates = BilingualDecoder::decode_with_pins(
+        let candidates = BilingualDecoder::decode_with_pins_and_soft_anchors(
             &lattice,
             &self.lexicon,
             &self.user_dict,
@@ -263,6 +284,7 @@ impl ImeCoreEngine {
             surrounding_context,
             &self.decoder_config,
             pinned_segments,
+            t9_soft_anchors,
         );
         DecodeOutput {
             input: input.to_string(),

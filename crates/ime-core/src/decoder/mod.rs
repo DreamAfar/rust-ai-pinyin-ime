@@ -35,7 +35,7 @@ pub(crate) use lex_classes::{
 pub(crate) use span::split_raw_pinyin_to_char_spans;
 pub(crate) use syntax::word_pair_collocation_bonus;
 
-use coherence::{effective_bigram_bonus_with_ranges, extract_context_tail_words};
+use coherence::{active_line_before_cursor, effective_bigram_bonus_with_ranges, extract_context_tail_words};
 use lex_classes::{
     context_ends_with_ba_preposition, is_chinese_numeral_word, is_clause_final_modal_particle,
     is_common_sentence_particle, is_generic_modal_or_particle, is_multi_char_unit_word,
@@ -53,6 +53,8 @@ pub(super) struct DecodeContext<'a> {
     pub(super) surrounding_context: &'a str,
     pub(super) config: &'a DecoderConfig,
     pub(super) pinned_segments: &'a std::collections::HashMap<usize, (usize, String)>,
+    pub(super) t9_soft_anchors: &'a std::collections::HashMap<usize, (usize, String)>,
+    pub(super) active_context: &'a str,
     pub(super) n: usize,
     pub(super) is_t9: bool,
     pub(super) context_tail: Vec<String>,
@@ -211,7 +213,6 @@ impl BilingualDecoder {
     }
 
     /// 支持用户在长句中手动锁定某几个位置的分词选择 (`pinned_segments: start_pos -> (end_pos, text)`)
-    /// 支持用户在长句中手动锁定某几个位置的分词选择 (`pinned_segments: start_pos -> (end_pos, text)`)
     pub fn decode_with_pins(
         lattice: &BilingualLattice,
         lexicon: &CompiledLexicon,
@@ -221,11 +222,37 @@ impl BilingualDecoder {
         config: &DecoderConfig,
         pinned_segments: &std::collections::HashMap<usize, (usize, String)>,
     ) -> Vec<Candidate> {
+        let empty_anchors = std::collections::HashMap::new();
+        Self::decode_with_pins_and_soft_anchors(
+            lattice,
+            lexicon,
+            user_dict,
+            scene,
+            surrounding_context,
+            config,
+            pinned_segments,
+            &empty_anchors,
+        )
+    }
+
+    /// 支持分词锁定与九宫格前缀软锚定读音偏好 (`t9_soft_anchors: start_pos -> (end_pos, canonical_syllable)`)
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_with_pins_and_soft_anchors(
+        lattice: &BilingualLattice,
+        lexicon: &CompiledLexicon,
+        user_dict: &UserDict,
+        scene: AppScene,
+        surrounding_context: &str,
+        config: &DecoderConfig,
+        pinned_segments: &std::collections::HashMap<usize, (usize, String)>,
+        t9_soft_anchors: &std::collections::HashMap<usize, (usize, String)>,
+    ) -> Vec<Candidate> {
         let n = lattice.input.len();
         if n == 0 {
             return Vec::new();
         }
         let is_t9 = crate::t9::is_t9_input(&lattice.input);
+        let active_context = active_line_before_cursor(surrounding_context).trim_end();
         let context_tail = extract_context_tail_words(surrounding_context);
         let has_exact_whole_word = pinned_segments.is_empty()
             && lattice.edges_from.first().is_some_and(|edges| {
@@ -250,6 +277,8 @@ impl BilingualDecoder {
             surrounding_context,
             config,
             pinned_segments,
+            t9_soft_anchors,
+            active_context,
             n,
             is_t9,
             context_tail,
@@ -290,9 +319,9 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
     let has_common_exact_whole_word = ctx.has_common_exact_whole_word;
     let eff_beam_size = if is_t9 {
         if n > 14 {
-            config.beam_size.max(32)
-        } else {
             config.beam_size.max(40)
+        } else {
+            config.beam_size.max(48)
         }
     } else {
         config.beam_size
@@ -343,13 +372,19 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                 std::collections::HashMap::with_capacity(eff_beam_size * 2);
             let mut kept: Vec<BeamState> = Vec::with_capacity(eff_beam_size);
             if is_t9 {
-                // T9 读音多样化剪枝：第一轮限制同一末尾读音 `(start, code_key)` 占席上限（单字词尾如「半/了/的」放宽至 6 席，多字词尾限 4 席），
-                // 防止单一热门重码读音（如 `you'ke` / `wo'bian` / `ma'fan`）挤死其余正确读音路径，不足再按代价补满
-                let mut per_reading: std::collections::HashMap<(usize, String), u8> =
-                    std::collections::HashMap::with_capacity(eff_beam_size);
+                // T9 两级读音多样化剪枝（零堆分配 FNV-1a 复合键）：
+                // - 第一级（每读音键前 2 席）优先入束，保证 20+ 种不同读音路径都能至少拿到 1~2 席
+                //   （如 `gai` 同时保留「该/改」，`za` 保留「咋」，不被前 10 个高频读音各占 4 席饿死）；
+                // - 第二级（第 3~cap 席）按代价补满 `eff_beam_size`，仍不足再用 `deferred` 补齐；
+                // - 单音节边把前驱非空边的 `(prev.start, prev.code_key)` 纳入复合键，防止句中/句末单字单桶坍缩。
+                let mut per_reading: std::collections::HashMap<(usize, usize, u64), u8> =
+                    std::collections::HashMap::with_capacity(eff_beam_size * 2);
+                let mut tier2: Vec<BeamState> = Vec::with_capacity(eff_beam_size);
                 let mut deferred: Vec<BeamState> = Vec::new();
                 for st in beams[i].drain(..) {
-                    let last_non_empty = st.edges.iter().rev().find(|e| !e.text.is_empty());
+                    let mut rev_ne = st.edges.iter().rev().filter(|e| !e.text.is_empty());
+                    let last_non_empty = rev_ne.next();
+                    let prev_non_empty = rev_ne.next();
                     let last_syls = last_non_empty.map_or(0, |e| e.syllable_count);
                     let joined: String = st.edges.iter().map(|e| e.text.as_str()).collect();
                     match surface_first_last_syls.get(&joined).copied() {
@@ -361,43 +396,48 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                                 && (first_syls >= 3
                                     || (first_syls == 2
                                         && joined.chars().count() >= 3
-                                        && st
-                                            .edges
-                                            .iter()
-                                            .rev()
-                                            .filter(|e| !e.text.is_empty())
-                                            .nth(1)
-                                            .is_some_and(|pe| pe.syllable_count >= 2))) =>
+                                        && prev_non_empty.is_some_and(|pe| pe.syllable_count >= 2))) =>
                         {
                             surface_first_last_syls.insert(joined, 0);
                         }
                         Some(_) => continue,
                     }
-                    let (key, cap) = last_non_empty
-                        .map(|e| {
-                            let c = if e.syllable_count <= 1 { 6u8 } else { 4u8 };
-                            ((e.start, e.code_key.clone()), c)
-                        })
-                        .unwrap_or(((0, String::new()), 4u8));
+                    let (key, tier1_cap, cap) = match last_non_empty {
+                        Some(e) if e.syllable_count <= 1 => {
+                            let (ps, pk) = prev_non_empty
+                                .map_or((0usize, ""), |pe| (pe.start, pe.code_key.as_str()));
+                            ((ps, e.start, fnv1a_pair(pk, &e.code_key)), 2u8, 3u8)
+                        }
+                        Some(e) => ((0usize, e.start, fnv1a_pair("", &e.code_key)), 3u8, 5u8),
+                        None => ((0usize, 0usize, 0u64), 2u8, 4u8),
+                    };
                     let cnt = per_reading.entry(key).or_insert(0);
-                    if *cnt < cap {
+                    if *cnt < tier1_cap {
                         *cnt += 1;
                         kept.push(st);
                         if kept.len() >= eff_beam_size {
                             break;
                         }
+                    } else if *cnt < cap {
+                        *cnt += 1;
+                        if tier2.len() < eff_beam_size {
+                            tier2.push(st);
+                        }
                     } else if deferred.len() < eff_beam_size {
                         deferred.push(st);
                     }
                 }
+                if kept.len() < eff_beam_size && !tier2.is_empty() {
+                    kept.extend(tier2.into_iter().take(eff_beam_size - kept.len()));
+                }
                 if kept.len() < eff_beam_size && !deferred.is_empty() {
                     kept.extend(deferred.into_iter().take(eff_beam_size - kept.len()));
-                    kept.sort_by(|a, b| {
-                        a.cost
-                            .partial_cmp(&b.cost)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    });
                 }
+                kept.sort_by(|a, b| {
+                    a.cost
+                        .partial_cmp(&b.cost)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
             } else {
                 for st in beams[i].drain(..) {
                     let last_syls = st
@@ -853,6 +893,9 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                 EdgeKind::EnglishRaw => 1.60,
             };
             edge_step_cost += step_transition_penalty;
+            if is_t9 && !ctx.t9_soft_anchors.is_empty() {
+                edge_step_cost += t9_soft_anchor_penalty(&lattice.input, edge, ctx.t9_soft_anchors);
+            }
 
             let t9_prune_limit = if is_t9
                 && edge.end < n
@@ -1127,6 +1170,7 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                     lexicon,
                     state,
                     prev_word,
+                    ctx.active_context,
                     edge,
                     n,
                     effective_has_common_whole,
@@ -1170,4 +1214,71 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
 
 
     std::mem::take(&mut beams[n])
+}
+
+#[inline]
+pub(super) fn fnv1a_pair(a: &str, b: &str) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for &byte in a.as_bytes() {
+        h ^= u64::from(byte);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^= 0xff;
+    h = h.wrapping_mul(0x100000001b3);
+    for &byte in b.as_bytes() {
+        h ^= u64::from(byte);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// 九宫格前缀软锚定偏离罚分：当用户在长句中点选修正了中间某个错音节（`start > 0`），
+/// 此前展示的前缀各音节记为软锚定偏好；保留原读音的边（含跨锚点的同读音多字词如 `放柜子`）零罚分，
+/// 推翻前缀原读音的竞争词（如 `当归`、`刺激`、`老是`、`还`）按偏离锚点数施加温和软罚分，
+/// 既防止修正中间错音导致前缀汉字漂移，又绝不会在无锚定匹配路径时产生死路。
+fn t9_soft_anchor_penalty(
+    input: &str,
+    edge: &LatticeEdge,
+    anchors: &std::collections::HashMap<usize, (usize, String)>,
+) -> f32 {
+    if anchors.is_empty() || edge.text.is_empty() {
+        return 0.0;
+    }
+    let bytes = input.as_bytes();
+    let mut penalty = 0.0f32;
+    let mut edge_syls: Option<Vec<(usize, usize, &str)>> = None;
+    for (&as_start, &(as_end, ref as_syl)) in anchors {
+        if edge.start >= as_end || edge.end <= as_start {
+            continue;
+        }
+        if edge.start == as_start && edge.end == as_end {
+            if crate::pinyin::canonical_syllable(edge.code_key.trim_matches('\'')) != as_syl {
+                penalty += 6.5;
+            }
+        } else {
+            let syls = edge_syls.get_or_insert_with(|| {
+                let mut out = Vec::new();
+                let mut pos = edge.start;
+                for part in edge.code_key.trim_matches('\'').split('\'') {
+                    if part.is_empty() {
+                        continue;
+                    }
+                    while pos < edge.end && bytes.get(pos) == Some(&b'\'') {
+                        pos += 1;
+                    }
+                    let end = (pos + part.len()).min(edge.end);
+                    out.push((pos, end, crate::pinyin::canonical_syllable(part)));
+                    pos = end;
+                }
+                out
+            });
+            let matched = syls
+                .iter()
+                .any(|&(s, e, sy)| s == as_start && e == as_end && sy == as_syl);
+            if !matched {
+                penalty += 6.5;
+            }
+        }
+    }
+    penalty
 }

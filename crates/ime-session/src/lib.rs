@@ -369,6 +369,10 @@ pub struct KeySession {
     pub t9_mode: bool,
     /// 九宫格音节筛选栏锁定的音节：`start_byte -> (end_byte, syllable)`
     pub t9_locked_syllables: HashMap<usize, (usize, String)>,
+    /// 九宫格修正中间错音节时，为 `0..start` 区间内先前展示且未锁定的前缀音节记录的软锚定偏好（防止前缀汉字漂移）
+    t9_soft_anchors: HashMap<usize, (usize, String)>,
+    /// 九宫格锁定完整音节后的侧栏焦点推进提示位置（向后顺延至下一未锁音节，避免回跳至句首）
+    t9_sidebar_hint_pos: Option<usize>,
     /// 九宫格音节筛选栏当前展示的可选音节列表
     pub last_t9_syllables: Vec<T9SyllableOption>,
 }
@@ -407,6 +411,8 @@ impl KeySession {
             touch_edit_range: None,
             t9_mode: false,
             t9_locked_syllables: HashMap::new(),
+            t9_soft_anchors: HashMap::new(),
+            t9_sidebar_hint_pos: None,
             last_t9_syllables: Vec::new(),
         }
     }
@@ -614,9 +620,16 @@ impl KeySession {
             .is_some_and(|(le, ls)| *le == end && ls == &canon)
         {
             self.t9_locked_syllables.remove(&start);
+            self.t9_soft_anchors
+                .retain(|&s, &mut (e, _)| e <= start || s >= end);
+            if self.t9_locked_syllables.is_empty() {
+                self.t9_soft_anchors.clear();
+            }
+            self.t9_sidebar_hint_pos = Some(start);
         } else {
             // 仅在存在可用字词路径时允许锁定完整音节，杜绝锁定空音节（如 `nun`、基础词库单输 `lve`/`nve`/`rua`）后无字可解
-            if !ime_core::t9::is_t9_initial_prefix_lock(&canon)
+            let is_initial_lock = ime_core::t9::is_t9_initial_prefix_lock(&canon);
+            if !is_initial_lock
                 && !ime_core::t9::t9_complete_syllable_has_lexicon_path(
                     &self.input_buffer,
                     start,
@@ -627,6 +640,40 @@ impl KeySession {
             {
                 return self.build_view_model();
             }
+            // 用户点选修正非首音节（`start > 0`）时，将 `0..start` 区间内当前已展示且未锁定的前缀音节记入软锚定偏好：
+            // 避免新锁定的中间音节与前段裸数字拼出高频跨界词（如 `放回自己吧` 锁 `gui` 突变成 `当归自己吧`、`比例篱笆` 锁 `ji` 变成 `刺激篱笆`）；
+            // 若用户随后主动点击前序音节改音，下方 `retain` 会自动解除对应区间的软锚定，零阻碍。
+            if start > 0 {
+                for sp in &self.last_syllable_spans {
+                    if sp.end <= start && sp.start < sp.end {
+                        let already_locked = self
+                            .t9_locked_syllables
+                            .iter()
+                            .any(|(&ls, &(le, _))| sp.start < le && sp.end > ls);
+                        let already_pinned = self
+                            .pinned_segments
+                            .iter()
+                            .any(|(&ps, &(pe, _))| sp.start < pe && sp.end > ps);
+                        let overlaps_anchor = self
+                            .t9_soft_anchors
+                            .iter()
+                            .any(|(&as_s, &(as_e, _))| sp.start < as_e && sp.end > as_s);
+                        if !already_locked && !already_pinned && !overlaps_anchor {
+                            let sp_canon = ime_core::pinyin::canonical_syllable(
+                                sp.code_key.trim_matches('\''),
+                            );
+                            if !sp_canon.is_empty()
+                                && ime_core::pinyin::is_valid_or_alias_syllable(sp_canon)
+                            {
+                                self.t9_soft_anchors
+                                    .insert(sp.start, (sp.end, sp_canon.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+            self.t9_soft_anchors
+                .retain(|&s, &mut (e, _)| e <= start || s >= end);
             self.t9_locked_syllables
                 .retain(|&s, &mut (e, _)| e <= start || s >= end);
             self.t9_locked_syllables.insert(start, (end, canon));
@@ -634,6 +681,15 @@ impl KeySession {
                 .retain(|&s, &mut (e, _)| e <= start || s >= end);
             if self.pinned_segments.is_empty() {
                 self.sentence_before_pins.clear();
+            }
+            if is_initial_lock {
+                self.t9_sidebar_hint_pos = Some(start);
+            } else {
+                self.t9_sidebar_hint_pos = Some(end.min(n));
+                if self.cursor_syllable_mode && self.cursor_pos >= start && self.cursor_pos < end {
+                    self.cursor_syllable_mode = false;
+                    self.cursor_pos = n;
+                }
             }
         }
         self.current_page = 0;
@@ -942,6 +998,16 @@ impl KeySession {
             }
         }
         self.t9_locked_syllables = next_locks;
+        let mut next_anchors = HashMap::new();
+        for (&s, &(e, ref syl)) in &self.t9_soft_anchors {
+            if e <= pos {
+                next_anchors.insert(s, (e, syl.clone()));
+            } else if s >= pos {
+                next_anchors.insert(s + delta, (e + delta, syl.clone()));
+            }
+        }
+        self.t9_soft_anchors = next_anchors;
+        self.t9_sidebar_hint_pos = None;
     }
 
     /// 当删除位置 `del_idx` 处的 1 个字节时，平移其后的已锁定分词块，并解除包含被删字母的锁定块
@@ -966,6 +1032,16 @@ impl KeySession {
             }
         }
         self.t9_locked_syllables = next_locks;
+        let mut next_anchors = HashMap::new();
+        for (&s, &(e, ref syl)) in &self.t9_soft_anchors {
+            if e <= del_idx {
+                next_anchors.insert(s, (e, syl.clone()));
+            } else if s > del_idx {
+                next_anchors.insert(s - 1, (e - 1, syl.clone()));
+            }
+        }
+        self.t9_soft_anchors = next_anchors;
+        self.t9_sidebar_hint_pos = None;
     }
 
     fn reset_input_state(&mut self) {
@@ -983,6 +1059,8 @@ impl KeySession {
         self.current_candidates.clear();
         self.pinned_segments.clear();
         self.t9_locked_syllables.clear();
+        self.t9_soft_anchors.clear();
+        self.t9_sidebar_hint_pos = None;
         self.last_t9_syllables.clear();
         self.sentence_before_pins.clear();
         self.last_full_sentence.clear();
@@ -1546,35 +1624,47 @@ impl KeySession {
         }
         let n = self.input_buffer.len();
         let bytes = self.input_buffer.as_bytes();
-        let mut pos = 0usize;
-        while pos < n {
-            if bytes[pos] == b'\'' {
-                pos += 1;
-                continue;
-            }
-            if let Some((_, &(e, _))) = self
-                .pinned_segments
-                .iter()
-                .find(|(&s, &(e, _))| s <= pos && pos < e)
-            {
-                pos = e.min(n);
-                continue;
-            }
-            if let Some((_, &(e, ref syl))) = self
-                .t9_locked_syllables
-                .iter()
-                .find(|(&s, &(e, _))| s <= pos && pos < e)
-            {
-                // 声母前缀锁（如 `w` / `zh`）保持当前焦点，方便续输后看到展开出的完整音节并升级锁定或点按解锁；
-                // 完整音节锁（如 `ni` / `hao`）才自动推进到下一个未锁定音节
-                if ime_core::t9::is_t9_initial_prefix_lock(ime_core::pinyin::canonical_syllable(syl))
-                {
-                    return pos;
+        let scan_from = |start_at: usize| -> Option<usize> {
+            let mut pos = start_at.min(n);
+            while pos < n {
+                if bytes[pos] == b'\'' {
+                    pos += 1;
+                    continue;
                 }
-                pos = e.min(n);
-                continue;
+                if let Some((_, &(e, _))) = self
+                    .pinned_segments
+                    .iter()
+                    .find(|(&s, &(e, _))| s <= pos && pos < e)
+                {
+                    pos = e.min(n);
+                    continue;
+                }
+                if let Some((_, &(e, ref syl))) = self
+                    .t9_locked_syllables
+                    .iter()
+                    .find(|(&s, &(e, _))| s <= pos && pos < e)
+                {
+                    // 声母前缀锁（如 `w` / `zh`）保持当前焦点，方便续输后看到展开出的完整音节并升级锁定或点按解锁；
+                    // 完整音节锁（如 `ni` / `hao`）才自动推进到下一个未锁定音节
+                    if ime_core::t9::is_t9_initial_prefix_lock(ime_core::pinyin::canonical_syllable(
+                        syl,
+                    )) {
+                        return Some(pos);
+                    }
+                    pos = e.min(n);
+                    continue;
+                }
+                return Some(pos);
             }
-            return pos;
+            None
+        };
+        if let Some(hint) = self.t9_sidebar_hint_pos {
+            if let Some(found) = scan_from(hint) {
+                return found;
+            }
+        }
+        if let Some(found) = scan_from(0) {
+            return found;
         }
         self.t9_locked_syllables
             .keys()
@@ -1684,12 +1774,13 @@ impl KeySession {
             .unwrap_or(&self.committed_history);
         let is_t9 = self.is_t9_composing();
         let l1 = if is_t9 {
-            self.core.decode_t9_with_pins(
+            self.core.decode_t9_with_pins_and_anchors(
                 &self.input_buffer,
                 self.active_scene,
                 context,
                 &self.pinned_segments,
                 &self.t9_locked_syllables,
+                &self.t9_soft_anchors,
             )
         } else {
             self.core.decode_with_pins(
@@ -4455,5 +4546,40 @@ mod tests {
         // 再次输入 ssm，首选仍保持等长 3 字词
         type_str(&mut s, "ssm");
         assert_eq!(s.current_candidates[0].text, ssm_top_before);
+    }
+
+    #[test]
+    fn test_t9_middle_syllable_lock_preserves_prefix_and_advances_sidebar_focus() {
+        let mut s = new_test_session();
+        s.set_t9_mode(true);
+        // 输入 `58243492545426`（快递咋寄件），点选第 3 音节 `za` (6..8) 锁定时：
+        // 1) 前面已选好的音节读音 `kuai`/`di` 被软锚定，不因锁中段而漂移；
+        // 2) 锁定完整音节后侧栏自动推进到下一未锁音节，不卡死在单音节筛选态。
+        type_str(&mut s, "58243492545426");
+        let vm_before = s.build_view_model();
+        let before_first_syl = vm_before
+            .syllable_spans
+            .first()
+            .map(|sp| sp.code_key.clone())
+            .unwrap_or_default();
+        assert_eq!(before_first_syl, "kuai");
+
+        let _ = s.select_t9_syllable("za", 6, 8);
+        let vm_after = s.build_view_model();
+        assert_eq!(
+            vm_after.syllable_spans.first().map(|sp| sp.code_key.as_str()),
+            Some("kuai"),
+            "锁定中间音节 za 时不应导致首音节 kuai 漂移: {:?}",
+            vm_after.syllable_spans
+        );
+        assert!(
+            vm_after.visible_candidates.first().is_some_and(|c| c.consumed_len == "58243492545426".len()),
+            "锁定完整音节后应退出单音节态并展示整句候选"
+        );
+        assert!(
+            vm_after.t9_syllables.iter().any(|o| o.start >= 8),
+            "锁定 6..8 后侧栏应自动推进到下一未锁音节: {:?}",
+            vm_after.t9_syllables
+        );
     }
 }

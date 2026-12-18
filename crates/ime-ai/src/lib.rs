@@ -31,7 +31,9 @@ pub use openai_client::{
 pub use pinyin_mask::{PinyinLogitsMask, VocabTokenEntry};
 
 use ime_core::{AppScene, Candidate};
-use inprocess::{InProcessDispatch, InProcessJob, InProcessRequest, InProcessShared};
+use inprocess::{
+    CachedLlmPick, InProcessDispatch, InProcessJob, InProcessRequest, InProcessShared, LlmCache,
+};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -66,8 +68,8 @@ pub struct DualModeAiOrchestrator {
     pub local_engine: OnDeviceAiEngine,
     pub cloud_client: OpenAiCompatibleClient,
     generation_counter: Arc<AtomicU64>,
-    /// 缓存键 → (被选中的候选文本, 来源简称)
-    llm_cache: Arc<Mutex<HashMap<String, (String, String)>>>,
+    /// 缓存键 → [`CachedLlmPick`]（同时供进程内打分器 / 宿主选词器 / HTTP 路径共用）
+    llm_cache: LlmCache,
     async_tx: mpsc::Sender<AsyncJob>,
     notify_cb: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     /// 进程内打分器 / 宿主选词器的共享状态（两者都未安装时不参与任何流程）
@@ -174,8 +176,7 @@ impl Default for DualModeAiOrchestrator {
 impl DualModeAiOrchestrator {
     pub fn new(cloud_config: OpenAiCompatibleConfig) -> Self {
         let generation_counter = Arc::new(AtomicU64::new(0));
-        let llm_cache: Arc<Mutex<HashMap<String, (String, String)>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let llm_cache: LlmCache = Arc::new(Mutex::new(HashMap::new()));
         let notify_cb: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> =
             Arc::new(Mutex::new(None));
         let inprocess = Arc::new(InProcessShared::new(Arc::clone(&llm_cache), Arc::clone(&notify_cb)));
@@ -232,7 +233,11 @@ impl DualModeAiOrchestrator {
                             }
                             guard.insert(
                                 job.cache_key,
-                                (best_word, job.config.provider.short_tag().to_string()),
+                                CachedLlmPick {
+                                    best: best_word,
+                                    runner_up: None,
+                                    short_tag: job.config.provider.short_tag().to_string(),
+                                },
                             );
                         }
                         if gen_ref.load(Ordering::SeqCst) == job.gen_id {
@@ -498,6 +503,7 @@ impl DualModeAiOrchestrator {
             && pinyin_input.len() >= 2
             && report.candidates.len() >= 2;
 
+        let mut llm_runner_up: Option<String> = None;
         if let Some(cache_prefix) = self.inprocess.active_cache_prefix() {
             // 已安装进程内打分器 / 宿主选词器：不走 HTTP。
             // 即使本次击键不需要大模型结果也要走一遍，上一次击键留下的在途工作才会被取消。
@@ -594,10 +600,15 @@ impl DualModeAiOrchestrator {
             let cached_hit = self
                 .inprocess
                 .lookup_or_request(request, &mut |d| Self::dispatch_inprocess(tx, d));
-            if let Some((best_word, short_tag)) = cached_hit {
+            if let Some(hit) = cached_hit {
                 // 与 HTTP 路径相同：缓存词必须仍在本次的候选池内才采纳（键里已有候选池指纹，这里是第二道保险）
-                if pool.iter().any(|c| c.text == best_word) {
-                    Self::promote_llm_pick(&mut report, &best_word, &short_tag);
+                if pool.iter().any(|c| c.text == hit.best) {
+                    Self::promote_llm_pick(&mut report, &hit.best, &hit.short_tag);
+                    if let Some(ru) = hit.runner_up {
+                        if ru != hit.best && pool.iter().any(|c| c.text == ru) {
+                            llm_runner_up = Some(ru);
+                        }
+                    }
                 }
             }
         } else if llm_wanted {
@@ -617,11 +628,11 @@ impl DualModeAiOrchestrator {
                     .ok()
                     .and_then(|g| g.get(&cache_key).cloned());
 
-                if let Some((best_word, short_tag)) = cached_hit {
+                if let Some(hit) = cached_hit {
                     // 仅当缓存词属于合理候选池时才采纳，防止历史脏缓存把生造拼凑词置顶
-                    let is_plausible_pick = plausible.iter().any(|c| c.text == best_word);
+                    let is_plausible_pick = plausible.iter().any(|c| c.text == hit.best);
                     if is_plausible_pick {
-                        Self::promote_llm_pick(&mut report, &best_word, &short_tag);
+                        Self::promote_llm_pick(&mut report, &hit.best, &hit.short_tag);
                     }
                 } else {
                     // 异步投递给后台线程推理（仅传递过滤后的合理候选池）
@@ -653,16 +664,66 @@ impl DualModeAiOrchestrator {
         //    （如「有些不是」下的「有些不适」、「胸口不是」下的「胸口不适」、「胃部偶尔不适」下的「胃部偶尔不是」），
         //    最多保留 1 条置于多字前缀词之后、单字候选之前，解决「前缀词只能改句首词、无法一键改句末同音词」的盲区。
         if report.candidates.len() > 1 {
-            let tail_contrast = Self::pick_best_tail_contrast_backup(&report.candidates);
+            // 优先采用端侧语言模型已打分出的近分亚军整句（覆盖句中一字之差、句末单字之差与九宫格跨读音近分整句）；
+            // 若该亚军仅在第三人称代词（他/她/它）与首选不同（如「他怎么发货/她怎么发货」「我是不想让他注销/我是不想让她注销」）
+            // 且存在真正的句末实词同音对比句（如「他怎么发火」「我是不想让他住校」），优先展示句末实词对比句，无对比句时仍保留该亚军。
+            let ru_is_pronoun_clone = llm_runner_up.as_deref().is_some_and(|ru| {
+                let mut t_iter = report.candidates[0].text.chars();
+                let mut r_iter = ru.chars();
+                let mut diff_count = 0usize;
+                let mut only_pronoun_swap = true;
+                loop {
+                    match (t_iter.next(), r_iter.next()) {
+                        (Some(a), Some(b)) => {
+                            if a != b {
+                                diff_count += 1;
+                                if !(matches!(a, '他' | '她' | '它')
+                                    && matches!(b, '他' | '她' | '它'))
+                                {
+                                    only_pronoun_swap = false;
+                                    break;
+                                }
+                            }
+                        }
+                        (None, None) => break,
+                        _ => {
+                            only_pronoun_swap = false;
+                            break;
+                        }
+                    }
+                }
+                diff_count > 0 && only_pronoun_swap
+            });
+            let runner_up_cand = if ru_is_pronoun_clone {
+                Self::pick_best_tail_contrast_backup(&report.candidates)
+                    .or_else(|| Self::pick_llm_runner_up_backup(&report.candidates, llm_runner_up.as_deref()))
+            } else {
+                Self::pick_llm_runner_up_backup(&report.candidates, llm_runner_up.as_deref())
+                    .or_else(|| Self::pick_best_tail_contrast_backup(&report.candidates))
+            };
             let mut idx = 0usize;
             report.candidates.retain(|c| {
                 let is_first = idx == 0;
                 idx += 1;
                 is_first || c.tag != "[整句备选]"
             });
-            if let Some(mut alt) = tail_contrast {
-                if !report.candidates.iter().any(|c| c.text == alt.text) {
-                    alt.tag = "[整句]".to_string();
+            if let Some(mut alt) = runner_up_cand {
+                // 若该亚军候选已在前 5 位可见（例如 AI 换首选后原首选已位于第 2 位，或同音整词已排在前五），不重复插队；
+                // 若它原本落在第 5 位之后（如 T9 `[重码整句]` 排在 6 个单字之后），移至第 4 位（下标 <= 3）确保首页可见。
+                let already_in_top5 = report
+                    .candidates
+                    .iter()
+                    .take(5)
+                    .any(|c| c.text == alt.text);
+                if !already_in_top5 {
+                    if let Some(existing_pos) =
+                        report.candidates.iter().position(|c| c.text == alt.text)
+                    {
+                        alt = report.candidates.remove(existing_pos);
+                    }
+                    if alt.tag == "[整句备选]" {
+                        alt.tag = "[整句]".to_string();
+                    }
                     let first_single_or_fuzzy = report
                         .candidates
                         .iter()
@@ -676,7 +737,7 @@ impl DualModeAiOrchestrator {
                         })
                         .map(|(i, _)| i)
                         .unwrap_or(report.candidates.len());
-                    // 优先保留前 2 条递进前缀词供分步改选，同时将唯一高质量同音整句备选稳定展示在首页前 4~5 位，
+                    // 优先保留前 2 条递进前缀词供分步改选，同时将唯一高质量亚军整句稳定展示在首页前 4~5 位，
                     // 避免长句中因前缀词过多而被挤到第 7~10 位导致用户难以一眼改选。
                     let insert_at = first_single_or_fuzzy.min(3).min(report.candidates.len());
                     report.candidates.insert(insert_at, alt);
@@ -794,7 +855,36 @@ impl DualModeAiOrchestrator {
         }
     }
 
-    /// 挑选至多 1 条「前半句与当前首选完全相同、仅末尾多字中文词同音不同」的高置信 `[整句备选]`
+    /// 从已打分候选列表中提取端侧大模型选出的近分亚军整句（跳过已锁定句首前缀、纯英文及纠错项）
+    fn pick_llm_runner_up_backup(
+        candidates: &[Candidate],
+        runner_up_text: Option<&str>,
+    ) -> Option<Candidate> {
+        let ru_text = runner_up_text?;
+        let top = candidates.first()?;
+        if top.consumed_len < 4 || top.text.is_ascii() || ru_text == top.text {
+            return None;
+        }
+        if candidates.iter().any(|c| {
+            c.consumed_len < top.consumed_len
+                && c.tag == "[前缀选词]"
+                && c.segment_spans.first().is_some_and(|s| s.start > 0)
+        }) {
+            return None;
+        }
+        candidates
+            .iter()
+            .skip(1)
+            .find(|c| {
+                c.text == ru_text
+                    && c.consumed_len == top.consumed_len
+                    && !c.text.is_ascii()
+                    && !c.tag.starts_with("[纠错")
+            })
+            .cloned()
+    }
+
+    /// 挑选至多 1 条「前半句与当前首选完全相同、仅末尾中文词同音不同」的高置信 `[整句备选]`
     fn pick_best_tail_contrast_backup(candidates: &[Candidate]) -> Option<Candidate> {
         let top = candidates.first()?;
         if top.consumed_len < 4 || top.text.is_ascii() || top.tag.starts_with("[纠错") {
@@ -826,10 +916,7 @@ impl DualModeAiOrchestrator {
             let Some(last_seg) = c.segment_spans.last() else {
                 return false;
             };
-            if last_seg.end != top.consumed_len
-                || last_seg.text.is_ascii()
-                || last_seg.text.chars().count() < 2
-            {
+            if last_seg.end != top.consumed_len || last_seg.text.is_ascii() {
                 return false;
             }
             let last_code_letters = last_seg.code_key.bytes().filter(|&b| b != b'\'').count();
@@ -843,7 +930,11 @@ impl DualModeAiOrchestrator {
                 return false;
             }
             let top_tail = &top.text[prefix.len()..];
-            top_tail != last_seg.text && top_tail.chars().count() >= 2
+            let last_chars = last_seg.text.chars().count();
+            let top_tail_chars = top_tail.chars().count();
+            top_tail != last_seg.text
+                && ((last_chars >= 2 && top_tail_chars >= 2)
+                    || (last_chars == 1 && top_tail_chars == 1 && c.l1_cost <= ref_l1_cost + 2.5))
         };
 
         // 若已保留的非 `[整句备选]` 全长候选中已有同前缀末词对比项（如 AI 刚刚把末词同音句置顶，原首选留在第 2 位），无需重复补充
