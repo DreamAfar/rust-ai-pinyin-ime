@@ -61,7 +61,9 @@ use std::time::{Duration, Instant, SystemTime};
 /// 5：新增星语式进程内整句生成 `ime_engine_load_nova` / `ime_engine_unload_nova` /
 /// `ime_engine_nova_loaded`。Nova 与 LlmScorer 互斥占用同一本地模型槽位（iOS 内存限制）
 /// 6：视图 JSON 新增 `candidate_blocks`（词块与备选），新增 `ime_engine_pick_nova_choice`
-pub const IME_FFI_ABI_VERSION: i32 = 6;
+/// 7：新增 `ime_engine_add_user_word` / `ime_engine_remove_user_word` / `ime_engine_list_user_words`
+/// （键盘「添加词条」入口，支持手动录入带大小写的英文词）
+pub const IME_FFI_ABI_VERSION: i32 = 7;
 
 pub const IME_KEY_CHAR: i32 = 0;
 pub const IME_KEY_SPACE: i32 = 1;
@@ -601,6 +603,50 @@ impl ImeEngine {
         let vm = session.clear_user_memory();
         self.sync_flags(&session);
         view::view_json(&vm)
+    }
+
+    /// 手动添加一条个人词条（键盘「添加词条」入口）。按主动改选权重写入并立即落盘。
+    /// `text` 保留原样大小写（英文 `GitHub` 不会被改成小写）；`code` 为敲击编码，normalize 后作键。
+    /// 返回 `{"ok":true}`；编码为空、或词条被污染过滤挡掉（纯小写英文回显）时返回 `{"ok":false,"error":…}`。
+    pub fn add_user_word(&self, code: &str, text: &str) -> String {
+        let mut session = self.session();
+        if code.is_empty() || text.is_empty() {
+            return "{\"ok\":false,\"error\":\"编码或词条为空\"}".to_string();
+        }
+        if !session.core.add_user_word(code, text) {
+            return "{\"ok\":false,\"error\":\"全小写英文直接输入即可，无需添加\"}".to_string();
+        }
+        // 立即写盘：添加的词条要马上能被另一个键盘进程读到
+        session.core.flush_user_dict();
+        // 清掉当前拼音缓存，下一段输入立刻吃到新词
+        session.ai.invalidate_cache_for_pinyin(code);
+        self.sync_flags(&session);
+        "{\"ok\":true}".to_string()
+    }
+
+    /// 删除一条个人词条。返回 `{"ok":true,"removed":bool}`，删完立即写盘。
+    pub fn remove_user_word(&self, code: &str, text: &str) -> String {
+        let mut session = self.session();
+        let removed = session.core.forget_user_word(code, text);
+        if removed {
+            session.core.flush_user_dict();
+            session.ai.invalidate_cache_for_pinyin(code);
+        }
+        self.sync_flags(&session);
+        format!("{{\"ok\":true,\"removed\":{removed}}}")
+    }
+
+    /// 列出全部个人词条，按最近使用倒序。返回 `{"words":[{"code":...,"text":...,"count":...}]}`。
+    pub fn list_user_words(&self) -> String {
+        let session = self.session();
+        let rows = session.core.list_user_words();
+        let items: Vec<serde_json::Value> = rows
+            .into_iter()
+            .map(|(code, text, count)| {
+                serde_json::json!({"code": code, "text": text, "count": count})
+            })
+            .collect();
+        serde_json::json!({"words": items}).to_string()
     }
 
     /// 点击预编辑栏里的音节；再点一次同一个音节回到整句
@@ -1723,6 +1769,51 @@ pub unsafe extern "C" fn ime_engine_forget_candidate(
 pub unsafe extern "C" fn ime_engine_clear_user_dict(engine: *mut ime_engine) -> *mut c_char {
     // SAFETY: 调用方保证指针有效
     unsafe { call_json(engine, pass_json, |e| e.clear_user_dict()) }
+}
+
+/// 手动添加一条个人词条（键盘「添加词条」入口）。`code` / `text` 必须是 NUL 结尾的 UTF-8。
+/// 返回 `{"ok":true}` 或 `{"ok":false,"error":...}`，用 `ime_string_free` 释放。
+///
+/// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针；`code` / `text` 必须是有效 UTF-8 或 NULL
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_add_user_word(
+    engine: *mut ime_engine,
+    code: *const c_char,
+    text: *const c_char,
+) -> *mut c_char {
+    let (Some(code), Some(text)) = (unsafe { borrow_str(code) }, unsafe { borrow_str(text) }) else {
+        return into_c_string("{\"ok\":false,\"error\":\"参数不是 UTF-8\"}".to_string());
+    };
+    // SAFETY: 调用方保证指针有效
+    unsafe { call_json(engine, pass_json, |e| e.add_user_word(&code, &text)) }
+}
+
+/// 删除一条个人词条。返回 `{"ok":true,"removed":bool}`，用 `ime_string_free` 释放。
+///
+/// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针；`code` / `text` 必须是有效 UTF-8 或 NULL
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_remove_user_word(
+    engine: *mut ime_engine,
+    code: *const c_char,
+    text: *const c_char,
+) -> *mut c_char {
+    let (Some(code), Some(text)) = (unsafe { borrow_str(code) }, unsafe { borrow_str(text) }) else {
+        return into_c_string("{\"ok\":false,\"error\":\"参数不是 UTF-8\"}".to_string());
+    };
+    // SAFETY: 调用方保证指针有效
+    unsafe { call_json(engine, pass_json, |e| e.remove_user_word(&code, &text)) }
+}
+
+/// 列出全部个人词条，按最近使用倒序。返回 `{"words":[...]}`，用 `ime_string_free` 释放。
+///
+/// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_list_user_words(engine: *mut ime_engine) -> *mut c_char {
+    // SAFETY: 调用方保证指针有效
+    unsafe { call_json(engine, pass_json, |e| e.list_user_words()) }
 }
 
 /// # Safety

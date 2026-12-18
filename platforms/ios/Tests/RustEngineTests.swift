@@ -370,6 +370,39 @@ final class RustEngineTests: XCTestCase {
         XCTAssertFalse(memoryOnly.reloadUserDictionaryIfChanged(), "没有启用持久化")
     }
 
+    /// 手动添加词条（键盘「添加词条」入口）：保留大小写、立刻能召回为首选、
+    /// 写盘后重新打开还在、删掉后不再列出
+    func testAddUserWordKeepsCaseAndPersists() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RustEngineTests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("user_dict.json")
+
+        var learner: RustEngine? = try Self.makeEngine(userDictionary: file)
+        engine = learner
+        XCTAssertTrue(engine.addUserWord(code: "github", text: "GitHub"))
+        XCTAssertEqual(engine.listUserWords(), [IMEUserWord(code: "github", text: "GitHub", count: 1)])
+        XCTAssertEqual(type("github").visibleCandidates.first?.text, "GitHub", "手动添加的英文词应为首选")
+
+        // 纯小写英文回显会被污染过滤挡掉（这种词由原样兜底给出）
+        XCTAssertFalse(engine.addUserWord(code: "tauri", text: "tauri"))
+        XCTAssertFalse(engine.listUserWords().contains { $0.text == "tauri" })
+
+        // 写盘在后台线程；释放引擎时等它写完再重新打开
+        let saved = expectation(for: NSPredicate { _, _ in FileManager.default.fileExists(atPath: file.path) },
+                                evaluatedWith: nil)
+        wait(for: [saved], timeout: 5)
+        learner = nil
+        engine = nil
+
+        engine = try Self.makeEngine(userDictionary: file)
+        XCTAssertEqual(engine.listUserWords().map(\.text), ["GitHub"])
+        XCTAssertEqual(type("github").visibleCandidates.first?.text, "GitHub", "重新打开后仍能召回")
+
+        XCTAssertTrue(engine.removeUserWord(code: "github", text: "GitHub"))
+        XCTAssertTrue(engine.listUserWords().isEmpty)
+    }
+
     func testMissingLexiconThrows() {
         let missing = URL(fileURLWithPath: "/no/such/lexicon.bin")
         XCTAssertThrowsError(try RustEngine(lexiconURL: missing, userDictionaryURL: nil)) { error in

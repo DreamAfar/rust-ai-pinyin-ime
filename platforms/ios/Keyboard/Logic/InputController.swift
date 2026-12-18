@@ -84,6 +84,11 @@ final class InputController {
     /// 异步路径的正确性靠真机验证，单测仍用同步路径守住按键规则本身的正确性。
     var decodesSynchronously = false
 
+    /// 原样输入模式（「添加词条」录入面板的**编码**栏用）：字母 / 数字 / 标点直接写进 `output`，
+    /// 不进中文解码，也不产生候选。编码是纯 ASCII（如 `github`、`shurufa`），走拼音解码只会
+    /// 变成汉字，没法当编码用。
+    var insertsRawText = false
+
     /// 状态变了，通知界面重画；批量删除期间先压着
     private func notifyChange() {
         guard !isBatchingChanges else { return }
@@ -255,6 +260,11 @@ final class InputController {
 
     /// 字母。大小写已由界面按上档键处理好
     func typeLetter(_ letter: Character) {
+        if insertsRawText {
+            insert(String(letter))
+            notifyChange()
+            return
+        }
         guard isChineseMode else {
             insert(String(letter))
             return
@@ -340,6 +350,11 @@ final class InputController {
 
     /// 数字或标点（ASCII）。中文模式按光标前上文智能判定全/半角标点
     func typeSymbol(_ ascii: String) {
+        if insertsRawText {
+            insert(ascii)
+            notifyChange()
+            return
+        }
         // 输入中途按标点会 commit 整句，必须排在在途字母解码之后
         drainPendingLetters()
         // 分号键方案（微软 / 搜狗 / 紫光）把 `;` 当编码字母：正在组合时并进拼音串，
@@ -369,6 +384,11 @@ final class InputController {
 
     /// 原样上屏的字符（中英文模式都不经全角转换，如 x 上划输入半角小数点 `.`）
     func typeLiteral(_ text: String) {
+        if insertsRawText {
+            insert(text)
+            notifyChange()
+            return
+        }
         drainPendingLetters()
         if let engine, engine.isComposing {
             apply(engine.commitFullSentence())
@@ -396,6 +416,11 @@ final class InputController {
     }
 
     func space() {
+        // 原样输入模式（编码栏）里空格没有意义：编码会去掉分隔符，别让用户以为空格算进去了
+        if insertsRawText {
+            notifyChange()
+            return
+        }
         send(.space) { insert(" ") }
     }
 
@@ -444,6 +469,11 @@ final class InputController {
     var selectedText: String? { output?.selectedText }
 
     func backspace() {
+        if insertsRawText {
+            deleteBackward()
+            notifyChange()
+            return
+        }
         // 先等字母解码落地，再读 preeditText / 组合快照，否则撤销日志会记错（`send` 里还有一次 drain，幂等）
         drainPendingLetters()
         let before = view.preeditText
@@ -649,6 +679,8 @@ final class InputController {
     }
 
     func toggleLanguage() {
+        // 原样输入模式（编码栏）里中英切换没有意义，别让它把引擎的语言偏好改掉
+        guard !insertsRawText else { return }
         drainPendingLetters()
         pendingRetroactiveDot = false
         let engine = ensureEngine()

@@ -35,10 +35,16 @@ protocol QuickSettingsPanelDelegate: AnyObject {
     func quickSettingsPanelDidTouchDownLink(_ panel: QuickSettingsPanelView)
     /// 星语 Nova 掉线后手动重启模型
     func quickSettingsPanelDidTapRestartModel(_ panel: QuickSettingsPanelView)
+    /// 打开「添加词条」录入栏（手动添加带大小写的英文词 / 自定义中文词）
+    func quickSettingsPanelDidTapAddUserWord(_ panel: QuickSettingsPanelView)
+    /// 打开「词条管理」面板（查看 / 删除手动添加的词条）
+    func quickSettingsPanelDidTapManageUserWords(_ panel: QuickSettingsPanelView)
 }
 
 extension QuickSettingsPanelDelegate {
     func quickSettingsPanelDidTapRestartModel(_ panel: QuickSettingsPanelView) {}
+    func quickSettingsPanelDidTapAddUserWord(_ panel: QuickSettingsPanelView) {}
+    func quickSettingsPanelDidTapManageUserWords(_ panel: QuickSettingsPanelView) {}
 }
 
 /// 点击工具栏齿轮后，在按键区原位展开的快捷配置面板（不改变键盘高度、不跳出宿主应用）。
@@ -67,6 +73,8 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         case scheme
         case toggle(QuickSettingsToggle)
         case restartModel
+        case addUserWord
+        case manageUserWords
         case clearMemory
         case openApp
     }
@@ -220,9 +228,10 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
                   dimmed: !newState.hasDownloadedLocalModel, compact: compact,
                   emphasized: s.aiMode == .local && newState.hasDownloadedLocalModel)
         let nova = NovaModel.resolved(preferenceID: s.novaModelID)
-        // 标题带上当前模型短名，点这颗磁贴就在 Lite ↔ GPT-2 间轮换
+        // 标题带上当前模型短名，点这颗磁贴就在 Lite ↔ GPT-2 间轮换；
+        // 用专用的 modeTileTitle（Nova GPT-2 / GPT-2 Lite），够短不被截断
         configure(.mode(.nova), icon: "sparkles.rectangle.stack",
-                  title: "星语 Nova · \(nova.badgeShortName)",
+                  title: nova.modeTileTitle,
                   isOn: s.aiMode == .nova, dimmed: !nova.isReady, compact: compact,
                   emphasized: s.aiMode == .nova)
         configure(.mode(.off), icon: "bolt.slash", title: "关闭 AI",
@@ -288,6 +297,12 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         configure(.clearMemory, icon: "trash", title: clearMemoryTitle(),
                   isOn: false, dimmed: false, compact: compact)
 
+        // 手动添加词条：录入栏（编码 + 词 + 大小写档位）与词条管理列表
+        configure(.addUserWord, icon: "plus.circle", title: "添加词条",
+                  isOn: false, dimmed: false, compact: compact)
+        configure(.manageUserWords, icon: "list.bullet.rectangle", title: "词条管理",
+                  isOn: false, dimmed: false, compact: compact)
+
         // 没开完全访问时这颗跳不过去，压暗表示「现在按不了」
         configure(.openApp, icon: "arrow.up.forward.app", title: "打开 App",
                   isOn: false, dimmed: !newState.hasFullAccess, compact: compact)
@@ -315,6 +330,8 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         case .scheme: return "scheme"
         case .toggle(let item): return "toggle.\(item)"
         case .restartModel: return "restartModel"
+        case .addUserWord: return "addUserWord"
+        case .manageUserWords: return "manageUserWords"
         case .clearMemory: return "clearMemory"
         case .openApp: return "openApp"
         }
@@ -358,6 +375,10 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
             delegate?.quickSettingsPanel(self, didToggle: toggle)
         case .restartModel:
             delegate?.quickSettingsPanelDidTapRestartModel(self)
+        case .addUserWord:
+            delegate?.quickSettingsPanelDidTapAddUserWord(self)
+        case .manageUserWords:
+            delegate?.quickSettingsPanelDidTapManageUserWords(self)
         case .openApp:
             delegate?.quickSettingsPanelDidTapOpenApp(self)
         case .clearMemory:
@@ -415,6 +436,7 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
             .toggle(.memoryReadout),
             .toggle(.toolbarQuickSettings), .toggle(.toolbarClipboard),
             .toggle(.toolbarPhrase), .toggle(.toolbarVoice),
+            .addUserWord, .manageUserWords,
             .clearMemory, .openApp,
         ])
         return items

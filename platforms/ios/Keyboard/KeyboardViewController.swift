@@ -174,12 +174,25 @@ final class KeyboardViewController: UIInputViewController {
         return output
     }()
     /// 非 nil 表示正在键盘里编辑常用语
-    private var phraseEditing: PhraseEditingOutput?
+    private var phraseEditing: EditingBufferOutput?
     /// 编辑中的草稿：`text` / `alias` 两栏，编辑缓冲里只放当前这一栏
     private var phraseDraftID = UUID()
     private var phraseDraftText = ""
     private var phraseDraftAlias = ""
     private var phraseField: PhraseEditorBar.Field = .text
+
+    /// 非 nil 表示正在「添加词条」录入栏里编辑
+    private var userWordEditing: EditingBufferOutput?
+    /// 录入中的草稿：编码 / 词两栏，编辑缓冲里只放当前这一栏
+    private var wordDraftCode = ""
+    private var wordDraftWord = ""
+    private var wordField: UserWordEditorBar.Field = .code
+    /// 段控件选中的大小写档位；nil 表示逐字改过、属于自定义大小写
+    private var wordCaseMode: UserWordDraft.CaseMode?
+    /// 保存校验失败的提示；改动输入或切换栏时清掉
+    private var wordMessage: String?
+    /// 这次录入是从快捷设置磁贴进来的（结束后回快捷设置）；否则回词条管理面板
+    private var wordEditingFromSettings = false
 
     private enum RestorePolicy {
         /// 冷启动首帧前：零磁盘 I/O、零宿主 XPC，留到 viewDidAppear 首帧之后恢复
@@ -273,6 +286,18 @@ final class KeyboardViewController: UIInputViewController {
             bar.onCancel = { [weak self] in self?.cancelPhraseEditing() }
             bar.onSave = { [weak self] in self?.savePhraseEditing() }
             bar.onSelectField = { [weak self] field in self?.switchPhraseField(to: field) }
+            bar.onTouchDown = { [weak self] in self?.feedback.keyDown() }
+        }
+        rootView.onCreateUserWordPanel = { [weak self] panel in
+            panel.delegate = self
+        }
+        rootView.onCreateUserWordEditor = { [weak self] bar in
+            guard let self else { return }
+            bar.onCancel = { [weak self] in self?.cancelUserWordEditing() }
+            bar.onSave = { [weak self] in self?.saveUserWordEditing() }
+            bar.onSelectField = { [weak self] field in self?.switchUserWordField(to: field) }
+            bar.onSelectCaseMode = { [weak self] mode in self?.applyUserWordCaseMode(mode) }
+            bar.onToggleLetterCase = { [weak self] index in self?.toggleUserWordLetterCase(at: index) }
             bar.onTouchDown = { [weak self] in self?.feedback.keyDown() }
         }
         // 下面这几个工具栏回调都挂在按钮的 `.touchDown` 上（按下即响应，不等抬手）。
@@ -561,6 +586,7 @@ final class KeyboardViewController: UIInputViewController {
         voiceStorage?.cancel()
         // 收起键盘时放弃编辑（草稿不落盘），并把输出通道换回宿主
         endPhraseEditing()
+        endUserWordEditing()
         rootView.keyboard.cancelActiveTouches()
         saveCurrentComposition()
         pendingDeferredRestore = nil
@@ -629,6 +655,7 @@ final class KeyboardViewController: UIInputViewController {
             // 同理作废组字全选态，避免把旧框内容恢复到新框
             remarkedSelectionText = nil
             endPhraseEditing()
+            endUserWordEditing()
             // 换了输入框（或同一输入框在消失后重新获得焦点）：首帧前或异步收尾未完时不抢做磁盘/XPC
             let policy: RestorePolicy = (!isVisible || appearSetupPending) ? .deferAll : .immediate
             syncField(policy: policy)
@@ -907,16 +934,18 @@ final class KeyboardViewController: UIInputViewController {
         // 当前模型短名改挂空格左上角（见 config.modelBadge）。
         var status = mode
         if let note = lexiconNote { status = "\(mode) · \(note)" }
+        if rootView.isEditingUserWord && !composing { status = "添加词条" }
         if rootView.keyboard.isTrackpadActive {
             status = "左右滑动移动光标"
             statusIsTransient = false
         }
         let voiceActive = voiceStorage?.isActive == true && !composing
         rootView.isVoiceActive = voiceActive
-        // 语音面板占的也是按键区：开语音就把工具面板收掉（编辑中的常用语一并作废）
-        if voiceActive && rootView.toolPanel != nil {
+        // 语音面板占的也是按键区：开语音就把工具面板收掉（编辑中的常用语 / 词条一并作废）
+        if voiceActive {
             endPhraseEditing()
-            rootView.toolPanel = nil
+            endUserWordEditing()
+            if rootView.toolPanel != nil { rootView.toolPanel = nil }
         }
         if voiceActive, let vc = voiceStorage {
             status = "语音输入中"
@@ -935,7 +964,10 @@ final class KeyboardViewController: UIInputViewController {
         // 状态行照旧显示「中文 · AI 选词」这类信息，不再被内存读数挤掉
         rootView.toolbar.setStatus(status, transient: statusIsTransient)
         rootView.toolbar.setSettingsControl(visible: settings.toolbarQuickSettings)
-        rootView.toolbar.setVoiceControl(visible: settings.voiceInput && !composing && !rootView.isEditingPhrase, active: voiceActive)
+        rootView.toolbar.setVoiceControl(
+            visible: settings.voiceInput && !composing && !rootView.isEditingPhrase
+                && !rootView.isEditingUserWord,
+            active: voiceActive)
         // 展开内屏或横屏都提供分离键盘按钮：展开内屏配 Duo，直板机横屏可一键切换整排/分离
         rootView.toolbar.setSplitControl(visible: unfolded || landscape, isSplit: split)
         rootView.toolbar.setToolControl(
@@ -958,9 +990,14 @@ final class KeyboardViewController: UIInputViewController {
             rootView.clipboardPanelIfLoaded?.setLandscape(landscape)
         } else if rootView.toolPanel == .phrase {
             rootView.phrasePanelIfLoaded?.setLandscape(landscape)
+        } else if rootView.toolPanel == .userWords {
+            rootView.userWordPanelIfLoaded?.setLandscape(landscape)
         }
         if rootView.isEditingPhrase {
             refreshPhraseEditor()
+        }
+        if rootView.isEditingUserWord {
+            refreshUserWordEditor()
         }
     }
 
@@ -1007,8 +1044,9 @@ final class KeyboardViewController: UIInputViewController {
             // 面板里的「去 App 下载」等 SwiftUI 链接立即可点：以前靠 0.15s 时间锁挡余指，
             // 代价是用户真去点时前几下被吞。点得到就该立刻生效。
             rootView.settingsPanel.setLinksInteractive(true)
-            // 工具面板和设置面板互斥（都占按键区）
+            // 工具面板和设置面板互斥（都占按键区）；正在编辑的常用语 / 词条一并作废
             endPhraseEditing()
+            endUserWordEditing()
             rootView.toolPanel = nil
         } else if !expanded {
             rootView.settingsPanelIfLoaded?.setLinksInteractive(false)
@@ -1022,18 +1060,22 @@ final class KeyboardViewController: UIInputViewController {
         setSettingsExpanded(false)
         if rootView.toolPanel == panel {
             endPhraseEditing()
+            endUserWordEditing()
             rootView.toolPanel = nil
             scheduleRender()
             return
         }
         // 换面板就是放弃正在编辑的那条
         endPhraseEditing()
+        endUserWordEditing()
         rootView.toolPanel = panel
         switch panel {
         case .clipboard:
             refreshClipboardPanel()
         case .phrase:
             refreshPhrasePanel()
+        case .userWords:
+            refreshUserWordPanel()
         }
         scheduleRender()
     }
@@ -1077,7 +1119,7 @@ final class KeyboardViewController: UIInputViewController {
     private func startPhraseEditing(_ phrase: Phrase?) {
         // 宿主那边还挂着的半截拼音先落地上屏，再切通道；否则它会在切换后被写进编辑缓冲
         input.resetComposition()
-        let capture = PhraseEditingOutput()
+        let capture = EditingBufferOutput()
         capture.onChange = { [weak self] in self?.refreshPhraseEditor() }
         phraseEditing = capture
         phraseDraftID = phrase?.id ?? UUID()
@@ -1174,6 +1216,202 @@ final class KeyboardViewController: UIInputViewController {
         refreshPhrasePanel()
     }
 
+    // MARK: - 添加词条 / 词条管理
+
+    private func refreshUserWordPanel() {
+        let engine = input.ensureEngine()
+        rootView.userWordPanel.apply(.init(
+            words: engine.listUserWords(),
+            landscape: rootView.landscape
+        ))
+    }
+
+    /// 进入「添加词条」录入。`fromSettings` 为 true 表示从快捷设置磁贴进来（结束后回快捷设置），
+    /// false 表示从词条管理面板的「新增」进来（结束后回面板）。
+    ///
+    /// 录入期间把 `input.output` 换成编辑缓冲，复用自己这盘键输入：
+    /// 编码栏走原样输入（`input.insertsRawText = true`，字母直接写进缓冲，不进中文解码）；
+    /// 词栏走正常输入法（中文选候选、英文选原样候选，也可以切英文直通直接打大小写）。
+    private func startUserWordEditing(fromSettings: Bool) {
+        ensureSettingsLoaded()
+        // 正在组合的拼音先记下来当编码预填（全拼 ni'hao → nihao；双拼按键串同样去掉分隔符），
+        // 再清掉组合、切到编辑缓冲 —— 否则它会在切换后被写进编辑缓冲
+        let prefill = UserWordDraft.normalizedCode(input.view.preeditText)
+        input.resetComposition()
+        setSettingsExpanded(false)
+        endPhraseEditing()
+        if fromSettings {
+            rootView.toolPanel = nil
+        }
+        wordEditingFromSettings = fromSettings
+        let capture = EditingBufferOutput()
+        capture.onChange = { [weak self] in self?.handleUserWordBufferChange() }
+        userWordEditing = capture
+        wordDraftCode = prefill
+        wordDraftWord = ""
+        wordField = .code
+        wordCaseMode = nil
+        wordMessage = nil
+        capture.replace(with: wordDraftCode)
+        input.output = capture
+        input.insertsRawText = true
+        input.hostTextDidChange()
+        rootView.isEditingUserWord = true
+        render()
+    }
+
+    /// 切换「编编码 / 编词条」：把缓冲里那栏写回草稿，再把另一栏装进缓冲
+    private func switchUserWordField(to field: UserWordEditorBar.Field) {
+        guard field != wordField, userWordEditing != nil else { return }
+        // 词栏里还有没选完的拼音：先按当前首选落地，别让刚敲的字母凭空消失
+        if input.isComposing { input.commitCompositionIfNeeded() }
+        commitUserWordFieldBuffer()
+        wordField = field
+        userWordEditing?.replace(with: field == .code ? wordDraftCode : wordDraftWord)
+        input.insertsRawText = field == .code
+        wordMessage = nil
+        // 换栏等于换了上文：引擎要按新的内容重排候选
+        input.hostTextDidChange()
+        refreshUserWordEditor()
+    }
+
+    /// 把编辑缓冲里的内容写回当前这一栏的草稿
+    private func commitUserWordFieldBuffer() {
+        guard let capture = userWordEditing else { return }
+        if wordField == .code {
+            wordDraftCode = capture.text
+        } else {
+            wordDraftWord = capture.text
+        }
+    }
+
+    /// 编辑缓冲内容变了（打字 / 选候选 / 切栏 / 大小写转换）：按档位转换后重画录入栏
+    private func handleUserWordBufferChange() {
+        guard let capture = userWordEditing else { return }
+        // 选了大小写档位时，新打进来的字母也按档位转换（先选 Aa 再打 github → Github）
+        if wordField == .word, let mode = wordCaseMode {
+            let converted = UserWordDraft.applying(mode, to: capture.text)
+            if converted != capture.text {
+                capture.replace(with: converted)
+                return  // replace 会再触发一次 onChange，下一拍统一刷新
+            }
+        }
+        refreshUserWordEditor()
+    }
+
+    private func refreshUserWordEditor() {
+        guard rootView.isEditingUserWord, let capture = userWordEditing else { return }
+        var code = wordDraftCode
+        var word = wordDraftWord
+        if wordField == .code {
+            code = capture.text
+        } else {
+            word = capture.text
+        }
+        rootView.userWordEditor.apply(.init(
+            code: code,
+            word: word,
+            field: wordField,
+            caseMode: wordCaseMode,
+            message: wordMessage,
+            landscape: rootView.landscape
+        ))
+    }
+
+    /// 段控件切大小写档位：整词按档位转换；之后打进来的字母也按这个档位走
+    private func applyUserWordCaseMode(_ mode: UserWordDraft.CaseMode) {
+        guard userWordEditing != nil else { return }
+        if input.isComposing { input.commitCompositionIfNeeded() }
+        commitUserWordFieldBuffer()
+        wordDraftWord = UserWordDraft.applying(mode, to: wordDraftWord)
+        wordCaseMode = mode
+        wordMessage = nil
+        if wordField == .word { userWordEditing?.replace(with: wordDraftWord) }
+        refreshUserWordEditor()
+    }
+
+    /// 点词条里的某个字母：只切换它自己的大小写（GitHub 这类驼峰词），段控件转为「自定义」
+    private func toggleUserWordLetterCase(at index: Int) {
+        guard userWordEditing != nil else { return }
+        commitUserWordFieldBuffer()
+        let toggled = UserWordDraft.togglingCase(wordDraftWord, at: index)
+        guard toggled != wordDraftWord else { return }
+        wordDraftWord = toggled
+        wordCaseMode = nil
+        wordMessage = nil
+        if wordField == .word { userWordEditing?.replace(with: wordDraftWord) }
+        refreshUserWordEditor()
+    }
+
+    private func saveUserWordEditing() {
+        guard userWordEditing != nil else { return }
+        // 词栏里还有没选完的拼音：先按当前首选落地再校验
+        if input.isComposing { input.commitCompositionIfNeeded() }
+        commitUserWordFieldBuffer()
+        let code = wordDraftCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let word = wordDraftWord.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let error = UserWordDraft.validationError(code: code, word: word) {
+            wordMessage = error
+            refreshUserWordEditor()
+            return
+        }
+        let engine = input.ensureEngine()
+        guard engine.addUserWord(code: UserWordDraft.normalizedCode(code), text: word) else {
+            wordMessage = "添加失败，请检查编码与词条"
+            refreshUserWordEditor()
+            return
+        }
+        let fromSettings = wordEditingFromSettings
+        endUserWordEditing()
+        if rootView.toolPanel == .userWords {
+            refreshUserWordPanel()
+            render()
+        } else if fromSettings {
+            // 回到快捷设置，在状态行提示一句
+            setSettingsExpanded(true)
+            panelNotice = "已添加词条：\(word)"
+            render()
+        } else {
+            render()
+        }
+    }
+
+    private func cancelUserWordEditing() {
+        guard userWordEditing != nil else { return }
+        let fromSettings = wordEditingFromSettings
+        endUserWordEditing()
+        if rootView.toolPanel == .userWords {
+            refreshUserWordPanel()
+            render()
+        } else if fromSettings {
+            setSettingsExpanded(true)
+            render()
+        } else {
+            render()
+        }
+    }
+
+    /// 退出添加词条：**先**把组合排空再换回宿主通道，否则排空时落地的在途字母会写进宿主输入框
+    private func endUserWordEditing() {
+        guard userWordEditing != nil else { return }
+        input.resetComposition()
+        input.insertsRawText = false
+        userWordEditing?.onChange = nil
+        userWordEditing = nil
+        wordMessage = nil
+        wordEditingFromSettings = false
+        input.output = proxyOutput
+        // 上文重新按宿主输入框来
+        input.hostTextDidChange()
+        rootView.isEditingUserWord = false
+    }
+
+    private func deleteUserWord(_ word: IMEUserWord) {
+        let engine = input.ensureEngine()
+        guard engine.removeUserWord(code: word.code, text: word.text) else { return }
+        refreshUserWordPanel()
+    }
+
     private func makeSettingsPanelState(landscape: Bool, isUnfolded: Bool) -> QuickSettingsPanelView.State {
         let downloaded = ModelCatalog.all.filter(\.isDownloaded)
         let selected = ModelCatalog.find(settings.localModelID)
@@ -1236,9 +1474,11 @@ extension KeyboardViewController: KeyboardViewDelegate {
         case .space:
             input.space()
         case .returnKey:
-            // 编辑常用语时回车就是「保存」：常用语里塞换行没意义，而这里正好少一颗保存键
+            // 编辑常用语 / 添加词条时回车就是「保存」：里面塞换行没意义，而这里正好少一颗保存键
             if rootView.isEditingPhrase {
                 savePhraseEditing()
+            } else if rootView.isEditingUserWord {
+                saveUserWordEditing()
             } else {
                 input.returnKey()
             }
@@ -2003,6 +2243,21 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
     func quickSettingsPanelDidTouchDownLink(_ panel: QuickSettingsPanelView) {
         feedback.keyDown()
     }
+
+    func quickSettingsPanelDidTapAddUserWord(_ panel: QuickSettingsPanelView) {
+        feedback.keyDown()
+        startUserWordEditing(fromSettings: true)
+    }
+
+    func quickSettingsPanelDidTapManageUserWords(_ panel: QuickSettingsPanelView) {
+        feedback.keyDown()
+        setSettingsExpanded(false)
+        endPhraseEditing()
+        endUserWordEditing()
+        rootView.toolPanel = .userWords
+        refreshUserWordPanel()
+        render()
+    }
 }
 
 // MARK: - 分类符号面板
@@ -2095,6 +2350,33 @@ extension KeyboardViewController: PhrasePanelDelegate {
     }
 
     func phrasePanelDidTouchDown(_ panel: PhrasePanelView) {
+        feedback.keyDown()
+    }
+}
+
+// MARK: - 词条管理
+
+extension KeyboardViewController: UserWordPanelDelegate {
+    func userWordPanel(_ panel: UserWordPanelView, didSelect word: IMEUserWord) {
+        // 面板不收起来，一次可以连着插几条（与常用语、剪贴板一致）
+        input.commitExternalText(word.text)
+        render()
+    }
+
+    func userWordPanel(_ panel: UserWordPanelView, didDelete word: IMEUserWord) {
+        deleteUserWord(word)
+    }
+
+    func userWordPanelDidTapAdd(_ panel: UserWordPanelView) {
+        startUserWordEditing(fromSettings: false)
+    }
+
+    func userWordPanelDidTapClose(_ panel: UserWordPanelView) {
+        rootView.toolPanel = nil
+        render()
+    }
+
+    func userWordPanelDidTouchDown(_ panel: UserWordPanelView) {
         feedback.keyDown()
     }
 }

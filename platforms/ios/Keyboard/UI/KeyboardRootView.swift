@@ -1,10 +1,12 @@
 import UIKit
 
-/// 顶部条之外，还占满整个键盘的「工具面板」：剪贴板、常用语。
+/// 顶部条之外，还占满整个键盘的「工具面板」：剪贴板、常用语、个人词条管理。
 /// 同一时刻只会有一个，所以用单个可选值而不是两个布尔量。
 enum KeyboardToolPanel: Equatable {
     case clipboard
     case phrase
+    /// 手动添加的个人词条列表（快捷设置「词条管理」进入）
+    case userWords
 }
 
 /// 键盘的根视图。用普通 UIView 而不是 UIInputView：iOS 18.4–27 上 UIInputView 有引用环，
@@ -47,8 +49,11 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     private(set) var voicePanelIfLoaded: VoiceInputPanelView?
     private(set) var clipboardPanelIfLoaded: ClipboardPanelView?
     private(set) var phrasePanelIfLoaded: PhrasePanelView?
+    private(set) var userWordPanelIfLoaded: UserWordPanelView?
     /// 常用语编辑器：编辑时长在工具栏**上方**（键盘整体长高一截，按键区不缩）
     private(set) var phraseEditorIfLoaded: PhraseEditorBar?
+    /// 添加词条录入栏：同样长在工具栏上方，键盘整体长高一截，按键区不缩
+    private(set) var userWordEditorIfLoaded: UserWordEditorBar?
 
     var onCreateStrip: ((CompositionStripView) -> Void)?
     var onCreateBar: ((CandidateBarView) -> Void)?
@@ -59,6 +64,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     var onCreateClipboardPanel: ((ClipboardPanelView) -> Void)?
     var onCreatePhrasePanel: ((PhrasePanelView) -> Void)?
     var onCreatePhraseEditor: ((PhraseEditorBar) -> Void)?
+    var onCreateUserWordPanel: ((UserWordPanelView) -> Void)?
+    var onCreateUserWordEditor: ((UserWordEditorBar) -> Void)?
 
     /// 点了展开 / 收起候选
     var onToggleExpand: (() -> Void)?
@@ -221,6 +228,26 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         return created
     }
 
+    var userWordPanel: UserWordPanelView {
+        if let existing = userWordPanelIfLoaded { return existing }
+        let created = UserWordPanelView()
+        userWordPanelIfLoaded = created
+        insertSubview(created, belowSubview: preview)
+        onCreateUserWordPanel?(created)
+        setNeedsLayout()
+        return created
+    }
+
+    var userWordEditor: UserWordEditorBar {
+        if let existing = userWordEditorIfLoaded { return existing }
+        let created = UserWordEditorBar()
+        userWordEditorIfLoaded = created
+        insertSubview(created, belowSubview: preview)
+        onCreateUserWordEditor?(created)
+        setNeedsLayout()
+        return created
+    }
+
     // MARK: - 状态
 
     /// 撑出键盘高度的隐形视图
@@ -284,6 +311,15 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     var isEditingPhrase = false {
         didSet {
             guard isEditingPhrase != oldValue else { return }
+            updateVisibility()
+            setNeedsLayout()
+        }
+    }
+
+    /// 正在「添加词条」录入栏里编辑：工具栏上方多一条录入栏，键盘整体长高，按键区保持原样
+    var isEditingUserWord = false {
+        didSet {
+            guard isEditingUserWord != oldValue else { return }
             updateVisibility()
             setNeedsLayout()
         }
@@ -377,16 +413,23 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             landscape: landscape,
             unfolded: unfolded,
             width: width,
-            editorHeight: showsPhraseEditor ? PhraseEditorBar.height(landscape: landscape) : 0
+            editorHeight: activeEditorHeight
         )
         if heightConstraint.constant != height { heightConstraint.constant = height }
+    }
+
+    /// 当前长在工具栏上方的编辑栏高度（常用语编辑栏 / 添加词条录入栏，同一时刻最多一条）
+    private var activeEditorHeight: CGFloat {
+        if showsPhraseEditor { return PhraseEditorBar.height(landscape: landscape) }
+        if showsUserWordEditor { return UserWordEditorBar.height(landscape: landscape) }
+        return 0
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         let barInset = (landscape || unfolded) ? max(safeAreaInsets.left, safeAreaInsets.right) : 0
-        // 常用语编辑栏长在最上面，顶部条整体下移让位；按键区高度不变（键盘高度已经跟着长了）
-        let editorHeight = showsPhraseEditor ? PhraseEditorBar.height(landscape: landscape) : 0
+        // 编辑栏（常用语 / 添加词条）长在最上面，顶部条整体下移让位；按键区高度不变（键盘高度已经跟着长了）
+        let editorHeight = activeEditorHeight
         let top = editorHeight + Self.topHeight(landscape: landscape)
         let stripHeight = Self.stripHeight(landscape: landscape)
         let width = bounds.width
@@ -399,9 +442,12 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         let contentWidth = max(0, width - expandColumn)
 
         if editorHeight > 0 {
-            phraseEditorIfLoaded?.frame = CGRect(x: 0, y: 0, width: width, height: editorHeight)
+            let editorFrame = CGRect(x: 0, y: 0, width: width, height: editorHeight)
+            phraseEditorIfLoaded?.frame = showsPhraseEditor ? editorFrame : .zero
+            userWordEditorIfLoaded?.frame = showsUserWordEditor ? editorFrame : .zero
         } else {
             phraseEditorIfLoaded?.frame = .zero
+            userWordEditorIfLoaded?.frame = .zero
         }
 
         toolbar.frame = CGRect(x: 0, y: editorHeight, width: width, height: Self.topHeight(landscape: landscape))
@@ -452,16 +498,19 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         symbolPanelIfLoaded?.frame = isComposing ? keysFrame : bounds
         settingsPanelIfLoaded?.frame = keysFrame
         voicePanelIfLoaded?.frame = keysFrame
-        // 剪贴板 / 常用语只占按键区：工具栏照旧留在上面，两颗键原地点一次就能收起
+        // 剪贴板 / 常用语 / 词条管理只占按键区：工具栏照旧留在上面，两颗键原地点一次就能收起
         clipboardPanelIfLoaded?.frame = keysFrame
         phrasePanelIfLoaded?.frame = keysFrame
+        userWordPanelIfLoaded?.frame = keysFrame
         gridIfLoaded?.horizontalInset = barInset
         symbolPanelIfLoaded?.horizontalInset = barInset
         settingsPanelIfLoaded?.horizontalInset = barInset
         voicePanelIfLoaded?.horizontalInset = barInset
         clipboardPanelIfLoaded?.horizontalInset = barInset
         phrasePanelIfLoaded?.horizontalInset = barInset
+        userWordPanelIfLoaded?.horizontalInset = barInset
         phraseEditorIfLoaded?.horizontalInset = barInset
+        userWordEditorIfLoaded?.horizontalInset = barInset
         if unfolded && !landscape {
             keyboard.horizontalInset = 0
             keyboard.leftSafeInset = safeAreaInsets.left
@@ -542,6 +591,11 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             && !isVoiceActive
     }
 
+    /// 添加词条录入栏该不该显示：和常用语编辑栏一样长在顶部条上方，不占按键区
+    private var showsUserWordEditor: Bool {
+        isEditingUserWord && !isSettingsExpanded && !isSymbolPanelVisible && !isVoiceActive
+    }
+
     private func updateVisibility() {
         let showGrid = isComposing && isGridExpanded
         let showVoice = isVoiceActive && !isComposing
@@ -551,10 +605,13 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         // **组合态也照常显示**：打拼音时上面是拼音行 + 候选行，编辑栏在下面继续显示已上屏的部分，
         // 若这里跟着组合态一起藏，每敲一个字母编辑栏就会闪一下，按键区还会上下跳。
         let showEditor = showsPhraseEditor
+        let showWordEditor = showsUserWordEditor
         // 工具面板和符号面板互斥：两者都占按键区，同时开只会互相盖住
         let showClipboard = toolPanel == .clipboard && !isComposing && !showVoice && !showSettings
             && !showGrid && !showSymbols
         let showPhrase = toolPanel == .phrase && !isComposing && !isEditingPhrase && !showVoice
+            && !showSettings && !showGrid && !showSymbols && !showWordEditor
+        let showUserWords = toolPanel == .userWords && !isComposing && !showWordEditor && !showVoice
             && !showSettings && !showGrid && !showSymbols
         // 剪贴板 / 常用语不再让工具栏消失：它们只占按键区，上面那一排原样留着
         toolbar.isHidden = isComposing || showSymbols
@@ -580,6 +637,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         if showClipboard { _ = clipboardPanel }
         if showPhrase { _ = phrasePanel }
         if showEditor { _ = phraseEditor }
+        if showWordEditor { _ = userWordEditor }
+        if showUserWords { _ = userWordPanel }
         gridIfLoaded?.isHidden = !showGrid
         symbolPanelIfLoaded?.isHidden = !showSymbols
         settingsPanelIfLoaded?.isHidden = !showSettings
@@ -587,8 +646,10 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         clipboardPanelIfLoaded?.isHidden = !showClipboard
         phrasePanelIfLoaded?.isHidden = !showPhrase
         phraseEditorIfLoaded?.isHidden = !showEditor
+        userWordEditorIfLoaded?.isHidden = !showWordEditor
+        userWordPanelIfLoaded?.isHidden = !showUserWords
         keyboard.isHidden = showGrid || showSettings || showSymbols || showVoice
-            || showClipboard || showPhrase
+            || showClipboard || showPhrase || showUserWords
         if keyboard.isHidden {
             preview.hide()
             // 键盘被面板盖住时别让扇形状态胶囊悬在面板上面
@@ -644,6 +705,14 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         if let existing = phraseEditorIfLoaded, existing.isHidden {
             existing.removeFromSuperview()
             phraseEditorIfLoaded = nil
+        }
+        if let existing = userWordPanelIfLoaded, existing.isHidden {
+            existing.removeFromSuperview()
+            userWordPanelIfLoaded = nil
+        }
+        if let existing = userWordEditorIfLoaded, existing.isHidden {
+            existing.removeFromSuperview()
+            userWordEditorIfLoaded = nil
         }
     }
 }

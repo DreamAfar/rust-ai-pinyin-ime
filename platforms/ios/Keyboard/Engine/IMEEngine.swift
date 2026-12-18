@@ -87,6 +87,13 @@ struct IMECandidateBlock: Decodable, Equatable {
     var alternatives: [IMECandidateAlternative] = []
 }
 
+/// 个人词条（键盘「添加词条」管理界面用）：编码、词文本（保留大小写）、上屏次数
+struct IMEUserWord: Decodable, Equatable {
+    let code: String
+    let text: String
+    let count: Int
+}
+
 /// 整句预览里的一段：(文字, 是否已被用户选定锁定)。Rust 侧是元组，JSON 里是 ["文字", true]
 struct IMESentencePart: Decodable, Equatable {
     let text: String
@@ -183,6 +190,15 @@ protocol IMEEngine: AnyObject {
     func forgetCandidate(atVisibleIndex index: Int) -> (deleted: Bool, view: IMEView)
     /// 清空全部个人记忆（词频、自造词、搭配、上文改选），系统词库不受影响；返回重算后的视图
     func clearUserMemory() -> IMEView
+    /// 手动添加一条个人词条（键盘「添加词条」入口）。`text` 保留原样大小写（如 GitHub）；
+    /// 按主动改选权重写入并立即落盘。返回是否成功
+    @discardableResult
+    func addUserWord(code: String, text: String) -> Bool
+    /// 删除一条个人词条，返回是否真的删到了
+    @discardableResult
+    func removeUserWord(code: String, text: String) -> Bool
+    /// 列出全部个人词条（按最近使用倒序）
+    func listUserWords() -> [IMEUserWord]
     /// 把当前整句预览直接上屏。
     /// 引擎不处理标点：输入中途按标点时，由键盘先调用它上屏整句，再自己插入对应的中文标点
     /// （见 Tests/Fixtures/commit_with_punctuation.json：把 "," 当字符送进引擎只会并入拼音串）。
@@ -246,6 +262,11 @@ extension IMEEngine {
         (false, currentView())
     }
     func clearUserMemory() -> IMEView { currentView() }
+    @discardableResult
+    func addUserWord(code: String, text: String) -> Bool { false }
+    @discardableResult
+    func removeUserWord(code: String, text: String) -> Bool { false }
+    func listUserWords() -> [IMEUserWord] { [] }
     func voiceVocabulary(limit: Int) -> [String] { [] }
     func correctVoiceTranscript(_ text: String) -> String { text }
     func loadNovaModel(model modelURL: URL, charmap charmapURL: URL, beamWidth: Int32) throws {}

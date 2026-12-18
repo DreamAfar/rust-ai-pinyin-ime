@@ -942,6 +942,57 @@ impl ImeCoreEngine {
         removed
     }
 
+    /// 手动添加一条个人词条（键盘「添加词条」入口用）。按主动改选权重写入，立即晋升首选。
+    /// 英文本保留传入的大小写原样（如 `github -> GitHub`），键会 normalize 成小写；
+    /// 中文/英文都走同一条 record_commit_ex 路径，简拼/前缀召回对中文照常生效。
+    ///
+    /// 返回是否真的写入了：纯小写英文回显（`github -> github`）会被 `is_polluted_entry`
+    /// 挡掉（这种词本来就由英文原样兜底给出，不需要也不能进个人词库），调用方据此报错。
+    pub fn add_user_word(&mut self, input_code: &str, text: &str) -> bool {
+        if input_code.is_empty() || text.is_empty() {
+            return false;
+        }
+        if UserDict::is_polluted_entry(input_code, text) {
+            return false;
+        }
+        self.user_dict
+            .record_commit_ex(input_code, text, None, true);
+        // 记成「手动添加」：词条管理列表只列这些，打字学来的不进列表
+        let key = format!(
+            "{}\t{}",
+            UserDict::normalize_key(input_code),
+            text
+        );
+        if let Some(rec) = self.user_dict.records.get_mut(&key) {
+            rec.manual = true;
+        }
+        self.mark_user_dict_dirty();
+        true
+    }
+
+    /// 列出手动添加的全部个人词条（键盘「词条管理」列表用），按最近使用序号倒序。
+    /// 每条返回 `(code_key, text, commit_count)`。打字学来的词条不在这里。
+    pub fn list_user_words(&self) -> Vec<(String, String, u32)> {
+        let mut rows: Vec<(String, String, u32, u64)> = self
+            .user_dict
+            .records
+            .values()
+            .filter(|r| r.manual)
+            .map(|r| {
+                (
+                    r.code_key.clone(),
+                    r.text.clone(),
+                    r.commit_count,
+                    r.last_seq,
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| b.2.cmp(&a.2)));
+        rows.into_iter()
+            .map(|(code, text, count, _)| (code, text, count))
+            .collect()
+    }
+
     /// 清空全部个人记忆（词频、自造词、搭配、上文改选），保留系统词库
     pub fn clear_user_dict(&mut self) {
         self.user_dict = UserDict::new();
@@ -2996,6 +3047,74 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 手动添加词条：英文大小写原样保留，且输入编码能召回为首选。
+    #[test]
+    fn test_add_user_word_keeps_case_and_recalls_english() {
+        let mut engine = build_test_engine();
+        assert!(engine.add_user_word("github", "GitHub"));
+
+        let listed = engine.list_user_words();
+        assert!(
+            listed.iter().any(|(code, text, _)| code == "github" && text == "GitHub"),
+            "添加后应出现在列表里且大小写保留：{listed:?}"
+        );
+
+        let out = engine.decode("github", AppScene::General, "");
+        assert!(
+            out.candidates.first().is_some_and(|c| c.text == "GitHub"),
+            "手动添加的英文词应被召回为首选，实际={:?}",
+            out.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+        );
+
+        // 删除后不再作为记忆召回（回到词库/兜底行为）
+        let removed = engine.forget_user_word("github", "GitHub");
+        assert!(removed, "应能删掉刚添加的词条");
+        assert!(
+            !engine.list_user_words().iter().any(|(_, text, _)| text == "GitHub"),
+            "删除后不应再出现在列表里"
+        );
+    }
+
+    /// 手动添加的中文词同样能被召回（走与改选记忆相同的路径）。
+    #[test]
+    fn test_add_user_word_recalls_chinese() {
+        let mut engine = build_test_engine();
+        assert!(engine.add_user_word("lishaxinqu", "立沙新区"));
+        let out = engine.decode("lishaxinqu", AppScene::General, "");
+        assert!(
+            out.candidates.iter().any(|c| c.text == "立沙新区"),
+            "手动添加的中文词应出现在候选里，实际={:?}",
+            out.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+        );
+    }
+
+    /// 纯小写英文回显（词与编码相同）会被污染过滤挡掉，添加返回 false、不进列表；
+    /// 打字学来的词条也不进「手动添加」列表（词条管理只列手动添加的）。
+    #[test]
+    fn test_add_user_word_rejects_lowercase_echo_and_lists_manual_only() {
+        let mut engine = build_test_engine();
+        assert!(
+            !engine.add_user_word("github", "github"),
+            "纯小写英文回显不应被写入个人词库"
+        );
+        assert!(engine.list_user_words().is_empty());
+
+        // 打字学来的词（主动改选）不在手动列表里，但仍在个人词库里
+        engine.commit_candidate_ex("shurufa", "输入法", None, true);
+        assert!(
+            engine.list_user_words().is_empty(),
+            "打字学来的词条不应出现在手动添加列表里：{:?}",
+            engine.list_user_words()
+        );
+
+        // 同一个词再手动添加一次 → 转成手动词条，进入列表
+        assert!(engine.add_user_word("shurufa", "输入法"));
+        let listed = engine.list_user_words();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, "shurufa");
+        assert_eq!(listed[0].1, "输入法");
     }
 
     /// 诊断用：打印双拼晶格图里某个输入的所有边

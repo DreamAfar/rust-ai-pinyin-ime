@@ -132,4 +132,28 @@ final class IMEEngineJSONTests: XCTestCase {
         XCTAssertEqual(decoded.candidates[1].text, "馄饨")
         XCTAssertEqual(decoded.candidates[1].pronunciationHint, "馄 (hun) 饨 (tun)")
     }
+
+    func testDecodeUserWordList() throws {
+        let data = Data(#"""
+        {"words":[{"code":"github","text":"GitHub","count":2},{"code":"shurufa","text":"输入法","count":1}]}
+        """#.utf8)
+        let words = try IMEEngineJSON.decodeUserWordList(data)
+        XCTAssertEqual(words, [
+            IMEUserWord(code: "github", text: "GitHub", count: 2),
+            IMEUserWord(code: "shurufa", text: "输入法", count: 1),
+        ])
+    }
+
+    func testDecodeUserWordOperations() throws {
+        XCTAssertEqual(
+            try IMEEngineJSON.decodeWordOp(Data(#"{"ok":true}"#.utf8)),
+            IMEEngineJSON.WordOpResult(ok: true, removed: nil))
+        XCTAssertEqual(
+            try IMEEngineJSON.decodeWordOp(Data(#"{"ok":true,"removed":false}"#.utf8)),
+            IMEEngineJSON.WordOpResult(ok: true, removed: false))
+        let failed = try IMEEngineJSON.decodeWordOp(
+            Data(#"{"ok":false,"error":"全小写英文直接输入即可，无需添加"}"#.utf8))
+        XCTAssertFalse(failed.ok)
+        XCTAssertNil(failed.removed)
+    }
 }

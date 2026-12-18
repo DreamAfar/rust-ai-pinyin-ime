@@ -715,4 +715,33 @@ final class InputControllerTests: XCTestCase {
         XCTAssertFalse(controller.clearAll(), "空输入框 + 无组合时不该触发触感")
         XCTAssertFalse(controller.undoLastDeletion())
     }
+
+    // MARK: - 原样输入（添加词条的编码栏）
+
+    /// 原样输入模式下字母 / 数字直接写进 output，不进中文解码，也不产生候选
+    func testRawInputModeBypassesChineseDecoding() {
+        controller.ensureEngine()
+        controller.insertsRawText = true
+        type("github")
+        XCTAssertTrue(engine.handledKeys.isEmpty, "原样输入不应把字母交给引擎解码")
+        XCTAssertEqual(
+            output.operations,
+            [.insert("g"), .insert("i"), .insert("t"), .insert("h"), .insert("u"), .insert("b")])
+        XCTAssertFalse(controller.isComposing)
+
+        controller.typeSymbol("1")
+        XCTAssertEqual(output.operations.last, .insert("1"))
+
+        let countBeforeSpace = output.operations.count
+        controller.space()
+        XCTAssertEqual(output.operations.count, countBeforeSpace, "编码不含空格：空格不写入")
+
+        controller.backspace()
+        XCTAssertEqual(output.operations.last, .delete)
+
+        // 中英切换键在原样输入模式下不改引擎语言偏好
+        let handledBefore = engine.handledKeys
+        controller.toggleLanguage()
+        XCTAssertEqual(engine.handledKeys, handledBefore)
+    }
 }

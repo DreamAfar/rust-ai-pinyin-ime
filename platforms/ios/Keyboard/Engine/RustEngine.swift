@@ -171,6 +171,36 @@ final class RustEngine: IMEEngine {
         view(ime_engine_clear_user_dict(handle))
     }
 
+    @discardableResult
+    func addUserWord(code: String, text: String) -> Bool {
+        code.withCString { c in
+            text.withCString { t in
+                guard let data = take(ime_engine_add_user_word(handle, c, t)) else { return false }
+                return (try? IMEEngineJSON.decodeWordOp(data).ok) ?? false
+            }
+        }
+    }
+
+    @discardableResult
+    func removeUserWord(code: String, text: String) -> Bool {
+        code.withCString { c in
+            text.withCString { t in
+                guard let data = take(ime_engine_remove_user_word(handle, c, t)) else { return false }
+                return (try? IMEEngineJSON.decodeWordOp(data).removed) ?? false
+            }
+        }
+    }
+
+    func listUserWords() -> [IMEUserWord] {
+        guard let data = take(ime_engine_list_user_words(handle)) else { return [] }
+        do {
+            return try IMEEngineJSON.decodeUserWordList(data)
+        } catch {
+            assertionFailure("引擎返回的用户词列表无法解码：\(error)")
+            return []
+        }
+    }
+
     func commitFullSentence() -> IMEResult {
         result(ime_engine_commit_full_sentence(handle))
     }

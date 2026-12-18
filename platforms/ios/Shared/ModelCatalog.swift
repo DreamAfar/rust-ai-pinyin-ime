@@ -133,6 +133,11 @@ struct NovaModel {
         self.id == NovaModel.gpt2V1.id ? "GPT-2" : "Lite"
     }
 
+    /// 快捷设置里 Nova 模式磁贴的标题：要够短才不被截断，同时能区分两个模型
+    var modeTileTitle: String {
+        self.id == NovaModel.gpt2V1.id ? "Nova GPT-2" : "GPT-2 Lite"
+    }
+
     /// 星语 v1 原始 `gpt2.gguf`：12 层 GPT-2（Q8_0），比 Lite 大 45 MB，内存和耗时都更高。
     /// 内置的是完整 156 张量原版（含 `ent.*`/`seg.*` 辅助头），由 tree_lm 前缀树后端直读，
     /// 与 PC 端同款。不再随包内置裁剪版：tree_lm 是默认且唯一实际路径，llama.cpp 回退属极端兜底

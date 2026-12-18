@@ -126,6 +126,10 @@ pub struct UserWordRecord {
     /// 旧版本写出的词库没有这个字段，按 0 读入
     #[serde(default)]
     pub explicit_count: u32,
+    /// 是否为用户在键盘「添加词条」里手动添加的（不是打字学来的）。
+    /// 词条管理列表只列这些；旧版本写出的词库没有这个字段，按 false 读入
+    #[serde(default)]
+    pub manual: bool,
 }
 
 /// 用户在某段上文下主动改选的结果（上文相关的纠正记忆）
@@ -452,6 +456,7 @@ impl UserDict {
             commit_count: 0,
             last_seq: cur_seq,
             explicit_count: 0,
+            manual: false,
         });
 
         let elapsed = now_secs.saturating_sub(rec.last_updated_secs) as f32;

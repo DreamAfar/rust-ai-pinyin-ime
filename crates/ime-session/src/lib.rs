@@ -7672,4 +7672,32 @@ mod tests {
         );
     }
 
+    /// 键盘「添加词条」入口写入的词条：全拼输入即可召回为首选（英文保留大小写），
+    /// 双拼下输入同一词的全拼编码也能召回
+    #[test]
+    fn add_user_word_recalls_english_and_chinese() {
+        // 全拼：手动加 github → GitHub
+        let mut s = session_with(ShuangpinScheme::None);
+        assert!(s.core.add_user_word("github", "GitHub"));
+        type_keys(&mut s, "github");
+        let vm = s.build_view_model();
+        let texts: Vec<&str> = vm.visible_candidates.iter().map(|c| c.text.as_str()).collect();
+        assert!(
+            texts.first() == Some(&"GitHub"),
+            "手动添加的英文词应排在候选首位，实际候选={texts:?}"
+        );
+        s.process_key(VirtualKey::Escape);
+
+        // 双拼：编码填全拼，输入双拼按键也能召回
+        let mut s = session_with(ShuangpinScheme::Xiaohe);
+        assert!(s.core.add_user_word("lishaxinqu", "立沙新区"));
+        type_keys(&mut s, "liuaxbqu");
+        let vm = s.build_view_model();
+        let texts: Vec<&str> = vm.visible_candidates.iter().map(|c| c.text.as_str()).collect();
+        assert!(
+            texts.iter().any(|t| *t == "立沙新区"),
+            "手动添加的中文词在双拼下应被召回，实际候选={texts:?}"
+        );
+    }
+
 }

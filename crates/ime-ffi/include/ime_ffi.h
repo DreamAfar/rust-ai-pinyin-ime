@@ -33,7 +33,8 @@ extern "C" {
 // 4：新增 ime_engine_forget_candidate、ime_engine_clear_user_dict（删除个人记忆）
 // 5：新增 ime_engine_load_nova / unload_nova / nova_loaded（进程内星语整句生成）
 // 6：视图 JSON 新增 candidate_blocks（词块与备选），新增 ime_engine_pick_nova_choice
-#define IME_FFI_ABI_VERSION 6
+// 7：新增 ime_engine_add_user_word / remove_user_word / list_user_words（键盘「添加词条」入口）
+#define IME_FFI_ABI_VERSION 7
 
 typedef struct ime_engine ime_engine;
 
@@ -89,6 +90,16 @@ char *ime_engine_forget_candidate(ime_engine *engine, uint32_t visible_index);
 // 清空全部个人记忆（词频、自造词、搭配、上文改选）并重算候选，返回新视图 JSON（用 ime_string_free 释放）。
 // 系统词库不受影响；正在输入的拼音会按清空后的词库重算。
 char *ime_engine_clear_user_dict(ime_engine *engine);
+// 手动添加一条个人词条（键盘「添加词条」入口）。code 是敲击编码（英文如 github），
+// text 保留原样大小写（如 GitHub，不会被改成小写）。按主动改选权重写入并立即落盘。
+// 返回 {"ok":true} 或 {"ok":false,"error":…}（编码为空、或纯小写英文回显被过滤时），用 ime_string_free 释放。
+// 两个参数必须 NUL 结尾的 UTF-8。
+char *ime_engine_add_user_word(ime_engine *engine, const char *code, const char *text);
+// 删除一条个人词条，返回 {"ok":true,"removed":bool}，删完立即落盘。
+char *ime_engine_remove_user_word(ime_engine *engine, const char *code, const char *text);
+// 列出手动添加的全部个人词条（打字学来的不列），按最近使用倒序，返回
+//   {"words":[{"code":…,"text":…,"count":…},…]}
+char *ime_engine_list_user_words(ime_engine *engine);
 // 把当前整句预览上屏；没有输入时返回 pass。正在输入时一定返回 commit：解码不出整句时
 // （在已选定的片段里再次改选之后可能没有任何候选），上屏的是「已选定的词 + 剩余字母原样」，与 IME_KEY_ENTER 相同
 char *ime_engine_commit_full_sentence(ime_engine *engine);

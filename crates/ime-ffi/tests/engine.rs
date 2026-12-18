@@ -2466,3 +2466,44 @@ fn forget_candidate_and_clear_user_dict_work_through_ffi() {
         "清空记忆不应影响系统词库的候选：{cleared}"
     );
 }
+
+/// 键盘「添加词条」入口的 JSON 契约（iOS `IMEEngineJSON` 按这个形状解码）：
+/// 加词保留大小写、立即能召回；纯小写英文回显返回 ok:false；列表只列手动添加的；删除返回 removed
+#[test]
+fn manual_user_word_json_contract() {
+    let engine = engine();
+    assert_eq!(
+        json(&engine.add_user_word("github", "GitHub")),
+        serde_json::json!({"ok": true})
+    );
+
+    // 列表：{"words":[{"code":…,"text":…,"count":…}]}
+    let listed = json(&engine.list_user_words());
+    let words = listed["words"].as_array().expect("words 数组");
+    assert_eq!(words.len(), 1, "只列手动添加的词条：{listed}");
+    assert_eq!(words[0]["code"], "github");
+    assert_eq!(words[0]["text"], "GitHub");
+    assert_eq!(words[0]["count"], 1);
+
+    // 纯小写英文回显被污染过滤挡掉：ok:false + 一句 error，不进列表
+    let rejected = json(&engine.add_user_word("tauri", "tauri"));
+    assert_eq!(rejected["ok"], false);
+    assert!(rejected["error"].as_str().is_some_and(|e| !e.is_empty()));
+    assert_eq!(
+        json(&engine.list_user_words())["words"].as_array().map(|a| a.len()),
+        Some(1),
+        "被拒绝的词条不应写入列表"
+    );
+
+    // 添加后下一段输入立刻召回（排首位）
+    let view = type_letters(&engine, "github");
+    assert_eq!(top_text(&view), "GitHub");
+    json(&engine.key(IME_KEY_ESCAPE, 0));
+
+    // 删除：{"ok":true,"removed":true}，列表随之清空
+    assert_eq!(
+        json(&engine.remove_user_word("github", "GitHub")),
+        serde_json::json!({"ok": true, "removed": true})
+    );
+    assert_eq!(json(&engine.list_user_words()), serde_json::json!({"words": []}));
+}
