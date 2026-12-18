@@ -791,4 +791,28 @@ final class KeyboardLayoutTests: XCTestCase {
             XCTAssertTrue(splitTracker.end(id: "split-\(idx)").trackpadEnded)
         }
     }
+
+    /// 关闭「按键气泡」后：已有气泡立即收起，后续按键/滑键不再显示气泡，键帽按下态仍正常
+    func testKeyboardViewHidesPreviewWhenKeyPreviewDisabled() {
+        let view = KeyboardView(frame: CGRect(x: 0, y: 0, width: 390, height: 216))
+        let preview = KeyPreviewView()
+        preview.frame = view.bounds
+        view.addSubview(preview)
+        view.preview = preview
+        view.layoutIfNeeded()
+
+        preview.show(title: "a", above: CGRect(x: 20, y: 100, width: 32, height: 40))
+        XCTAssertFalse(preview.isHidden)
+
+        var config = KeyboardView.Config()
+        config.showsKeyPreview = false
+        view.apply(config)
+        XCTAssertTrue(preview.isHidden, "关掉按键气泡后已有气泡要立即隐藏")
+        XCTAssertFalse(view.config.showsKeyPreview)
+
+        // 重新打开后气泡配置恢复（具体显示由触摸驱动，这里只验证配置能切回来）
+        config.showsKeyPreview = true
+        view.apply(config)
+        XCTAssertTrue(view.config.showsKeyPreview)
+    }
 }

@@ -126,6 +126,7 @@ struct InputSettingsView: View {
         var parts: [String] = []
         if s.keyClickSound { parts.append("按键音") }
         if s.haptics { parts.append("触感") }
+        if !s.keyPreview { parts.append("无气泡") }
         // 划动只在和默认（上划符号、下划不绑）不一样时才提，默认状态不用占这行
         if s.swipeUpAction != .numbersAndSymbols || s.swipeDownAction != .none {
             if s.swipeUpAction == .none, s.swipeDownAction == .none {

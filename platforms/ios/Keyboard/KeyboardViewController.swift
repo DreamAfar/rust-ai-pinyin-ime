@@ -848,6 +848,8 @@ final class KeyboardViewController: UIInputViewController {
         config.landscape = landscape
         config.split = split
         config.isComposing = composing
+        // 按键气泡提示（按住键时键上方的放大气泡）：关掉后只保留键帽高亮，减少每次按下/滑键的重绘
+        config.showsKeyPreview = settings.keyPreview
         // 字母键上划 / 下划绑哪套动作（设置 › 按键与手势）。表里只留一套「数字与符号」映射，
         // 这里决定它落到哪个方向、还是两个方向都不绑
         config.swipes = KeyboardLayout.Swipes(
@@ -2212,6 +2214,11 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
             settings.haptics.toggle()
             if settings.haptics && !hasFullAccess {
                 panelNotice = "触感反馈需开启「允许完全访问」后生效"
+            }
+        case .keyPreview:
+            settings.keyPreview.toggle()
+            if !settings.keyPreview {
+                rootView.preview.hide()
             }
         case .candidateStyle:
             settings.candidateStyle = settings.candidateStyle == .nova ? .classic : .nova

@@ -21,7 +21,14 @@ final class KeyFeedback {
     func configure(settings: IMESettings, hasFullAccess: Bool) {
         clickEnabled = settings.keyClickSound
         hapticsEnabled = settings.haptics && hasFullAccess
-        if !hapticsEnabled {
+        if hapticsEnabled {
+            // 提前建好主按键发生器并预热 Taptic Engine：不把首次分配 + 引擎唤醒
+            // 压在第一次按键的 touchesBegan 里（那一下会直接加在首键的触摸处理耗时上）
+            if generator == nil, let view {
+                generator = UIImpactFeedbackGenerator(style: .light, view: view)
+            }
+            generator?.prepare()
+        } else {
             generator = nil
             trackpadActivateGenerator = nil
             trackpadStepGenerator = nil
@@ -32,9 +39,13 @@ final class KeyFeedback {
 
     func keyDown() {
         if clickEnabled { UIDevice.current.playInputClick() }
-        guard hapticsEnabled, let view else { return }
-        if generator == nil { generator = UIImpactFeedbackGenerator(style: .light, view: view) }
+        guard hapticsEnabled else { return }
+        if generator == nil, let view {
+            generator = UIImpactFeedbackGenerator(style: .light, view: view)
+        }
         generator?.impactOccurred()
+        // 触发后立刻重新预热，连打时每次触感都不必再等引擎唤醒
+        generator?.prepare()
     }
 
     /// 长按空格进入触控板光标控制时的触感确认

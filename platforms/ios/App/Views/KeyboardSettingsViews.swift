@@ -11,10 +11,12 @@ struct KeyAndGestureSettingsView: View {
                     .accessibilityIdentifier("toggle-keyClickSound")
                 Toggle("触感反馈", isOn: settings.binding(\.haptics))
                     .accessibilityIdentifier("toggle-haptics")
+                Toggle("按键气泡", isOn: settings.binding(\.keyPreview))
+                    .accessibilityIdentifier("toggle-keyPreview")
             } header: {
                 Text("按键反馈")
             } footer: {
-                Text("第三方键盘的按键音和触感反馈都需要打开「允许完全访问」才生效（设置 › 通用 › 键盘 › 键盘 › AI 拼音）。按键音还要看手机静音开关与系统「声音与触感」设置。改动立即保存，键盘下次出现时生效。")
+                Text("第三方键盘的按键音和触感反馈都需要打开「允许完全访问」才生效（设置 › 通用 › 键盘 › 键盘 › AI 拼音）。按键音还要看手机静音开关与系统「声音与触感」设置。「按键气泡」是按住按键时键上方弹出的放大提示，关掉后只保留键帽高亮，打字时少一层重绘。改动立即保存，键盘下次出现时生效。")
             }
 
             Section {

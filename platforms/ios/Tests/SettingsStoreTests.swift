@@ -68,6 +68,18 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertTrue(decoded.toolbarPhrase)
     }
 
+    /// 按键气泡默认开启；老设置文件里没有这个键时也要默认开启，关掉后要能写回读回
+    func testKeyPreviewDefaultsToTrueAndRoundTrips() throws {
+        let decoded = try JSONDecoder().decode(IMESettings.self, from: Data("{}".utf8))
+        XCTAssertTrue(decoded.keyPreview)
+        let loaded = try loadAfterEditing { $0["keyPreview"] = nil }
+        XCTAssertTrue(loaded.keyPreview, "缺的字段取默认值")
+        var settings = IMESettings()
+        settings.keyPreview = false
+        let data = try JSONEncoder().encode(settings)
+        XCTAssertFalse(try JSONDecoder().decode(IMESettings.self, from: data).keyPreview)
+    }
+
     /// 候选字号默认「标准」= 倍率 1，三档必须严格递增（键盘按倍率乘基准字号）
     func testCandidateFontScaleDefaultsToMediumAndIncreases() throws {
         let decoded = try JSONDecoder().decode(IMESettings.self, from: Data("{}".utf8))

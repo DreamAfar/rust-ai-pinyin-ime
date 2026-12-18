@@ -59,6 +59,8 @@ final class KeyboardView: UIView {
         var landscape = false
         var split = false
         var isComposing = false
+        /// 按住按键时是否在键上方弹出放大气泡（设置里的「按键气泡」）
+        var showsKeyPreview = true
         /// 空格键右上角角标：当前输入方案（中英文模式下都可给，nil 表示不显示）
         var schemeBadge: String? = nil
         /// 空格键左上角角标：当前生效的 AI 模型短名（Qwen / GPT-2 / Lite）；AI 关闭或未加载成功时不显示
@@ -210,6 +212,9 @@ final class KeyboardView: UIView {
             || (effective.page != .letters && effective.chineseMode != config.chineseMode)
         isConfigured = true
         config = effective
+        if !effective.showsKeyPreview {
+            preview?.hide()
+        }
         touchTracker.trackpadStepWidth = effective.isComposing
             ? Self.composingTrackpadStepWidth
             : KeyboardTouchTracker.defaultTrackpadStepWidth
@@ -738,6 +743,7 @@ final class KeyboardView: UIView {
     }
 
     private func showPreview(for index: Int, action: KeyAction) {
+        guard config.showsKeyPreview else { return }
         guard let preview, let container = preview.superview,
               specs[index].showsPreview, let title = actionTitle(for: action) else {
             preview?.hide()

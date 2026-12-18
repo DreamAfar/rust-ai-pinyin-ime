@@ -328,6 +328,8 @@ struct IMESettings: Codable, Equatable {
     var keyClickSound = true
     /// 触感反馈需要「允许完全访问」，未开启时自动失效
     var haptics = true
+    /// 按住按键时在键上方弹出放大气泡（按键气泡提示）。关掉后按键只保留键帽高亮，不再弹气泡
+    var keyPreview = true
     /// 常用词候选后面跟上对应的表情（打 mao，「猫」后面是 🐈 🐱），和系统键盘一样
     var emojiCandidates = true
     /// 折叠屏展开内屏（如 iPhone Duo）时自动采用左右两侧分离式键盘，方便双手拇指输入
@@ -383,6 +385,7 @@ struct IMESettings: Codable, Equatable {
         shuangpin = c.value(.shuangpin) ?? d.shuangpin
         keyClickSound = c.value(.keyClickSound) ?? d.keyClickSound
         haptics = c.value(.haptics) ?? d.haptics
+        keyPreview = c.value(.keyPreview) ?? d.keyPreview
         emojiCandidates = c.value(.emojiCandidates) ?? d.emojiCandidates
         splitUnfoldedKeyboard = c.value(.splitUnfoldedKeyboard) ?? d.splitUnfoldedKeyboard
         splitLandscapeKeyboard = c.value(.splitLandscapeKeyboard) ?? d.splitLandscapeKeyboard
