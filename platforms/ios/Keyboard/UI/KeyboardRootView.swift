@@ -355,6 +355,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         // 候选网格、符号面板、快捷设置面板、语音面板各自仍画自己的底色，不受影响。
         backgroundColor = .clear
         isOpaque = false
+        // 多指互不影响：一根手指还压在按键/候选上时，另一根手指点展开按钮也要立刻收到触摸
+        isMultipleTouchEnabled = true
         for view in [toolbar, keyboard, expandButton, expandSeparator, preview] as [UIView] {
             addSubview(view)
         }
@@ -370,9 +372,15 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         expandButton.tintColor = KeyboardTheme.keyText
         // 按下即响应：候选栏很矮，等抬手这段时间里手指稍微一动就被判成滑走
         expandButton.addAction(UIAction { [weak self] _ in
-            self?.onToggleExpand?()
+            guard let self else { return }
+            KeyboardTrace.noteExpandTap(hidden: self.expandButton.isHidden)
+            KeyboardTrace.event("expand.tap",
+                                "hidden=\(self.expandButton.isHidden) composing=\(self.isComposing) expanded=\(self.isGridExpanded)")
+            self.onToggleExpand?()
         }, for: .touchDown)
         expandSeparator.backgroundColor = KeyboardTheme.separator
+        // 纯装饰细线不该吃触摸：落到它上面时交给根视图兜底，按展开按钮处理
+        expandSeparator.isUserInteractionEnabled = false
         updateExpandButton()
         updateVisibility()
     }
@@ -576,6 +584,9 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         super.touchesBegan(touches, with: event)
         guard !expandButton.isHidden, let touch = touches.first, touch.view === self else { return }
         guard expandButton.frame.contains(touch.location(in: self)) else { return }
+        KeyboardTrace.noteExpandTap(hidden: expandButton.isHidden)
+        KeyboardTrace.event("expand.fallback",
+                            "hidden=\(expandButton.isHidden) composing=\(isComposing) expanded=\(isGridExpanded)")
         onToggleExpand?()
     }
 

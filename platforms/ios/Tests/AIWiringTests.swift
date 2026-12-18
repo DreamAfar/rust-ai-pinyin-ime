@@ -916,6 +916,37 @@ final class AIWiringTests: XCTestCase {
         XCTAssertNil(controller.takeLatencySummary())
     }
 
+    func testSpaceCommitReadinessAndDiagnosticsSnapshotRoundTrip() {
+        var stats = KeyboardTrace.KeystrokeLatencyStats()
+        stats.recordDecode(ms: 1.4)
+        stats.recordDecode(ms: 3.2)
+        stats.recordAIWait(ms: 48)
+        stats.recordSpaceCommit(aiReady: true)
+        stats.recordSpaceCommit(aiReady: false)
+        stats.recordSpaceCommit(aiReady: true)
+
+        XCTAssertEqual(
+            stats.summary(),
+            "keys=2 decode=p50:1.4/p95:3.2/max:3.2ms aiWait=n:1,p50:48/p95:48/max:48ms spaceReady=2/3"
+        )
+        let fixedDate = Date(timeIntervalSince1970: 1_797_500_000)
+        let snap = stats.makeSnapshot(lexiconKind: "完整词库（已下载）", aiRoute: "本地模型（通义千问 2.5）", at: fixedDate)
+        XCTAssertEqual(snap.spaceHitRatePercent, 67)
+        XCTAssertEqual(snap.totalKeystrokes, 2)
+        XCTAssertEqual(snap.totalAIWaits, 1)
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let file = dir.appendingPathComponent("diagnostics.json")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        DiagnosticsSnapshot.save(snap, to: file)
+        let loaded = DiagnosticsSnapshot.load(from: file)
+        XCTAssertEqual(loaded, snap)
+
+        DiagnosticsSnapshot.clear(at: file)
+        XCTAssertNil(DiagnosticsSnapshot.load(from: file))
+    }
+
     // MARK: - 星语 Nova 分级回退
 
     private func makeNovaTestFiles() -> (gpt2: URL, lite: URL, charmap: URL) {

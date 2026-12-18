@@ -573,10 +573,19 @@ final class KeyboardViewController: UIInputViewController {
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         let shown = "shownFor=\(KeyboardTrace.ms(since: appearStartedAt))ms"
-        if let latency = input.takeLatencySummary() {
+        let report = input.takeLatencyReport()
+        if let latency = report.summary {
             KeyboardTrace.event("disappear.will", "\(shown) \(latency)")
         } else {
             KeyboardTrace.event("disappear.will", shown)
+        }
+        if report.stats.hasActivity {
+            KeyboardTrace.saveDiagnostics(
+                report.stats.makeSnapshot(
+                    lexiconKind: diagnosticsLexiconLabel,
+                    aiRoute: diagnosticsAIRouteLabel
+                )
+            )
         }
         isVisible = false
         appearSetupPending = false
@@ -814,6 +823,14 @@ final class KeyboardViewController: UIInputViewController {
 
     private func render() {
         guard isViewLoaded else { return }
+        let renderStarted = KeyboardTrace.now
+        defer {
+            let cost = KeyboardTrace.ms(since: renderStarted)
+            if cost >= 16 {
+                KeyboardTrace.noteRender(costMs: cost)
+                KeyboardTrace.event("render.slow", "cost=\(cost)ms")
+            }
+        }
         let composing = input.isComposing
         let chinese = input.isChineseMode
         let landscape = rootView.landscape
@@ -938,6 +955,7 @@ final class KeyboardViewController: UIInputViewController {
         // 当前模型短名改挂空格左上角（见 config.modelBadge）。
         var status = mode
         if let note = lexiconNote { status = "\(mode) · \(note)" }
+        if showsMemoryUsage { status += " · " + KeyboardTrace.interactionSummary }
         if rootView.isEditingUserWord && !composing { status = "添加词条" }
         if rootView.keyboard.isTrackpadActive {
             status = "左右滑动移动光标"
@@ -1012,6 +1030,39 @@ final class KeyboardViewController: UIInputViewController {
         case .downloaded, .bundledFull: return nil
         case .fallback: return "基础词库，打开 AI 拼音 App 下载完整词库"
         case nil: return "还没有中文词库，打开 AI 拼音 App 下载"
+        }
+    }
+
+    private var diagnosticsLexiconLabel: String {
+        switch input.engineLexicon {
+        case .downloaded: return "完整词库（已下载）"
+        case .bundledFull: return "完整词库（内置）"
+        case .fallback: return "基础词库"
+        case nil: return "未加载"
+        }
+    }
+
+    private var diagnosticsAIRouteLabel: String {
+        switch settings.aiMode {
+        case .off:
+            return "仅规则"
+        case .apple:
+            if aiStorage?.chooser.knownAvailability == true {
+                return "Apple 智能"
+            }
+            return aiStorage?.statusText ?? "Apple 智能"
+        case .local:
+            let model = ModelCatalog.find(settings.localModelID) ?? ModelCatalog.all.first(where: \.isDownloaded)
+            if let model, model.isDownloaded {
+                return "本地模型（\(model.title)）"
+            }
+            return "本地模型（未下载）"
+        case .nova:
+            let model = NovaModel.resolved(preferenceID: settings.novaModelID)
+            if model.isReady {
+                return "星语 Nova（\(model.shortTitle)）"
+            }
+            return "星语 Nova（未内置）"
         }
     }
 
@@ -1894,6 +1945,7 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
     /// 顶部条最右侧的展开 / 收起按钮（由 `KeyboardRootView` 自己持有，不再挂在候选栏上）
     func topBarDidToggleExpand() {
         let expanded = !rootView.isGridExpanded
+        let started = KeyboardTrace.now
         // 一经按下就有触感与画面反馈：开关候选区这种高频操作，先给回应再谈速度
         feedback.keyDown()
         setGridExpanded(expanded)
@@ -1906,6 +1958,12 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         } else {
             // 收起时把网格开着期间积累的候选（含后到的 AI 结果）补回候选栏
             rootView.bar.show(pager.candidates, hasMore: pager.hasMore, landscape: rootView.landscape)
+        }
+        let elapsed = KeyboardTrace.ms(since: started)
+        KeyboardTrace.noteExpandToggle(costMs: elapsed)
+        if elapsed >= 8 {
+            KeyboardTrace.event("expand.toggle",
+                                "expanded=\(expanded) n=\(pager.candidates.count) cost=\(elapsed)ms")
         }
     }
 

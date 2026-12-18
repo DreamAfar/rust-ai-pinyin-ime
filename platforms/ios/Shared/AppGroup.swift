@@ -13,6 +13,8 @@ enum AppGroup {
     static let sharedDirectory: URL? = root?.appendingPathComponent("Library/Application Support/AIPinyin", isDirectory: true)
 
     static var settingsURL: URL? { sharedDirectory?.appendingPathComponent("settings.json") }
+    /// 键盘退场时写入的匿名纯数字性能诊断快照（仅在已开启「允许完全访问」时写入，App 侧只读展示）
+    static var diagnosticsURL: URL? { sharedDirectory?.appendingPathComponent("diagnostics.json") }
     static var modelsDirectory: URL? { sharedDirectory?.appendingPathComponent("Models", isDirectory: true) }
     /// App 下载、解压好的完整词库（见 LexiconCatalog）
     static var lexiconDirectory: URL? { sharedDirectory?.appendingPathComponent("Lexicon", isDirectory: true) }

@@ -255,12 +255,18 @@ final class InputController {
         setView(.idle)
     }
 
+    /// 取出并清空本次键盘显示周期的匿名聚合按键与 AI 耗时报告（供 `viewWillDisappear` 写日志与诊断快照）
+    func takeLatencyReport() -> (summary: String?, stats: KeyboardTrace.KeystrokeLatencyStats) {
+        aiRequestedAt = nil
+        let snapshot = latencyStats
+        let summary = snapshot.summary()
+        latencyStats.reset()
+        return (summary, snapshot)
+    }
+
     /// 取出并清空本次键盘显示周期的匿名聚合按键与 AI 耗时摘要（供 `viewWillDisappear` 写入 `KeyboardTrace`）
     func takeLatencySummary() -> String? {
-        aiRequestedAt = nil
-        let summary = latencyStats.summary()
-        latencyStats.reset()
-        return summary
+        takeLatencyReport().summary
     }
 
     // MARK: - 按键
@@ -352,11 +358,19 @@ final class InputController {
         assert(Thread.isMainThread)
         // 同步路径没有在途解码，无需排空
         guard !decodesSynchronously, pendingDecodeResults > 0 else { return }
+        let started = now()
+        let pending = pendingDecodeResults
         // 先等队列里已排队的解码执行完（回主线程落地由 runloop 驱动）
         decodeQueue.sync {}
         // 执行完后，结果回主线程是 async，这里主动跑一拍 runloop 让它们落地
         while pendingDecodeResults > 0 {
             RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        let waited = (now() - started) * 1000.0
+        if waited >= 8 {
+            let ms = Int(waited.rounded())
+            KeyboardTrace.noteDrain(waitMs: ms)
+            KeyboardTrace.event("decode.drain", "pending=\(pending) wait=\(ms)ms")
         }
     }
 
@@ -433,7 +447,12 @@ final class InputController {
             notifyChange()
             return
         }
+        let wasComposing = engine?.isComposing ?? false
+        let aiReady = wasComposing ? (!(engine?.aiPending ?? false) && !pendingAIRefresh) : false
         send(.space) { insert(" ") }
+        if wasComposing, engine?.isComposing != true {
+            latencyStats.recordSpaceCommit(aiReady: aiReady)
+        }
     }
 
     func returnKey() {
