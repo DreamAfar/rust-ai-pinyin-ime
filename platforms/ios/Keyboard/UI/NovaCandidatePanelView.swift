@@ -270,7 +270,7 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
         let totalHeight = max(1, bounds.height - 4)
         let rowGap: CGFloat = twoLine ? 2 : 0
         let rowHeight = twoLine ? max(1, (totalHeight - rowGap) / 2) : totalHeight
-        let fontSize = twoLine ? (landscape ? 13 : 14) : (landscape ? 15 : 17)
+        let fontSize: CGFloat = twoLine ? (landscape ? 13 : 14) : (landscape ? 15 : 17)
         let font = UIFont.systemFont(ofSize: fontSize * fontScale, weight: .medium)
         let shareFont = UIFont.monospacedDigitSystemFont(ofSize: landscape ? 9 : 10, weight: .regular)
         let shareVisible = !twoLine && localCandidateTexts == nil
@@ -310,10 +310,10 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
             // 单行模式：词块宽度取它覆盖的音节 chip 宽度之和，列才能和音节行对齐。
             // 两行模式换行后列本身就对不上，保持按文字宽度排布。
             if !twoLine, localCandidateTexts == nil, let range = alignment.syllables(forBlock: i),
-               range.end <= syllableWidths.count {
+               range.upperBound <= syllableWidths.count {
                 var aligned: CGFloat = 0
-                for s in range.start..<range.end { aligned += syllableWidths[s] }
-                aligned += CGFloat(range.end - range.start - 1)
+                for s in range.lowerBound..<range.upperBound { aligned += syllableWidths[s] }
+                aligned += CGFloat(range.upperBound - range.lowerBound - 1)
                 width = max(width, aligned)
             }
             // 两行模式下按可用宽度折行；第三行起仍落在第二行里横向滚动，超出不再撑高键盘
