@@ -149,11 +149,6 @@ targets:
       - path: Resources/nova-1-gpt2.gguf
         optional: true
         buildPhase: resources
-      # 裁剪 148 张量版：仅 tree_lm 加载失败、回退 llama.cpp 时使用（llama 不认 ent/seg 辅助头）。
-      # build-rust.sh 在设置 NOVA_GPT2_STRIPPED_MODEL 时才拷入；缺失时 llama 只能加载旧版单模型包。
-      - path: Resources/nova-1-gpt2-stripped.gguf
-        optional: true
-        buildPhase: resources
     preBuildScripts:
       # 两样都由 scripts/build-rust.sh 生成。缺了给一句看得懂的错误，而不是链接或拷贝资源时的报错
       - name: 检查 Rust 引擎和词库

@@ -336,11 +336,11 @@ fn file_meta_key(path: &Path) -> Option<(PathBuf, u64, Option<SystemTime>)> {
 }
 
 /// llama.cpp 不认识星语完整模型里多出的 `ent.*` / `seg.*` 辅助头
-/// （`wrong number of tensors; expected 156, got 148`）。iOS bundle 里同时内置了
-/// `nova-1-gpt2.gguf`（完整 156 张量，tree_lm 用）和 `nova-1-gpt2-stripped.gguf`
-/// （裁剪 148 张量，llama 回退用）：回退到 llama 时优先切到同目录的裁剪版。
+/// （`wrong number of tensors; expected 156, got 148`）。若同目录存在裁剪版
+/// `nova-1-gpt2-stripped.gguf`（148 张量），回退到 llama 时优先切到它。
 ///
-/// 找不到裁剪版就原样返回：PC 安装包里只有一份模型，此时行为与改动前一致。
+/// 找不到裁剪版就原样返回：iOS 现在只内置完整版（tree_lm 直读，省包体积），
+/// PC 安装包也只有一份模型；这两种情况下 llama 回退会拒载完整版，属已知取舍。
 fn llama_compatible_model_path(model_path: &Path) -> PathBuf {
     const STRIPPED_NAME: &str = "nova-1-gpt2-stripped.gguf";
     if model_path.file_name().and_then(|n| n.to_str()) == Some(STRIPPED_NAME) {
@@ -1074,8 +1074,7 @@ impl ImeEngine {
         }
         eprintln!("[nova] backend={}", NovaBackendKind::Llama.label());
         // llama.cpp 不认识完整 156 张量模型的 ent/seg 辅助头（wrong number of tensors）。
-        // iOS bundle 里同时内置了完整版（nova-1-gpt2.gguf，tree 用）和裁剪版
-        // （nova-1-gpt2-stripped.gguf，llama 用）：回退到 llama 时自动切到裁剪版。
+        // 若同目录存在裁剪版就自动切过去；现在 iOS 只内置完整版，llama 回退会拒载，属已知取舍。
         let llama_path = llama_compatible_model_path(model_path);
         let scorer = Arc::new(
             NovaLlmScorer::load_for_nova(&llama_path, beam_width).map_err(|e| e.to_string())?,

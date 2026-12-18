@@ -86,16 +86,9 @@ if [[ -n "$NOVA_GPT2_MODEL" && -f "$NOVA_GPT2_MODEL" ]]; then
 else
     echo "  跳过 nova-1-gpt2.gguf（设置 NOVA_GPT2_MODEL=<完整 gguf 路径> 可内置测试）"
 fi
-# 裁剪 148 张量版（去掉 llama.cpp 不认识的 ent/seg 头）作为 llama.cpp 回退路径的后备文件。
-# tree_lm 加载失败时回退 llama.cpp，此时需要这份裁剪版，避免完整版触发 wrong-number-of-tensors。
-NOVA_GPT2_STRIPPED_MODEL="${NOVA_GPT2_STRIPPED_MODEL:-}"
-if [[ -n "$NOVA_GPT2_STRIPPED_MODEL" && -f "$NOVA_GPT2_STRIPPED_MODEL" ]]; then
-    cp "$NOVA_GPT2_STRIPPED_MODEL" "$IOS_DIR/Resources/nova-1-gpt2-stripped.gguf.tmp"
-    mv -f "$IOS_DIR/Resources/nova-1-gpt2-stripped.gguf.tmp" "$IOS_DIR/Resources/nova-1-gpt2-stripped.gguf"
-    echo "  已内置 nova-1-gpt2-stripped.gguf（llama 回退用，$(du -h "$IOS_DIR/Resources/nova-1-gpt2-stripped.gguf" | cut -f1))"
-else
-    echo "  跳过 nova-1-gpt2-stripped.gguf（设置 NOVA_GPT2_STRIPPED_MODEL 可内置 llama 回退版）"
-fi
+# 裁剪版（148 张量）不再内置：iOS 默认 tree_lm 直读完整版，llama 回退属极端兜底，
+# 为它多带一份约 105MB 不划算。清理本地可能残留的旧文件，避免被误打进 bundle。
+rm -f "$IOS_DIR/Resources/nova-1-gpt2-stripped.gguf"
 
 echo "== 3/4 构建静态库（iOS $IPHONEOS_DEPLOYMENT_TARGET，${FEATURES[*]:-不含 llama}）"
 for target in aarch64-apple-ios aarch64-apple-ios-sim; do
