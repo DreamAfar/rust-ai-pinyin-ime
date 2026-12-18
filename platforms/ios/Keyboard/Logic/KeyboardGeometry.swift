@@ -223,8 +223,15 @@ struct KeyboardTouchTracker {
     static let trackpadCancelDistanceX: CGFloat = 18
     static let trackpadCancelDistanceY: CGFloat = 14
     /// 空格上横向划动**立即**进入光标模式的位移阈值（pt）。
-    /// 比长按的取消阈值小一点：手指一横着走就进，不用先等 0.35s 长按计时器
-    static let trackpadSlideActivateDistance: CGFloat = 10
+    /// 比长按的取消阈值小一点：手指一横着走就进，不用先等 0.35s 长按计时器。
+    /// 但不能太小：快速连打时空格键上一点横向滚动很常见，10pt 就会把一次空格点按吞成触控板、
+    /// 期间其它手指按下的字母还会被整段忽略（用户感觉「按了没反应」）。14pt 仍是一横就进
+    static let trackpadSlideActivateDistance: CGFloat = 14
+    /// 空格横划判向要求的横向优势（横向至少是纵向的 1.6 倍），避免斜着带一点横移就进触控板
+    static let trackpadSlideHorizontalRatio: CGFloat = 1.6
+    /// 字母键上划 / 下划判向要求的纵向优势：纵向位移至少是横向的 1.5 倍。
+    /// 否则从一行斜着滑向上一行的键（如 c → d，纵向 / 横向约 1.3）会被误判成上划标点，换键失败
+    static let swipeVerticalDominanceRatio: CGFloat = 1.5
     /// 触控板模式下横向每滑动多少 pt 移动一格光标（空闲态逐字，组合态由 KeyboardView 放宽为按音节步进）
     static let defaultTrackpadStepWidth: CGFloat = 10
 
@@ -357,9 +364,16 @@ struct KeyboardTouchTracker {
         return Set(tracked.values.filter { !$0.consumed || specs[$0.keyIndex].action == .backspace || specs[$0.keyIndex].action == .shift || specs[$0.keyIndex].action == .globe }.map(\.keyIndex))
     }
 
+    /// 字母键上划 / 下划的位移阈值。
+    ///
+    /// 以前取键高的 38%（竖屏 43pt 键高只有 16pt ≈ 2.7mm），快速连打时拇指自然滚动、上下漂移
+    /// 十几 pt 非常常见，手指还在键帽里就把这次点按锁成上划数字 / 标点：中文模式下还会顺带
+    /// 把当前拼音整句提交，用户看到的就是「漏键 / 打出来的不是这个字母」。
+    /// 现在提高到键高的 56%（竖屏 24pt、横屏 20pt），并且**必须真的滑出键帽顶边**才认（见 `move`），
+    /// 手指留在键帽内的任何抖动都只算点按。
     var swipeUpActivateDistance: CGFloat {
         let keyHeight = frames.first?.frame.height ?? 42
-        return max(14, (keyHeight * 0.38).rounded())
+        return max(20, (keyHeight * 0.56).rounded())
     }
 
     var swipeUpCancelDistance: CGFloat {
@@ -531,11 +545,16 @@ struct KeyboardTouchTracker {
             let dy = abs(rawDy)
             // 横着划就**立刻**进光标模式，不必等 0.35s 长按计时器：空格键上左右划动是最自然的
             // 「移光标」手势，等长按才响应会让人以为没反应、手指已经划出去一截了光标才动。
-            // 要求横向明显占优（1.5 倍），纵向为主的拖动交给弧滑 / 取消逻辑。
+            // 要求横向明显占优（1.6 倍），纵向为主的拖动交给弧滑 / 取消逻辑。
             //
             // 必须排在弧滑判向之前：真实手指横划时几乎都会带一点向上漂移
             // （rawDy < 0 且弦的横向偏离很大），先判向会把移光标误弹成扇形菜单。
-            if dx >= Self.trackpadSlideActivateDistance, dx > dy * 1.5 {
+            //
+            // 还有别的手指按着（双手连打）时不进触控板：长按激活本来就会被第二指按下取消，
+            // 横划激活也该一样 —— 否则空格被吞掉，后续按下的字母还会因为触控板激活被整段忽略
+            let otherFingerDown = tracked.count > 1
+            if !otherFingerDown, dx >= Self.trackpadSlideActivateDistance,
+               dx > dy * Self.trackpadSlideHorizontalRatio {
                 var activated = activateSpaceTrackpad()
                 // 长按计时器由视图层负责停：顺手报一次「取消」，否则它稍后还会再试着激活一次
                 activated.cancelSpaceTrackpad = true
@@ -615,22 +634,33 @@ struct KeyboardTouchTracker {
                 return out
             }
         case .none:
-            if spec.swipeUpAction != nil, -dy >= swipeUpActivateDistance, -dy >= abs(dx) {
+            // 上划 / 下划必须同时满足：位移够大、纵向明显占优、而且手指真的滑出了键帽。
+            // 最后一条是快速连打的关键：手指还在键帽里（只是上下漂了一点）就永远只算点按这个键，
+            // 不会被锁成数字 / 标点，也不会提前 return 掉后面的换键判断
+            let keyFrame = frames[state.keyIndex].frame
+            if spec.swipeUpAction != nil,
+               -dy >= swipeUpActivateDistance,
+               -dy >= abs(dx) * Self.swipeVerticalDominanceRatio,
+               point.y < keyFrame.minY {
                 state.swipe = .up
                 tracked[id] = state
                 out.preview = preview(for: state.keyIndex, direction: .up)
                 return out
             }
-            if spec.swipeDownAction != nil, dy >= swipeDownActivateDistance, dy >= abs(dx) {
+            if spec.swipeDownAction != nil,
+               dy >= swipeDownActivateDistance,
+               dy >= abs(dx) * Self.swipeVerticalDominanceRatio,
+               point.y > keyFrame.maxY {
                 state.swipe = .down
                 tracked[id] = state
                 out.preview = preview(for: state.keyIndex, direction: .down)
                 return out
             }
-            // 朝上方 / 下方直滑途中，不切到相邻行的键。只在那个方向真的绑了动作时才拦 ——
-            // 方向空着的时候，向下滑换到下一行键仍然照旧可用
-            if spec.swipeUpAction != nil, dy < -4, -dy >= abs(dx) { return out }
-            if spec.swipeDownAction != nil, dy > 4, dy >= abs(dx) { return out }
+            // 朝上方 / 下方直滑途中，不切到相邻行的键。只在那个方向真的绑了动作、且纵向明显占优时才拦 ——
+            // 方向空着的时候，向下滑换到下一行键仍然照旧可用；斜着滑向上一行的键（纵向/横向 < 1.5）
+            // 也不拦，照常换键，不会被当成上划
+            if spec.swipeUpAction != nil, dy < -4, -dy >= abs(dx) * Self.swipeVerticalDominanceRatio { return out }
+            if spec.swipeDownAction != nil, dy > 4, dy >= abs(dx) * Self.swipeVerticalDominanceRatio { return out }
         }
 
         // 横向或向下滑到别的字符键时换键（带 3pt 边界防抖，避免按在键缝附近轻微晃动时误跳邻键）

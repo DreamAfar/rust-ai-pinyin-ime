@@ -46,6 +46,9 @@ final class RecordingEngine: IMEEngine {
     /// 让预编辑串和按键串不是 1:1（模拟双拼：敲一个键，预编辑栏里显示整个音节）。
     /// 默认 nil，`preeditText` 就是缓冲区原文
     var preeditMapper: ((String) -> String)?
+    /// 模拟 Rust 引擎的「空闲时大写字母直接上屏」：不在组合中时 `.character(大写)` 返回 `.passThrough`。
+    /// 默认关着，不影响既有用例
+    var passThroughIdleUppercase = false
     private var pageIndex = 0
     private var cursorPos = 0
 
@@ -82,6 +85,7 @@ final class RecordingEngine: IMEEngine {
         switch key {
         case .character(let c):
             guard c.isLetter, c.isASCII else { return isComposing ? .update(view()) : .passThrough }
+            if passThroughIdleUppercase, c.isUppercase, !isComposing { return .passThrough }
             buffer.append(c)
             cursorPos = buffer.utf8.count
             pageIndex = 0

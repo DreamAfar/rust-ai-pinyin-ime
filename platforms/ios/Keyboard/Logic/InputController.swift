@@ -73,12 +73,17 @@ final class InputController {
     /// 串行解码队列：把中文输入的字母解码（`engine.handle(.character)`）挪出主线程，
     /// 按 FIFO 顺序执行，保证候选叠加的时序不乱。引擎内部自带锁，跨线程调用是安全的。
     private let decodeQueue = DispatchQueue(label: "ime.decode", qos: .userInteractive)
-    /// 单调递增的按键序号。每个字母键拿到一个序号，解码结果回主线程时据此丢弃过期结果
-    /// （期间发生了 reset / 上屏 / 换输入框等使旧结果失效的操作）。
+    /// 单调递增的按键序号。每个字母键拿到一个序号，解码结果回主线程时据此跳过被新字母覆盖的旧画面
+    /// （新结果里已经包含这个字母的组合状态）。
     private var keySeq: UInt64 = 0
-    /// 最近一次已投递、但还没回主线程落地的字母解码序号（含正在队列里执行的和已执行完待回主线程的）。
-    /// 非字母键操作（空格/退格/标点/候选选择）前要等它归零，保证时序。
-    private var inFlightSeq: UInt64 = 0
+    /// 输入会话代际号：换输入框、重置组合、换引擎时递增。
+    /// 和 `keySeq` 不同，它不会因为「又敲了下一个字母」而变 —— 用来区分
+    /// 「被新字母覆盖的旧画面（可跳过）」和「这次输入已经整体作废（连上屏都不能做）」。
+    private var decodeEpoch: UInt64 = 0
+    /// 已投递、但还没回主线程落地的字母解码数量（含会被丢弃的过期结果）。
+    /// 非字母键操作前要等它归零，保证时序。用计数而不是「最大序号」：计数只增只减，
+    /// 不会因为某次重置把它提前清零而让排空失效。
+    private var pendingDecodeResults = 0
     /// 测试开关：true 时字母解码走同步路径（`typeLetter` 直接调 `engine.handle`），
     /// 与既有单测的同步语义一致。生产环境保持 false，走异步流水线。
     /// 异步路径的正确性靠真机验证，单测仍用同步路径守住按键规则本身的正确性。
@@ -227,9 +232,11 @@ final class InputController {
 
     /// 宿主那边的文字或光标变了：本地上文作废，下次开始输入时重读
     func hostTextDidChange() {
-        // 宿主动了文字：在途的字母解码结果作废，避免把旧输入状态写回
-        keySeq &+= 1
-        inFlightSeq = 0
+        // 这里**不能**动在途字母解码的序号 / 排空状态：引擎里的拼音组合是引擎自己的状态，
+        // 宿主改正文不会让它失效。以前这里把 keySeq 递增、inFlightSeq 清零，后果是快速连打时
+        // 刚敲的字母结果被整体丢弃（大写直通是直接 insert，丢了就真没了），而且排空会提前返回，
+        // 空格 / 标点可能抢在字母解码前面进引擎，把刚敲的字母漏掉。
+        // 真正需要整体作废的是换输入框 / 重置组合 / 换引擎，那些走 `decodeEpoch`。
         context.invalidate()
         pendingRetroactiveDot = false
         // 宿主刚动过文字：下一批删除开头必须重新对账，否则会拿旧副本记撤销日志
@@ -240,8 +247,8 @@ final class InputController {
     func resetComposition() {
         drainPendingLetters()
         // 使在途解码结果作废：接下来的操作（换输入框/取消）产生的视图才是最新的
+        decodeEpoch &+= 1
         keySeq &+= 1
-        inFlightSeq = 0
         pendingAIRefresh = false
         aiRequestedAt = nil
         if let engine, engine.isComposing { engine.reset() }
@@ -292,16 +299,17 @@ final class InputController {
         // 英文直通（大写首字母）等不进中文解码的路径也走同一流水线，保证顺序一致。
         keySeq &+= 1
         let seq = keySeq
-        inFlightSeq = seq
+        let epoch = decodeEpoch
+        pendingDecodeResults += 1
         let start = now()
         decodeQueue.async { [weak self, weak engine] in
             guard let self else { return }
             // 引擎可能已被 drop / dispose（词库换了）。解码前重新取当前引擎，
             // 若已经不是投递时那个，说明结果必然过期，直接放弃，避免访问已释放的 FFI 句柄。
             guard let engine, self.engine === engine else {
-                // 引擎已换：本次解码放弃。回主线程清掉在途序号，避免后续 drain 死等
+                // 引擎已换：本次解码放弃。回主线程清掉在途计数，避免后续 drain 死等
                 DispatchQueue.main.async {
-                    if seq == self.inFlightSeq { self.inFlightSeq = 0 }
+                    self.pendingDecodeResults = max(0, self.pendingDecodeResults - 1)
                 }
                 return
             }
@@ -309,41 +317,45 @@ final class InputController {
             let result = engine.handle(.character(letter))
             let end = self.now()
             DispatchQueue.main.async {
-                self.finishLetterDecode(result, letter: letter, seq: seq, start: start, end: end)
+                self.pendingDecodeResults = max(0, self.pendingDecodeResults - 1)
+                self.finishLetterDecode(result, letter: letter, seq: seq, epoch: epoch, start: start, end: end)
             }
         }
     }
 
-    /// 字母解码结果回主线程：序号过期的结果（期间 reset/上屏/换输入框）直接丢弃
-    private func finishLetterDecode(_ result: IMEResult, letter: Character, seq: UInt64, start: TimeInterval, end: TimeInterval) {
-        // 这个结果落地后，在途序号才算真正消费掉
-        if seq == inFlightSeq {
-            inFlightSeq = 0
-        }
-        // 过期结果丢弃：期间发生了使本次解码失效的操作（换输入框、取消输入、引擎已重置）
-        guard seq == keySeq else { return }
+    /// 字母解码结果回主线程。
+    /// - `epoch` 不一致：期间换过输入框 / 重置过组合 / 换过引擎，这次输入整体作废，结果直接丢弃；
+    /// - 英文直通 / 空闲大写：引擎没缓存这个字母，必须由这里上屏。不能因为「后面又敲了下一个字母」
+    ///   就跳过 —— 以前被 `seq != keySeq` 拦掉，快速连打时前一个大写字母会凭空消失；
+    /// - 中文组合：被更新的字母结果覆盖时只跳过旧画面，新结果里已经包含这个字母的组合状态。
+    private func finishLetterDecode(_ result: IMEResult, letter: Character, seq: UInt64, epoch: UInt64, start: TimeInterval, end: TimeInterval) {
+        // 过期结果丢弃：期间发生了使本次输入整体失效的操作（换输入框、取消输入、引擎已重置）
+        guard epoch == decodeEpoch else { return }
         if case .passThrough = result {
             // 未进入中文解码，不计入解码耗时
-        } else {
-            let decodeMs = (end - start) * 1000.0
-            lastDecodeMs = decodeMs
-            latencyStats.recordDecode(ms: decodeMs)
-            aiRequestedAt = engine?.aiPending == true ? end : nil
+            insert(String(letter))
+            notifyChange()
+            return
         }
-        apply(result) { insert(String(letter)) }
+        guard seq == keySeq else { return }
+        let decodeMs = (end - start) * 1000.0
+        lastDecodeMs = decodeMs
+        latencyStats.recordDecode(ms: decodeMs)
+        aiRequestedAt = engine?.aiPending == true ? end : nil
+        apply(result)
     }
 
     /// 等待所有在途字母解码回主线程落地（非字母键操作前调用，保证时序）。
     /// 必须在主线程调用；decodeQueue 是串行的，`sync {}` 会排在已投递的解码之后，
-    /// 但那只是等「执行完」，结果回主线程是另一次 async，所以要再等 inFlightSeq 归零。
+    /// 但那只是等「执行完」，结果回主线程是另一次 async，所以要再等计数归零。
     private func drainPendingLetters() {
         assert(Thread.isMainThread)
         // 同步路径没有在途解码，无需排空
-        guard !decodesSynchronously, inFlightSeq != 0 else { return }
+        guard !decodesSynchronously, pendingDecodeResults > 0 else { return }
         // 先等队列里已排队的解码执行完（回主线程落地由 runloop 驱动）
         decodeQueue.sync {}
         // 执行完后，结果回主线程是 async，这里主动跑一拍 runloop 让它们落地
-        while inFlightSeq != 0 {
+        while pendingDecodeResults > 0 {
             RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
         }
     }

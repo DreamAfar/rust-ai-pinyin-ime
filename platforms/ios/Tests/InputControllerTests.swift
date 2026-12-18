@@ -744,4 +744,45 @@ final class InputControllerTests: XCTestCase {
         controller.toggleLanguage()
         XCTAssertEqual(engine.handledKeys, handledBefore)
     }
+
+    // MARK: - 异步解码流水线（生产路径）
+
+    /// 等主线程队列把在途的异步解码结果落地
+    private func waitForMainQueue(_ seconds: TimeInterval = 0.25) {
+        let exp = expectation(description: "async decode lands")
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { exp.fulfill() }
+        wait(for: [exp], timeout: seconds + 2)
+    }
+
+    /// 快速连打：前一个「英文直通」的大写字母不能因为后面又敲了字母就被丢弃
+    func testAsyncPassThroughLetterSurvivesNextKeystroke() {
+        engine.passThroughIdleUppercase = true
+        controller.decodesSynchronously = false
+        controller.typeLetter("H")
+        controller.typeLetter("e")
+        waitForMainQueue()
+        XCTAssertEqual(output.inserted, ["H"], "空闲大写走直通上屏，不能被下一个字母的序号覆盖掉")
+        XCTAssertEqual(controller.view.preeditText, "e")
+        XCTAssertTrue(controller.isComposing)
+    }
+
+    /// 宿主改正文时，在途字母解码结果不能被作废（否则刚敲的字母画面会丢）
+    func testHostTextChangeDoesNotDropInFlightLetter() {
+        controller.decodesSynchronously = false
+        controller.typeLetter("n")
+        controller.hostTextDidChange()
+        waitForMainQueue()
+        XCTAssertEqual(controller.view.preeditText, "n")
+        XCTAssertTrue(controller.isComposing)
+    }
+
+    /// 宿主改正文后在途字母仍然要能被排空等到：空格按下去必须提交含这个字母的组合
+    func testSpaceAfterHostTextChangeWaitsForInFlightLetter() {
+        controller.decodesSynchronously = false
+        controller.typeLetter("n")
+        controller.hostTextDidChange()
+        controller.space()
+        XCTAssertEqual(output.inserted, ["<n>"], "空格必须排在在途字母解码之后")
+        XCTAssertFalse(controller.isComposing)
+    }
 }

@@ -194,6 +194,50 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertEqual(tracker.end(id: 10).triggered, [.letter("w")])
     }
 
+    /// 快速连打时拇指上下滚动很常见：手指还在键帽里就不能把这次点按判成上划 / 下划；
+    /// 斜着滑向上一行的键应当正常换键，而不是误触上划标点
+    func testFastTapDriftStaysLetterAndDiagonalSlideSwitchesKey() {
+        let bounds = CGRect(x: 0, y: 0, width: 402, height: 216)
+        let rows = KeyboardLayout.rows(for: .letters, chineseMode: true, showsGlobe: false)
+        var metrics = KeyboardGeometry.Metrics.portrait
+        metrics.rowGap = max(4, (bounds.height / CGFloat(rows.count) * 0.2).rounded())
+        let frames = KeyboardGeometry.layout(rows: rows, in: bounds, metrics: metrics)
+        let specs = rows.flatMap { $0 }
+        var tracker = KeyboardTouchTracker(specs: specs, frames: frames)
+
+        func center(of target: KeyAction) -> CGPoint {
+            let idx = specs.firstIndex { $0.action == target }!
+            return CGPoint(x: frames[idx].frame.midX, y: frames[idx].frame.midY)
+        }
+
+        // 1. 点在键帽下半部，抬手时往上漂 24pt（旧阈值 16pt 会锁成上划数字），但仍在键帽里 → 仍是字母
+        let qIndex = specs.firstIndex { $0.action == .letter("q") }!
+        let q = center(of: .letter("q"))
+        let qLow = CGPoint(x: q.x, y: frames[qIndex].frame.maxY - 4)
+        _ = tracker.begin(id: 1, at: qLow)
+        let drift = tracker.move(id: 1, to: CGPoint(x: qLow.x, y: qLow.y - 24))
+        XCTAssertNotEqual(drift.preview?.action, .symbol("1"), "手指还在键帽里，不能锁成上划")
+        XCTAssertEqual(tracker.end(id: 1).triggered, [.letter("q")])
+
+        // 2. 键帽内上漂 20pt 也不算上划
+        let s = center(of: .letter("s"))
+        _ = tracker.begin(id: 2, at: s)
+        _ = tracker.move(id: 2, to: CGPoint(x: s.x, y: s.y - 20))
+        XCTAssertEqual(tracker.end(id: 2).triggered, [.letter("s")])
+
+        // 3. 真正滑出键帽顶边且超过阈值才算上划（原有手势不变）
+        _ = tracker.begin(id: 3, at: q)
+        XCTAssertEqual(tracker.move(id: 3, to: CGPoint(x: q.x, y: q.y - 24)).preview?.action, .symbol("1"))
+        XCTAssertEqual(tracker.end(id: 3).triggered, [.symbol("1")])
+
+        // 4. 斜着滑到上一行的键（c → d）应换键成 d，而不是把 c 判成上划 "#"
+        let c = center(of: .letter("c"))
+        let d = center(of: .letter("d"))
+        _ = tracker.begin(id: 4, at: c)
+        XCTAssertEqual(tracker.move(id: 4, to: d).preview?.action, .letter("d"))
+        XCTAssertEqual(tracker.end(id: 4).triggered, [.letter("d")])
+    }
+
     /// 上划 / 下划可配：表里只有一套「数字与符号」映射，按设置绑到上划、下划，或两个都不绑
     func testSwipeBindingFollowsSettings() {
         let byDefault = KeyboardLayout.rows(for: .letters, chineseMode: true, showsGlobe: false)
@@ -669,6 +713,23 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertFalse(vertical.trackpadActivated)
         XCTAssertTrue(vertical.cancelSpaceTrackpad)
         _ = tracker.end(id: "v")
+
+        // 1d. 空格上小幅横向滚动（< 14pt）只是手指抖动：不能把这次空格点按吞成触控板，抬手照常出空格
+        let downJitter = tracker.begin(id: "jitter", at: spaceCenter)
+        XCTAssertTrue(downJitter.startSpaceTrackpad)
+        let jittered = tracker.move(id: "jitter", to: CGPoint(x: spaceCenter.x + 10, y: spaceCenter.y))
+        XCTAssertFalse(jittered.trackpadActivated, "10pt 横向滚动不算横划进光标模式")
+        XCTAssertEqual(tracker.end(id: "jitter").triggered, [.space])
+
+        // 1e. 双手连打：另一根手指还按在字母键上时，空格上横划也不能进光标模式
+        _ = tracker.begin(id: "typingLetter", at: aCenter)
+        let downSpaceWithFinger = tracker.begin(id: "spaceWithFinger", at: spaceCenter)
+        XCTAssertEqual(downSpaceWithFinger.triggered, [.letter("a")], "第二指按下时第一指的字母立即生效")
+        let slidWithFinger = tracker.move(
+            id: "spaceWithFinger", to: CGPoint(x: spaceCenter.x + 22, y: spaceCenter.y))
+        XCTAssertFalse(slidWithFinger.trackpadActivated, "双手连打时空格横划不能进触控板")
+        XCTAssertEqual(tracker.end(id: "spaceWithFinger").triggered, [.space])
+        XCTAssertTrue(tracker.end(id: "typingLetter").triggered.isEmpty)
 
         // 2. 长按空格并左右拖动：激活后不再触发空格，按 stepWidth=10pt 累积小数余量平滑吐出光标偏移，且屏蔽其他手指误触
         let down2 = tracker.begin(id: "hold", at: spaceCenter)

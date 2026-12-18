@@ -665,7 +665,9 @@ final class KeyboardViewController: UIInputViewController {
             restoreRemarkedSelectionIfDiscarded()
             hostInterrupted = false
             input.hostTextDidChange()
-            render()
+            // 合帧重画：宿主文字变化（包括自己上屏的回声）可能在触摸序列中途到达，
+            // 同步 render() 会把主线程占住，触摸派发只能排队；放到下一拍不影响结果
+            scheduleRender()
         }
     }
 
