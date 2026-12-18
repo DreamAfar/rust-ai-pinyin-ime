@@ -14,6 +14,10 @@ use ime_ai::{
 };
 
 pub mod emoji;
+pub mod punctuation;
+pub use punctuation::{
+    smart_chinese_punctuation, win32_vk_to_ascii, win32_vk_to_punct_ascii, SmartPunctuationContext,
+};
 use ime_core::user_dict::UserWordRecord;
 use ime_core::{AppScene, Candidate, FuzzyPinyinConfig, ImeCoreEngine, SegmentSpan, ShuangpinScheme};
 use serde::{Deserialize, Serialize};

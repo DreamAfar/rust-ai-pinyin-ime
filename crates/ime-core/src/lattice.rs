@@ -1603,7 +1603,7 @@ fn rescue_pruned_edges_with_bigrams(
 ) {
     let n = input.len();
     let mut incoming_words: Vec<Vec<(f32, usize, String, String)>> = vec![Vec::new(); n + 1];
-    let mut incoming_chars: Vec<Vec<(f32, String, String)>> = vec![Vec::new(); n + 1];
+    let mut incoming_chars: Vec<Vec<(f32, usize, String, String)>> = vec![Vec::new(); n + 1];
     let mut outgoing_words: Vec<Vec<(f32, String)>> = vec![Vec::new(); n + 1];
     let mut outgoing_chars: Vec<Vec<(f32, String)>> = vec![Vec::new(); n + 1];
 
@@ -1634,9 +1634,14 @@ fn rescue_pruned_edges_with_bigrams(
                     if !outgoing_chars[pos].iter().any(|(_, t)| t == &e.text) {
                         outgoing_chars[pos].push((e.base_cost, e.text.clone()));
                     }
-                    if e.end <= n && !incoming_chars[e.end].iter().any(|(_, t, _)| t == &e.text) {
+                    if e.end <= n
+                        && !incoming_chars[e.end]
+                            .iter()
+                            .any(|(_, _, t, _)| t == &e.text)
+                    {
                         incoming_chars[e.end].push((
                             e.base_cost,
+                            pos,
                             e.text.clone(),
                             e.code_key.clone(),
                         ));
@@ -1702,7 +1707,7 @@ fn rescue_pruned_edges_with_bigrams(
                     }
                     let bigram_supported = incoming_words[start_pos].iter().any(|(_, _, prev, _)| {
                         crate::decoder::effective_bigram_bonus(lexicon, prev, text) >= CHAR_RESCUE_THRESHOLD
-                    }) || incoming_chars[start_pos].iter().any(|(_, prev, _)| {
+                    }) || incoming_chars[start_pos].iter().any(|(_, _, prev, _)| {
                         crate::decoder::effective_bigram_bonus(lexicon, prev, text) >= CHAR_RESCUE_THRESHOLD
                     }) || outgoing_words[sp.end].iter().any(|(_, next)| {
                         crate::decoder::effective_bigram_bonus(lexicon, text, next) >= CHAR_RESCUE_THRESHOLD
@@ -1723,30 +1728,60 @@ fn rescue_pruned_edges_with_bigrams(
                             is_fuzzy: false,
                             pronunciation_hint: None,
                         };
+                        let has_vo_verb_at = |v_end: usize, tmp: &LatticeEdge| -> bool {
+                            let by_v_word =
+                                incoming_words[v_end].iter().any(|(_, _, v_prev, v_code)| {
+                                    crate::decoder::separable_vo_bonus_from_code(
+                                        lexicon, v_prev, v_code, tmp,
+                                    ) > 0.0
+                                });
+                            if by_v_word {
+                                return true;
+                            }
+                            incoming_chars[v_end].iter().any(|(_, _, v_txt, v_code)| {
+                                v_txt.chars().next().is_some_and(|vc| {
+                                    crate::decoder::lookup_separable_vo_bonus(
+                                        lexicon,
+                                        vc,
+                                        v_code.trim_matches('\''),
+                                        tmp,
+                                    ) > 0.0
+                                })
+                            })
+                        };
                         let ok = incoming_words[start_pos].iter().any(|(_, mod_start, prev, prev_code)| {
                             if crate::decoder::separable_vo_bonus_from_code(lexicon, prev, prev_code, &tmp) > 0.0 {
                                 return true;
                             }
-                            if crate::decoder::is_vo_intervening_mod(prev) {
-                                // 支持 2 跳动宾离合词打捞：`V了 + 修饰语 + O`（游了+半小时+泳）与 `V + 修饰语 + O`（睡+一个+觉）
-                                let by_v_word = incoming_words[*mod_start].iter().any(|(_, _, v_prev, v_code)| {
-                                    crate::decoder::separable_vo_bonus_from_code(lexicon, v_prev, v_code, &tmp) > 0.0
+                            if crate::decoder::is_vo_intervening_mod(prev) && has_vo_verb_at(*mod_start, &tmp) {
+                                return true;
+                            }
+                            // 支持 2 段时量补语打捞：`V(了) + [数词/半] + [时量单位] + O`（如 `游了+半+小时+泳`、`睡了+两+小时+觉`）
+                            if crate::decoder::is_vo_duration_unit_candidate(prev) {
+                                let by_char_quant = incoming_chars[*mod_start].iter().any(|(_, q_start, q_txt, _)| {
+                                    crate::decoder::is_vo_duration_pair(q_txt, prev)
+                                        && has_vo_verb_at(*q_start, &tmp)
                                 });
-                                if by_v_word {
+                                if by_char_quant {
                                     return true;
                                 }
-                                return incoming_chars[*mod_start].iter().any(|(_, v_txt, v_code)| {
-                                    v_txt.chars().next().is_some_and(|vc| {
-                                        crate::decoder::lookup_separable_vo_bonus(
-                                            lexicon,
-                                            vc,
-                                            v_code.trim_matches('\''),
-                                            &tmp,
-                                        ) > 0.0
-                                    })
-                                });
+                                if incoming_words[*mod_start].iter().any(|(_, q_start, q_txt, _)| {
+                                    crate::decoder::is_vo_duration_pair(q_txt, prev)
+                                        && has_vo_verb_at(*q_start, &tmp)
+                                }) {
+                                    return true;
+                                }
                             }
                             false
+                        }) || incoming_chars[start_pos].iter().any(|(_, mod_start, prev, _)| {
+                            crate::decoder::is_vo_duration_unit_candidate(prev)
+                                && (incoming_chars[*mod_start].iter().any(|(_, q_start, q_txt, _)| {
+                                    crate::decoder::is_vo_duration_pair(q_txt, prev)
+                                        && has_vo_verb_at(*q_start, &tmp)
+                                }) || incoming_words[*mod_start].iter().any(|(_, q_start, q_txt, _)| {
+                                    crate::decoder::is_vo_duration_pair(q_txt, prev)
+                                        && has_vo_verb_at(*q_start, &tmp)
+                                }))
                         });
                         if ok {
                             cand_edge = Some(tmp);
@@ -1807,7 +1842,7 @@ fn rescue_pruned_edges_with_bigrams(
                             let supported = incoming_words[start_pos].iter().any(|(_, _, prev, _)| {
                                 crate::decoder::effective_bigram_bonus(lexicon, prev, text)
                                     >= WORD_RESCUE_THRESHOLD
-                            }) || incoming_chars[start_pos].iter().any(|(_, prev, _)| {
+                            }) || incoming_chars[start_pos].iter().any(|(_, _, prev, _)| {
                                 crate::decoder::effective_bigram_bonus(lexicon, prev, text)
                                     >= WORD_RESCUE_THRESHOLD
                             }) || outgoing_words[sp2.end].iter().any(|(_, next)| {

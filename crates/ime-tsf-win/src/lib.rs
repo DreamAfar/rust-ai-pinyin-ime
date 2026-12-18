@@ -31,9 +31,10 @@ pub use inproc_ui::{
 pub use cand_theme::{CandTheme, NOVA_COLOR_FIELDS, NOVA_STYLE_FIELDS};
 
 pub use ime_session::{
-    detect_scene_from_process, CandidateAppearance, CandidateLayout, CandidateMode,
+    detect_scene_from_process, smart_chinese_punctuation, win32_vk_to_ascii,
+    win32_vk_to_punct_ascii, CandidateAppearance, CandidateLayout, CandidateMode,
     CandidateWindowViewModel, ImePersistentConfig, KeyAction, KeySession, LocalModelMode,
-    PreeditMode, VirtualKey,
+    PreeditMode, SmartPunctuationContext, VirtualKey,
 };
 
 /// 历史名称：Windows 侧沿用 `TsfKeySession`，与 `ime_session::KeySession` 完全相同

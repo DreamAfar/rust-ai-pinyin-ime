@@ -3143,4 +3143,86 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_dual_class_ka_jianpin_and_two_hop_duration_vo() {
+        let engine = build_test_engine();
+
+        // 1) 「卡」兼属名词类后缀与口语状态谓词：无上文时 `tbka -> 特别卡`、`fcka -> 非常卡`，
+        //    同时保留「同步卡」在全长候选中供上下文消歧（如「设备 + tbka」vs「电脑 + tbka」）
+        let tbka = engine.decode("tbka", AppScene::General, "");
+        assert_eq!(tbka.candidates[0].text, "特别卡");
+        assert!(
+            tbka.candidates.iter().any(|c| c.consumed_len == 4 && c.text == "同步卡"),
+            "tbka 应同时召回「同步卡」供上下文消歧"
+        );
+        let tbka_pc = engine.decode("tbka", AppScene::General, "电脑");
+        assert_eq!(tbka_pc.candidates[0].text, "特别卡");
+        let tbka_dev = engine.decode("tbka", AppScene::General, "设备");
+        assert_eq!(tbka_dev.candidates[0].text, "同步卡");
+        assert!(
+            tbka_dev.candidates.iter().any(|c| c.consumed_len == 4 && c.text == "特别卡"),
+            "设备+tbka 也应保留「特别卡」在全长候选中"
+        );
+
+        let fcka = engine.decode("fcka", AppScene::General, "");
+        assert_eq!(fcka.candidates[0].text, "非常卡");
+
+        // 2) 成对语境歧义句（窗关了吗 vs 闯关了吗）均须同时召回进入全长候选池
+        for ctx in ["出门前记得关窗，", "游戏里最后一关，你"] {
+            let out = engine.decode("chuangguanlema", AppScene::General, ctx);
+            let full: Vec<&str> = out
+                .candidates
+                .iter()
+                .filter(|c| c.consumed_len == "chuangguanlema".len())
+                .map(|c| c.text.as_str())
+                .collect();
+            assert!(full.contains(&"窗关了吗"), "ctx={ctx} full={full:?}");
+            assert!(full.contains(&"闯关了吗"), "ctx={ctx} full={full:?}");
+        }
+
+        // 3) 2 段时量补语离合动宾（`V(了) + [数词/半(+个)] + [时量单位] + O`）与量词配对边界
+        for (py, expected) in [
+            ("youlebanxiaoshiyong", "游了半小时泳"),
+            ("shuileliangxiaoshijiao", "睡了两小时觉"),
+            ("kailebanxiaoshihui", "开了半小时会"),
+            ("liaoleshifenzhongtian", "聊了十分钟天"),
+            ("qingleyigeyuejia", "请了一个月假"),
+            ("xiulebangeyuejia", "休了半个月假"),
+        ] {
+            let out = engine.decode(py, AppScene::General, "");
+            assert_eq!(out.candidates[0].text, expected, "{py}");
+        }
+        assert!(crate::decoder::is_vo_duration_pair("半", "小时"));
+        assert!(crate::decoder::is_vo_duration_pair("半个", "小时"));
+        assert!(crate::decoder::is_vo_duration_pair("一个", "月"));
+        assert!(crate::decoder::is_vo_duration_pair("一", "个月"));
+        assert!(!crate::decoder::is_vo_duration_pair("一个", "个月"));
+        assert!(!crate::decoder::is_vo_duration_pair("半个", "天"));
+        assert!(!crate::decoder::is_vo_duration_pair("一个", "分钟"));
+
+        // 4) 程度副词修饰「卡」不波及非副词或已带句尾助词/存现词的宿主（如 `很多/超过/挺好的/太好了/略有` 不得触发 +2.35）
+        let ka_edge = crate::lattice::LatticeEdge {
+            start: 0,
+            end: 2,
+            text: "卡".to_string(),
+            code_key: "ka".to_string(),
+            kind: crate::lattice::EdgeKind::ChineseChar,
+            base_cost: 6.0,
+            domain: ime_lexicon::DomainTag::General,
+            syllable_count: 1,
+            is_fuzzy: false,
+            pronunciation_hint: None,
+        };
+        assert!(crate::decoder::word_pair_collocation_bonus("特别", &ka_edge) > 2.0);
+        assert!(crate::decoder::word_pair_collocation_bonus("非常", &ka_edge) > 2.0);
+        assert!(crate::decoder::word_pair_collocation_bonus("真的", &ka_edge) > 2.0);
+        for non_mod in ["很多", "超过", "挺好的", "太好了", "略有", "太好", "最快"] {
+            assert_eq!(
+                crate::decoder::word_pair_collocation_bonus(non_mod, &ka_edge),
+                0.0,
+                "{non_mod}+卡 不应获得副词/后缀加成"
+            );
+        }
+    }
 }

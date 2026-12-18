@@ -19,6 +19,9 @@ use ime_ai::{
 use ime_llm::{NovaLlmScorer, NovaTreeScorer};
 use ime_core::{AppScene, ImeCoreEngine, ShuangpinScheme};
 use ime_lexicon::CompiledLexicon;
+use ime_session::{
+    smart_chinese_punctuation, win32_vk_to_punct_ascii, SmartPunctuationContext,
+};
 use ime_tsf_win::{
     activate_tsf_profile_for_current_user, cand_ui, ensure_appcontainer_dir_acl,
     invalidate_tsf_active_cache, is_shell_appcontainer_host, is_tsf_com_registered,
@@ -122,6 +125,9 @@ static SHIFT_DOWN_AT_MS: AtomicU64 = AtomicU64::new(0);
 static SHIFT_TAP_CLEAN: AtomicBool = AtomicBool::new(false);
 static SHIFT_TAP_VALID_AT_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_SHIFT_TOGGLED_AT_MS: AtomicU64 = AtomicU64::new(0);
+/// 全局鼠标左/右键点击时间戳与本输入法自有窗口点击时间戳（点击宿主其他位置后自动清空滚动标点上文）
+static LAST_GLOBAL_MOUSE_CLICK_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_OWN_UI_CLICK_MS: AtomicU64 = AtomicU64::new(0);
 /// 最近一次由进程内 TSF DLL 在「可用文本上下文」（如游戏聊天框已打开）中上报 Shift 按下的时间与进程 PID
 static TSF_SHIFT_ARMED_AT_MS: AtomicU64 = AtomicU64::new(0);
 static TSF_SHIFT_ARMED_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -666,11 +672,16 @@ fn take_valid_shift_tap() -> bool {
 
 /// 全局低级鼠标钩子：Shift 按住期间出现任何点击或滚轮，都说明是组合操作，取消本次 Shift 单击
 unsafe extern "system" fn low_level_mouse_proc(n_code: i32, w_param: usize, l_param: isize) -> isize {
-    if n_code >= 0
-        && matches!(w_param as u32, 0x0201 | 0x0204 | 0x0207 | 0x020A | 0x020B | 0x020E)
-        && SHIFT_DOWN_AT_MS.load(Ordering::Relaxed) != 0
-    {
-        SHIFT_TAP_CLEAN.store(false, Ordering::Relaxed);
+    if n_code >= 0 {
+        let msg = w_param as u32;
+        if matches!(msg, 0x0201 | 0x0204) {
+            LAST_GLOBAL_MOUSE_CLICK_MS.store(mono_ms(), Ordering::Relaxed);
+        }
+        if matches!(msg, 0x0201 | 0x0204 | 0x0207 | 0x020A | 0x020B | 0x020E)
+            && SHIFT_DOWN_AT_MS.load(Ordering::Relaxed) != 0
+        {
+            SHIFT_TAP_CLEAN.store(false, Ordering::Relaxed);
+        }
     }
     CallNextHookEx(0, n_code, w_param, l_param)
 }
@@ -2223,6 +2234,39 @@ struct GlobalImeState {
     dragging_cand: Option<(i32, i32)>,
     last_fg_exe: String,
     pending_tsf_commits: Vec<String>,
+    /// 滚动标点上下文（最近上屏/直通文本），供智能标点判断全角/半角、引号与括号配对
+    punct_context: SmartPunctuationContext,
+    /// 最近一次已处理的全局鼠标点击时间戳，用户点击宿主其他位置后清空标点上下文避免跨位置误配
+    last_seen_mouse_click_ms: u64,
+}
+
+impl GlobalImeState {
+    /// 若用户用鼠标点击了宿主应用的其他位置（非候选框/状态栏/设置窗），清空滚动标点上下文避免跨位置误配
+    fn sync_punct_context_after_mouse(&mut self) {
+        let global_ms = LAST_GLOBAL_MOUSE_CLICK_MS.load(Ordering::Relaxed);
+        if global_ms != 0 && global_ms != self.last_seen_mouse_click_ms {
+            self.last_seen_mouse_click_ms = global_ms;
+            let own_ms = LAST_OWN_UI_CLICK_MS.load(Ordering::Relaxed);
+            if global_ms.abs_diff(own_ms) > 100 {
+                self.punct_context.clear();
+            }
+        }
+    }
+
+    fn record_passthrough_vk(&mut self, vk: u32, shift: bool, ctrl: bool, alt: bool, caps_on: bool) {
+        self.sync_punct_context_after_mouse();
+        self.punct_context
+            .record_win32_passthrough(vk, shift, ctrl, alt, caps_on);
+    }
+
+    fn record_committed_text(&mut self, text: &str) {
+        self.sync_punct_context_after_mouse();
+        self.punct_context.push_text(text);
+    }
+
+    fn use_chinese_punct_now(&self) -> bool {
+        self.chinese_punct_mode && self.session.active_scene != AppScene::CodeEditor
+    }
 }
 
 /// 真正取消当前组合。焦点丢失/进程切换/停用都必须走这里，而不是手工 clear 三个字段——
@@ -3074,27 +3118,17 @@ fn try_delete_candidate_memory(
     true
 }
 
-/// 中文标点映射（当处于中文模式且开启全角标点时生效）
-fn map_chinese_punctuation(vk: u32, shift: bool) -> Option<&'static str> {
-    match (vk, shift) {
-        (0xBC, false) => Some("，"),
-        (0xBE, false) => Some("。"),
-        (0xBC, true) => Some("《"),
-        (0xBE, true) => Some("》"),
-        (0xBF, true) => Some("？"),
-        (0x31, true) => Some("！"),
-        (0x34, true) => Some("￥"),
-        (0x36, true) => Some("……"),
-        (0xBD, true) => Some("——"),
-        (0xBA, false) => Some("；"),
-        (0xBA, true) => Some("："),
-        (0x39, true) => Some("（"),
-        (0x30, true) => Some("）"),
-        (0xDB, false) => Some("【"),
-        (0xDD, false) => Some("】"),
-        (0xDC, false) => Some("、"),
-        _ => None,
-    }
+/// 上下文感知中文标点解析（数字小数 `3.14`、时间 `12:00`、主机端口 `localhost:8080`、
+/// 文件路径 `C://Users//` / `src/main.rs`、URL 查询串与括号引号自动配对）
+fn resolve_smart_punct(
+    vk: u32,
+    shift: bool,
+    composing: bool,
+    chinese_punct_mode: bool,
+    context_before: &str,
+) -> Option<&'static str> {
+    let ascii = win32_vk_to_punct_ascii(vk, shift, composing)?;
+    Some(smart_chinese_punctuation(ascii, chinese_punct_mode, context_before))
 }
 
 /// 最近一次计算出的候选框热区（由 `sync_ui_windows` 计算，`WM_PAINT` 与鼠标命中测试共用）
@@ -3886,6 +3920,7 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
             if !req.exe_name.is_empty() && req.exe_name != st.last_fg_exe {
                 st.last_fg_exe = req.exe_name.clone();
                 st.session.on_foreground_process_changed(&req.exe_name);
+                st.punct_context.clear();
                 // 换了宿主进程：上一份组合不能跟着进入新输入框。
                 cancel_composition_state(st);
                 reset_candidate_anchor(st);
@@ -3902,6 +3937,7 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                     cancel_composition_state(st);
                     reset_candidate_anchor(st);
                     INPROC_ANCHOR_VALID.store(false, Ordering::Relaxed);
+                    st.punct_context.clear();
                     resp.eaten = false;
                     need_ui_sync = true;
                 }
@@ -3923,19 +3959,21 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                                 resp.eaten = true;
                             } else if vk == 0x09 && st.session.pending_ghost_text.is_some() {
                                 resp.eaten = true;
-                            } else if st.chinese_punct_mode
-                                && st.session.active_scene != AppScene::CodeEditor
-                                && map_chinese_punctuation(vk, req.shift).is_some()
+                            } else if st.use_chinese_punct_now()
+                                && win32_vk_to_punct_ascii(vk, req.shift, false).is_some()
                             {
                                 resp.eaten = true;
                             } else {
                                 resp.eaten = false;
                             }
-                        } else if map_chinese_punctuation(vk, req.shift).is_some() {
+                        } else if win32_vk_to_punct_ascii(vk, req.shift, true).is_some() {
                             resp.eaten = true;
                         } else {
                             let vkey = VirtualKey::from_win32_vk_ex(vk, req.shift, req.ctrl);
                             resp.eaten = !matches!(vkey, VirtualKey::Other(_));
+                        }
+                        if !resp.eaten {
+                            st.record_passthrough_vk(vk, req.shift, req.ctrl, req.alt, caps_on);
                         }
                     }
                 }
@@ -3999,6 +4037,7 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                                         .session
                                         .pick_nova_choice(menu.visible_idx, menu.start, menu.end, from, &text)
                                     {
+                                        st.record_committed_text(&committed_text);
                                         resp.commit_text = committed_text;
                                     }
                                 }
@@ -4032,6 +4071,7 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                                 digit_handled = true;
                             }
                             NovaPanelDigitOutcome::Commit(text) => {
+                                st.record_committed_text(&text);
                                 resp.commit_text = text;
                                 resp.eaten = true;
                                 need_ui_sync = true;
@@ -4065,37 +4105,41 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                                 if let KeyAction::EatAndCommit { committed_text, .. } =
                                     st.session.process_key(VirtualKey::Tab)
                                 {
+                                    st.record_committed_text(&committed_text);
                                     resp.commit_text = committed_text;
                                     resp.eaten = true;
                                     need_ui_sync = true;
                                 }
-                            } else if st.chinese_punct_mode
-                                && st.session.active_scene != AppScene::CodeEditor
-                            {
-                                if let Some(punct) = map_chinese_punctuation(vk, req.shift) {
+                            } else if st.use_chinese_punct_now() {
+                                st.sync_punct_context_after_mouse();
+                                if let Some(punct) = resolve_smart_punct(
+                                    vk,
+                                    req.shift,
+                                    false,
+                                    true,
+                                    st.punct_context.as_str(),
+                                ) {
                                     st.session.pending_ghost_text = None;
+                                    st.punct_context.push_text(punct);
                                     resp.commit_text = punct.to_string();
                                     resp.eaten = true;
                                     need_ui_sync = true;
                                 }
                             }
-                        } else if let Some(punct) = map_chinese_punctuation(vk, req.shift) {
+                        } else if win32_vk_to_punct_ascii(vk, req.shift, true).is_some() {
                             if let KeyAction::EatAndCommit { committed_text, .. } =
                                 st.session.commit_full_sentence()
                             {
-                                let out_punct = if st.chinese_punct_mode {
-                                    punct
-                                } else {
-                                    match vk {
-                                        0xBC => ",",
-                                        0xBE => ".",
-                                        0xBF => "?",
-                                        0x31 => "!",
-                                        0xBA if req.shift => ":",
-                                        0xBA => ";",
-                                        _ => punct,
-                                    }
-                                };
+                                st.record_committed_text(&committed_text);
+                                let out_punct = resolve_smart_punct(
+                                    vk,
+                                    req.shift,
+                                    true,
+                                    st.use_chinese_punct_now(),
+                                    st.punct_context.as_str(),
+                                )
+                                .unwrap_or("");
+                                st.punct_context.push_text(out_punct);
                                 resp.commit_text = format!("{}{}", committed_text, out_punct);
                                 resp.eaten = true;
                                 need_ui_sync = true;
@@ -4108,6 +4152,7 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                                     need_ui_sync = true;
                                 }
                                 KeyAction::EatAndCommit { committed_text, .. } => {
+                                    st.record_committed_text(&committed_text);
                                     resp.commit_text = committed_text;
                                     resp.eaten = true;
                                     need_ui_sync = true;
@@ -4117,6 +4162,9 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                                 }
                             }
                         }
+                    }
+                    if !resp.eaten {
+                        st.record_passthrough_vk(vk, req.shift, req.ctrl, req.alt, caps_on);
                     }
                 }
                 "key_up" => {
@@ -4130,6 +4178,7 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                             st.shift_tap_armed = false;
                             let act = st.session.process_key(VirtualKey::Shift);
                             if let KeyAction::EatAndCommit { committed_text, .. } = act {
+                                st.record_committed_text(&committed_text);
                                 resp.commit_text = committed_text;
                             }
                             resp.eaten = false;
@@ -4466,6 +4515,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
             if !fg_exe.is_empty() && fg_exe != st.last_fg_exe {
                 st.last_fg_exe = fg_exe.clone();
                 st.session.on_foreground_process_changed(&fg_exe);
+                st.punct_context.clear();
                 // 换宿主后旧组合和旧锚点一起失效；否则候选内容会跨程序残留。
                 cancel_composition_state(st);
                 reset_candidate_anchor(st);
@@ -4481,13 +4531,15 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 st.eaten_vks[vk as usize] = true;
                 eat_key = true;
             } else if alt || win_key || (ctrl && !matches!(vk, 0x25 | 0x27)) {
-                // 带有 Ctrl/Alt/Win 的快捷键（除 Ctrl+Left/Right 音节跳动外）全部原样放行
+                // 带有 Ctrl/Alt/Win 的快捷键（除 Ctrl+Left/Right 音节跳动外）全部原样放行并重置标点上下文
+                st.punct_context.clear();
                 if need_cancel_sync {
                     sync_ui_windows();
                 }
                 return CallNextHookEx(0, n_code, w_param, l_param);
             } else if st.session.english_passthrough_mode || caps_on {
-                // 英文直通模式或大写锁定开启时，直接放行
+                // 英文直通模式或大写锁定开启时，记录直通字符（供切回中文后智能标点感知前文）并放行
+                st.record_passthrough_vk(vk, shift, ctrl, alt, caps_on);
                 if need_cancel_sync {
                     sync_ui_windows();
                 }
@@ -4530,41 +4582,51 @@ unsafe extern "system" fn low_level_keyboard_proc(
                         if let KeyAction::EatAndCommit { committed_text, .. } =
                             st.session.process_key(VirtualKey::Tab)
                         {
+                            st.record_committed_text(&committed_text);
                             text_to_send = Some(committed_text);
                             st.eaten_vks[vk as usize] = true;
                             eat_key = true;
                         }
-                    } else if st.chinese_punct_mode && st.session.active_scene != AppScene::CodeEditor {
-                        // 中文标点直接转换
-                        if let Some(punct) = map_chinese_punctuation(vk, shift) {
+                    } else if st.use_chinese_punct_now() {
+                        // 中文标点直接转换（上下文感知智能标点）
+                        st.sync_punct_context_after_mouse();
+                        if let Some(punct) = resolve_smart_punct(
+                            vk,
+                            shift,
+                            false,
+                            true,
+                            st.punct_context.as_str(),
+                        ) {
                             st.session.pending_ghost_text = None;
+                            st.punct_context.push_text(punct);
                             text_to_send = Some(punct.to_string());
                             st.eaten_vks[vk as usize] = true;
                             eat_key = true;
+                        } else {
+                            st.session.pending_ghost_text = None;
+                            st.record_passthrough_vk(vk, shift, ctrl, alt, caps_on);
                         }
                     } else {
                         st.session.pending_ghost_text = None;
+                        st.record_passthrough_vk(vk, shift, ctrl, alt, caps_on);
                     }
                 } else {
                     // 当前正在拼写拼音 (composing == true)：
                     // 若敲击常用句末标点 (，。？！；：)，自动将首选整句连同标点一并上屏！
-                    if let Some(punct) = map_chinese_punctuation(vk, shift) {
+                    if win32_vk_to_punct_ascii(vk, shift, true).is_some() {
                         if let KeyAction::EatAndCommit { committed_text, .. } =
                             st.session.commit_full_sentence()
                         {
-                            let out_punct = if st.chinese_punct_mode {
-                                punct
-                            } else {
-                                match vk {
-                                    0xBC => ",",
-                                    0xBE => ".",
-                                    0xBF => "?",
-                                    0x31 => "!",
-                                    0xBA if shift => ":",
-                                    0xBA => ";",
-                                    _ => punct,
-                                }
-                            };
+                            st.record_committed_text(&committed_text);
+                            let out_punct = resolve_smart_punct(
+                                vk,
+                                shift,
+                                true,
+                                st.use_chinese_punct_now(),
+                                st.punct_context.as_str(),
+                            )
+                            .unwrap_or("");
+                            st.punct_context.push_text(out_punct);
                             text_to_send = Some(format!("{}{}", committed_text, out_punct));
                             st.eaten_vks[vk as usize] = true;
                             eat_key = true;
@@ -4582,11 +4644,14 @@ unsafe extern "system" fn low_level_keyboard_proc(
                                 eat_key = true;
                             }
                             KeyAction::EatAndCommit { committed_text, .. } => {
+                                st.record_committed_text(&committed_text);
                                 text_to_send = Some(committed_text);
                                 st.eaten_vks[vk as usize] = true;
                                 eat_key = true;
                             }
-                            KeyAction::PassThrough => {}
+                            KeyAction::PassThrough => {
+                                st.record_passthrough_vk(vk, shift, ctrl, alt, caps_on);
+                            }
                         }
                     }
                 }
@@ -5148,6 +5213,7 @@ unsafe extern "system" fn wnd_proc_cand(
             0
         }
         WM_LBUTTONDOWN => {
+            LAST_OWN_UI_CLICK_MS.store(mono_ms(), Ordering::Relaxed);
             let x = (l_param & 0xFFFF) as i16 as i32;
             let y = ((l_param >> 16) & 0xFFFF) as i16 as i32;
             let mut text_to_send: Option<String> = None;
@@ -5749,6 +5815,7 @@ unsafe extern "system" fn wnd_proc_status(
             0
         }
         WM_LBUTTONDOWN => {
+            LAST_OWN_UI_CLICK_MS.store(mono_ms(), Ordering::Relaxed);
             let x = (l_param & 0xFFFF) as i16 as i32;
             let y = ((l_param >> 16) & 0xFFFF) as i16 as i32;
             let zone = hit_test_status(x, y);
@@ -8937,6 +9004,7 @@ unsafe extern "system" fn wnd_proc_settings(
             0
         }
         WM_LBUTTONDOWN => {
+            LAST_OWN_UI_CLICK_MS.store(mono_ms(), Ordering::Relaxed);
             let x = to_logical((l_param & 0xFFFF) as i16 as i32);
             let y = to_logical(((l_param >> 16) & 0xFFFF) as i16 as i32);
             if let Some(idx) = nav_hit(x, y) {
@@ -10287,6 +10355,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             dragging_cand: None,
             last_fg_exe: String::new(),
             pending_tsf_commits: Vec::new(),
+            punct_context: SmartPunctuationContext::new(),
+            last_seen_mouse_click_ms: 0,
         });
 
         let h_instance = GetModuleHandleW(null());
