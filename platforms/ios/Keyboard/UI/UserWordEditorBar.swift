@@ -402,7 +402,8 @@ private final class CaseModeControl: UIControl {
     var onSelect: ((UserWordDraft.CaseMode) -> Void)?
 
     private var buttons: [UIButton] = []
-    private var selected: UserWordDraft.CaseMode?
+    /// 不要叫 `selected`：那是 UIControl 从父类继承的 Bool 属性，类型不同无法覆盖。
+    private var selectedMode: UserWordDraft.CaseMode?
     private var landscape = false
 
     private static let titles = ["aa", "Aa", "AA"]
@@ -435,7 +436,7 @@ private final class CaseModeControl: UIControl {
     }
 
     func apply(selected: UserWordDraft.CaseMode?, landscape: Bool) {
-        self.selected = selected
+        self.selectedMode = selected
         if self.landscape != landscape {
             self.landscape = landscape
             for button in buttons {
@@ -448,7 +449,7 @@ private final class CaseModeControl: UIControl {
 
     private func refreshColors() {
         for (index, button) in buttons.enumerated() {
-            let isOn = selected?.rawValue == index
+            let isOn = selectedMode?.rawValue == index
             button.backgroundColor = isOn ? KeyboardTheme.panelCardActive : .clear
             button.setTitleColor(isOn ? KeyboardTheme.pinnedText : KeyboardTheme.secondaryText, for: .normal)
             button.accessibilityTraits = isOn ? [.button, .selected] : [.button]

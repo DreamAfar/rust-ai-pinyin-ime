@@ -1,5 +1,11 @@
 import Foundation
 
+/// Nova 加载本来就在后台队列上调用引擎；用 `@unchecked Sendable` 盒子把这个既有约定写清楚，
+/// 避免在 `@Sendable` 闭包里直接捕获非 Sendable 的引擎实例。
+private struct NovaEngineBox: @unchecked Sendable {
+    weak var engine: IMEEngine?
+}
+
 /// 按 IMESettings.aiMode 把 AI 选词接到引擎上：
 /// - .apple：键盘每次出现时（apply）看一次 Apple 端侧模型能不能用。能用就由 AppleModelChooser 回答
 ///   engine.onChoiceRequest，并预热；用不了（设备或地区不支持、Apple 智能没开、模型没准备好）而设置里选了
@@ -372,12 +378,13 @@ final class AIController {
         // 同时给 .local 的异步卸载和上一轮卸载留出释放时间（回退候选不再重复等冷启动延迟）。
         let delay = index == 0 ? initialDelay : 0
 
-        // 后台检查可用内存，不够就短暂重试几次（等旧模型释放），仍不够才降级到下一个候选。
-        // 重试在 global 队列上做，不占主线程；每次都核对代次与当前设置，切走后立即停。
+        // 内存检查与状态判定留在主线程（都是轻量调用），真正耗时的引擎加载才丢到后台队列；
+        // 每次重试都重新核对代次与当前设置，切走后立即停。
         func checkMemoryAndLoad(_ attempt: Int) {
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay + Double(attempt) * 0.3) {
-                [weak self, weak engine] in
-                guard let self, let engine else { return }
+            Task { @MainActor [weak self] in
+                let wait = delay + Double(attempt) * 0.3
+                try? await Task.sleep(for: .milliseconds(Int(wait * 1000)))
+                guard let self else { return }
                 guard self.novaGeneration == generation, self.settings.aiMode == .nova else { return }
                 // 等待期间设置里换了模型：这次加载作废，新的 apply 会按新选择重新调度
                 guard self.novaChain(self.settings.novaModelID).first?.id == preferred.id else { return }
@@ -391,53 +398,58 @@ final class AIController {
                     if attempt < 3 {
                         checkMemoryAndLoad(attempt + 1)
                     } else {
-                        DispatchQueue.main.async {
-                            guard self.novaGeneration == generation, self.settings.aiMode == .nova,
-                                  self.novaChain(self.settings.novaModelID).first?.id == preferred.id else { return }
-                            self.fallbackNova(.lowMemory, chain: chain, index: index, preferred: preferred,
-                                              engine: engine, generation: generation)
-                        }
+                        self.fallbackNova(.lowMemory, chain: chain, index: index, preferred: preferred,
+                                          engine: engine, generation: generation)
                     }
                     return
                 }
                 KeyboardTrace.event("nova.loadStart",
                                     "model=\(model.id) attempt=\(attempt) avail=\(available >> 20)MiB reuse=\(reuseCached)")
-                do {
-                    // beamWidth 传 0：Rust 默认 20（与 PC 统一，保证两端候选一致）。
-                    let start = KeyboardTrace.now
-                    if engine.isNovaLoaded { engine.unloadNovaModel() }
-                    try engine.loadNovaModel(model: urls.model, charmap: urls.charmap, beamWidth: 0)
-                    let ok = engine.isNovaLoaded
-                    KeyboardTrace.event("nova.loadFinished",
-                                        "model=\(model.id) loaded=\(ok) \(KeyboardTrace.ms(since: start))ms")
-                    DispatchQueue.main.async {
-                        guard self.novaGeneration == generation, self.settings.aiMode == .nova,
-                              self.novaChain(self.settings.novaModelID).first?.id == preferred.id else {
-                            // 期间切了模式 / 换了模型：没有新的 Nova 加载接手时卸掉多余 backend；
-                            // 若新的加载仍在进行（state == .loading），由新加载自己先卸再装，
-                            // 这里不能抢着卸载，否则会把新加载刚装好的模型卸掉
-                            if ok, self.novaState != .loading { engine.unloadNovaModel() }
-                            return
+                // 引擎装箱后再跨线程；后台只做加载，结果回主线程提交（主线程状态在主线程闭包里现读）。
+                let engineBox = NovaEngineBox(engine: engine)
+                DispatchQueue.global(qos: .userInitiated).async {
+                    guard let engine = engineBox.engine else { return }
+                    do {
+                        // beamWidth 传 0：Rust 默认 20（与 PC 统一，保证两端候选一致）。
+                        let start = KeyboardTrace.now
+                        if engine.isNovaLoaded { engine.unloadNovaModel() }
+                        try engine.loadNovaModel(model: urls.model, charmap: urls.charmap, beamWidth: 0)
+                        let ok = engine.isNovaLoaded
+                        KeyboardTrace.event("nova.loadFinished",
+                                            "model=\(model.id) loaded=\(ok) \(KeyboardTrace.ms(since: start))ms")
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            guard let engine = engineBox.engine else { return }
+                            guard self.novaGeneration == generation, self.settings.aiMode == .nova,
+                                  self.novaChain(self.settings.novaModelID).first?.id == preferred.id else {
+                                // 期间切了模式 / 换了模型：没有新的 Nova 加载接手时卸掉多余 backend；
+                                // 若新的加载仍在进行（state == .loading），由新加载自己先卸再装，
+                                // 这里不能抢着卸载，否则会把新加载刚装好的模型卸掉
+                                if ok, self.novaState != .loading { engine.unloadNovaModel() }
+                                return
+                            }
+                            if ok {
+                                self.clearNovaRetryState()
+                                self.loadedNovaModelID = model.id
+                                self.attemptedNovaModelID = model.id
+                                self.novaFallbackFromID = model.id == preferred.id ? nil : preferred.id
+                                self.novaState = .loaded
+                                self.statusChanged()
+                            } else {
+                                self.fallbackNova(.loadFailed, chain: chain, index: index, preferred: preferred,
+                                                  engine: engine, generation: generation)
+                            }
                         }
-                        if ok {
-                            self.clearNovaRetryState()
-                            self.loadedNovaModelID = model.id
-                            self.attemptedNovaModelID = model.id
-                            self.novaFallbackFromID = model.id == preferred.id ? nil : preferred.id
-                            self.novaState = .loaded
-                            self.statusChanged()
-                        } else {
+                    } catch {
+                        KeyboardTrace.event("nova.loadFailed", "model=\(model.id) \(error.localizedDescription)")
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            guard let engine = engineBox.engine else { return }
+                            guard self.novaGeneration == generation, self.settings.aiMode == .nova,
+                                  self.novaChain(self.settings.novaModelID).first?.id == preferred.id else { return }
                             self.fallbackNova(.loadFailed, chain: chain, index: index, preferred: preferred,
                                               engine: engine, generation: generation)
                         }
-                    }
-                } catch {
-                    KeyboardTrace.event("nova.loadFailed", "model=\(model.id) \(error.localizedDescription)")
-                    DispatchQueue.main.async {
-                        guard self.novaGeneration == generation, self.settings.aiMode == .nova,
-                              self.novaChain(self.settings.novaModelID).first?.id == preferred.id else { return }
-                        self.fallbackNova(.loadFailed, chain: chain, index: index, preferred: preferred,
-                                          engine: engine, generation: generation)
                     }
                 }
             }

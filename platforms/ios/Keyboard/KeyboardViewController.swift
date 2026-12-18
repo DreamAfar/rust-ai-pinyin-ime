@@ -32,6 +32,8 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private var voiceStorage: VoiceInputController?
+    /// 编码行与候选栏共用栅格、滚动联动，只绑一次。
+    private var novaScrollSyncBound = false
     private lazy var voicePolisher = AppleVoicePolisher()
     private var voice: VoiceInputController {
         if let existing = voiceStorage { return existing }
@@ -1677,7 +1679,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
     /// 把宿主的 `selectAll:` 标准编辑动作转过去。宿主自己的编辑菜单实现了才有反应，多数 App 不实现。
     /// 转完必须读一次 `selectedText` 确认，不能因为「perform 没报错」就当成选上了。
     private func forwardSelectAllAction() -> Bool {
-        let selector = Selector(("selectAll:"))
+        let selector = #selector(UIResponderStandardEditActions.selectAll(_:))
         if let object = textDocumentProxy as? NSObject, object.responds(to: selector) {
             _ = object.perform(selector, with: nil)
             if !(textDocumentProxy.selectedText ?? "").isEmpty {
@@ -1962,8 +1964,6 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
                 rootView.strip.alignedChipWidths)
     }
 
-    /// 编码行与候选栏共用栅格、滚动联动，只绑一次。
-    private var novaScrollSyncBound = false
     private func bindNovaScrollSyncIfNeeded() {
         guard !novaScrollSyncBound else { return }
         novaScrollSyncBound = true

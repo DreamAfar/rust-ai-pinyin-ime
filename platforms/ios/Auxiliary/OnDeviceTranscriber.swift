@@ -1,6 +1,12 @@
-import AVFAudio
+@preconcurrency import AVFAudio
 import Foundation
 import Speech
+
+/// `AVAudioConverter.convert` 的输入块是 `@Sendable`，而 `AVAudioPCMBuffer` 不是 Sendable。
+/// 这里只在回调内同步读取 buffer，不会跨线程保留，显式装箱把这一约定写清楚。
+private struct UncheckedAudioBufferBox: @unchecked Sendable {
+    let buffer: AVAudioPCMBuffer
+}
 
 /// Apple Speech 框架（iOS 26+）本地端侧流式转写器。
 ///
@@ -268,6 +274,7 @@ final class OnDeviceTranscriber {
 
         var fed = false
         var error: NSError?
+        let inputBuffer = UncheckedAudioBufferBox(buffer: inBuffer)
         let status = converter.convert(to: outBuffer, error: &error) { _, outStatus in
             if fed {
                 outStatus.pointee = .noDataNow
@@ -275,7 +282,7 @@ final class OnDeviceTranscriber {
             }
             fed = true
             outStatus.pointee = .haveData
-            return inBuffer
+            return inputBuffer.buffer
         }
 
         if status != .error && outBuffer.frameLength > 0 {
