@@ -303,6 +303,12 @@ final class KeyboardViewController: UIInputViewController {
             self.render()
         }
         rootView.toolbar.onDismiss = { [weak self] in self?.dismissKeyboard() }
+        rootView.toolbar.onSelectIdlePrediction = { [weak self] word in
+            guard let self else { return }
+            self.ensureSettingsLoaded()
+            self.feedback.keyDown()
+            self.input.commitIdlePrediction(word)
+        }
 
         registerForTraitChanges([UITraitHorizontalSizeClass.self, UITraitVerticalSizeClass.self]) { (self: Self, _) in
             guard self.isViewLoaded else { return }
@@ -491,7 +497,10 @@ final class KeyboardViewController: UIInputViewController {
             let engineStart = KeyboardTrace.now
             self.ensureEngineAndAI(deferColdLocalLoad: true)
             let engineMs = KeyboardTrace.ms(since: engineStart)
-            if postureChanged || self.rootView.keyboard.config.nineKey != self.input.isT9ModeActive || self.rootView.unfoldedNineKey {
+            if postureChanged
+                || self.rootView.keyboard.config.nineKey != self.input.isT9ModeActive
+                || self.rootView.unfoldedNineKey
+                || self.settings.portraitIdleNextWordBar {
                 self.render()
             }
             if self.pendingCompositions.mayHaveEntries {
@@ -508,10 +517,19 @@ final class KeyboardViewController: UIInputViewController {
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         let shown = "shownFor=\(KeyboardTrace.ms(since: appearStartedAt))ms"
-        if let latency = input.takeLatencySummary() {
+        let report = input.takeLatencyReport()
+        if let latency = report.summary {
             KeyboardTrace.event("disappear.will", "\(shown) \(latency)")
         } else {
             KeyboardTrace.event("disappear.will", shown)
+        }
+        if report.stats.hasActivity {
+            KeyboardTrace.saveDiagnostics(
+                report.stats.makeSnapshot(
+                    lexiconKind: diagnosticsLexiconLabel,
+                    aiRoute: diagnosticsAIRouteLabel
+                )
+            )
         }
         isVisible = false
         appearSetupPending = false
@@ -836,6 +854,7 @@ final class KeyboardViewController: UIInputViewController {
             rootView.symbolPanel.apply(.init(category: symbolCategory, isLocked: isSymbolPanelLocked, landscape: landscape))
         }
         if unfoldedNineKey && !showSettings && !showSymbols && !voiceActive {
+            rootView.toolbar.setIdlePredictions([])
             if composing {
                 rootView.t9CandidatePanel.apply(
                     .composing(
@@ -849,6 +868,22 @@ final class KeyboardViewController: UIInputViewController {
                 input.refreshIdlePredictions()
                 rootView.t9CandidatePanel.apply(.idle(words: input.idlePredictions), landscape: landscape)
             }
+        } else {
+            let showPortraitIdlePredictions = settings.portraitIdleNextWordBar
+                && !composing
+                && !voiceActive
+                && !showSettings
+                && !showSymbols
+                && chinese
+                && !rootView.keyboard.isTrackpadActive
+                && voiceNotice == nil
+                && lexiconNote == nil
+            if showPortraitIdlePredictions {
+                input.refreshIdlePredictions(limit: 16)
+                rootView.toolbar.setIdlePredictions(input.idlePredictions)
+            } else {
+                rootView.toolbar.setIdlePredictions([])
+            }
         }
     }
 
@@ -859,6 +894,33 @@ final class KeyboardViewController: UIInputViewController {
         case .downloaded, .bundledFull: return nil
         case .fallback: return "基础词库，打开 AI 拼音 App 下载完整词库"
         case nil: return "还没有中文词库，打开 AI 拼音 App 下载"
+        }
+    }
+
+    private var diagnosticsLexiconLabel: String {
+        switch input.engineLexicon {
+        case .downloaded: return "完整词库（已下载）"
+        case .bundledFull: return "完整词库（内置）"
+        case .fallback: return "基础词库"
+        case nil: return "未加载"
+        }
+    }
+
+    private var diagnosticsAIRouteLabel: String {
+        switch settings.aiMode {
+        case .off:
+            return "仅规则"
+        case .apple:
+            if aiStorage?.chooser.knownAvailability == true {
+                return "Apple 智能"
+            }
+            return aiStatus.isEmpty ? "Apple 智能" : aiStatus
+        case .local:
+            let model = ModelCatalog.find(settings.localModelID) ?? ModelCatalog.all.first(where: \.isDownloaded)
+            if let model, model.isDownloaded {
+                return "本地模型（\(model.title)）"
+            }
+            return "本地模型（未下载）"
         }
     }
 
@@ -1165,6 +1227,8 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
             } else {
                 settings.splitUnfoldedKeyboard.toggle()
             }
+        case .idlePrediction:
+            settings.portraitIdleNextWordBar.toggle()
         case .emoji:
             settings.emojiCandidates.toggle()
         case .typoCorrection:

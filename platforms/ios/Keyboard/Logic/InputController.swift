@@ -203,12 +203,18 @@ final class InputController {
         setView(.idle)
     }
 
+    /// 取出并清空本次键盘显示周期的匿名聚合按键与 AI 耗时报告（供 `viewWillDisappear` 写日志与诊断快照）
+    func takeLatencyReport() -> (summary: String?, stats: KeyboardTrace.KeystrokeLatencyStats) {
+        aiRequestedAt = nil
+        let snapshot = latencyStats
+        let summary = snapshot.summary()
+        latencyStats.reset()
+        return (summary, snapshot)
+    }
+
     /// 取出并清空本次键盘显示周期的匿名聚合按键与 AI 耗时摘要（供 `viewWillDisappear` 写入 `KeyboardTrace`）
     func takeLatencySummary() -> String? {
-        aiRequestedAt = nil
-        let summary = latencyStats.summary()
-        latencyStats.reset()
-        return summary
+        takeLatencyReport().summary
     }
 
     // MARK: - 按键
@@ -349,7 +355,12 @@ final class InputController {
     }
 
     func space() {
+        let wasComposing = engine?.isComposing ?? false
+        let aiReady = wasComposing ? (!(engine?.aiPending ?? false) && !pendingAIRefresh) : false
         send(.space) { insert(" ") }
+        if wasComposing, engine?.isComposing != true {
+            latencyStats.recordSpaceCommit(aiReady: aiReady)
+        }
     }
 
     func returnKey() {

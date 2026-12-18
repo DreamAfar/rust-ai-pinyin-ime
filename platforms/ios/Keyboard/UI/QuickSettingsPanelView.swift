@@ -2,6 +2,7 @@ import UIKit
 
 enum QuickSettingsToggle: CaseIterable {
     case splitKeyboard
+    case idlePrediction
     case emoji
     case typoCorrection
     case keyClickSound
@@ -39,6 +40,7 @@ final class QuickSettingsPanelView: UIView {
     private let offCard = ModeCardButton()
 
     private let splitTile = ToggleTileButton()
+    private let idlePredictionTile = ToggleTileButton()
     private let emojiTile = ToggleTileButton()
     private let typoTile = ToggleTileButton()
     private let soundTile = ToggleTileButton()
@@ -75,6 +77,7 @@ final class QuickSettingsPanelView: UIView {
 
         let togglePairs: [(ToggleTileButton, QuickSettingsToggle)] = [
             (splitTile, .splitKeyboard),
+            (idlePredictionTile, .idlePrediction),
             (emojiTile, .emoji),
             (typoTile, .typoCorrection),
             (soundTile, .keyClickSound),
@@ -166,7 +169,9 @@ final class QuickSettingsPanelView: UIView {
     }
 
     func apply(_ newState: State) {
-        let layoutChanged = newState.landscape != state.landscape || newState.isUnfolded != state.isUnfolded
+        let layoutChanged = newState.landscape != state.landscape
+            || newState.isUnfolded != state.isUnfolded
+            || newState.settings.keyboardLayout != state.settings.keyboardLayout
         state = newState
         let s = newState.settings
         let compact = newState.landscape
@@ -214,6 +219,19 @@ final class QuickSettingsPanelView: UIView {
                     compact: compact
                 )
             }
+        }
+
+        let hideIdlePredictionTile = newState.isUnfolded && s.keyboardLayout == .nineKey
+        idlePredictionTile.isHidden = hideIdlePredictionTile
+        if !hideIdlePredictionTile {
+            idlePredictionTile.configure(
+                icon: "text.word.spacing",
+                title: "空闲联想",
+                subtitle: s.portraitIdleNextWordBar ? "已开启" : "已关闭",
+                isOn: s.portraitIdleNextWordBar,
+                dimmed: false,
+                compact: compact
+            )
         }
 
         emojiTile.configure(
@@ -370,15 +388,21 @@ final class QuickSettingsPanelView: UIView {
         }
         localModelLinkHost?.viewController.view.frame = localCard.frame
 
-        // 第二行：常用开关磁贴（展开内屏时额外展示「分离键盘」）
-        let tiles = state.isUnfolded
-            ? [splitTile, emojiTile, typoTile, soundTile, hapticsTile]
-            : [emojiTile, typoTile, soundTile, hapticsTile]
+        // 第二行：常用开关磁贴（展开内屏时额外展示「分离键盘 / 九宫格位置」；展开九宫格左侧已常驻联想面板故不重复显示「空闲联想」）
+        let tiles: [ToggleTileButton]
+        if state.isUnfolded {
+            tiles = state.settings.keyboardLayout == .nineKey
+                ? [splitTile, emojiTile, typoTile, soundTile, hapticsTile]
+                : [splitTile, idlePredictionTile, emojiTile, typoTile, soundTile, hapticsTile]
+        } else {
+            tiles = [idlePredictionTile, emojiTile, typoTile, soundTile, hapticsTile]
+        }
+        let tileGap: CGFloat = (!state.isUnfolded && tiles.count >= 5) ? 6 : colGap
         let tileY = topPad + aiHeight + rowGap
         let tileCount = CGFloat(tiles.count)
-        let tileWidth = max(0, floor((contentWidth - (tileCount - 1) * colGap) / tileCount))
+        let tileWidth = max(0, floor((contentWidth - (tileCount - 1) * tileGap) / tileCount))
         for (idx, tile) in tiles.enumerated() {
-            let x = padX + CGFloat(idx) * (tileWidth + colGap)
+            let x = padX + CGFloat(idx) * (tileWidth + tileGap)
             let w = idx == tiles.count - 1 ? max(0, padX + contentWidth - x) : tileWidth
             tile.frame = CGRect(x: x, y: tileY, width: w, height: toggleHeight)
         }

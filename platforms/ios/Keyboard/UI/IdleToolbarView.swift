@@ -21,6 +21,7 @@ final class IdleToolbarView: UIView {
     var onToggleVoice: (() -> Void)?
     var onToggleSplit: (() -> Void)?
     var onDismiss: (() -> Void)?
+    var onSelectIdlePrediction: ((String) -> Void)?
 
     private var isPanelOpen = false
     private var showsVoiceButton = false
@@ -28,6 +29,11 @@ final class IdleToolbarView: UIView {
     private var unfoldedAccessory: UnfoldedAccessory = .hidden
     private var normalStatus = ""
     private var panelNotice: String?
+    private var idlePredictions: [String] = []
+    /// 仅在开启「空闲态显示下一词联想」且有词可展时按需创建，关闭状态下零冷启动视图开销
+    private var predictionScrollView: TouchCancellingScrollView?
+    private static let predictionFont = UIFont.systemFont(ofSize: 16, weight: .regular)
+    private var predictionButtons: [SafeHitButton] = []
 
     var horizontalInset: CGFloat = 0 {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
@@ -104,6 +110,69 @@ final class IdleToolbarView: UIView {
         applyAppearance()
     }
 
+    /// 设置直板/常规空闲态顶栏的下一词联想列表；传空数组时恢复展示原状态文字
+    func setIdlePredictions(_ words: [String]) {
+        guard words != idlePredictions else { return }
+        idlePredictions = words
+        rebuildPredictionButtonsIfNeeded()
+        updateMiddleVisibility()
+        setNeedsLayout()
+    }
+
+    private func ensurePredictionScrollView() -> TouchCancellingScrollView {
+        if let existing = predictionScrollView { return existing }
+        let scroll = TouchCancellingScrollView()
+        scroll.showsHorizontalScrollIndicator = false
+        scroll.showsVerticalScrollIndicator = false
+        scroll.alwaysBounceHorizontal = true
+        scroll.delaysContentTouches = false
+        scroll.accessibilityIdentifier = "idlePredictionScroll"
+        addSubview(scroll)
+        predictionScrollView = scroll
+        return scroll
+    }
+
+    private func rebuildPredictionButtonsIfNeeded() {
+        guard !idlePredictions.isEmpty else {
+            for btn in predictionButtons { btn.isHidden = true }
+            return
+        }
+        let scroll = ensurePredictionScrollView()
+        while predictionButtons.count < idlePredictions.count {
+            let button = SafeHitButton(type: .system)
+            button.titleLabel?.font = Self.predictionFont
+            button.setTitleColor(KeyboardTheme.keyText, for: .normal)
+            button.backgroundColor = KeyboardTheme.panelCard
+            button.layer.cornerRadius = 8
+            button.layer.cornerCurve = .continuous
+            let idx = predictionButtons.count
+            button.addAction(UIAction { [weak self] _ in
+                guard let self, idx < self.idlePredictions.count else { return }
+                self.onSelectIdlePrediction?(self.idlePredictions[idx])
+            }, for: .touchUpInside)
+            scroll.addSubview(button)
+            predictionButtons.append(button)
+        }
+        for (idx, button) in predictionButtons.enumerated() {
+            if idx < idlePredictions.count {
+                let word = idlePredictions[idx]
+                button.isHidden = false
+                button.setTitle(word, for: .normal)
+                button.accessibilityLabel = word
+                button.accessibilityIdentifier = "idlePrediction-\(idx)"
+            } else {
+                button.isHidden = true
+            }
+        }
+        scroll.setContentOffset(.zero, animated: false)
+    }
+
+    private func updateMiddleVisibility() {
+        let showPredictions = !isPanelOpen && !idlePredictions.isEmpty
+        statusLabel.isHidden = showPredictions
+        predictionScrollView?.isHidden = !showPredictions
+    }
+
     private func applyAppearance() {
         if isPanelOpen {
             settingsButton.setImage(KeyboardSymbolCache.image(named: "chevron.left", pointSize: 16), for: .normal)
@@ -161,6 +230,7 @@ final class IdleToolbarView: UIView {
             statusLabel.font = .systemFont(ofSize: 13, weight: .regular)
             statusLabel.textColor = KeyboardTheme.secondaryText
         }
+        updateMiddleVisibility()
         setNeedsLayout()
     }
 
@@ -211,12 +281,29 @@ final class IdleToolbarView: UIView {
             voiceButton.frame = .zero
         }
         let labelX = settingsButton.frame.maxX + 4
-        statusLabel.frame = CGRect(
+        let middleRect = CGRect(
             x: labelX,
             y: 0,
             width: max(0, trailingLimitX - labelX - 8),
             height: bounds.height
         )
+        statusLabel.frame = middleRect
+        if let scroll = predictionScrollView, !scroll.isHidden {
+            scroll.frame = middleRect
+            let pillH = max(24, min(32, bounds.height - 10))
+            let pillY = floor((bounds.height - pillH) / 2)
+            let gap: CGFloat = 6
+            var x: CGFloat = 0
+            for idx in 0..<idlePredictions.count where idx < predictionButtons.count {
+                let btn = predictionButtons[idx]
+                btn.bottomDeadZone = deadZone > 0 ? 3 : 0
+                let textW = ceil((idlePredictions[idx] as NSString).size(withAttributes: [.font: Self.predictionFont]).width)
+                let w = max(38, textW + 20)
+                btn.frame = CGRect(x: x, y: pillY, width: w, height: pillH)
+                x += w + gap
+            }
+            scroll.contentSize = CGSize(width: max(0, x - gap), height: middleRect.height)
+        }
     }
 }
 

@@ -90,14 +90,27 @@ enum KeyboardTrace {
         Int(((now - start) * 1000).rounded())
     }
 
+    /// 异步写入本机匿名诊断快照（仅含词库/AI 路由与纯数字耗时统计，不含任何输入内容）
+    static func saveDiagnostics(_ snapshot: DiagnosticsSnapshot) {
+        fileQueue.async {
+            DiagnosticsSnapshot.save(snapshot)
+        }
+    }
+
     /// 单次键盘呼出会话内的匿名按键解码耗时与异步 AI 等待耗时统计（环形定长样本，绝不记录任何输入文本、拼音或候选词）
     struct KeystrokeLatencyStats {
         static let maxSamples = 512
 
         private(set) var totalKeystrokes = 0
         private(set) var totalAIWaits = 0
+        private(set) var spaceCommits = 0
+        private(set) var spaceHitRefreshed = 0
         private var decodeSamplesMs: [Double] = []
         private var aiWaitSamplesMs: [Double] = []
+
+        var hasActivity: Bool {
+            totalKeystrokes > 0 || totalAIWaits > 0 || spaceCommits > 0
+        }
 
         mutating func recordDecode(ms: Double) {
             guard ms.isFinite else { return }
@@ -121,10 +134,18 @@ enum KeyboardTrace {
             }
         }
 
+        /// 记录一次中文组合态空格上屏时异步 AI 重排是否已就绪（空格本身始终零阻塞）
+        mutating func recordSpaceCommit(aiReady: Bool) {
+            spaceCommits += 1
+            if aiReady {
+                spaceHitRefreshed += 1
+            }
+        }
+
         /// 生成聚合耗时摘要（如 `keys=12 decode=p50:0.9/p95:2.1/max:3.4ms aiWait=n:5,p50:38/p95:82/max:105ms`）；
         /// 本次会话无中文解码按键且无 AI 等待时返回 nil
         func summary() -> String? {
-            guard totalKeystrokes > 0 || totalAIWaits > 0 else { return nil }
+            guard hasActivity else { return nil }
             var parts: [String] = []
             if let d = Self.percentiles(decodeSamplesMs) {
                 parts.append(String(format: "keys=%d decode=p50:%.1f/p95:%.1f/max:%.1fms", totalKeystrokes, d.p50, d.p95, d.max))
@@ -132,12 +153,35 @@ enum KeyboardTrace {
             if let a = Self.percentiles(aiWaitSamplesMs) {
                 parts.append(String(format: "aiWait=n:%d,p50:%.0f/p95:%.0f/max:%.0fms", totalAIWaits, a.p50, a.p95, a.max))
             }
+            if spaceCommits > 0 {
+                parts.append("spaceReady=\(spaceHitRefreshed)/\(spaceCommits)")
+            }
             return parts.isEmpty ? nil : parts.joined(separator: " ")
+        }
+
+        func makeSnapshot(lexiconKind: String, aiRoute: String, at date: Date = Date()) -> DiagnosticsSnapshot {
+            let d = Self.percentiles(decodeSamplesMs)
+            let a = Self.percentiles(aiWaitSamplesMs)
+            return DiagnosticsSnapshot(
+                updatedAt: date,
+                lexiconKind: lexiconKind,
+                aiRoute: aiRoute,
+                totalKeystrokes: totalKeystrokes,
+                decodeP50Ms: d?.p50,
+                decodeP95Ms: d?.p95,
+                totalAIWaits: totalAIWaits,
+                aiWaitP50Ms: a?.p50,
+                aiWaitP95Ms: a?.p95,
+                spaceCommits: spaceCommits,
+                spaceHitRefreshed: spaceHitRefreshed
+            )
         }
 
         mutating func reset() {
             totalKeystrokes = 0
             totalAIWaits = 0
+            spaceCommits = 0
+            spaceHitRefreshed = 0
             decodeSamplesMs.removeAll(keepingCapacity: true)
             aiWaitSamplesMs.removeAll(keepingCapacity: true)
         }

@@ -230,10 +230,20 @@ final class SettingsStoreTests: XCTestCase {
         let loaded = try loadAfterEditing { object in
             object["keyboardLayout"] = "unknown_layout"
             object["nineKeyRightHanded"] = nil
+            object["portraitIdleNextWordBar"] = nil
         }
         XCTAssertEqual(loaded.keyboardLayout, .qwerty)
         XCTAssertTrue(loaded.nineKeyRightHanded)
+        XCTAssertFalse(loaded.portraitIdleNextWordBar)
         XCTAssertEqual(loaded.aiMode, .local)
+    }
+
+    func testPortraitIdleNextWordBarDefaultOffAndRoundTrip() throws {
+        XCTAssertFalse(IMESettings().portraitIdleNextWordBar, "直板空闲联想默认必须关闭")
+        var custom = IMESettings()
+        custom.portraitIdleNextWordBar = true
+        try custom.save(to: fileURL)
+        XCTAssertEqual(IMESettings.load(from: fileURL), custom)
     }
 
     func testFuzzyEnabledPhoneticCountExcludesTypoCorrection() {

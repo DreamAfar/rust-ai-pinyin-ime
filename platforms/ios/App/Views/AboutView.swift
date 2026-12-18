@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct AboutView: View {
+    @State private var diagnostics: DiagnosticsSnapshot?
+
     private var version: String {
         let info = Bundle.main.infoDictionary
         let short = info?["CFBundleShortVersionString"] as? String ?? "?"
@@ -26,6 +28,43 @@ struct AboutView: View {
                 }
             } header: {
                 Text("隐私")
+            }
+
+            Section {
+                if let snap = diagnostics {
+                    LabeledContent("当前词库", value: snap.lexiconKind)
+                    LabeledContent("选词路线", value: snap.aiRoute)
+                    if let p50 = snap.decodeP50Ms, let p95 = snap.decodeP95Ms {
+                        LabeledContent(
+                            "按键首帧解码",
+                            value: String(format: "P50 %.1f ms · P95 %.1f ms（%d 次）", p50, p95, snap.totalKeystrokes)
+                        )
+                    }
+                    if let p50 = snap.aiWaitP50Ms, let p95 = snap.aiWaitP95Ms {
+                        LabeledContent(
+                            "AI 异步重排",
+                            value: String(format: "P50 %.0f ms · P95 %.0f ms（%d 次）", p50, p95, snap.totalAIWaits)
+                        )
+                    }
+                    if let pct = snap.spaceHitRatePercent {
+                        LabeledContent(
+                            "空格命中重排",
+                            value: "\(snap.spaceHitRefreshed) / \(snap.spaceCommits)（\(pct)%）"
+                        )
+                    }
+                    Button("清除本地统计", role: .destructive) {
+                        DiagnosticsSnapshot.clear()
+                        diagnostics = nil
+                    }
+                } else {
+                    Text("使用键盘输入并收起后，这里会显示最近一次会话的匿名耗时与词库 / 模型状态。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("本地性能诊断")
+            } footer: {
+                Text("仅在本机记录纯数字耗时与状态（需开启「允许完全访问」供 App 读取），绝不记录任何输入文字、拼音、候选词或上文。")
             }
 
             Section {
@@ -58,6 +97,9 @@ struct AboutView: View {
             }
         }
         .navigationTitle("关于")
+        .onAppear {
+            diagnostics = DiagnosticsSnapshot.load()
+        }
     }
 
     private func credit(_ name: String, role: String, license: String, url: String) -> some View {

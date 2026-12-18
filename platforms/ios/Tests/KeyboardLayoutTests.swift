@@ -803,4 +803,54 @@ final class KeyboardLayoutTests: XCTestCase {
             }
         }
     }
+
+    func testIdleToolbarPortraitPredictionsAndQuickSettingsIdleTile() {
+        let toolbar = IdleToolbarView(frame: CGRect(x: 0, y: 0, width: 390, height: 50))
+        toolbar.setStatus("中文 · AI 选词")
+        toolbar.layoutIfNeeded()
+
+        var picked: [String] = []
+        toolbar.onSelectIdlePrediction = { picked.append($0) }
+        toolbar.setIdlePredictions(["攻势", "权利", "记忆"])
+        toolbar.layoutIfNeeded()
+
+        let scroll = toolbar.subviews.first { $0.accessibilityIdentifier == "idlePredictionScroll" } as? UIScrollView
+        XCTAssertNotNil(scroll)
+        XCTAssertEqual(scroll?.isHidden, false)
+        let firstBtn = scroll?.subviews.first { $0.accessibilityIdentifier == "idlePrediction-0" } as? UIButton
+        XCTAssertEqual(firstBtn?.accessibilityLabel, "攻势")
+        firstBtn?.sendActions(for: .touchUpInside)
+        XCTAssertEqual(picked, ["攻势"])
+
+        // 展开快捷设置面板时隐藏联想条；关闭后恢复
+        toolbar.setPanelOpen(true)
+        XCTAssertEqual(scroll?.isHidden, true)
+        toolbar.setPanelOpen(false)
+        XCTAssertEqual(scroll?.isHidden, false)
+
+        // 清空联想后恢复状态文字
+        toolbar.setIdlePredictions([])
+        XCTAssertEqual(scroll?.isHidden, true)
+
+        // 快捷设置面板在直板竖屏与展开全键盘下展示「空闲联想」磁贴，在展开九宫格下隐藏（左侧已常驻）
+        let portraitPanel = QuickSettingsPanelView(frame: CGRect(x: 0, y: 0, width: 390, height: 216))
+        var portraitState = QuickSettingsPanelView.State()
+        portraitState.isUnfolded = false
+        portraitState.settings.portraitIdleNextWordBar = false
+        portraitPanel.apply(portraitState)
+        portraitPanel.layoutIfNeeded()
+        let idleTile = portraitPanel.subviews.first { $0.accessibilityLabel == "空闲联想" } as? UIControl
+        XCTAssertNotNil(idleTile)
+        XCTAssertEqual(idleTile?.isHidden, false)
+        XCTAssertEqual(idleTile?.accessibilityValue, "已关闭")
+
+        let unfoldedT9Panel = QuickSettingsPanelView(frame: CGRect(x: 0, y: 0, width: 951, height: 208))
+        var unfoldedT9State = QuickSettingsPanelView.State()
+        unfoldedT9State.isUnfolded = true
+        unfoldedT9State.settings.keyboardLayout = .nineKey
+        unfoldedT9Panel.apply(unfoldedT9State)
+        unfoldedT9Panel.layoutIfNeeded()
+        let hiddenIdleTile = unfoldedT9Panel.subviews.first { $0.accessibilityLabel == "空闲联想" }
+        XCTAssertEqual(hiddenIdleTile?.isHidden, true)
+    }
 }

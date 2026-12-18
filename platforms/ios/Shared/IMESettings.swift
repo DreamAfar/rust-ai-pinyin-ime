@@ -76,6 +76,8 @@ struct IMESettings: Codable, Equatable {
     var haptics = true
     /// 常用词候选后面跟上对应的表情（打 mao，「猫」后面是 🐈 🐱），和系统键盘一样
     var emojiCandidates = true
+    /// 未打字时在键盘顶栏显示下一词联想条（默认关闭，开启后在直板全键盘/九宫格空闲态也可直接点选续词）
+    var portraitIdleNextWordBar = false
     /// 折叠屏展开内屏（如 iPhone Duo）时自动采用左右两侧分离式键盘，方便双手拇指输入
     var splitUnfoldedKeyboard = true
     /// 中文拼音键盘布局（默认全键盘，可在键盘快捷设置或 App 设置中切换九宫格）
@@ -102,6 +104,7 @@ struct IMESettings: Codable, Equatable {
         keyClickSound = c.value(.keyClickSound) ?? d.keyClickSound
         haptics = c.value(.haptics) ?? d.haptics
         emojiCandidates = c.value(.emojiCandidates) ?? d.emojiCandidates
+        portraitIdleNextWordBar = c.value(.portraitIdleNextWordBar) ?? d.portraitIdleNextWordBar
         splitUnfoldedKeyboard = c.value(.splitUnfoldedKeyboard) ?? d.splitUnfoldedKeyboard
         keyboardLayout = c.value(.keyboardLayout) ?? d.keyboardLayout
         nineKeyRightHanded = c.value(.nineKeyRightHanded) ?? d.nineKeyRightHanded

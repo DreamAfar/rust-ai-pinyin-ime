@@ -86,6 +86,16 @@ struct InputSettingsView: View {
                 }
                 .accessibilityIdentifier("toggle-emojiCandidates")
 
+                Toggle(isOn: settings.binding(\.portraitIdleNextWordBar)) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("空闲态显示下一词联想")
+                        Text("未打字时在键盘顶栏显示下一词预测，方便直接点选")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityIdentifier("toggle-portraitIdleNextWordBar")
+
                 Toggle("按键音", isOn: settings.binding(\.keyClickSound))
                     .accessibilityIdentifier("toggle-keyClickSound")
                 Toggle("触感反馈", isOn: settings.binding(\.haptics))
