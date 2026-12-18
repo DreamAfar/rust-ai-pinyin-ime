@@ -152,6 +152,25 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
     /// 扇形滑格预览：把某个词块临时显示成备选文字（只改显示，不落库）
     private var previewBlock: Int?
     private var previewText: String?
+    /// 按候选内容补足后的音节栅格宽度，回写给编码行使两行共用同一套列宽
+    private var resolvedSyllableWidths: [CGFloat] = []
+    var onSyllableWidthsChanged: (([CGFloat]) -> Void)?
+    /// 候选栏被用户横向拖动时通知控制器，同步编码行的滚动位置
+    var onScroll: ((CGFloat) -> Void)?
+    private var isSyncingOffset = false
+
+    /// 由控制器把编码行的滚动位置同步过来，不反向再打回候选栏
+    func setScrollOffset(_ x: CGFloat) {
+        guard !isSyncingOffset else { return }
+        isSyncingOffset = true
+        scroll.contentOffset.x = x
+        isSyncingOffset = false
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard !isSyncingOffset, scrollView.isDragging else { return }
+        onScroll?(scrollView.contentOffset.x)
+    }
 
     var horizontalInset: CGFloat = 0 {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
@@ -267,10 +286,39 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
         let font = UIFont.systemFont(ofSize: fontSize * fontScale, weight: .medium)
         let shareFont = UIFont.monospacedDigitSystemFont(ofSize: landscape ? 9 : 10, weight: .regular)
         let shareVisible = localCandidateTexts == nil
-        // 有音节宽度数据时整行按音节栅格对齐：起点同为 8，块宽 = 覆盖音节宽度和 + 音节间隙数，
-        // 块间也用同样的 1pt 间隙。没有对齐数据时才退回按文字宽度 + 3pt 间距排布。
+        // 有音节宽度数据时整行按音节栅格对齐。关键：候选词宽度以「能显示下文字 + 百分比」为准，
+        // 音节栅格反向补足到同样宽度——不能反过来把词块压成编码字母宽（双拼单音节仅约 25pt，
+        // 汉字加百分比放不下，会被截成 ced... / …）。全拼字母多、双拼字母少，都由这个下限兜住。
         let alignedMode = shareVisible && !syllableWidths.isEmpty
         let gap: CGFloat = alignedMode ? 1 : 3
+
+        // 第一遍：算出每块的内容最小宽，并按覆盖关系把宽度需求摊回到音节栅格。
+        // 一个块覆盖 N 个音节就分到 N 个音节上，栅格各列取 max(原编码宽, 摊到的内容宽)，
+        // 两行用同一套栅格 → 起点、每列宽、块边界都一致，天然对齐。
+        var chipWidths = [CGFloat]()
+        for i in 0..<count {
+            let shown = self.shownBlock(at: i)
+            chipWidths.append(NovaChip.preferredWidth(for: shown, font: font, shareFont: shareFont,
+                                                      showsShare: shareVisible))
+        }
+        var grid = syllableWidths
+        if alignedMode {
+            for (i, minWidth) in chipWidths.enumerated() {
+                guard let range = alignment.syllables(forBlock: i),
+                      range.upperBound <= grid.count, range.lowerBound < range.upperBound else { continue }
+                let syllables = range.upperBound - range.lowerBound
+                let perSyllable = minWidth / CGFloat(syllables)
+                for s in range.lowerBound..<range.upperBound {
+                    grid[s] = max(grid[s], perSyllable)
+                }
+            }
+        }
+        if grid != resolvedSyllableWidths {
+            resolvedSyllableWidths = grid
+            if alignedMode { onSyllableWidthsChanged?(grid) }
+        }
+
+        // 第二遍：按补足后的栅格摆放词块，块宽 = 覆盖音节宽之和 + 音节间隙数。
         var x: CGFloat = 8
         for (i, chip) in chips.enumerated() {
             guard i < count else {
@@ -278,37 +326,17 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
                 continue
             }
             chip.isHidden = false
-            let shown: IMECandidateBlock
-            if let texts = localCandidateTexts {
-                let text = texts[i]
-                shown = IMECandidateBlock(text: text, start: 0, end: text.count, confidence: 0,
-                                          pinned: false, focused: false, corrected: false,
-                                          uncertain: false, alternatives: [])
-            } else {
-                let block = blocks[i]
-                if i == previewBlock, let text = previewText {
-                    shown = IMECandidateBlock(text: text, start: block.start, end: block.end,
-                                              confidence: block.confidence, pinned: block.pinned,
-                                              focused: block.focused, corrected: block.corrected,
-                                              uncertain: block.uncertain,
-                                              alternatives: block.alternatives)
-                } else {
-                    shown = block
-                }
-            }
+            let shown = self.shownBlock(at: i)
             chip.showsShare = shareVisible
             chip.configure(shown, font: font, shareFont: shareFont,
                            forceFocus: i == alignedFocusBlock)
-            var width = NovaChip.preferredWidth(for: shown, font: font, shareFont: shareFont,
-                                                showsShare: shareVisible)
-            // 严格按音节栅格定位：块宽 = 它覆盖的那些音节 chip 宽度之和 + 音节间隙数（1pt/个）。
-            // 不能用 max(width, aligned)：preferredWidth 的 42pt 最小宽会把单音节块撑大，逐块累积错位。
+            var width = chipWidths[i]
             if alignedMode, let range = alignment.syllables(forBlock: i),
-               range.upperBound <= syllableWidths.count {
+               range.upperBound <= grid.count, range.lowerBound < range.upperBound {
                 var aligned: CGFloat = 0
-                for s in range.lowerBound..<range.upperBound { aligned += syllableWidths[s] }
+                for s in range.lowerBound..<range.upperBound { aligned += grid[s] }
                 aligned += CGFloat(range.upperBound - range.lowerBound - 1)
-                width = aligned
+                width = max(width, aligned)
             }
             chip.frame = CGRect(x: x, y: 2, width: width, height: rowHeight)
             chip.layer.opacity = localCandidateTexts == nil && openedBlock != nil && openedBlock != i
@@ -317,6 +345,29 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
         }
         scroll.contentSize = CGSize(width: max(scroll.bounds.width, x + 5),
                                     height: scroll.bounds.height)
+    }
+
+    /// 当前下标要显示的块（考虑局部候选表与扇形预览），布局两遍共用，避免重复构造。
+    private func shownBlock(at i: Int) -> IMECandidateBlock {
+        if let texts = localCandidateTexts, i < texts.count {
+            let text = texts[i]
+            return IMECandidateBlock(text: text, start: 0, end: text.count, confidence: 0,
+                                     pinned: false, focused: false, corrected: false,
+                                     uncertain: false, alternatives: [])
+        }
+        guard i < blocks.count else {
+            return IMECandidateBlock(text: "", start: 0, end: 0, confidence: 0,
+                                     pinned: false, focused: false, corrected: false,
+                                     uncertain: false, alternatives: [])
+        }
+        let block = blocks[i]
+        if i == previewBlock, let text = previewText {
+            return IMECandidateBlock(text: text, start: block.start, end: block.end,
+                                     confidence: block.confidence, pinned: block.pinned,
+                                     focused: block.focused, corrected: block.corrected,
+                                     uncertain: block.uncertain, alternatives: block.alternatives)
+        }
+        return block
     }
 
     @objc private func chipTapped(_ chip: NovaChip) {

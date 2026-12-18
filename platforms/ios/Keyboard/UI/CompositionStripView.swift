@@ -6,7 +6,7 @@ protocol CompositionStripDelegate: AnyObject {
 
 /// 候选栏上方的音节栏：按音节显示拼音，点哪个音节光标就移到哪；
 /// 当前音节高亮，已选定的音节和整句预览里选定的字用强调色。
-final class CompositionStripView: UIView {
+final class CompositionStripView: UIView, UIScrollViewDelegate {
     weak var delegate: CompositionStripDelegate?
 
     private let scrollView = TouchCancellingScrollView()
@@ -15,6 +15,31 @@ final class CompositionStripView: UIView {
     private var model: CompositionModel?
     private var landscape = false
     private var alignedHighlight: Set<Int> = []
+    /// 候选栏算好的音节栅格宽度：非空时用它替代字母自然宽，保证与词块行逐列对齐
+    private var widthOverride: [CGFloat] = []
+    /// 编码行被用户横向拖动时把位置同步给候选栏
+    var onScroll: ((CGFloat) -> Void)?
+    private var isSyncingOffset = false
+
+    /// 由控制器把候选栏的滚动位置同步过来，不反向再打回编码行
+    func setScrollOffset(_ x: CGFloat) {
+        guard !isSyncingOffset else { return }
+        isSyncingOffset = true
+        scrollView.contentOffset.x = x
+        isSyncingOffset = false
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard !isSyncingOffset, scrollView.isDragging else { return }
+        onScroll?(scrollView.contentOffset.x)
+    }
+
+    /// 候选栏回写的最低列宽；变化时只重排 chip 位置，不动模型与高亮
+    func applySyllableWidths(_ widths: [CGFloat]) {
+        guard widthOverride != widths else { return }
+        widthOverride = widths
+        layoutContent()
+    }
     /// 整句星语模式下词块行已经展示整句，音节行右侧的这句灰色预览就冗余了，藏掉省空间
     var showsSentence = true {
         didSet { if showsSentence != oldValue { layoutContent() } }
@@ -29,6 +54,7 @@ final class CompositionStripView: UIView {
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.alwaysBounceHorizontal = false
         scrollView.delaysContentTouches = false
+        scrollView.delegate = self
         scrollView.hideEdgeEffects()
         addSubview(scrollView)
         sentenceLabel.isAccessibilityElement = true
@@ -105,7 +131,9 @@ final class CompositionStripView: UIView {
             let syllable = syllables[i]
             chip.isHidden = false
             chip.configure(syllable, index: i, font: font)
-            let width = chip.preferredWidth
+            // 候选栏回写栅格后逐列跟它对齐；字母比栅格宽时仍取较宽者，避免编码被压窄。
+            let width = i < widthOverride.count ? max(chip.preferredWidth, widthOverride[i])
+                                                : chip.preferredWidth
             chip.frame = CGRect(x: x, y: 1, width: width, height: max(1, height - 2))
             if i == model.scrollFocusIndex { focusFrame = chip.frame }
             x += width + 1

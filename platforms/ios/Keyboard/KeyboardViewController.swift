@@ -856,6 +856,7 @@ final class KeyboardViewController: UIInputViewController {
             let composition = CompositionModel(view: input.view, display: settings.syllableDisplay)
             rootView.strip.show(composition, landscape: landscape)
             if novaStyleEnabled {
+                bindNovaScrollSyncIfNeeded()
                 let panel = rootView.novaBar
                 panel.delegate = self
                 let blocks = novaBlocks()
@@ -1717,6 +1718,26 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         let composition = CompositionModel(view: input.view, display: settings.syllableDisplay)
         return (NovaBlockAlignment(blocks: blocks, syllableCount: composition.syllables.count),
                 rootView.strip.alignedChipWidths)
+    }
+
+    /// 编码行与候选栏共用栅格、滚动联动，只绑一次。
+    private var novaScrollSyncBound = false
+    private func bindNovaScrollSyncIfNeeded() {
+        guard !novaScrollSyncBound else { return }
+        novaScrollSyncBound = true
+        let strip = rootView.strip
+        let panel = rootView.novaBar
+        // 候选栏按内容补足出的列宽回写编码行，两行逐列对齐
+        panel.onSyllableWidthsChanged = { [weak self] widths in
+            self?.rootView.strip.applySyllableWidths(widths)
+        }
+        // 拖动任一行，另一行跟随；setScrollOffset 内部挡回环
+        panel.onScroll = { [weak self] x in
+            self?.rootView.strip.setScrollOffset(x)
+        }
+        strip.onScroll = { [weak self] x in
+            self?.rootView.novaBarIfLoaded?.setScrollOffset(x)
+        }
     }
 
     /// 选择扇形候选要改的词块，并重建十格映射。iOS 整句样式由 UI 驱动，引擎仍是传统模式，
