@@ -35,14 +35,17 @@ mod view;
 
 use ime_ai::{
     AiPolicy, ChooserDelivery, ChooserEvent, ChooserHandle, ChooserMemoryPolicy,
-    DualModeAiOrchestrator, HostChooser, NovaConfig, NovaEngine, NovaGenerator,
-    OpenAiCompatibleConfig,
+    DualModeAiOrchestrator, HostChooser, NovaConfig, NovaEngine, NovaGenerator, NovaScoreSession,
+    NovaScorer, OpenAiCompatibleConfig, ScoreError,
 };
 use ime_core::{AppScene, ImeCoreEngine, ShuangpinScheme};
 use ime_lexicon::CompiledLexicon;
 use ime_llm::{LlmOptions, LlmScorer, NovaLlmScorer};
+#[cfg(feature = "nova-tree")]
+use ime_llm::NovaTreeScorer;
 use ime_session::{CompositionSnapshot, KeyAction, KeySession, LocalModelMode, VirtualKey};
 use serde::Deserialize;
+use std::env;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -185,6 +188,74 @@ struct FuzzyIn {
     typo_correction: Option<bool>,
 }
 
+/// 当前挂载的 Nova 后端。缓存键里带上它，避免切后端后复用旧后端的 scorer。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NovaBackendKind {
+    /// llama.cpp 进程内后端（兼容旧的 148 张量精简模型）
+    Llama,
+    /// 星语 tree_lm 前缀树后端（完整 156 张量模型，不删 ent/seg 辅助头）
+    Tree,
+}
+
+impl NovaBackendKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Llama => "llama.cpp",
+            Self::Tree => "tree_lm",
+        }
+    }
+}
+
+/// 统一的 Nova 打分器句柄。`NovaGenerator` 只认 `Arc<dyn NovaScorer>`，
+/// 但 FFI 还要在卸载 / 内存警告时做后端专属的上下文释放，所以这里再包一层。
+#[derive(Clone)]
+struct NovaScorerHandle {
+    backend: Arc<dyn NovaScorer>,
+    kind: NovaBackendKind,
+    /// 后端专属的资源释放。llama.cpp 捕获原 scorer 调 `release_context()`；tree_lm 为空。
+    release: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl NovaScorer for NovaScorerHandle {
+    fn model_id(&self) -> String {
+        self.backend.model_id()
+    }
+
+    fn short_tag(&self) -> String {
+        self.backend.short_tag()
+    }
+
+    fn cancel(&self) {
+        self.backend.cancel();
+    }
+
+    fn reset(&self) {
+        self.backend.reset();
+    }
+
+    fn supports_persistent_nodes(&self) -> bool {
+        self.backend.supports_persistent_nodes()
+    }
+
+    fn node_epoch(&self) -> u64 {
+        self.backend.node_epoch()
+    }
+
+    fn begin(&self, base_tokens: &[i64]) -> Result<Box<dyn NovaScoreSession>, ScoreError> {
+        self.backend.begin(base_tokens)
+    }
+}
+
+impl NovaScorerHandle {
+    fn cancel(&self) {
+        self.backend.cancel();
+    }
+
+    fn release_context(&self) {
+        (self.release)();
+    }
+}
+
 /// 输入法引擎：词库 + 解码器 + 按键状态机 + AI 重排调度
 pub struct ImeEngine {
     session: Mutex<KeySession>,
@@ -205,7 +276,7 @@ pub struct ImeEngine {
     /// 最后一个引用在 `session` 的锁之外释放（释放模型要几到十几毫秒，不能让按键等它）
     llm: Mutex<Option<Arc<LlmScorer>>>,
     /// 已安装的 Nova 打分器，与 NovaGenerator 里的是同一个 `Arc`（卸载时最后一个引用在此释放）
-    nova: Mutex<Option<Arc<NovaLlmScorer>>>,
+    nova: Mutex<Option<Arc<NovaScorerHandle>>>,
     /// 同一时刻只让一个 `load_llm` / `load_nova` 进行，免得两个线程各自载入一份模型
     llm_loading: Mutex<()>,
 }
@@ -242,7 +313,8 @@ struct CachedNova {
     charmap_len: u64,
     charmap_modified: Option<SystemTime>,
     beam_width: usize,
-    scorer: Arc<NovaLlmScorer>,
+    backend: NovaBackendKind,
+    scorer: Arc<NovaScorerHandle>,
 }
 
 /// 进程内的 Nova 打分器共享缓存（与 `SHARED_LLM` 互斥驻留）：切换宿主应用时复用，
@@ -261,6 +333,28 @@ fn file_meta_key(path: &Path) -> Option<(PathBuf, u64, Option<SystemTime>)> {
     let meta = std::fs::metadata(path).ok()?;
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     Some((canon, meta.len(), meta.modified().ok()))
+}
+
+/// llama.cpp 不认识星语完整模型里多出的 `ent.*` / `seg.*` 辅助头
+/// （`wrong number of tensors; expected 156, got 148`）。iOS bundle 里同时内置了
+/// `nova-1-gpt2.gguf`（完整 156 张量，tree_lm 用）和 `nova-1-gpt2-stripped.gguf`
+/// （裁剪 148 张量，llama 回退用）：回退到 llama 时优先切到同目录的裁剪版。
+///
+/// 找不到裁剪版就原样返回：PC 安装包里只有一份模型，此时行为与改动前一致。
+fn llama_compatible_model_path(model_path: &Path) -> PathBuf {
+    const STRIPPED_NAME: &str = "nova-1-gpt2-stripped.gguf";
+    if model_path.file_name().and_then(|n| n.to_str()) == Some(STRIPPED_NAME) {
+        return model_path.to_path_buf();
+    }
+    let Some(stripped) = model_path.parent().map(|parent| parent.join(STRIPPED_NAME)) else {
+        return model_path.to_path_buf();
+    };
+    if stripped.is_file() {
+        eprintln!("[nova] llama 回退改用裁剪版模型: {}", stripped.display());
+        stripped
+    } else {
+        model_path.to_path_buf()
+    }
 }
 
 fn load_or_reuse_lexicon(lexicon_path: &Path) -> Result<CompiledLexicon, String> {
@@ -910,9 +1004,92 @@ impl ImeEngine {
     // 星语式进程内 Nova 整句生成（与 LlmScorer 互斥占用本地模型槽位）
     // ------------------------------------------------------------------
 
-    /// 这个构建是否包含进程内 Nova 支持（与 `llm_supported` 同一条件）
+    /// 这个构建是否包含进程内 Nova 支持（llama.cpp 或 tree_lm 任一后端即可）
     pub fn nova_supported() -> bool {
-        NovaLlmScorer::is_supported()
+        NovaLlmScorer::is_supported() || cfg!(feature = "nova-tree")
+    }
+
+    /// 构造 Nova 打分器。默认优先 tree_lm（完整 156 张量模型），缺垫片或加载失败时回退 llama.cpp；
+    /// `IME_NOVA_BACKEND=llama` 强制旧后端，`=tree` 时 tree 失败直接报错、不静默回退。
+    fn preferred_nova_backend() -> NovaBackendKind {
+        let requested = env::var("IME_NOVA_BACKEND")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if requested == "llama" {
+            NovaBackendKind::Llama
+        } else if cfg!(feature = "nova-tree") {
+            NovaBackendKind::Tree
+        } else {
+            NovaBackendKind::Llama
+        }
+    }
+
+    fn load_nova_backend(
+        model_path: &Path,
+        beam_width: usize,
+    ) -> Result<Arc<NovaScorerHandle>, String> {
+        let requested = env::var("IME_NOVA_BACKEND")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        #[cfg(feature = "nova-tree")]
+        if requested != "llama" {
+            let cap = env::var("IME_NOVA_TREE_CAP")
+                .ok()
+                .and_then(|s| s.parse::<i32>().ok())
+                .filter(|v| *v >= 256)
+                .unwrap_or(4096);
+            // 树节点跨句子累积会让 flush 越来越慢（要 attend 全部旧节点）。2048 在
+            // 「一句内跨击键复用」和「跨句子不退化」之间折中：约 5~6 句自动回收一次。
+            // 回收只在 worker 的 begin 里做，不会打断在途任务。
+            let threads: i32 = if cfg!(target_os = "ios") { 1 } else { 0 };
+            match NovaTreeScorer::load(model_path, threads, cap) {
+                Ok(scorer) => {
+                    eprintln!(
+                        "[nova] backend={} model={} vocab={} ent={} seg={}",
+                        NovaBackendKind::Tree.label(),
+                        model_path.display(),
+                        scorer.vocab_size(),
+                        scorer.has_ent(),
+                        scorer.has_seg()
+                    );
+                    let scorer: Arc<dyn NovaScorer> = Arc::new(scorer);
+                    return Ok(Arc::new(NovaScorerHandle {
+                        backend: Arc::clone(&scorer),
+                        kind: NovaBackendKind::Tree,
+                        release: Arc::new(|| {}),
+                    }));
+                }
+                Err(e) => {
+                    if requested == "tree" {
+                        return Err(e);
+                    }
+                    eprintln!("[nova] tree_lm 不可用，回退 llama.cpp: {e}");
+                }
+            }
+        }
+        if requested == "tree" && !cfg!(feature = "nova-tree") {
+            return Err("当前构建未启用 nova-tree，无法使用 tree_lm 后端".to_string());
+        }
+        eprintln!("[nova] backend={}", NovaBackendKind::Llama.label());
+        // llama.cpp 不认识完整 156 张量模型的 ent/seg 辅助头（wrong number of tensors）。
+        // iOS bundle 里同时内置了完整版（nova-1-gpt2.gguf，tree 用）和裁剪版
+        // （nova-1-gpt2-stripped.gguf，llama 用）：回退到 llama 时自动切到裁剪版。
+        let llama_path = llama_compatible_model_path(model_path);
+        let scorer = Arc::new(
+            NovaLlmScorer::load_for_nova(&llama_path, beam_width).map_err(|e| e.to_string())?,
+        );
+        let weak = Arc::downgrade(&scorer);
+        Ok(Arc::new(NovaScorerHandle {
+            backend: scorer,
+            kind: NovaBackendKind::Llama,
+            release: Arc::new(move || {
+                if let Some(scorer) = weak.upgrade() {
+                    scorer.release_context();
+                }
+            }),
+        }))
     }
 
     /// 加载星语式进程内 Nova 整句生成：模型走前缀树逐字 beam（全词表精确 logprob + 读音先验），
@@ -920,7 +1097,7 @@ impl ImeEngine {
     /// `beam_width` 为束宽（星语默认 20，传 0 时用默认值）。
     ///
     /// 与 `load_llm` 互斥：加载 Nova 前先摘掉 LlmScorer；两份 backend 不会同时驻留。
-    /// 需要进程内模型支持（`llama` / `llama-dlopen` 特性），否则返回错误。
+    /// 需要进程内模型支持（`nova-tree` / `llama` / `llama-dlopen` 任一特性），否则返回错误。
     pub fn load_nova(
         &self,
         model_path: &Path,
@@ -948,6 +1125,7 @@ impl ImeEngine {
 
         let model_key = file_meta_key(model_path);
         let charmap_key = file_meta_key(charmap_path);
+        let preferred_backend = Self::preferred_nova_backend();
         let reusable = match (&model_key, &charmap_key) {
             (Some((mp, mlen, mmod)), Some((cp, clen, cmod))) => {
                 let guard = lock_ignoring_poison(&SHARED_NOVA);
@@ -958,7 +1136,8 @@ impl ImeEngine {
                         && cached.charmap_path == *cp
                         && cached.charmap_len == *clen
                         && cached.charmap_modified == *cmod
-                        && cached.beam_width == width)
+                        && cached.beam_width == width
+                        && cached.backend == preferred_backend)
                         .then(|| Arc::clone(&cached.scorer))
                 })
             }
@@ -976,9 +1155,7 @@ impl ImeEngine {
                 {
                     *lock_ignoring_poison(&SHARED_NOVA) = None;
                 }
-                let loaded = Arc::new(
-                    NovaLlmScorer::load_for_nova(model_path, width).map_err(|e| e.to_string())?,
-                );
+                let loaded = Self::load_nova_backend(model_path, width)?;
                 if let (Some((mp, mlen, mmod)), Some((cp, clen, cmod))) = (&model_key, &charmap_key) {
                     *lock_ignoring_poison(&SHARED_NOVA) = Some(CachedNova {
                         model_path: mp.clone(),
@@ -988,6 +1165,7 @@ impl ImeEngine {
                         charmap_len: *clen,
                         charmap_modified: *cmod,
                         beam_width: width,
+                        backend: loaded.kind,
                         scorer: Arc::clone(&loaded),
                     });
                 }
@@ -1024,7 +1202,7 @@ impl ImeEngine {
     }
 
     /// 把 Nova 从调度器里摘掉（在途 beam 被取消），返回这里留着的引用供调用方在锁外释放。
-    fn detach_nova(&self) -> Option<Arc<NovaLlmScorer>> {
+    fn detach_nova(&self) -> Option<Arc<NovaScorerHandle>> {
         let mut session = self.session();
         self.nova_loaded.store(false, Ordering::Release);
         // 与 load_nova 对称：卸载后会话不再是 NovaGpt2 模式，避免遗留标志影响后续规则候选。
@@ -1066,6 +1244,15 @@ impl ImeEngine {
 
     pub fn is_nova_loaded(&self) -> bool {
         self.nova_loaded.load(Ordering::Acquire)
+    }
+
+    /// 安全重置 Nova 前缀树：等后台生成结束后清掉跨句节点与 beam 缓存。
+    /// 一段输入上屏 / 取消后调用，可避免 tree_lm 节点跨句累积导致越打越慢。
+    pub fn reset_nova_tree(&self) {
+        let session = self.session();
+        if let Some(nova) = session.nova.as_ref() {
+            nova.reset_tree();
+        }
     }
 
     /// 取当前会话使用的词库快照（NovaGenerator 的词级候选补充路径需要它）。

@@ -996,6 +996,11 @@ impl ChooserHandle {
 /// 会话的一次生命周期等于一次整句 beam，beam 扩展时先 `append` 所有候选，再 `release` 父节点，
 /// 这样前缀相同的分支只前向一次（与星语 `tree_lm::flush` 的语义一致）。
 pub trait NovaScoreSession: Send {
+    /// 本次会话根节点句柄。llama.cpp 后端固定为 0；tree_lm 后端是跨击键稳定的全局树节点。
+    fn root(&self) -> usize {
+        0
+    }
+
     /// 在若干父节点之后各追加一个 token，**一次前向**完成，返回与 `items` 等长的新节点句柄。
     ///
     /// 根节点（base = `[CLS]` + 引导串 + 上文）在 `NovaScorer::begin` 时已经建好，句柄为 0。
@@ -1030,6 +1035,19 @@ pub trait NovaScorer: Send + Sync {
 
     /// 击键变化时中断在途打分。
     fn cancel(&self) {}
+
+    /// 一次整句生成开始时清空上次留下的前缀树状态。后端没有可复用状态时应为空实现。
+    fn reset(&self) {}
+
+    /// 节点句柄是否跨会话稳定。只有 tree_lm 这类持久前缀树后端才能跨击键复用 beam 状态。
+    fn supports_persistent_nodes(&self) -> bool {
+        false
+    }
+
+    /// 持久节点树的纪元号；树被清空后递增，缓存里的旧节点句柄随之作废。
+    fn node_epoch(&self) -> u64 {
+        0
+    }
 
     /// 以 `base_tokens` 为根开启一次前缀树会话（根节点的 KV 在本调用内完成前向）。
     fn begin(&self, base_tokens: &[i64]) -> Result<Box<dyn NovaScoreSession>, ScoreError>;

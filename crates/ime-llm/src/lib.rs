@@ -122,12 +122,16 @@ pub mod fake;
 #[cfg(any(feature = "llama", feature = "llama-dlopen"))]
 mod llama;
 mod nova_scorer;
+#[cfg(feature = "nova-tree")]
+mod nova_tree_scorer;
 mod scorer;
 pub mod text;
 
 pub use backend::{BackendLimits, BatchItem, CancelFlag, DecodeOutcome, LmBackend};
 pub use engine::ScoreStats;
 pub use nova_scorer::NovaLlmScorer;
+#[cfg(feature = "nova-tree")]
+pub use nova_tree_scorer::NovaTreeScorer;
 pub use scorer::{LlmOptions, LlmScorer};
 pub use text::{
     lm_context_tail, lm_context_tail_anchored, lm_scoring_prefix, lm_scoring_prefix_inprocess, lm_scoring_text,

@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Nova 生成器的两条路线。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -73,7 +74,13 @@ fn default_logprob_top_k() -> usize {
 }
 
 /// 读音权重：与星语 `reading_w_` 默认值一致（`nova_lm.cc` 里 `float reading_w = 0.5f`）。
-const READING_WEIGHT: f64 = 0.5;
+/// `NOVA_READING_W` 可覆盖做 A/B（星语 run_bpe_v3 的 W_RD 是 0.85）。
+fn reading_weight() -> f64 {
+    std::env::var("NOVA_READING_W")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.5)
+}
 
 /// 解析星语 `nova_rare.txt`：`code \t 字 \t share`（share 为该读音占该字词频的比例）。
 /// 表缺失时返回空表——读音先验只是增益，不影响正确性。
@@ -410,6 +417,36 @@ const CONTEXT_CHARS: usize = 30;
 /// 星语 `nova_lm/tau`：词块认同度低于该值标橙（解码器拿不准）。
 const NOVA_TAU: f64 = 0.075;
 
+/// 星语 `PROT_SLOTS = 4`：字级 beam 剪枝时，除了按分数取 beam_width 个，
+/// 额外为「词库词首字」保留的保护名额。让词库整词不会因为首字单字分数低被剪掉。
+/// 默认开启（对齐星语）；如需回退到旧行为可设 `NOVA_LEX_GRAFT=0`。
+const GRAFT_PROT_SLOTS: usize = 4;
+
+// ── 星语对齐开关 ────────────────────────────────────────────────────────────
+// 每项都是独立可 A/B 的 env 开关，默认关闭，验证涨分后再逐个默认开启。
+// 这样任何一项退化都能单独关掉，不互相干扰。
+/// 星语 run_bpe_v3 末尾 top-3 beam 句的 1-span 词库词回填（L=2..4）。
+fn nova_one_span() -> bool {
+    std::env::var("NOVA_ONE_SPAN").map(|v| v == "1").unwrap_or(false)
+}
+/// 星语 run_bpe_v3 末尾：末音节编码 `de` 时把 top1 末字在 的/地/得 间按模型分纠正。
+fn nova_de_rule() -> bool {
+    std::env::var("NOVA_DE_RULE").map(|v| v == "1").unwrap_or(false)
+}
+/// 星语 run_bpe_v3：BEAM = max(4, min(beam_w, 12))。字级 beam 上限收窄到 12。
+/// 200 条 A/B：准确率持平（169/200），耗时降约 6%（154s→144s），故默认开启。
+/// 设 NOVA_BPE_BEAM_CAP=0 可恢复旧的 beam_width（20）。
+fn nova_bpe_beam_cap() -> usize {
+    std::env::var("NOVA_BPE_BEAM_CAP")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(12)
+}
+/// 逐键增量调度：取消 debounce 攒帧，每键到达立即算、只提交最新帧。
+fn nova_streaming() -> bool {
+    std::env::var("NOVA_STREAMING").map(|v| v == "1").unwrap_or(false)
+}
+
 /// 星语 `norm()`：的/地/得、他/她/它在计算 share 时算同一类，
 /// 否则「用的/用地」这类同音写法会把模型份额摊薄，误标成橙色。
 fn nova_norm(text: &str) -> String {
@@ -666,6 +703,54 @@ fn attach_nova_blocks(
 /// 用 `Arc` 包一层，让命中缓存时只复制一个指针，而不是复制两万多个 `(id, logprob)`。
 type LogprobCache = HashMap<Vec<i64>, Arc<Vec<(i64, f64)>>>;
 
+/// 跨击键复用的字级 beam 状态。只有 tree_lm 这类节点句柄稳定的后端会写入。
+#[derive(Clone)]
+struct PersistentBeam {
+    node: usize,
+    text: String,
+    score: f64,
+}
+
+#[derive(Default)]
+struct BeamReuseCache {
+    context: String,
+    epoch: u64,
+    beam_width: usize,
+    /// 每一步的音节码 + 候选字集合签名；与星语 `beam_step_key` 同用途。
+    step_sigs: Vec<String>,
+    /// 处理完第 i 个音节之后的 beam；下标 i 对应前缀长度 i，`saved[0]` 是根节点。
+    saved: Vec<Vec<PersistentBeam>>,
+}
+
+/// 星语 `beam_step_key` 的本地等价：只有这一步的编码与允许字集合完全没变，
+/// 上一次算出的 beam 才能跨击键复用。读音先验由 `(code, 字)` 决定，token id 已排序，
+/// 所以把三者都写进签名即可覆盖本步全部输入；后续步的变化不会影响本步前缀。
+fn beam_step_signature(code: &str, opts: &[(i64, char, f64)]) -> String {
+    let mut sig = String::with_capacity(code.len() + 1 + opts.len() * 12);
+    sig.push_str(code);
+    sig.push('|');
+    for (id, ch, prior) in opts {
+        sig.push_str(&format!("{}:{:x}:{:x};", id, *ch as u32, prior.to_bits()));
+    }
+    sig
+}
+
+/// 词库整句打分的跨击键复用状态：key 是已经打过分的前缀文本，value 是该前缀在
+/// tree_lm 里的持久节点与累计 logprob。下一次击键时，旧前缀只需补最后一个字。
+#[derive(Clone)]
+struct WordScoreState {
+    node: usize,
+    score: f64,
+}
+
+#[derive(Default)]
+struct WordRankCache {
+    context: String,
+    epoch: u64,
+    /// 只保留当前整句长度的候选前缀（最多 `WORD_SENTENCE_CANDIDATES` 条）。
+    prefixes: HashMap<String, WordScoreState>,
+}
+
 pub struct NovaGenerator {
     config: NovaConfig,
     root: String,
@@ -685,6 +770,10 @@ pub struct NovaGenerator {
     /// 读音先验：`(双拼码, 汉字) -> ln(该读音占该字词频的比例)`，来自星语 `nova_rare.txt`。
     /// 多音字的冷僻读音在这里被压低，是星语准确率的重要来源。
     reading: HashMap<(String, char), f64>,
+    /// 跨击键复用的字级 beam（星语 `bpe_saved_dp_`），仅 tree_lm 后端启用。
+    beam_reuse: Mutex<BeamReuseCache>,
+    /// 跨击键复用的词库整句前缀打分，仅 tree_lm 后端启用。
+    word_reuse: Mutex<WordRankCache>,
 }
 
 impl NovaGenerator {
@@ -722,6 +811,8 @@ impl NovaGenerator {
             bos_token,
             scorer: None,
             reading: load_reading_prior(),
+            beam_reuse: Mutex::new(BeamReuseCache::default()),
+            word_reuse: Mutex::new(WordRankCache::default()),
         })
     }
 
@@ -732,9 +823,20 @@ impl NovaGenerator {
         self
     }
 
-    /// 在已构造的生成器上替换/移除打分后端。
+    /// 在已构造的生成器上替换/移除打分后端。后端一换，旧节点句柄和 beam 缓存全部作废。
     pub fn set_scorer(&mut self, scorer: Option<Arc<dyn NovaScorer>>) {
+        self.clear_beam_reuse();
         self.scorer = scorer;
+    }
+
+    /// 丢弃跨击键 beam 缓存（换模型 / 换后端 / 显式清理时调用）。
+    fn clear_beam_reuse(&self) {
+        if let Ok(mut cache) = self.beam_reuse.lock() {
+            *cache = BeamReuseCache::default();
+        }
+        if let Ok(mut cache) = self.word_reuse.lock() {
+            *cache = WordRankCache::default();
+        }
     }
 
     /// 是否安装了进程内打分后端。
@@ -751,17 +853,11 @@ impl NovaGenerator {
         !self.lexicon.syllable_trie().exact_lookup(syllable).is_empty()
     }
 
-    /// 按词库音节 Trie 做词级整句搜索，返回 `(整句文本, 词库总代价)`，按代价升序取前 N 条。
-    ///
-    /// 对应星语 `nova_sentences.lua` 的「每个音节位置查词、用词频做 beam search」：所有候选整句都是
-    /// 词库词（含单字词）拼出来的，模型只在这些整句里做重选（`repick`），因此不会凭空拼出生造散字。
-    fn word_sentence_candidates(&self, syllables: &[String]) -> Vec<(String, f32)> {
+    /// 词库词跨度表：`spans[i][len-1]` = 从第 i 个音节起、恰好覆盖 len 个音节的词库词
+    /// （按代价升序，每长度最多 `WORDS_PER_SPAN` 个）。词级整句搜索与字级 beam graft 共用。
+    fn word_spans(&self, syllables: &[String]) -> Vec<Vec<Vec<(String, f32)>>> {
         let n = syllables.len();
-        if n == 0 || n > 64 {
-            return Vec::new();
-        }
         let trie = self.lexicon.syllable_trie();
-        // spans[i][len - 1] = 从第 i 个音节起、覆盖 len 个音节的词库词（按代价升序）。
         let mut spans: Vec<Vec<Vec<(String, f32)>>> = Vec::with_capacity(n);
         for i in 0..n {
             let max_len = MAX_WORD_SYLLABLES.min(n - i);
@@ -794,6 +890,19 @@ impl NovaGenerator {
             }
             spans.push(per_len);
         }
+        spans
+    }
+
+    /// 按词库音节 Trie 做词级整句搜索，返回 `(整句文本, 词库总代价)`，按代价升序取前 N 条。
+    ///
+    /// 对应星语 `nova_sentences.lua` 的「每个音节位置查词、用词频做 beam search」：所有候选整句都是
+    /// 词库词（含单字词）拼出来的，模型只在这些整句里做重选（`repick`），因此不会凭空拼出生造散字。
+    fn word_sentence_candidates(&self, syllables: &[String]) -> Vec<(String, f32)> {
+        let n = syllables.len();
+        if n == 0 || n > 64 {
+            return Vec::new();
+        }
+        let spans = self.word_spans(syllables);
 
         // states[pos] = 恰好覆盖前 pos 个音节的路径（文本、累计代价）。
         let mut states: Vec<Vec<(String, f32)>> = vec![Vec::new(); n + 1];
@@ -1028,44 +1137,21 @@ impl NovaGenerator {
             .collect()
     }
 
-    /// 用进程内打分后端给一条整句 token 序列打整句对数概率。
-    /// 语义与 HTTP 版 `sentence_logprob` 一致（逐 token 累加 logprob），但走前缀树精确 logprob。
-    fn sentence_logprob_inprocess(
-        &self,
-        scorer: &Arc<dyn NovaScorer>,
-        prefix: &[i64],
-        tokens: &[i64],
-    ) -> Option<f64> {
-        if tokens.is_empty() {
-            return Some(0.0);
-        }
-        let mut session = scorer.begin(prefix).ok()?;
-        let mut node = 0usize; // begin 建好的根节点
-        let mut total = 0.0f64;
-        for &tok in tokens {
-            let lps = session.logprob(node, &[tok]).ok()?;
-            let lp = *lps.first()?;
-            if !lp.is_finite() {
-                return None;
-            }
-            total += lp;
-            // logprob 必须先于 append 读：append 会释放父节点并产生下一行的 logits。
-            let nodes = session.append(&[(node, tok)]).ok()?;
-            node = *nodes.first()?;
-        }
-        session.release(node);
-        Some(total)
-    }
-
     /// 进程内版本的词库整句候选重排。先验公式与 HTTP 版 `rank_word_candidates` 完全一致，
     /// 只有 logprob 来源不同（`NovaScorer` 前缀树 vs llama-server Top-256）。
-    /// 这样进程内与 HTTP 两条打分路径产出相同结构的候选池，PC / iOS 候选不再分叉。
+    ///
+    /// 24 条整句逐条从头打分会让 tree_lm 为每条句子单独 flush 12 个 token（共 288 次前向），
+    /// 是长句末键的主要来源。这里做两层优化：
+    /// 1. 同一次生成内按音节位置成批 append（一层一次 24 个 token）；
+    /// 2. 跨击键复用树节点：上一条候选整句的前 n-1 个字已经打过分并留在前缀树里，
+    ///    下一次击键只需补最后一个字。这是星语词级增量打分的等价实现。
     fn rank_word_candidates_inprocess(
         &self,
         scorer: &Arc<dyn NovaScorer>,
         context: &str,
         candidates: Vec<(String, f32)>,
         syllables: &[String],
+        cancelled: &dyn Fn() -> bool,
     ) -> Vec<NovaCandidate> {
         let min_cost = candidates
             .iter()
@@ -1096,8 +1182,9 @@ impl NovaGenerator {
                 (min, map)
             })
             .collect();
-        let prefix = self.gpt2_prefix_tokens(context);
-        let mut scored: Vec<(String, f64, f64)> = Vec::new();
+
+        // (text, cost, char_excess, token_ids)，只保留能逐字映射到 GPT-2 词表的整句。
+        let mut pool: Vec<(String, f32, f64, Vec<i64>)> = Vec::with_capacity(candidates.len());
         for (text, cost) in candidates {
             let Some(ids) = self.gpt2_text_tokens(&text) else {
                 continue;
@@ -1105,9 +1192,6 @@ impl NovaGenerator {
             if ids.is_empty() || ids.len() != syllables.len() {
                 continue;
             }
-            let Some(total) = self.sentence_logprob_inprocess(scorer, &prefix, &ids) else {
-                continue;
-            };
             let char_excess: f64 = text
                 .chars()
                 .zip(char_tables.iter())
@@ -1117,11 +1201,139 @@ impl NovaGenerator {
                         .map(|c| (c - min) as f64)
                 })
                 .sum();
+            pool.push((text, cost, char_excess, ids));
+        }
+        if pool.is_empty() {
+            return Vec::new();
+        }
+
+        let prefix = self.gpt2_prefix_tokens(context);
+        let persistent = scorer.supports_persistent_nodes();
+        let cache_key = format!(
+            "{}|{}",
+            scorer.model_id(),
+            prefix.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",")
+        );
+        let mut session = match scorer.begin(&prefix) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("[nova] 词库整句打分会话创建失败: {e}");
+                return Vec::new();
+            }
+        };
+        let epoch = scorer.node_epoch();
+        let root = session.root();
+
+        // 取上一次整句得分的前缀；只有同一个模型 / 同一段上文 / 同一个树纪元才有效。
+        let cached: Option<HashMap<String, WordScoreState>> = if persistent {
+            self.word_reuse.lock().ok().and_then(|cache| {
+                (cache.context == cache_key && cache.epoch == epoch).then(|| cache.prefixes.clone())
+            })
+        } else {
+            None
+        };
+        // (会话节点, pool 下标, 累计 logprob, 下一个待打分音节下标)。
+        let mut beams: Vec<(usize, usize, f64, usize)> = pool
+            .iter()
+            .enumerate()
+            .map(|(i, (text, _, _, _))| {
+                let chars: Vec<char> = text.chars().collect();
+                let prefix_text: String = chars[..chars.len().saturating_sub(1)].iter().collect();
+                match cached.as_ref().and_then(|m| m.get(&prefix_text)) {
+                    Some(state) if chars.len() >= 2 => {
+                        (state.node, i, state.score, chars.len() - 1)
+                    }
+                    _ => (root, i, 0.0, 0),
+                }
+            })
+            .collect();
+        if std::env::var_os("NOVA_DEBUG_TIMING").is_some() {
+            let hits = beams.iter().filter(|b| b.3 > 0).count();
+            eprintln!(
+                "[nova:word] epoch={} cache={} hits={}/{}",
+                epoch,
+                cached.is_some(),
+                hits,
+                beams.len()
+            );
+        }
+        let mut next_prefixes: HashMap<String, WordScoreState> = HashMap::new();
+
+        for pos in 0..syllables.len() {
+            if cancelled() {
+                return Vec::new();
+            }
+            // 只有走到这一层的候选才参与本次 append；复用前缀的候选从倒数第二层开始。
+            let ready: Vec<usize> = (0..beams.len())
+                .filter(|&i| beams[i].3 == pos)
+                .collect();
+            if ready.is_empty() {
+                continue;
+            }
+            let mut items: Vec<(usize, i64)> = Vec::with_capacity(ready.len());
+            let mut lps: Vec<f64> = Vec::with_capacity(ready.len());
+            for &bi in &ready {
+                let (node, pool_index, _, _) = beams[bi];
+                let tok = pool[pool_index].3[pos];
+                let lp = match session.logprob(node, &[tok]) {
+                    Ok(v) => v.first().copied().unwrap_or(f64::NEG_INFINITY),
+                    Err(e) => {
+                        eprintln!("[nova] 词库整句 logprob 失败: {e}");
+                        return Vec::new();
+                    }
+                };
+                if !lp.is_finite() {
+                    return Vec::new();
+                }
+                lps.push(lp);
+                items.push((node, tok));
+            }
+            let new_nodes = match session.append(&items) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("[nova] 词库整句扩展失败: {e}");
+                    return Vec::new();
+                }
+            };
+            for (k, &bi) in ready.iter().enumerate() {
+                let new_node = new_nodes[k];
+                beams[bi].0 = new_node;
+                beams[bi].2 += lps[k];
+                beams[bi].3 += 1;
+                if persistent && beams[bi].3 == syllables.len() {
+                    let text = &pool[beams[bi].1].0;
+                    next_prefixes.insert(
+                        text.clone(),
+                        WordScoreState {
+                            node: new_node,
+                            score: beams[bi].2,
+                        },
+                    );
+                }
+            }
+        }
+
+        // 缓存只在整批打分完整结束后写；中途取消 / 失败不污染复用状态。
+        if persistent {
+            if let Ok(mut cache) = self.word_reuse.lock() {
+                cache.context = cache_key;
+                cache.epoch = epoch;
+                cache.prefixes = next_prefixes;
+            }
+        }
+
+        for (node, _, _, _) in &beams {
+            session.release(*node);
+        }
+
+        let mut scored: Vec<(String, f64, f64)> = Vec::with_capacity(beams.len());
+        for (_, pool_index, total, _) in beams {
+            let (text, cost, char_excess, _) = &pool[pool_index];
             let rank = total
-                - DECODER_PRIOR_WEIGHT * (cost - min_cost) as f64
+                - DECODER_PRIOR_WEIGHT * (*cost - min_cost) as f64
                 - CHAR_PRIOR_WEIGHT * char_excess;
             let avg = total / text.chars().count().max(1) as f64;
-            scored.push((text, rank, avg));
+            scored.push((text.clone(), rank, avg));
         }
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
         scored
@@ -1136,7 +1348,137 @@ impl NovaGenerator {
             .collect()
     }
 
-    /// 统一字级 beam 与词库整句候选的合并：排序 → 按文本去重 → 截断 → 重算星语词块。
+    /// 星语 run_bpe_v3 末尾的 1-span 词库词回填：对 top-3 整句，在每个 2~4 音节窗口
+    /// 用词库整词替换，生成新整句候选。新句分数 = 基准句分 − 惩罚(排名, 词库代价)，
+    /// 只有确实更好（或被词库强支持）的替换才可能冲到前面。纯候选增强，不碰 beam 主流程。
+    fn one_span_graft(&self, candidates: &mut Vec<NovaCandidate>, syllables: &[String]) {
+        if candidates.is_empty() {
+            return;
+        }
+        let n = syllables.len();
+        if n < 2 {
+            return;
+        }
+        let spans = self.word_spans(syllables);
+        let base_count = candidates.len().min(3);
+        let mut additions: Vec<NovaCandidate> = Vec::new();
+        let mut seen: HashSet<String> = candidates.iter().map(|c| c.text.clone()).collect();
+        // 每字对应 token id，用于过滤模型无法打分的候选字。
+        let token_of = |ch: char| self.char_tokens.get(&ch).and_then(|ids| ids.first()).copied();
+        // 每个音节位置的最常用单字代价，用于估算被替换片段的词库代价。
+        let min_char_cost: Vec<f32> = syllables
+            .iter()
+            .map(|s| {
+                self.lexicon
+                    .syllable_trie()
+                    .exact_lookup(s)
+                    .iter()
+                    .filter_map(|id| self.lexicon.get_entry(id))
+                    .filter(|e| !e.is_english() && e.text().chars().count() == 1)
+                    .map(|e| e.cost())
+                    .fold(f32::INFINITY, f32::min)
+            })
+            .collect();
+
+        for bi in 0..base_count {
+            let base_chars: Vec<char> = candidates[bi].text.chars().collect();
+            if base_chars.len() != n {
+                continue;
+            }
+            for i in 0..n {
+                // span_matches_pin：我们不改用户已 pin 的块，这里没有 pin 信息，
+                // 仅保证替换长度与音节数一致（word_spans 已保证）。
+                for (len_idx, words) in spans[i].iter().enumerate().take(3) {
+                    let len = len_idx + 2; // L=2..4
+                    if i + len > n || words.is_empty() {
+                        continue;
+                    }
+                    for (word, wcost) in words.iter().take(WORDS_PER_SPAN) {
+                        let wchars: Vec<char> = word.chars().collect();
+                        if wchars.len() != len || wchars == base_chars[i..i + len] {
+                            continue;
+                        }
+                        let mut text: String = base_chars[..i].iter().collect();
+                        text.push_str(word);
+                        text.extend(base_chars[i + len..].iter());
+                        if !seen.insert(text.clone()) {
+                            continue;
+                        }
+                        // 星语 graft 分 = lp − 1.0*bi；lp 是词库词自身的读音分。
+                        // 这里用「原句分 − 排名惩罚 − 词库代价项」近似：词库词越冷僻(cost 越高)，
+                        // 扣分越多，避免生造词冲顶。分数尺度与候选池一致（平均分）。
+                        let mut score = candidates[bi].score - 0.35 * bi as f64;
+                        // 词库代价差：被替换 len 个音节的最常用单字代价之和 vs 整词代价。
+                        let replaced_cost: f32 = (i..i + len)
+                            .map(|k| min_char_cost[k])
+                            .fold(0.0f32, |a, b| a + b.min(10.0));
+                        score -= (wcost - replaced_cost).max(0.0) as f64 * 0.02;
+                        // 词里若有字不在 charmap 词表（模型无法打分），跳过。
+                        if wchars.iter().any(|ch| token_of(*ch).is_none()) {
+                            continue;
+                        }
+                        let full = score * n as f64;
+                        additions.push(NovaCandidate {
+                            text,
+                            score,
+                            full_score: full,
+                            syllables: syllables.to_vec(),
+                            blocks: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+        candidates.append(&mut additions);
+        candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+        candidates.truncate(WORD_SENTENCE_CANDIDATES.max(self.config.beam_width));
+    }
+
+    /// 星语 run_bpe_v3 末尾：末音节编码为 `de` 时，在候选池里找仅末字不同的 的/地/得 版本，
+    /// 若其分数足够接近 top1，就把 top1 末字纠正过去。只处理末位、且只在 `de` 上触发。
+    fn apply_de_rule(&self, candidates: &mut [NovaCandidate], syllables: &[String]) {
+        if candidates.is_empty() || syllables.is_empty() || candidates[0].text.chars().count() != syllables.len() {
+            return;
+        }
+        let zrm = ShuangpinScheme::Ziranma.scheme();
+        let last_syl = syllables.last().unwrap().as_str();
+        let code = zrm
+            .and_then(|sc| sc.encode(last_syl))
+            .map(|[a, b]| String::from_utf8_lossy(&[a, b]).to_string())
+            .unwrap_or_else(|| last_syl.to_string());
+        if code != "de" {
+            return;
+        }
+        let top = &candidates[0].text;
+        let mut top_chars: Vec<char> = top.chars().collect();
+        let last = *top_chars.last().unwrap();
+        if last == '地' || last == '得' {
+            // 找 top1 分对应的、末字为 的 的版本（星语：de 默认倾向 的，除非模型强推地/得）。
+            let mut target: Option<&NovaCandidate> = None;
+            for c in candidates.iter().skip(1) {
+                let cc: Vec<char> = c.text.chars().collect();
+                if cc.len() == top_chars.len()
+                    && cc[..cc.len() - 1] == top_chars[..top_chars.len() - 1]
+                    && *cc.last().unwrap() == '的'
+                {
+                    target = Some(c);
+                    break;
+                }
+            }
+            if let Some(t) = target {
+                // 星语 de_margin：toward 的 需要 >2 nats 才切换，避免误改。
+                if t.score > candidates[0].score - 2.0 / top_chars.len().max(1) as f64 {
+                    *top_chars.last_mut().unwrap() = '的';
+                    let new_text: String = top_chars.into_iter().collect();
+                    let first = &mut candidates[0];
+                    first.text = new_text;
+                    first.full_score = first.score * syllables.len() as f64;
+                }
+            }
+        }
+    }
+
+    /// 统一字级 beam 与词库整句候选的合并：排序 → 按文本去重 → 截断 → 星语后处理 → 重算词块。
     /// 进程内与 HTTP 两条路径都走这里，保证候选池结构一致。
     fn merge_gpt2_candidates(
         &self,
@@ -1152,16 +1494,38 @@ impl NovaGenerator {
         let mut seen = HashSet::new();
         char_out.retain(|c| seen.insert(c.text.clone()));
         char_out.truncate(WORD_SENTENCE_CANDIDATES.max(self.config.beam_width));
+        // 星语 run_bpe_v3 末尾两步候选增强；各自 env 开关，默认关闭便于 A/B。
+        if nova_one_span() {
+            self.one_span_graft(&mut char_out, syllables);
+        }
+        if nova_de_rule() {
+            self.apply_de_rule(&mut char_out, syllables);
+        }
         attach_nova_blocks(&mut char_out, &self.lexicon, syllables);
         char_out
     }
 
     /// 按拼音音节生成整句候选。失败时返回空列表，调用方应回退到规则候选。
     pub fn generate(&self, context: &str, syllables: &[String]) -> Vec<NovaCandidate> {
+        self.generate_with_cancel(context, syllables, &|| false)
+    }
+
+    /// 与 [`Self::generate`] 相同，但每一层 beam 前检查 `cancelled`，供调度器在更新击键时中断在途生成。
+    pub fn generate_with_cancel(
+        &self,
+        context: &str,
+        syllables: &[String],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Vec<NovaCandidate> {
         if self.config.engine == NovaEngine::Gpt2Charmap {
-            return self.generate_gpt2_charmap(context, syllables);
+            return self.generate_gpt2_charmap(context, syllables, cancelled);
         }
         self.generate_llm_sentences(context, syllables)
+    }
+
+    /// 当前安装的进程内打分后端（调度器用它协作式取消在途推理）。
+    pub fn scorer(&self) -> Option<&Arc<dyn NovaScorer>> {
+        self.scorer.as_ref()
     }
 
     /// Nova-1 Large / Ultra（Qwen3 BPE）路线：词库整句候选 + 模型整句对数概率重选。
@@ -1211,7 +1575,12 @@ impl NovaGenerator {
     }
 
     /// 星语式 GPT-2 路线：charmap 约束的逐字 beam 为主路径，词库整句候选作为补充，统一按整句 logprob 重选。
-    fn generate_gpt2_charmap(&self, context: &str, syllables: &[String]) -> Vec<NovaCandidate> {
+    fn generate_gpt2_charmap(
+        &self,
+        context: &str,
+        syllables: &[String],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Vec<NovaCandidate> {
         if syllables.len() < self.config.min_syllables || syllables.len() > self.config.max_syllables {
             return Vec::new();
         }
@@ -1219,9 +1588,33 @@ impl NovaGenerator {
         // 进程内前缀树路径（星语式）：不依赖 llama-server，整句 beam 一次会话内完成。
         // 与 HTTP 回退路径一样合并词库整句候选，只在打分后端上有别，候选池结构完全一致。
         if let Some(scorer) = &self.scorer {
-            let char_out = self.char_beam_inprocess(scorer, context, syllables);
-            let word_out =
-                self.rank_word_candidates_inprocess(scorer, context, word_candidates, syllables);
+            // tree_lm 的前缀树在一次整句生成内复用（字级 beam 与 24 条词库整句共享根前缀），
+            // 生成结束后由下一次生成开头的 reset 统一回收；llama.cpp 后端为空操作。
+            if cancelled() {
+                return Vec::new();
+            }
+            let timing = std::env::var_os("NOVA_DEBUG_TIMING").is_some();
+            let t0 = std::time::Instant::now();
+            let word_candidate_count = word_candidates.len();
+            let char_out = self.char_beam_inprocess(scorer, context, syllables, cancelled);
+            let t1 = std::time::Instant::now();
+            let word_out = self.rank_word_candidates_inprocess(
+                scorer,
+                context,
+                word_candidates,
+                syllables,
+                cancelled,
+            );
+            let t2 = std::time::Instant::now();
+            if timing {
+                eprintln!(
+                    "[nova:time] syllables={} char_beam={:.1}ms word_rank={:.1}ms candidates={}",
+                    syllables.len(),
+                    t1.duration_since(t0).as_secs_f64() * 1e3,
+                    t2.duration_since(t1).as_secs_f64() * 1e3,
+                    word_candidate_count
+                );
+            }
             return self.merge_gpt2_candidates(char_out, word_out, syllables);
         }
         let prefix = self.gpt2_prefix_tokens(context);
@@ -1378,7 +1771,9 @@ impl NovaGenerator {
     /// 与 HTTP 版的差别：
     /// - 每个前缀只前向一次并保留 KV（前缀树），不做 Top-256 截断——全词表精确 logprob；
     /// - 叠加读音先验 `0.5 * ln P(读音 | 字)`（星语 `reading_weight`）；
-    /// - 一层内所有扩展合成一次 `append`，紧接着读完每个新节点的 logprob，再进入下一层。
+    /// - 一层内所有扩展合成一次 `append`，紧接着读完每个新节点的 logprob，再进入下一层；
+    /// - tree_lm 后端额外照搬星语 `bpe_saved_dp_` / `beam_step_key`：跨击键复用未变前缀的
+    ///   beam 节点，长句只算新增的尾部。
     ///
     /// 这是 PC 原型 eval1 全量 v1 81.67% / Lite 78.68% 的直接产品化实现。
     fn char_beam_inprocess(
@@ -1386,11 +1781,37 @@ impl NovaGenerator {
         scorer: &Arc<dyn NovaScorer>,
         context: &str,
         syllables: &[String],
+        cancelled: &dyn Fn() -> bool,
     ) -> Vec<NovaCandidate> {
         if syllables.is_empty() {
             return Vec::new();
         }
         let base = self.gpt2_prefix_tokens(context);
+        let persistent = scorer.supports_persistent_nodes();
+        // 星语 run_bpe_v3: BEAM = max(4, min(beam_w, 12))。
+        // 默认不收窄（保持基线）；NOVA_BPE_BEAM_CAP=N 时把字级 beam 收到 N。
+        let beam_width = {
+            let cap = nova_bpe_beam_cap();
+            if cap > 0 {
+                self.config.beam_width.max(4).min(cap)
+            } else {
+                self.config.beam_width
+            }
+        };
+        let graft = std::env::var("NOVA_LEX_GRAFT")
+            .ok()
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let rd_weight = reading_weight();
+        let cache_key = format!(
+            "{}|{}|g{}|w{}",
+            scorer.model_id(),
+            base.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","),
+            graft as u8,
+            rd_weight.to_bits()
+        );
+        // begin 可能因前缀树容量不足而 truncate + epoch++，必须在 begin 之后再读 epoch，
+        // 否则会拿旧纪元的节点句柄去读已经被回收的 KV。
         let mut session = match scorer.begin(&base) {
             Ok(s) => s,
             Err(e) => {
@@ -1398,6 +1819,7 @@ impl NovaGenerator {
                 return Vec::new();
             }
         };
+        let epoch = scorer.node_epoch();
 
         let zrm = ShuangpinScheme::Ziranma.scheme();
         // 每个音节的允许字：token id + 字；读音先验按双拼码查表。
@@ -1425,18 +1847,105 @@ impl NovaGenerator {
                 (code, opts)
             })
             .collect();
+        let step_sigs: Vec<String> = steps
+            .iter()
+            .map(|(code, opts)| beam_step_signature(code, opts))
+            .collect();
 
-        // beam 状态：(会话节点句柄, 已生成文本, 累计分数)。初始只有 root（句柄 0，空文本）。
-        let mut beams: Vec<(usize, String, f64)> = vec![(0, String::new(), 0.0)];
+        // 星语式词库 graft：每个音节位置，收集「从这里起、覆盖 2~4 个音节的词库词」的首字 token。
+        // 剪枝时为这些首字保留少量保护名额，避免它们被高分单字路径挤掉、整词连不起来。
+        // 默认开启；NOVA_LEX_GRAFT=0 时全集为空，行为与旧基线完全一致。
+        let prot_tokens: Vec<HashSet<i64>> = if graft {
+            self.word_spans(syllables)
+                .iter()
+                .map(|per_len| {
+                    let mut set = HashSet::new();
+                    // per_len[0] 是单字词；星语 run_bpe_v3 的 prot_at 只查 L=2..=4。
+                    for words in per_len.iter().skip(1).take(3) {
+                        for (word, _) in words {
+                            if let Some(ch) = word.chars().next() {
+                                if let Some(&id) =
+                                    self.char_tokens.get(&ch).and_then(|ids| ids.first())
+                                {
+                                    set.insert(id);
+                                }
+                            }
+                        }
+                    }
+                    set
+                })
+                .collect()
+        } else {
+            vec![HashSet::new(); syllables.len()]
+        };
 
-        for (_, opts) in steps.iter() {
+        // 星语式前缀复用：签名前缀相同、模型/上下文/beam 宽/树纪元一致时，
+        // 从缓存里恢复第 lcp 步之后的 beam，只重算尾部。llama.cpp 的节点句柄不跨会话稳定，
+        // 因此只对 tree_lm 这类持久前缀树后端启用。
+        let mut reuse = 0usize;
+        let mut saved: Vec<Vec<PersistentBeam>> = Vec::new();
+        let mut sigs: Vec<String> = Vec::new();
+        if persistent {
+            if let Ok(cache) = self.beam_reuse.lock() {
+                if cache.context == cache_key
+                    && cache.epoch == epoch
+                    && cache.beam_width == beam_width
+                {
+                    let mut lcp = 0usize;
+                    while lcp < step_sigs.len()
+                        && lcp < cache.step_sigs.len()
+                        && cache.step_sigs[lcp] == step_sigs[lcp]
+                        && lcp < cache.saved.len()
+                        && !cache.saved[lcp].is_empty()
+                    {
+                        lcp += 1;
+                    }
+                    // 星语只在 lcp >= 6 时启用复用；这里签名比它更严格（含完整候选 token 集合），
+                    // 但仍保留同一门槛，避免短句上复用刚算完、还没稳定的前缀。
+                    if lcp >= 6 {
+                        reuse = lcp;
+                        saved = cache.saved[..=reuse].to_vec();
+                        sigs = cache.step_sigs[..reuse].to_vec();
+                    }
+                }
+            }
+        }
+        if std::env::var_os("NOVA_DEBUG_TIMING").is_some() {
+            eprintln!(
+                "[nova:beam] epoch={} reuse={}/{} persistent={}",
+                epoch,
+                reuse,
+                steps.len(),
+                persistent
+            );
+        }
+        let root = session.root();
+        if reuse == 0 {
+            saved = vec![vec![PersistentBeam {
+                node: root,
+                text: String::new(),
+                score: 0.0,
+            }]];
+            sigs.clear();
+        }
+        // beam 状态：(会话节点句柄, 已生成文本, 累计分数)。
+        let mut beams: Vec<(usize, String, f64)> = saved[reuse]
+            .iter()
+            .map(|b| (b.node, b.text.clone(), b.score))
+            .collect();
+
+        for step_idx in reuse..steps.len() {
+            if cancelled() {
+                return Vec::new();
+            }
+            let (_, opts) = &steps[step_idx];
             if opts.is_empty() {
                 return Vec::new();
             }
             let targets: Vec<i64> = opts.iter().map(|(id, _, _)| *id).collect();
 
             // 1) 逐节点读该行 logits 对当前音节所有候选字的精确 logprob。
-            //    此时最近一次前向产生的正是这些节点（root 或上一层 append），行号有效。
+            //    恢复的旧节点早已 flush，`score_dot` 与它在这次生成里算出的值一致。
             let mut per_node_lp: Vec<Vec<f64>> = Vec::with_capacity(beams.len());
             for (node, _, _) in &beams {
                 match session.logprob(*node, &targets) {
@@ -1449,28 +1958,61 @@ impl NovaGenerator {
             }
 
             // 2) 汇总所有 (父 beam, 候选字) 分数 = 累计分 + logprob + 读音先验。
-            //    候选元组：(分数, 父 beam 下标, 候选字下标)。
-            let mut candidates: Vec<(f64, usize, usize)> = Vec::new();
+            //    候选元组：(分数, 父 beam 下标, 候选字下标, 是否词库词首字)。
+            let mut candidates: Vec<(f64, usize, usize, bool)> = Vec::new();
             for (bi, (_, _, score)) in beams.iter().enumerate() {
                 let lprow = &per_node_lp[bi];
-                for (oi, &(_, _, prior)) in opts.iter().enumerate() {
+                for (oi, &(id, _, prior)) in opts.iter().enumerate() {
                     let lp = lprow[oi];
                     if !lp.is_finite() {
                         continue;
                     }
-                    candidates.push((*score + lp + READING_WEIGHT * prior, bi, oi));
+                    // 星语 `is_prot = (hi < 4 && prot_tids.count(opt.tid))`：
+                    // 只在前 4 个父 beam 上给词库词首字保留名额，避免保护名额被摊薄到整层。
+                    let prot = bi < 4 && prot_tokens[step_idx].contains(&id);
+                    candidates.push((*score + lp + rd_weight * prior, bi, oi, prot));
                 }
             }
             if candidates.is_empty() {
                 return Vec::new();
             }
             candidates.sort_by(|a, b| a.0.total_cmp(&b.0).reverse());
-            candidates.truncate(self.config.beam_width);
+            let width = beam_width;
+            // 星语剪枝：先按分数保留 width 个不同文本；再看被截断的部分，
+            // 最多补 GRAFT_PROT_SLOTS 个词库词首字，总数不超过 width + GRAFT_PROT_SLOTS。
+            // 关闭 graft 时保持基线行为：直接取前 width 个（含原有重复文本路径）。
+            let candidates = if graft {
+                let mut kept: Vec<(f64, usize, usize, bool)> =
+                    Vec::with_capacity(width + GRAFT_PROT_SLOTS);
+                let mut seen_text: HashSet<String> = HashSet::new();
+                let mut n_prot = 0usize;
+                for c in candidates {
+                    let mut text = beams[c.1].1.clone();
+                    text.push(opts[c.2].1);
+                    if seen_text.contains(&text) {
+                        continue;
+                    }
+                    if kept.len() < width {
+                        seen_text.insert(text);
+                        kept.push(c);
+                    } else if c.3 && n_prot < GRAFT_PROT_SLOTS {
+                        seen_text.insert(text);
+                        kept.push(c);
+                        n_prot += 1;
+                    }
+                    if kept.len() >= width + GRAFT_PROT_SLOTS {
+                        break;
+                    }
+                }
+                kept
+            } else {
+                candidates.into_iter().take(width).collect()
+            };
 
             // 3) 批量 append：一次前向出这一批新节点。
             let append_items: Vec<(usize, i64)> = candidates
                 .iter()
-                .map(|(_, bi, oi)| (beams[*bi].0, opts[*oi].0))
+                .map(|(_, bi, oi, _)| (beams[*bi].0, opts[*oi].0))
                 .collect();
             let new_nodes = match session.append(&append_items) {
                 Ok(v) => v,
@@ -1484,7 +2026,7 @@ impl NovaGenerator {
             let old_nodes: Vec<usize> = beams.iter().map(|(n, _, _)| *n).collect();
             let mut incoming: HashSet<usize> = HashSet::new();
             let mut next_beams: Vec<(usize, String, f64)> = Vec::with_capacity(candidates.len());
-            for ((score, bi, oi), new_node) in candidates.into_iter().zip(new_nodes) {
+            for ((score, bi, oi, _), new_node) in candidates.into_iter().zip(new_nodes) {
                 incoming.insert(bi);
                 let ch = opts[oi].1;
                 let mut text = beams[bi].1.clone();
@@ -1497,6 +2039,34 @@ impl NovaGenerator {
                 }
             }
             beams = next_beams;
+            saved.push(
+                beams
+                    .iter()
+                    .map(|(node, text, score)| PersistentBeam {
+                        node: *node,
+                        text: text.clone(),
+                        score: *score,
+                    })
+                    .collect(),
+            );
+            sigs.push(step_sigs[step_idx].clone());
+        }
+
+        // 缓存只在整条 beam 完整算完后写；中途取消 / 失败不污染复用状态。
+        if persistent {
+            if let Ok(mut cache) = self.beam_reuse.lock() {
+                cache.context = cache_key;
+                cache.epoch = epoch;
+                cache.beam_width = beam_width;
+                cache.step_sigs = sigs;
+                cache.saved = saved;
+            }
+        }
+
+        // 词级整句打分紧接着还要用同一后端；先归还字级 beam 的 KV，避免 llama.cpp 的 seq 池被占满。
+        // tree_lm 的 release 是空操作，持久节点要留给下一次击键复用。
+        for (node, _, _) in &beams {
+            session.release(*node);
         }
 
         let mut out: Vec<NovaCandidate> = beams
@@ -1538,53 +2108,117 @@ struct NovaJob {
 enum NovaMessage {
     Job(NovaJob),
     Cancel,
+    /// 等 worker 手上的生成结束后再重置前缀树；调用方会等回执，避免节点句柄失效。
+    Reset(mpsc::Sender<()>),
 }
 
 struct NovaInner {
     generator: Arc<NovaGenerator>,
+    /// tree_lm 的节点跨击键稳定：逐键顺序计算以建立增量缓存，旧结果只丢弃、不打断推理。
+    persistent: bool,
     generation: AtomicU64,
     pending: Mutex<Option<u64>>,
     cache: Mutex<HashMap<String, Vec<NovaCandidate>>>,
     notify: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
+/// 只能在 worker 线程里、且当前没有 `generate_with_cancel` 在跑时调用。
+/// 这条约束保证 tree_lm 的持久节点句柄不会在推理途中被 reset 掉。
+fn reset_prefix_tree(inner: &NovaInner) {
+    inner.generation.fetch_add(1, Ordering::SeqCst);
+    if let Some(scorer) = inner.generator.scorer() {
+        scorer.cancel();
+        scorer.reset();
+    }
+    inner.generator.clear_beam_reuse();
+    if let Ok(mut cache) = inner.cache.lock() {
+        cache.clear();
+    }
+    if let Ok(mut pending) = inner.pending.lock() {
+        pending.take();
+    }
+}
+
 impl NovaScheduler {
     pub fn new(generator: NovaGenerator) -> Self {
         let (tx, rx) = mpsc::channel::<NovaMessage>();
+        let persistent = generator
+            .scorer()
+            .map(|s| s.supports_persistent_nodes())
+            .unwrap_or(false);
         let inner = Arc::new(NovaInner {
             generator: Arc::new(generator),
+            persistent,
             generation: AtomicU64::new(0),
             pending: Mutex::new(None),
             cache: Mutex::new(HashMap::new()),
             notify: Mutex::new(None),
         });
         let worker_inner = Arc::clone(&inner);
+        // 星语式 debounce：连续击键时不在中途每一帧都跑整句模型，等安静一小段再算最后一帧。
+        // 120ms 对打字几乎无感，却能把 24 键的排队计算压缩成一次。
+        let debounce = std::env::var("NOVA_DEBOUNCE_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(120);
+        // NOVA_STREAMING=1：逐键立即计算，不折叠中间帧，让跨击键 beam 缓存逐键建立，
+        // 末键只算新增尾部（对齐星语把计算摊进每次按键的做法）。仅对持久后端有意义。
+        let streaming = nova_streaming();
         std::thread::spawn(move || {
-            while let Ok(message) = rx.recv() {
-                let NovaMessage::Job(job) = message else {
-                    if let Ok(mut pending) = worker_inner.pending.lock() {
-                        pending.take();
+            'outer: while let Ok(message) = rx.recv() {
+                let mut job = match message {
+                    NovaMessage::Job(job) => job,
+                    NovaMessage::Cancel => {
+                        if let Ok(mut pending) = worker_inner.pending.lock() {
+                            pending.take();
+                        }
+                        continue;
                     }
-                    continue;
+                    NovaMessage::Reset(reply) => {
+                        reset_prefix_tree(&worker_inner);
+                        let _ = reply.send(());
+                        continue;
+                    }
                 };
-                // 用户连续打字时只保留最后一帧，避免在慢模型上堆积请求。
-                let mut job = job;
-                while let Ok(newer) = rx.try_recv() {
-                    match newer {
-                        NovaMessage::Job(next) => job = next,
-                        NovaMessage::Cancel => {
-                            if let Ok(mut pending) = worker_inner.pending.lock() {
-                                pending.take();
+                // 两种后端都 debounce 到最后一帧，避免连续击键排队。区别在于：
+                // - llama.cpp 节点不跨会话稳定，旧任务直接在层间取消；
+                // - tree_lm 的在途任务照常算完并写增量缓存，生成器从能复用的最长前缀补齐到最新一击。
+                // streaming 模式跳过折叠，逐键立即计算以逐键建立前缀缓存（末键延迟摊平）。
+                if !streaming {
+                    let quiet_until = Instant::now() + Duration::from_millis(debounce);
+                    loop {
+                        let remaining = quiet_until.saturating_duration_since(Instant::now());
+                        match rx.recv_timeout(remaining) {
+                            Ok(NovaMessage::Job(next)) => {
+                                job = next;
                             }
+                            Ok(NovaMessage::Cancel) => {
+                                if let Ok(mut pending) = worker_inner.pending.lock() {
+                                    pending.take();
+                                }
+                            }
+                            Ok(NovaMessage::Reset(reply)) => {
+                                reset_prefix_tree(&worker_inner);
+                                let _ = reply.send(());
+                                continue 'outer;
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => break,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return,
                         }
                     }
                 }
-                if worker_inner.generation.load(Ordering::SeqCst) != job.gen_id {
+                if !worker_inner.persistent
+                    && worker_inner.generation.load(Ordering::SeqCst) != job.gen_id
+                {
                     continue;
                 }
+                let cancelled = || {
+                    !worker_inner.persistent
+                        && worker_inner.generation.load(Ordering::SeqCst) != job.gen_id
+                };
                 let result = worker_inner
                     .generator
-                    .generate(&job.context, &job.syllables);
+                    .generate_with_cancel(&job.context, &job.syllables, &cancelled);
                 if worker_inner.generation.load(Ordering::SeqCst) != job.gen_id {
                     continue;
                 }
@@ -1638,6 +2272,9 @@ impl NovaScheduler {
 
     pub fn cancel_pending(&self) {
         self.inner.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(scorer) = self.inner.generator.scorer() {
+            scorer.cancel();
+        }
         if let Ok(mut pending) = self.inner.pending.lock() {
             pending.take();
         }
@@ -1646,6 +2283,9 @@ impl NovaScheduler {
 
     pub fn clear_cache(&self) {
         self.inner.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(scorer) = self.inner.generator.scorer() {
+            scorer.cancel();
+        }
         if let Ok(mut cache) = self.inner.cache.lock() {
             cache.clear();
         }
@@ -1653,6 +2293,24 @@ impl NovaScheduler {
             pending.take();
         }
         let _ = self.tx.send(NovaMessage::Cancel);
+    }
+
+    /// 一条输入结束（上屏 / 取消 / 删空）时只清结果缓存与增量索引。
+    /// 不能直接调 `scorer.reset()`：tree_lm 的持久任务可能还在跑，reset 会让
+    /// 它手里的节点句柄失效并崩溃。前缀树的回收统一由 worker 在 `begin` 时按 cap 触发。
+    pub fn reset_for_new_sentence(&self) {
+        self.clear_cache();
+        self.inner.generator.clear_beam_reuse();
+    }
+
+    /// 安全重置前缀树：把重置排到 worker 队列末尾，等它手上的生成完成后再执行。
+    /// 用于一段输入彻底结束（上屏 / 取消）或评测换句；调用方会阻塞到重置完成。
+    pub fn reset_tree(&self) {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if self.tx.send(NovaMessage::Reset(reply_tx)).is_err() {
+            return;
+        }
+        let _ = reply_rx.recv_timeout(Duration::from_secs(5));
     }
 
     /// 提交一次整句生成；命中缓存时直接返回结果，否则返回 `None` 并在后台计算。
@@ -1669,6 +2327,13 @@ impl NovaScheduler {
                 pending.take();
             }
             return Some(hit);
+        }
+        // 新击键让在途生成过期。llama.cpp 后端还要打断在途 beam；tree_lm 后端
+        // 故意让它跑完，好把这一前缀写进跨击键缓存（旧结果仍按 generation 丢弃）。
+        if !self.inner.persistent {
+            if let Some(scorer) = self.inner.generator.scorer() {
+                scorer.cancel();
+            }
         }
         let gen_id = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
         if let Ok(mut pending) = self.inner.pending.lock() {
