@@ -190,7 +190,7 @@ pub(super) fn collect_full_candidates(
         let syllable_spans = effective_edges
             .iter()
             .filter(|e| !e.text.is_empty())
-            .flat_map(|e| split_edge_into_syllables(&lattice.input, e))
+            .flat_map(|e| split_edge_into_syllables(&lattice.input, e, lattice.shuangpin))
             .collect();
 
         // 在整句去重后、候选池截断前校正，连打和上文接续共用同一判定。
@@ -1369,7 +1369,7 @@ pub(super) fn append_prefix_and_fallback_candidates(
             return false;
         }
         let is_full_input = edge.start == 0 && edge.end == n;
-        let syl_spans = split_edge_into_syllables(&lattice.input, edge);
+        let syl_spans = split_edge_into_syllables(&lattice.input, edge, lattice.shuangpin);
         let tag = if edge.is_fuzzy {
             format!("[纠错 {}]", edge.code_key)
         } else if is_full_input && edge.pronunciation_hint.is_some() {
@@ -1679,7 +1679,12 @@ pub(super) fn apply_post_ranking_policies(
     // 黄金第二候选位（Guaranteed 2nd Slot）：
     // 若整个输入串（3~12字母）恰好命中高频英文词表（如 `api`, `data`, `main`, `nice`, `bug`, `app`, `ssh`, `ssd`, `bilibili`）
     // 且第一候选为中文，则强制将该英文词提升至至多第 2 候选位（下标 1）
-    if config.golden_second_slot_english && (3..=12).contains(&n) && candidates.len() >= 2 {
+    if config.golden_second_slot_english
+        && (3..=12).contains(&n)
+        && candidates.len() >= 2
+        && !(lattice.shuangpin != crate::pinyin::ShuangpinScheme::None
+            && candidates.first().is_some_and(|c| c.consumed_len == n && !c.text.is_ascii()))
+    {
         let lower_key = lattice.input.to_ascii_lowercase();
         if let Some(eng_word) = crate::supplement::best_english_exact_text(lexicon, &lower_key) {
             if candidates[0].text != eng_word {
@@ -1700,10 +1705,16 @@ pub(super) fn apply_post_ranking_policies(
     // 1) 当首选是规范大小写英文专名（如 `iPhone`、`GitHub`、`ChatGPT`、`CPU`）而输入是小写 `iphone` 时，
     //    在全长候选之后附带原样 `iphone` 备选（对齐主流输入法 `1. iPhone  2. iphone` 体验，且 `final_score < 89.5` 不干扰大模型池）；
     // 2) 当整串输入具备显著非拼音英文特征（以 `i/u/v` 开头或含强英文辅音簇）且列表中尚无原样英文串时，确保提供原样英文候选兜底。
+    // 双拼的原始按键串天生不是合法全拼，整串已解出中文时不再把按键串当英文塞进候选
+    let shuangpin_already_decoded = lattice.shuangpin != crate::pinyin::ShuangpinScheme::None
+        && candidates
+            .iter()
+            .any(|c| c.consumed_len == n && !c.text.is_ascii());
     if pinned_segments.is_empty()
         && (2..=28).contains(&n)
         && lattice.input.bytes().all(|b| b.is_ascii_alphanumeric())
         && lattice.input.bytes().any(|b| b.is_ascii_alphabetic())
+        && !shuangpin_already_decoded
         && !candidates.iter().any(|c| c.text == lattice.input)
     {
         let lower_key = lattice.input.to_ascii_lowercase();
@@ -1799,28 +1810,37 @@ pub(super) fn apply_post_ranking_policies(
             candidates.insert(0, item);
         }
     } else if pinned_segments.is_empty() {
-        let norm_input = crate::user_dict::UserDict::normalize_key(&lattice.input);
-        let mut user_recs = user_dict.top_user_records(&lattice.input);
+        let is_shuangpin = lattice.shuangpin != crate::pinyin::ShuangpinScheme::None;
+        let decoded_input = if is_shuangpin {
+            crate::pinyin::decode_shuangpin_key(&lattice.input, lattice.shuangpin)
+                .unwrap_or_else(|| lattice.input.clone())
+        } else {
+            lattice.input.clone()
+        };
+        let norm_input = crate::user_dict::UserDict::normalize_key(&decoded_input);
+        let mut user_recs = user_dict.top_user_records(&decoded_input);
         let mut jianpin_set = HashSet::new();
         let mut assoc_jp_recs = Vec::new();
-        for jrec in user_dict.top_jianpin_records(&lattice.input) {
-            let is_longer_jp_prefix =
-                !jrec.text.is_ascii() && jrec.text.chars().count() > norm_input.len();
-            if is_longer_jp_prefix {
-                if !assoc_jp_recs.iter().any(|r: &crate::user_dict::UserWordRecord| r.text == jrec.text) {
-                    assoc_jp_recs.push(jrec);
-                }
-            } else {
-                jianpin_set.insert(jrec.text.clone());
-                if !user_recs.iter().any(|r| r.text == jrec.text) {
-                    user_recs.push(jrec);
+        if !is_shuangpin {
+            for jrec in user_dict.top_jianpin_records(&lattice.input) {
+                let is_longer_jp_prefix =
+                    !jrec.text.is_ascii() && jrec.text.chars().count() > norm_input.len();
+                if is_longer_jp_prefix {
+                    if !assoc_jp_recs.iter().any(|r: &crate::user_dict::UserWordRecord| r.text == jrec.text) {
+                        assoc_jp_recs.push(jrec);
+                    }
+                } else {
+                    jianpin_set.insert(jrec.text.clone());
+                    if !user_recs.iter().any(|r| r.text == jrec.text) {
+                        user_recs.push(jrec);
+                    }
                 }
             }
-        }
-        for prec in user_dict.top_prefix_records(&lattice.input) {
-            jianpin_set.insert(prec.text.clone());
-            if !user_recs.iter().any(|r| r.text == prec.text) {
-                user_recs.push(prec);
+            for prec in user_dict.top_prefix_records(&lattice.input) {
+                jianpin_set.insert(prec.text.clone());
+                if !user_recs.iter().any(|r| r.text == prec.text) {
+                    user_recs.push(prec);
+                }
             }
         }
         for urec in user_recs.into_iter().take(4).rev() {
@@ -1851,7 +1871,7 @@ pub(super) fn apply_post_ranking_policies(
                                 }]
                             })
                     });
-                    let mem_hint = crate::corrector::lookup_hint_flat(&lattice.input, &urec.text)
+                    let mem_hint = crate::corrector::lookup_hint_flat(&decoded_input, &urec.text)
                         .map(str::to_string);
                     candidates.insert(
                         0,
@@ -2005,6 +2025,42 @@ pub(super) fn apply_post_ranking_policies(
         }
     }
 
+    // 双拼后置校正：每音节固定 2 键（末尾允许只敲 1 键），过滤超出音节数的伪候选，
+    // 并把覆盖整串且音节数正确的严格候选稳定排到前面（个人记忆候选已在上面置顶）
+    if lattice.shuangpin != crate::pinyin::ShuangpinScheme::None && !is_t9 && pinned_segments.is_empty() {
+        let expected_syls = n.div_ceil(2).max(1);
+        let syl_count = |c: &Candidate| -> usize {
+            c.preedit
+                .split(|ch: char| ch == ' ' || ch == '\'')
+                .filter(|s| !s.is_empty())
+                .count()
+        };
+        let kept: Vec<Candidate> = candidates
+            .iter()
+            .filter(|c| syl_count(c) <= expected_syls)
+            .cloned()
+            .collect();
+        if !kept.is_empty() {
+            *candidates = kept;
+        }
+        let mut indexed: Vec<(usize, Candidate)> = candidates.drain(..).enumerate().collect();
+        indexed.sort_by_key(|(i, c)| {
+            let sc = syl_count(c);
+            let strict_full = !c.text.is_ascii() && c.consumed_len == n && sc == expected_syls;
+            let full = !c.text.is_ascii() && c.consumed_len == n && sc <= expected_syls;
+            let bucket = if strict_full {
+                0u8
+            } else if full {
+                1
+            } else if !c.text.is_ascii() {
+                2
+            } else {
+                3
+            };
+            (bucket, *i)
+        });
+        *candidates = indexed.into_iter().map(|(_, c)| c).collect();
+    }
 }
 
 /// 正确输入优先保护（Exact-Input Protection）：

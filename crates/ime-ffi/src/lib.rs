@@ -180,6 +180,8 @@ struct SettingsIn {
     ghost_text: Option<bool>,
     /// 九宫格（T9 2–9 数字键）中文拼音模式（默认 false）
     t9_mode: Option<bool>,
+    /// 双拼方案：none（全拼）/ xiaohe / ziranma / mspy / sogou / ziguang / abc / pyjj（缺省保持当前）
+    shuangpin: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -734,6 +736,9 @@ impl ImeEngine {
         }
         if let Some(t9) = settings.t9_mode {
             session.set_t9_mode(t9);
+        }
+        if let Some(scheme) = settings.shuangpin {
+            session.set_shuangpin(ime_core::ShuangpinScheme::parse(&scheme));
         }
         if policy_changed {
             session.refresh_candidates();

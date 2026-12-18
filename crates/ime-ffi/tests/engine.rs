@@ -3864,3 +3864,17 @@ fn polyphone_reading_emission_and_preverb_action_evidence() {
         }
     }
 }
+
+#[test]
+fn configure_switches_between_full_and_xiaohe_shuangpin() {
+    let engine = engine();
+    engine.configure(r#"{"shuangpin":"xiaohe"}"#).expect("enable xiaohe");
+    let last = type_letters(&engine, "nihc");
+    assert_eq!(top_text(&last), "你好");
+    let commit = json(&engine.key(IME_KEY_SPACE, 0));
+    assert_eq!(commit["text"], "你好");
+
+    engine.configure(r#"{"shuangpin":"none"}"#).expect("back to full pinyin");
+    let last = type_letters(&engine, "jintian");
+    assert_eq!(top_text(&last), "今天");
+}

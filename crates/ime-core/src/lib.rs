@@ -4,6 +4,7 @@ pub mod corrector;
 pub mod decoder;
 pub mod lattice;
 pub mod pinyin;
+pub mod shuangpin;
 pub mod supplement;
 pub mod t9;
 pub mod user_dict;
@@ -177,11 +178,7 @@ impl ImeCoreEngine {
         if f.en_eng { bits |= 1 << 6; }
         if f.an_ang { bits |= 1 << 7; }
         if f.typo_correction { bits |= 1 << 8; }
-        let sp = match self.shuangpin {
-            ShuangpinScheme::None => 0,
-            ShuangpinScheme::Xiaohe => 1,
-        };
-        bits | (sp << 16)
+        bits | (self.shuangpin.fingerprint_index() << 16)
     }
 
     fn get_or_build_lattice(&self, input: &str) -> Arc<BilingualLattice> {

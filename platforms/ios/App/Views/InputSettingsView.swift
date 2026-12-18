@@ -48,6 +48,19 @@ struct InputSettingsView: View {
             }
 
             Section {
+                Picker("拼音输入方案", selection: settings.binding(\.shuangpin)) {
+                    Text("全拼").tag(IMESettings.ShuangpinScheme.none)
+                    Text("小鹤双拼").tag(IMESettings.ShuangpinScheme.xiaohe)
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("picker-shuangpin")
+            } header: {
+                Text("输入方案")
+            } footer: {
+                Text("也可随时在键盘快捷设置里切换全拼与小鹤双拼。双拼仅支持 26 键全键盘；小鹤双拼键位：zh=v、ch=i、sh=u。")
+            }
+
+            Section {
                 NavigationLink {
                     FuzzyPinyinView()
                 } label: {

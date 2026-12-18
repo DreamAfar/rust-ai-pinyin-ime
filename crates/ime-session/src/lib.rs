@@ -562,6 +562,17 @@ impl KeySession {
         Some(self.build_view_model())
     }
 
+    /// 切换双拼方案。组合中会立即按新方案重算候选
+    pub fn set_shuangpin(&mut self, scheme: ime_core::ShuangpinScheme) {
+        if self.core.shuangpin == scheme {
+            return;
+        }
+        self.core.shuangpin = scheme;
+        if !self.input_buffer.is_empty() {
+            self.recompute_candidates();
+        }
+    }
+
     /// 切换是否使用九宫格（T9）输入模式；状态切换时清空未完成的编码，避免数字串与全拼字母串混用
     pub fn set_t9_mode(&mut self, enabled: bool) {
         if self.t9_mode == enabled {
@@ -1741,7 +1752,14 @@ impl KeySession {
     fn learning_code_for_span(&self, start: usize, end: usize, preedit_hint: Option<&str>) -> String {
         if !self.is_t9_composing() {
             let n = self.input_buffer.len();
-            return self.input_buffer[start.min(n)..end.min(n)].to_string();
+            let raw = &self.input_buffer[start.min(n)..end.min(n)];
+            // 双拼下个人词库仍按全拼音节记（与全拼共用同一份记忆，切回全拼也能召回）
+            if self.core.shuangpin != ime_core::ShuangpinScheme::None {
+                if let Some(key) = ime_core::pinyin::decode_shuangpin_key(raw, self.core.shuangpin) {
+                    return key.chars().filter(|c| c.is_ascii_alphabetic()).collect();
+                }
+            }
+            return raw.to_string();
         }
         if let Some(hint) = preedit_hint {
             let clean: String = hint
@@ -4546,6 +4564,36 @@ mod tests {
         // 再次输入 ssm，首选仍保持等长 3 字词
         type_str(&mut s, "ssm");
         assert_eq!(s.current_candidates[0].text, ssm_top_before);
+    }
+
+    #[test]
+    fn test_shuangpin_xiaohe_matches_full_pinyin_and_learns_full_pinyin_key() {
+        let mut full = new_test_session();
+        let mut sp = new_test_session();
+        sp.set_shuangpin(ime_core::ShuangpinScheme::Xiaohe);
+        let cases = [
+            ("nihc", "nihao"),
+            ("jbtmtmqihfhc", "jintiantianqihenhao"),
+            ("xmzduiufmeuijm", "xianzaishishenmeshijian"),
+            ("vsgouiyigewwdadegojx", "zhongguoshiyigeweidadeguojia"),
+            ("ulpbhfhcys", "shuangpinhenhaoyong"),
+        ];
+        for (keys, full_keys) in cases {
+            full.cancel_composition();
+            sp.cancel_composition();
+            type_str(&mut full, full_keys);
+            type_str(&mut sp, keys);
+            let full_top = full.current_candidates.first().map(|c| c.text.clone());
+            let sp_top = sp.current_candidates.first().map(|c| c.text.clone());
+            assert_eq!(sp_top, full_top, "{keys} / {full_keys}");
+            assert!(sp_top.is_some());
+        }
+        // 上屏后个人词库按全拼音节记录，切回全拼也能召回
+        sp.cancel_composition();
+        type_str(&mut sp, "nihc");
+        let _ = sp.process_key(VirtualKey::Space);
+        assert!(!sp.core.user_dict.top_user_records("nihao").is_empty());
+        assert!(sp.core.user_dict.top_user_records("nihc").is_empty());
     }
 
     #[test]

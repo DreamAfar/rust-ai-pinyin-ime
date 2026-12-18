@@ -1231,6 +1231,9 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
             settings.portraitIdleNextWordBar.toggle()
         case .emoji:
             settings.emojiCandidates.toggle()
+        case .shuangpin:
+            settings.shuangpin = settings.shuangpin == .none ? .xiaohe : .none
+            panelNotice = settings.shuangpin == .none ? "已切换为全拼" : "已切换为小鹤双拼"
         case .typoCorrection:
             guard settings.keyboardLayout != .nineKey else { return }
             settings.fuzzy.typoCorrection.toggle()

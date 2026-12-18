@@ -58,6 +58,8 @@ pub struct BilingualLattice {
     pub input: String,
     /// `edges_from[i]` 存储所有从字符下标 `i` 出发的候选边
     pub edges_from: Vec<Vec<LatticeEdge>>,
+    /// 当前输入采用的拼音方案（全拼 / 双拼）；T9 晶格恒为全拼
+    pub shuangpin: ShuangpinScheme,
 }
 
 impl BilingualLattice {
@@ -74,6 +76,7 @@ impl BilingualLattice {
             return Self {
                 input: String::new(),
                 edges_from,
+                shuangpin,
             };
         }
 
@@ -276,7 +279,11 @@ impl BilingualLattice {
         }
 
         // 3. 扫描首字母简拼前缀树 (`abbrev_trie`)，支持如 `jsj` -> `计算机`, `wzj` -> `为自己 / 我在... / 我...`
+        // 双拼模式下按键串不是声母序列，跳过整段简拼/全拼前缀补全，避免 `aj` 被当成 a+j 简拼抢走「安静」
         for start_pos in 0..n {
+            if shuangpin != ShuangpinScheme::None {
+                continue;
+            }
             let Some(suffix) = input.get(start_pos..) else {
                 continue;
             };
@@ -453,6 +460,33 @@ impl BilingualLattice {
                             code_key: suffix.to_string(),
                             kind: EdgeKind::ChineseChar,
                             base_cost: entry.cost() + inc_char_penalty,
+                            domain: entry.domain(),
+                            syllable_count: 1,
+                            is_fuzzy: false,
+                            pronunciation_hint: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 3.4 双拼句尾孤立键（奇数键）按声母/零声母补全单字：如 `xmu` = xian + sh(是/时…)
+        if shuangpin != ShuangpinScheme::None && n % 2 == 1 {
+            let start_pos = n - 1;
+            let b = input.as_bytes()[start_pos];
+            if let Some(initial) = shuangpin.initial_for_key(b) {
+                let take = if start_pos == 0 { 24 } else { 6 };
+                let penalty = if start_pos == 0 { 1.25 } else { 2.85 };
+                for id in collect_syllable_prefix_entries(lexicon, 0, initial, false, take) {
+                    let entry = lexicon.entry(id);
+                    if entry.syllable_count() == 1 && entry.text().chars().count() == 1 {
+                        edges_from[start_pos].push(LatticeEdge {
+                            start: start_pos,
+                            end: n,
+                            text: entry.text().to_string(),
+                            code_key: entry.syllable_key().to_string(),
+                            kind: EdgeKind::ChineseChar,
+                            base_cost: entry.cost() + penalty,
                             domain: entry.domain(),
                             syllable_count: 1,
                             is_fuzzy: false,
@@ -780,6 +814,7 @@ impl BilingualLattice {
         Self {
             input: input.to_string(),
             edges_from,
+            shuangpin,
         }
     }
 
@@ -797,6 +832,7 @@ impl BilingualLattice {
             return Self {
                 input: String::new(),
                 edges_from,
+                shuangpin: ShuangpinScheme::None,
             };
         }
 
@@ -1069,6 +1105,7 @@ impl BilingualLattice {
         Self {
             input: input.to_string(),
             edges_from,
+            shuangpin: ShuangpinScheme::None,
         }
     }
 }

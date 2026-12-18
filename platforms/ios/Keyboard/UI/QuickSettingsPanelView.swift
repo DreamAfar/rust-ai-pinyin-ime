@@ -4,6 +4,7 @@ enum QuickSettingsToggle: CaseIterable {
     case splitKeyboard
     case idlePrediction
     case emoji
+    case shuangpin
     case typoCorrection
     case keyClickSound
     case haptics
@@ -42,6 +43,7 @@ final class QuickSettingsPanelView: UIView {
     private let splitTile = ToggleTileButton()
     private let idlePredictionTile = ToggleTileButton()
     private let emojiTile = ToggleTileButton()
+    private let shuangpinTile = ToggleTileButton()
     private let typoTile = ToggleTileButton()
     private let soundTile = ToggleTileButton()
     private let hapticsTile = ToggleTileButton()
@@ -79,6 +81,7 @@ final class QuickSettingsPanelView: UIView {
             (splitTile, .splitKeyboard),
             (idlePredictionTile, .idlePrediction),
             (emojiTile, .emoji),
+            (shuangpinTile, .shuangpin),
             (typoTile, .typoCorrection),
             (soundTile, .keyClickSound),
             (hapticsTile, .haptics),
@@ -243,6 +246,15 @@ final class QuickSettingsPanelView: UIView {
             compact: compact
         )
         let isNineKey = s.keyboardLayout == .nineKey
+        shuangpinTile.configure(
+            icon: "keyboard",
+            title: "双拼",
+            subtitle: isNineKey ? "仅全键盘" : s.shuangpin.title,
+            isOn: !isNineKey && s.shuangpin != .none,
+            dimmed: isNineKey,
+            compact: compact,
+            interactive: !isNineKey
+        )
         typoTile.configure(
             icon: "character.textbox",
             title: "拼写纠错",
@@ -392,12 +404,12 @@ final class QuickSettingsPanelView: UIView {
         let tiles: [ToggleTileButton]
         if state.isUnfolded {
             tiles = state.settings.keyboardLayout == .nineKey
-                ? [splitTile, emojiTile, typoTile, soundTile, hapticsTile]
-                : [splitTile, idlePredictionTile, emojiTile, typoTile, soundTile, hapticsTile]
+                ? [splitTile, emojiTile, shuangpinTile, typoTile, soundTile, hapticsTile]
+                : [splitTile, idlePredictionTile, emojiTile, shuangpinTile, typoTile, soundTile, hapticsTile]
         } else {
-            tiles = [idlePredictionTile, emojiTile, typoTile, soundTile, hapticsTile]
+            tiles = [idlePredictionTile, emojiTile, shuangpinTile, typoTile, soundTile, hapticsTile]
         }
-        let tileGap: CGFloat = (!state.isUnfolded && tiles.count >= 5) ? 6 : colGap
+        let tileGap: CGFloat = tiles.count >= 5 ? 5 : colGap
         let tileY = topPad + aiHeight + rowGap
         let tileCount = CGFloat(tiles.count)
         let tileWidth = max(0, floor((contentWidth - (tileCount - 1) * tileGap) / tileCount))

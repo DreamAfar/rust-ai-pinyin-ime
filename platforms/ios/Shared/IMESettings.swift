@@ -31,6 +31,21 @@ struct IMESettings: Codable, Equatable {
         case nineKey
     }
 
+    /// 拼音输入方案：全拼（默认）或小鹤双拼
+    enum ShuangpinScheme: String, Codable, CaseIterable {
+        /// 全拼
+        case none
+        /// 小鹤双拼
+        case xiaohe
+
+        var title: String {
+            switch self {
+            case .none: return "全拼"
+            case .xiaohe: return "小鹤双拼"
+            }
+        }
+    }
+
     /// 模糊音开关，字段和默认值都与 Rust 侧 FuzzyPinyinConfig 一一对应
     /// （平翘舌、前后鼻音默认开，n/l、f/h 默认关——和 Windows 版一致，词库回归也是在这组默认值下做的）
     struct Fuzzy: Codable, Equatable {
@@ -82,6 +97,8 @@ struct IMESettings: Codable, Equatable {
     var splitUnfoldedKeyboard = true
     /// 中文拼音键盘布局（默认全键盘，可在键盘快捷设置或 App 设置中切换九宫格）
     var keyboardLayout: KeyboardLayoutMode = .qwerty
+    /// 拼音输入方案（默认全拼，可在键盘快捷设置或 App 设置中切换小鹤双拼；仅 26 键全键盘生效）
+    var shuangpin: ShuangpinScheme = .none
     /// iPhone Duo 展开态九宫格时按键区是否靠右（true = 左候选右九宫格；false = 左九宫格右候选）
     var nineKeyRightHanded = true
     /// 在键盘顶部工具栏显示离线语音输入麦克风按钮
@@ -107,6 +124,7 @@ struct IMESettings: Codable, Equatable {
         portraitIdleNextWordBar = c.value(.portraitIdleNextWordBar) ?? d.portraitIdleNextWordBar
         splitUnfoldedKeyboard = c.value(.splitUnfoldedKeyboard) ?? d.splitUnfoldedKeyboard
         keyboardLayout = c.value(.keyboardLayout) ?? d.keyboardLayout
+        shuangpin = c.value(.shuangpin) ?? d.shuangpin
         nineKeyRightHanded = c.value(.nineKeyRightHanded) ?? d.nineKeyRightHanded
         voiceInput = c.value(.voiceInput) ?? d.voiceInput
         voiceASRMode = c.value(.voiceASRMode) ?? d.voiceASRMode

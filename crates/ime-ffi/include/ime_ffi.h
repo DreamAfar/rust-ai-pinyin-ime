@@ -147,7 +147,8 @@ bool ime_engine_ai_pending(const ime_engine *engine);
 //                                  记忆强度仍在门槛以上、而且没有争议时不问，其余有上文就问（默认）
 //    "touch_syllable_editing":true, 触屏音节改写语义（iOS 默认 true；macOS 桌面端设为 false）
 //    "ghost_text":false,         是否开启上屏后 Tab 续写预测（默认 false）
-//    "t9_mode":false             九宫格（T9 2–9 数字键）中文拼音模式（默认 false）
+//    "t9_mode":false,            九宫格（T9 2–9 数字键）中文拼音模式（默认 false）
+//    "shuangpin":"none"          双拼方案：none（全拼）/ xiaohe / ziranma / mspy / sogou / ziguang / abc / pyjj
 //   }
 // 成功返回 0，JSON 解析失败返回 -1（设置保持不变）。
 int32_t ime_engine_configure(ime_engine *engine, const char *settings_json);
