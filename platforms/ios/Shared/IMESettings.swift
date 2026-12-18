@@ -348,6 +348,9 @@ struct IMESettings: Codable, Equatable {
     var candidateFontScale: CandidateFontScale = .medium
     /// 候选样式：经典候选栏 / 星语整句词块。默认维持原有的经典样式
     var candidateStyle: CandidateStyle = .classic
+    /// 星语整句词块行：长句折成两行显示（两行高度容纳不下百分数，自动隐藏置信度）。
+    /// 只在 candidateStyle == .nova 时生效；默认关闭，保持原来的单行横滑行为。
+    var novaCandidateTwoLine = false
     /// 字母键上划动作。默认「数字与符号」—— 这是键盘一直以来的行为，别改默认值
     var swipeUpAction: SwipeAction = .numbersAndSymbols
     /// 字母键下划动作。默认无：向下划本来是用来「滑到下一行换键」的，绑了动作就换不了键
@@ -393,6 +396,7 @@ struct IMESettings: Codable, Equatable {
         toolbarPhrase = c.value(.toolbarPhrase) ?? d.toolbarPhrase
         candidateFontScale = c.value(.candidateFontScale) ?? d.candidateFontScale
         candidateStyle = c.value(.candidateStyle) ?? d.candidateStyle
+        novaCandidateTwoLine = c.value(.novaCandidateTwoLine) ?? d.novaCandidateTwoLine
         swipeUpAction = c.value(.swipeUpAction) ?? d.swipeUpAction
         swipeDownAction = c.value(.swipeDownAction) ?? d.swipeDownAction
         syllableDisplay = c.value(.syllableDisplay) ?? d.syllableDisplay

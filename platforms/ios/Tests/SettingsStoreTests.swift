@@ -84,11 +84,15 @@ final class SettingsStoreTests: XCTestCase {
     func testCandidateStyleDefaultsToClassicAndRoundTrips() throws {
         let decoded = try JSONDecoder().decode(IMESettings.self, from: Data("{}".utf8))
         XCTAssertEqual(decoded.candidateStyle, .classic)
+        XCTAssertFalse(decoded.novaCandidateTwoLine, "两行候选默认关闭，老设置文件缺字段时保持单行")
 
         var settings = IMESettings()
         settings.candidateStyle = .nova
+        settings.novaCandidateTwoLine = true
         let data = try JSONEncoder().encode(settings)
-        XCTAssertEqual(try JSONDecoder().decode(IMESettings.self, from: data).candidateStyle, .nova)
+        let roundTrip = try JSONDecoder().decode(IMESettings.self, from: data)
+        XCTAssertEqual(roundTrip.candidateStyle, .nova)
+        XCTAssertTrue(roundTrip.novaCandidateTwoLine)
     }
 
     /// 音节栏默认显示按键（双拼下 `ua` 就是手指刚按下去的那个键），可切到拼音

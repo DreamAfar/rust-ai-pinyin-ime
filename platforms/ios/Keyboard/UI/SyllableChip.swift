@@ -5,6 +5,10 @@ final class SyllableChip: UIControl {
     private let label = UILabel()
     private(set) var index = 0
     private var isActive = false
+    /// 点候选词块时反查覆盖的音节，用淡蓝底 + 描边高亮（不改变引擎的 active 状态）
+    var alignedHighlight = false {
+        didSet { if alignedHighlight != oldValue { updateBackground() } }
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -45,8 +49,14 @@ final class SyllableChip: UIControl {
     private func updateBackground() {
         if isActive {
             backgroundColor = KeyboardTheme.accent
+            layer.borderWidth = 0
+        } else if alignedHighlight {
+            backgroundColor = KeyboardTheme.panelAccentFill
+            layer.borderWidth = 0.5
+            layer.borderColor = KeyboardTheme.panelAccentBorder.cgColor
         } else {
             backgroundColor = isHighlighted ? KeyboardTheme.candidatePressed : .clear
+            layer.borderWidth = 0
         }
     }
 

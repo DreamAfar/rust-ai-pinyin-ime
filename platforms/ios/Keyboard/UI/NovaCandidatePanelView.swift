@@ -22,6 +22,43 @@ private func novaPercent(_ confidence: Float) -> String {
     String(format: "%.0f%%", max(0, min(1, confidence)) * 100)
 }
 
+/// 音节 ↔ 词块映射。引擎保证 1 音节 = 生成句里的 1 个汉字，词块的 start/end 是字符下标，
+/// 因此 syllable i 落在 start <= i < end 的词块里；这里只做 UI 对齐，不改引擎数据。
+struct NovaBlockAlignment {
+    struct Covered {
+        let start: Int
+        let end: Int
+    }
+
+    private let covered: [Covered]
+    private let syllableToBlock: [Int?]
+
+    init(blocks: [IMECandidateBlock], syllableCount: Int) {
+        var ranges: [Covered] = []
+        var map = Array<Int?>(repeating: nil, count: syllableCount)
+        for (i, block) in blocks.enumerated() {
+            let s = max(0, block.start)
+            let e = min(max(s, block.end), syllableCount)
+            ranges.append(Covered(start: s, end: e))
+            guard e > s else { continue }
+            for ch in s..<e where ch < map.count { map[ch] = i }
+        }
+        covered = ranges
+        syllableToBlock = map
+    }
+
+    func block(forSyllable syllable: Int) -> Int? {
+        guard syllable >= 0, syllable < syllableToBlock.count else { return nil }
+        return syllableToBlock[syllable]
+    }
+
+    func syllables(forBlock block: Int) -> Range<Int>? {
+        guard block >= 0, block < covered.count else { return nil }
+        let r = covered[block]
+        return r.start < r.end ? r.start..<r.end : nil
+    }
+}
+
 private final class NovaChip: UIControl {
     let textLabel = UILabel()
     let shareLabel = UILabel()
@@ -42,7 +79,8 @@ private final class NovaChip: UIControl {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func configure(_ block: IMECandidateBlock, font: UIFont, shareFont: UIFont) {
+    func configure(_ block: IMECandidateBlock, font: UIFont, shareFont: UIFont,
+                   forceFocus: Bool = false) {
         textLabel.text = block.text
         textLabel.font = font
         shareLabel.text = novaPercent(block.confidence)
@@ -50,10 +88,11 @@ private final class NovaChip: UIControl {
         // 照 Windows 端 cand_ui.rs 的 nova_block_color + theme.cc：pinned→绿、corrected→紫、
         // uncertain→橙、普通→蓝；focused 单独用黄底黑字（不改语义色，只覆盖绘制底色）。
         // 饱和底色配白字（nova_chip_text），share 是白字半透明，不再是深灰。
-        let fg = block.focused ? KeyboardTheme.novaFocusText : KeyboardTheme.novaChipText
+        let focused = block.focused || forceFocus
+        let fg = focused ? KeyboardTheme.novaFocusText : KeyboardTheme.novaChipText
         textLabel.textColor = fg
         shareLabel.textColor = fg.withAlphaComponent(0.8)
-        if block.focused {
+        if focused {
             backgroundColor = KeyboardTheme.novaFocusFill
         } else if block.pinned {
             backgroundColor = KeyboardTheme.novaGreen
@@ -70,10 +109,14 @@ private final class NovaChip: UIControl {
         setNeedsLayout()
     }
 
-    static func preferredWidth(for block: IMECandidateBlock, font: UIFont, shareFont: UIFont) -> CGFloat {
+    static func preferredWidth(for block: IMECandidateBlock, font: UIFont, shareFont: UIFont,
+                               showsShare: Bool = true) -> CGFloat {
         let textWidth = (block.text as NSString).size(withAttributes: [.font: font]).width
-        let shareWidth = (novaPercent(block.confidence) as NSString).size(withAttributes: [.font: shareFont]).width
+        let shareWidth = showsShare
+            ? (novaPercent(block.confidence) as NSString).size(withAttributes: [.font: shareFont]).width
+            : 0
         // 手机上空间紧：左右各 5pt 内边距（原来 8pt），最小宽 42（原来 56）
+        // 两行模式隐藏百分数，宽度只按文字算，同样宽度能多放一两个词块
         return max(42, ceil(max(textWidth, shareWidth)) + 10)
     }
 
@@ -99,6 +142,13 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
     private var landscape = false
     private var fontScale: CGFloat = 1
     private var openedBlock: Int?
+    /// 长句折成两行：两行各占一半高度，放不下百分数，自动隐藏置信度
+    private var twoLine = false
+    /// 音节 ↔ 词块映射：单行模式下词块宽度按覆盖的音节 chip 宽度对齐
+    private var alignment = NovaBlockAlignment(blocks: [], syllableCount: 0)
+    private var syllableWidths: [CGFloat] = []
+    /// 点音节时临时高亮对应词块；引擎自己的 focused 仍然优先
+    private var alignedFocusBlock: Int?
     /// 扇形滑格预览：把某个词块临时显示成备选文字（只改显示，不落库）
     private var previewBlock: Int?
     private var previewText: String?
@@ -128,14 +178,21 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
     }
 
     /// `openedBlock` 是正在展开备选的词块下标；同一次 render 里保留它，避免点开后立刻被重绘关掉
-    func show(_ newBlocks: [IMECandidateBlock], landscape newLandscape: Bool, openedBlock: Int?) {
+    func show(_ newBlocks: [IMECandidateBlock], landscape newLandscape: Bool, openedBlock: Int?,
+              twoLine newTwoLine: Bool = false,
+              alignment newAlignment: NovaBlockAlignment? = nil,
+              syllableWidths newWidths: [CGFloat] = []) {
         let changed = localCandidateTexts != nil || blocks != newBlocks || landscape != newLandscape
-            || openedBlock != self.openedBlock
+            || openedBlock != self.openedBlock || twoLine != newTwoLine
+            || syllableWidths != newWidths
             || (previewBlock != nil && previewBlock != openedBlock)
         localCandidateTexts = nil
         blocks = newBlocks
         landscape = newLandscape
         self.openedBlock = openedBlock
+        twoLine = newTwoLine
+        alignment = newAlignment ?? NovaBlockAlignment(blocks: newBlocks, syllableCount: 0)
+        syllableWidths = newWidths
         if previewBlock != nil && previewBlock != openedBlock {
             previewBlock = nil
             previewText = nil
@@ -144,11 +201,16 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
     }
 
     /// 点音节改字时显示整张候选表：无百分数、点格按 pager 下标选词。
-    func showLocalCandidates(_ texts: [String], landscape newLandscape: Bool) {
-        let changed = localCandidateTexts != texts || landscape != newLandscape
+    func showLocalCandidates(_ texts: [String], landscape newLandscape: Bool,
+                             twoLine newTwoLine: Bool = false) {
+        let changed = localCandidateTexts != texts || landscape != newLandscape || twoLine != newTwoLine
         localCandidateTexts = texts
         blocks = []
         landscape = newLandscape
+        twoLine = newTwoLine
+        alignment = NovaBlockAlignment(blocks: [], syllableCount: 0)
+        syllableWidths = []
+        alignedFocusBlock = nil
         openedBlock = nil
         previewBlock = nil
         previewText = nil
@@ -163,6 +225,35 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
         setNeedsLayout()
     }
 
+    /// 点音节 → 临时高亮它所属的词块（引擎 focused 仍优先）
+    func highlightBlock(forSyllable syllable: Int?) {
+        let target = syllable.flatMap { alignment.block(forSyllable: $0) }
+        guard alignedFocusBlock != target else { return }
+        alignedFocusBlock = target
+        setNeedsLayout()
+    }
+
+    /// 把词块滚到可视区；与音节行的自动跟随配合，焦点对始终可见
+    func ensureVisibleBlock(_ index: Int) {
+        guard chips.indices.contains(index), !chips[index].isHidden else { return }
+        layoutIfNeeded()
+        let frame = chips[index].frame
+        let visible = scroll.bounds.width
+        let target = frame.midX - visible / 2
+        scroll.contentOffset.x = max(0, min(target,
+                                            max(0, scroll.contentSize.width - visible)))
+    }
+
+    func ensureVisibleBlock(forSyllable syllable: Int) {
+        guard let block = alignment.block(forSyllable: syllable) else { return }
+        ensureVisibleBlock(block)
+    }
+
+    /// 点词块时反查它覆盖的音节，供音节行高亮
+    func coveredSyllables(forBlock block: Int) -> Range<Int>? {
+        alignment.syllables(forBlock: block)
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         let inset = horizontalInset
@@ -175,10 +266,18 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
             scroll.addSubview(chip)
             chips.append(chip)
         }
-        let font = UIFont.systemFont(ofSize: (landscape ? 15 : 17) * fontScale, weight: .medium)
+        // 两行模式把候选区高度一分为二：一行放不下百分数，直接隐藏；字号也收一档。
+        let totalHeight = max(1, bounds.height - 4)
+        let rowGap: CGFloat = twoLine ? 2 : 0
+        let rowHeight = twoLine ? max(1, (totalHeight - rowGap) / 2) : totalHeight
+        let fontSize = twoLine ? (landscape ? 13 : 14) : (landscape ? 15 : 17)
+        let font = UIFont.systemFont(ofSize: fontSize * fontScale, weight: .medium)
         let shareFont = UIFont.monospacedDigitSystemFont(ofSize: landscape ? 9 : 10, weight: .regular)
-        let height = max(1, bounds.height - 4)
+        let shareVisible = !twoLine && localCandidateTexts == nil
+        let availWidth = scroll.bounds.width
         var x: CGFloat = 8
+        var y: CGFloat = 2
+        var maxRowWidth: CGFloat = 0
         for (i, chip) in chips.enumerated() {
             guard i < count else {
                 chip.isHidden = true
@@ -191,7 +290,6 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
                 shown = IMECandidateBlock(text: text, start: 0, end: text.count, confidence: 0,
                                           pinned: false, focused: false, corrected: false,
                                           uncertain: false, alternatives: [])
-                chip.showsShare = false
             } else {
                 let block = blocks[i]
                 if i == previewBlock, let text = previewText {
@@ -203,17 +301,36 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
                 } else {
                     shown = block
                 }
-                chip.showsShare = true
             }
-            chip.configure(shown, font: font, shareFont: shareFont)
-            let width = NovaChip.preferredWidth(for: shown, font: font, shareFont: shareFont)
-            chip.frame = CGRect(x: x, y: 2, width: width, height: height)
+            chip.showsShare = shareVisible
+            chip.configure(shown, font: font, shareFont: shareFont,
+                           forceFocus: i == alignedFocusBlock)
+            var width = NovaChip.preferredWidth(for: shown, font: font, shareFont: shareFont,
+                                                showsShare: shareVisible)
+            // 单行模式：词块宽度取它覆盖的音节 chip 宽度之和，列才能和音节行对齐。
+            // 两行模式换行后列本身就对不上，保持按文字宽度排布。
+            if !twoLine, localCandidateTexts == nil, let range = alignment.syllables(forBlock: i),
+               range.end <= syllableWidths.count {
+                var aligned: CGFloat = 0
+                for s in range.start..<range.end { aligned += syllableWidths[s] }
+                aligned += CGFloat(range.end - range.start - 1)
+                width = max(width, aligned)
+            }
+            // 两行模式下按可用宽度折行；第三行起仍落在第二行里横向滚动，超出不再撑高键盘
+            if twoLine && x > 8 && x + width + 3 > availWidth - 8 {
+                maxRowWidth = max(maxRowWidth, x - 3)
+                x = 8
+                y = 2 + rowHeight + rowGap
+            }
+            chip.frame = CGRect(x: x, y: y, width: width, height: rowHeight)
             chip.layer.opacity = localCandidateTexts == nil && openedBlock != nil && openedBlock != i
                 ? 0.55 : 1
             // 块间距由 6 压到 3，同样的宽度能多放一两个词块
             x += width + 3
         }
-        scroll.contentSize = CGSize(width: max(scroll.bounds.width, x + 5), height: scroll.bounds.height)
+        maxRowWidth = max(maxRowWidth, x - 3)
+        scroll.contentSize = CGSize(width: max(scroll.bounds.width, maxRowWidth + 8),
+                                    height: scroll.bounds.height)
     }
 
     @objc private func chipTapped(_ chip: NovaChip) {

@@ -14,6 +14,7 @@ final class CompositionStripView: UIView {
     private let sentenceLabel = UILabel()
     private var model: CompositionModel?
     private var landscape = false
+    private var alignedHighlight: Set<Int> = []
     /// 整句星语模式下词块行已经展示整句，音节行右侧的这句灰色预览就冗余了，藏掉省空间
     var showsSentence = true {
         didSet { if showsSentence != oldValue { layoutContent() } }
@@ -39,10 +40,38 @@ final class CompositionStripView: UIView {
     }
 
     func show(_ newModel: CompositionModel, landscape newLandscape: Bool) {
-        guard newModel != model || newLandscape != landscape else { return }
+        let modelChanged = newModel != model
+        guard modelChanged || newLandscape != landscape else { return }
+        if modelChanged { highlightSyllables(nil) }
         model = newModel
         landscape = newLandscape
         layoutContent()
+    }
+
+    /// 音节 chip 的实际宽度，交给词块行按覆盖音节对齐；只返回当前可见的音节
+    var alignedChipWidths: [CGFloat] {
+        guard let model else { return [] }
+        return chips.prefix(model.syllables.count).map(\.preferredWidth)
+    }
+
+    /// 点词块时反查覆盖的音节并高亮；传 nil 清除
+    func highlightSyllables(_ range: Range<Int>?) {
+        let next = Set(range ?? 0..<0)
+        guard next != alignedHighlight else { return }
+        alignedHighlight = next
+        for (i, chip) in chips.enumerated() {
+            chip.alignedHighlight = alignedHighlight.contains(i)
+        }
+    }
+
+    /// 点词块后把覆盖的首个音节滚进视野，与词块行的同步滚动配合
+    func ensureVisibleSyllable(_ index: Int) {
+        guard chips.indices.contains(index), !chips[index].isHidden else { return }
+        let frame = chips[index].frame
+        let visible = scrollView.bounds.width
+        let target = frame.midX - visible / 2
+        scrollView.contentOffset.x = max(0, min(target,
+                                                max(0, scrollView.contentSize.width - visible)))
     }
 
     override func layoutSubviews() {

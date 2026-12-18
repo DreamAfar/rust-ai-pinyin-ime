@@ -853,22 +853,29 @@ final class KeyboardViewController: UIInputViewController {
             // 选完字回到空闲态就原样回来（以前这里直接清空，打个拼音面板就没了）
             let pager = input.pager
             rootView.strip.showsSentence = !novaStyleEnabled
-            rootView.strip.show(
-                CompositionModel(view: input.view, display: settings.syllableDisplay),
-                landscape: landscape)
+            let composition = CompositionModel(view: input.view, display: settings.syllableDisplay)
+            rootView.strip.show(composition, landscape: landscape)
             if novaStyleEnabled {
                 let panel = rootView.novaBar
                 panel.delegate = self
+                let blocks = novaBlocks()
+                let alignment = NovaBlockAlignment(blocks: blocks,
+                                                   syllableCount: composition.syllables.count)
+                let widths = rootView.strip.alignedChipWidths
                 if input.view.activeSyllableIndex != nil {
                     // 点音节改字：整句词块语义不适用，改画该音节的整张候选表，隐藏无意义的 0%。
                     rootView.novaOverlayIfLoaded?.close()
                     novaLocalCandidateIndices = Array(pager.candidates.indices)
                     let texts = pager.candidates.map(\.text)
-                    panel.showLocalCandidates(texts, landscape: landscape)
+                    panel.showLocalCandidates(texts, landscape: landscape,
+                                              twoLine: settings.novaCandidateTwoLine)
                 } else {
                     novaLocalCandidateIndices = []
-                    panel.show(novaBlocks(),
-                               landscape: landscape, openedBlock: nil)
+                    panel.show(blocks,
+                               landscape: landscape, openedBlock: nil,
+                               twoLine: settings.novaCandidateTwoLine,
+                               alignment: alignment, syllableWidths: widths)
+                    panel.highlightBlock(forSyllable: nil)
                 }
             } else {
                 rootView.bar.show(pager.candidates, hasMore: pager.hasMore, landscape: landscape)
@@ -1289,8 +1296,12 @@ extension KeyboardViewController: KeyboardViewDelegate {
         if novaOpenedBlock != nil {
             novaOpenedBlock = nil
             rootView.novaOverlayIfLoaded?.close()
+            rootView.strip.highlightSyllables(nil)
+            let (alignment, widths) = novaAlignmentAndWidths()
             rootView.novaBarIfLoaded?.show(novaBlocks(),
-                                           landscape: rootView.landscape, openedBlock: nil)
+                                           landscape: rootView.landscape, openedBlock: nil,
+                                           twoLine: settings.novaCandidateTwoLine,
+                                           alignment: alignment, syllableWidths: widths)
         }
         feedback.keyDown()
     }
@@ -1686,6 +1697,8 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
 
     func compositionStrip(_ strip: CompositionStripView, didTapSyllable index: Int) {
         input.tapSyllable(at: index)
+        rootView.novaBarIfLoaded?.highlightBlock(forSyllable: index)
+        rootView.novaBarIfLoaded?.ensureVisibleBlock(forSyllable: index)
     }
 
     // MARK: 星语整句候选
@@ -1699,6 +1712,14 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         return [IMECandidateBlock(text: text, start: 0, end: text.count, confidence: 0,
                                   pinned: false, focused: false, corrected: false,
                                   uncertain: false, alternatives: [])]
+    }
+
+    /// 音节 ↔ 词块对齐数据：音节 chip 的实际宽度 + 词块覆盖关系
+    private func novaAlignmentAndWidths() -> (NovaBlockAlignment, [CGFloat]) {
+        let blocks = novaBlocks()
+        let composition = CompositionModel(view: input.view, display: settings.syllableDisplay)
+        return (NovaBlockAlignment(blocks: blocks, syllableCount: composition.syllables.count),
+                rootView.strip.alignedChipWidths)
     }
 
     /// 选择扇形候选要改的词块，并重建十格映射。iOS 整句样式由 UI 驱动，引擎仍是传统模式，
@@ -1732,7 +1753,15 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         guard blocks.indices.contains(index), !blocks[index].alternatives.isEmpty else { return }
         feedback.keyDown()
         novaOpenedBlock = index
-        panel.show(blocks, landscape: rootView.landscape, openedBlock: index)
+        let (alignment, widths) = novaAlignmentAndWidths()
+        panel.show(blocks, landscape: rootView.landscape, openedBlock: index,
+                   twoLine: settings.novaCandidateTwoLine,
+                   alignment: alignment, syllableWidths: widths)
+        // 反向高亮：词块覆盖的音节在编码行里用淡蓝底标出，并滚到可见处
+        if let range = panel.coveredSyllables(forBlock: index), let first = range.min() {
+            rootView.strip.highlightSyllables(range)
+            rootView.strip.ensureVisibleSyllable(first)
+        }
         let overlay = rootView.novaOverlay
         overlay.delegate = self
         overlay.show(blocks[index].alternatives, candidate: 0, block: index,
@@ -1753,8 +1782,12 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
     func novaChoiceOverlayDidDismiss(_ overlay: NovaChoiceOverlayView) {
         novaOpenedBlock = nil
         overlay.close()
+        rootView.strip.highlightSyllables(nil)
+        let (alignment, widths) = novaAlignmentAndWidths()
         rootView.novaBarIfLoaded?.show(novaBlocks(),
-                                       landscape: rootView.landscape, openedBlock: nil)
+                                       landscape: rootView.landscape, openedBlock: nil,
+                                       twoLine: settings.novaCandidateTwoLine,
+                                       alignment: alignment, syllableWidths: widths)
         rootView.keyboard.setArcFanTitles(rebuildArcFanChoices())
     }
 
@@ -1867,6 +1900,9 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
         case .candidateStyle:
             settings.candidateStyle = settings.candidateStyle == .nova ? .classic : .nova
             panelNotice = "候选样式：\(settings.candidateStyle.title)"
+        case .candidateTwoLine:
+            settings.novaCandidateTwoLine.toggle()
+            panelNotice = settings.novaCandidateTwoLine ? "候选两行：开（隐藏概率）" : "候选两行：关"
         case .syllablePinyin:
             settings.syllableDisplay = settings.syllableDisplay == .pinyin ? .keys : .pinyin
         case .spaceArcFan:
