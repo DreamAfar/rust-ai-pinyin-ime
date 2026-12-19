@@ -3878,3 +3878,39 @@ fn configure_switches_between_full_and_xiaohe_shuangpin() {
     let last = type_letters(&engine, "jintian");
     assert_eq!(top_text(&last), "今天");
 }
+
+#[test]
+fn can_forget_candidate_reports_only_personal_memory() {
+    let engine = engine();
+    // 未学词时：当前页任何候选都没有个人记忆可删
+    let view = type_letters(&engine, "shiyan");
+    let count = view["view"]["visible_candidates"].as_array().unwrap().len();
+    for i in 0..count {
+        assert_eq!(
+            engine.can_forget_candidate(i),
+            "{\"ok\":false}",
+            "系统词库候选 {i} 不该弹删除按钮"
+        );
+    }
+    engine.reset();
+
+    // 主动改选一个词写入个人记忆后，该候选变成可删
+    let learned = pick_second_candidate(&engine, "shiyan");
+    let view = type_letters(&engine, "shiyan");
+    let idx = view["view"]["visible_candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|c| c["text"] == learned)
+        .expect("learned candidate present");
+    assert_eq!(engine.can_forget_candidate(idx), "{\"ok\":true}");
+
+    // 删掉后可删标记消失
+    let forgotten = json(&engine.forget_candidate(idx));
+    assert_eq!(forgotten["deleted"], true);
+    let view = type_letters(&engine, "shiyan");
+    let count = view["view"]["visible_candidates"].as_array().unwrap().len();
+    for i in 0..count {
+        assert_eq!(engine.can_forget_candidate(i), "{\"ok\":false}");
+    }
+}

@@ -2,6 +2,11 @@ import UIKit
 
 protocol CandidateBarDelegate: AnyObject {
     func candidateBar(_ bar: CandidateBarView, didSelect index: Int)
+    /// 长按候选：控制器震动一下并判断该词能否删（只有个人记忆可删）。
+    /// 返回 true 才在候选项下方弹「删除」按钮让用户确认；系统词库词返回 false，只震动不弹。
+    func candidateBar(_ bar: CandidateBarView, didLongPress index: Int) -> Bool
+    /// 用户在弹出的「删除」按钮上点了确认：真正删掉这个词的个人记忆
+    func candidateBar(_ bar: CandidateBarView, didConfirmDelete index: Int)
     /// 手指按在 / 离开候选上（期间到达的 AI 结果先不刷新）
     func candidateBar(_ bar: CandidateBarView, isTouching: Bool)
     /// 滑到了末尾，需要下一页
@@ -23,6 +28,11 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
     private var hasMore = false
     private var landscape = false
     private var requestedMore = false
+
+    /// 长按候选后弹出的「删除」确认按钮（盖在候选栏下方）。系统词库词不弹。
+    private let deleteButton = UIButton(type: .system)
+    private var deleteTargetIndex: Int?
+    private var deleteAutoHideWork: DispatchWorkItem?
 
     static let expandButtonWidth: CGFloat = 44
 
@@ -53,6 +63,18 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
             self.delegate?.candidateBarDidToggleExpand(self)
         }, for: .touchUpInside)
         addSubview(expandButton)
+
+        deleteButton.setTitle("删除这个词", for: .normal)
+        deleteButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+        deleteButton.tintColor = .systemRed
+        deleteButton.backgroundColor = KeyboardTheme.destructiveSoft
+        deleteButton.layer.cornerRadius = 8
+        deleteButton.layer.cornerCurve = .continuous
+        deleteButton.isHidden = true
+        deleteButton.accessibilityLabel = "删除这个词的个人记忆"
+        deleteButton.addTarget(self, action: #selector(confirmDeleteTapped), for: .touchUpInside)
+        addSubview(deleteButton)
+
         setExpanded(false)
     }
 
@@ -75,6 +97,7 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
         hasMore = newHasMore
         requestedMore = false
         guard newCandidates != candidates || newLandscape != landscape else { return }
+        hideDeleteButton()
         let restart = newCandidates.first != candidates.first || newCandidates.count < candidates.count
         candidates = newCandidates
         landscape = newLandscape
@@ -104,6 +127,11 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
             cell.addTarget(self, action: #selector(cellTouchDown(_:)), for: .touchDown)
             cell.addTarget(self, action: #selector(cellTouchUpInside(_:)), for: .touchUpInside)
             cell.addTarget(self, action: #selector(cellTouchEnded(_:)), for: [.touchUpOutside, .touchCancel])
+            // 长按删词：0.55 秒不动才算长按，正常点选（<0.3 秒）不会误触。
+            // 手势识别成功后 UIControl 的触摸被取消，不会再把这次长按当成选词
+            let longPress = UILongPressGestureRecognizer(target: self, action: #selector(cellLongPress(_:)))
+            longPress.minimumPressDuration = 0.55
+            cell.addGestureRecognizer(longPress)
             scrollView.addSubview(cell)
             cells.append(cell)
         }
@@ -125,11 +153,13 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
     }
 
     @objc private func cellTouchDown(_ cell: CandidateCell) {
+        hideDeleteButton()
         delegate?.candidateBar(self, isTouching: true)
     }
 
     @objc private func cellTouchUpInside(_ cell: CandidateCell) {
         // 先选，再松开「正在触摸」：压着的 AI 刷新不能抢在选词之前改掉下标
+        hideDeleteButton()
         delegate?.candidateBar(self, didSelect: cell.index)
         delegate?.candidateBar(self, isTouching: false)
     }
@@ -138,7 +168,46 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
         delegate?.candidateBar(self, isTouching: false)
     }
 
+    @objc private func cellLongPress(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began, let cell = gesture.view as? CandidateCell else { return }
+        // 先松开「正在触摸」，让删完之后的刷新不被压着的 AI 结果挡住
+        delegate?.candidateBar(self, isTouching: false)
+        // 控制器负责震动 + 判断是不是个人记忆；系统词库词返回 false，只震动不弹按钮
+        guard let delegate, delegate.candidateBar(self, didLongPress: cell.index) else { return }
+        deleteTargetIndex = cell.index
+        showDeleteButton(below: cell)
+    }
+
+    /// 在长按的候选项正下方弹「删除」按钮，2.4 秒无操作自动收起
+    private func showDeleteButton(below cell: CandidateCell) {
+        deleteAutoHideWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.hideDeleteButton() }
+        deleteAutoHideWork = work
+        let cellRect = scrollView.convert(cell.frame, to: self)
+        let width: CGFloat = 104
+        let height: CGFloat = 32
+        let x = min(max(cellRect.midX - width / 2, 4), bounds.maxX - width - 4)
+        deleteButton.frame = CGRect(x: x, y: cellRect.maxY + 3, width: width, height: height)
+        deleteButton.isHidden = false
+        bringSubviewToFront(deleteButton)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4, execute: work)
+    }
+
+    private func hideDeleteButton() {
+        deleteAutoHideWork?.cancel()
+        deleteAutoHideWork = nil
+        deleteTargetIndex = nil
+        deleteButton.isHidden = true
+    }
+
+    @objc private func confirmDeleteTapped() {
+        guard let index = deleteTargetIndex else { return }
+        hideDeleteButton()
+        delegate?.candidateBar(self, didConfirmDelete: index)
+    }
+
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        if !deleteButton.isHidden { hideDeleteButton() }
         guard hasMore, !requestedMore else { return }
         let remaining = scrollView.contentSize.width - scrollView.contentOffset.x - scrollView.bounds.width
         if remaining < scrollView.bounds.width / 2 {

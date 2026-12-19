@@ -2696,10 +2696,12 @@ impl KeySession {
         (removed, self.build_view_model())
     }
 
-    fn forget_candidate_memory(&mut self, cand: &Candidate) -> bool {
+    /// 这条候选对应的全部个人记忆键 `(code, text)`。删词与「能不能删」共用同一套计算，
+    /// 避免两处判断漂移：表情 / 无编码 / 无法归一化的候选返回空列表。
+    fn candidate_memory_keys(&self, cand: &Candidate) -> Vec<(String, String)> {
         // 表情只上屏、从不记入个人词库
         if cand.tag == emoji::EMOJI_TAG {
-            return false;
+            return Vec::new();
         }
         // [联想补全] 记的是补全词自己的完整全拼，不是当前输入串
         if cand.tag == "[联想补全]" {
@@ -2709,19 +2711,23 @@ impl KeySession {
                 .filter(|c| c.is_ascii_alphabetic())
                 .map(|c| c.to_ascii_lowercase())
                 .collect();
-            return !full_pinyin.is_empty() && self.core.forget_user_word(&full_pinyin, &cand.text);
+            return if full_pinyin.is_empty() {
+                Vec::new()
+            } else {
+                vec![(full_pinyin, cand.text.clone())]
+            };
         }
         let n = self.input_buffer.len();
         let consumed = cand.consumed_len.min(n);
         if consumed == 0 {
-            return false;
+            return Vec::new();
         }
         let code = self.input_buffer[..consumed].to_string();
         let record_code = self.memory_code_for(&code, &cand.syllable_spans);
-        let mut removed = self.core.forget_user_word(&record_code, &cand.text);
+        let mut keys = vec![(record_code.clone(), cand.text.clone())];
         // 兼容旧版本按双拼原始按键写入的记录（如 `tadehzxrzihc -> 号`、`hzxr -> 候选`）
         if record_code != code {
-            removed |= self.core.forget_user_word(&code, &cand.text);
+            keys.push((code.clone(), cand.text.clone()));
         }
         // 多段候选上屏时按段记过（见 commit_candidate_global_index），逐段一并清掉
         if cand.segment_spans.len() > 1 {
@@ -2729,17 +2735,36 @@ impl KeySession {
                 if span.text.is_empty() || span.start >= span.end || span.end > n {
                     continue;
                 }
-                let seg_code = &self.input_buffer[span.start..span.end];
-                let seg_record = self.memory_code_for(seg_code, std::slice::from_ref(span));
+                let seg_code = self.input_buffer[span.start..span.end].to_string();
+                let seg_record = self.memory_code_for(&seg_code, std::slice::from_ref(span));
                 if seg_record != record_code {
-                    removed |= self.core.forget_user_word(&seg_record, &span.text);
+                    keys.push((seg_record, span.text.clone()));
                 }
                 if seg_code != code {
-                    removed |= self.core.forget_user_word(seg_code, &span.text);
+                    keys.push((seg_code, span.text.clone()));
                 }
             }
         }
+        keys
+    }
+
+    fn forget_candidate_memory(&mut self, cand: &Candidate) -> bool {
+        let mut removed = false;
+        for (code, text) in self.candidate_memory_keys(cand) {
+            removed |= self.core.forget_user_word(&code, &text);
+        }
         removed
+    }
+
+    /// 只读判断当前页第 `visible_index` 个候选是否有个人记忆可删（长按候选先问「能不能删」）。
+    /// 不修改、不重算、不写盘——和 [`Self::forget_visible_candidate`] 共用 `candidate_memory_keys`。
+    pub fn can_forget_visible_candidate(&self, visible_index: usize) -> bool {
+        let global_idx = self.current_page * self.page_size + visible_index;
+        self.current_candidates.get(global_idx).is_some_and(|cand| {
+            self.candidate_memory_keys(cand)
+                .iter()
+                .any(|(code, text)| self.core.has_user_word(code, text))
+        })
     }
 
     /// 清空全部个人记忆（词频、自造词、搭配、上文改选）并重算候选；系统词库不受影响
@@ -7348,6 +7373,12 @@ mod tests {
             "个人记忆应把「誓言」顶到前列，实际第 {before} 位"
         );
 
+        // 长按删词前先问「能不能删」：来自个人记忆 → true；纯系统词库词 → false
+        assert!(
+            session.can_forget_visible_candidate(before),
+            "个人记忆候选长按应可删（才弹删除按钮）"
+        );
+
         let (removed, after) = session.forget_visible_candidate(before);
         assert!(removed, "该候选来自个人记忆，应当删到");
         let after_pos = after
@@ -7366,6 +7397,10 @@ mod tests {
         // 同一位置再删：个人记忆已经没有了（词库自带的词删不掉，返回 false）
         let (removed_again, _) = session.forget_visible_candidate(before.min(after.visible_candidates.len().saturating_sub(1)));
         assert!(!removed_again, "没有个人记忆可删时应返回 false");
+        assert!(
+            !session.can_forget_visible_candidate(before),
+            "删完个人记忆后长按不该再弹删除按钮"
+        );
 
         // 清空全部个人记忆：词频记录清空，候选仍按系统词库正常给出
         session.core.user_dict.record_commit("women", "我们", None);

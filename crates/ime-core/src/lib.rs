@@ -1234,6 +1234,12 @@ impl ImeCoreEngine {
         removed
     }
 
+    /// 只读判断 `input_code` 下的 `text` 是否有个人记忆可删（长按候选先问「能不能删」用）。
+    /// 与 [`Self::forget_user_word`] 的删除来源一致，但不修改、不写盘。
+    pub fn has_user_word(&self, input_code: &str, text: &str) -> bool {
+        self.user_dict.has_word(input_code, text)
+    }
+
     /// 手动添加一条个人词条（键盘「添加词条」入口用），按主动改选权重写入。
     pub fn add_user_word(&mut self, input_code: &str, text: &str) -> bool {
         if input_code.is_empty() || text.is_empty() {

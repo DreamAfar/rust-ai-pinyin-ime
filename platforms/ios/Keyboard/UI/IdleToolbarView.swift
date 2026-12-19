@@ -12,12 +12,16 @@ final class IdleToolbarView: UIView {
     }
 
     private let settingsButton = SafeHitButton(type: .system)
+    private let clipboardButton = SafeHitButton(type: .system)
+    private let phraseButton = SafeHitButton(type: .system)
     private let statusLabel = UILabel()
     private let voiceButton = SafeHitButton(type: .system)
     private let splitButton = SafeHitButton(type: .system)
     private let dismissButton = UIButton(type: .system)
 
     var onToggleSettings: (() -> Void)?
+    var onToggleClipboard: (() -> Void)?
+    var onTogglePhrase: (() -> Void)?
     var onToggleVoice: (() -> Void)?
     var onToggleSplit: (() -> Void)?
     var onDismiss: (() -> Void)?
@@ -25,12 +29,19 @@ final class IdleToolbarView: UIView {
 
     private var isPanelOpen = false
     private var showsVoiceButton = false
+    /// 剪贴板 / 常用语键：设置里关掉就不显示；面板展开时对应键点亮，再点一次收起
+    private var showsClipboardButton = false
+    private var showsPhraseButton = false
+    private var isClipboardActive = false
+    private var isPhraseActive = false
     /// 左上角快捷设置（齿轮）键是否显示；面板展开时的返回箭头不受影响
     private var showsSettingsButton = true
     private var isVoiceActive = false
     private var unfoldedAccessory: UnfoldedAccessory = .hidden
     private var normalStatus = ""
     private var panelNotice: String?
+    /// 扇形菜单状态胶囊浮在状态槽位上时，暂时藏掉工具栏自己的状态文字（收起后恢复）
+    private var isStatusSuppressed = false
     private var idlePredictions: [String] = []
     /// 仅在开启「空闲态显示下一词联想」且有词可展时按需创建，关闭状态下零冷启动视图开销
     private var predictionScrollView: TouchCancellingScrollView?
@@ -47,6 +58,20 @@ final class IdleToolbarView: UIView {
         settingsButton.tintColor = KeyboardTheme.keyText
         settingsButton.addAction(UIAction { [weak self] _ in self?.onToggleSettings?() }, for: .touchUpInside)
         addSubview(settingsButton)
+
+        clipboardButton.tintColor = KeyboardTheme.keyText
+        clipboardButton.setImage(
+            KeyboardSymbolCache.image(named: "doc.on.clipboard", pointSize: 15.5), for: .normal)
+        clipboardButton.accessibilityLabel = "剪贴板"
+        clipboardButton.addAction(UIAction { [weak self] _ in self?.onToggleClipboard?() }, for: .touchUpInside)
+        addSubview(clipboardButton)
+
+        phraseButton.tintColor = KeyboardTheme.keyText
+        phraseButton.setImage(
+            KeyboardSymbolCache.image(named: "text.bubble", pointSize: 15.5), for: .normal)
+        phraseButton.accessibilityLabel = "常用语"
+        phraseButton.addAction(UIAction { [weak self] _ in self?.onTogglePhrase?() }, for: .touchUpInside)
+        addSubview(phraseButton)
 
         statusLabel.font = .systemFont(ofSize: 13, weight: .regular)
         statusLabel.textColor = KeyboardTheme.secondaryText
@@ -101,6 +126,22 @@ final class IdleToolbarView: UIView {
         showsSettingsButton = visible
         applyAppearance()
         setNeedsLayout()
+    }
+
+    /// 剪贴板键显隐与展开态（与语音键一样，再点一次收起）
+    func setClipboardControl(visible: Bool, active: Bool) {
+        guard visible != showsClipboardButton || active != isClipboardActive else { return }
+        showsClipboardButton = visible
+        isClipboardActive = active
+        applyAppearance()
+    }
+
+    /// 常用语键显隐与展开态
+    func setPhraseControl(visible: Bool, active: Bool) {
+        guard visible != showsPhraseButton || active != isPhraseActive else { return }
+        showsPhraseButton = visible
+        isPhraseActive = active
+        applyAppearance()
     }
 
     func setVoiceControl(visible: Bool, active: Bool) {
@@ -179,8 +220,16 @@ final class IdleToolbarView: UIView {
 
     private func updateMiddleVisibility() {
         let showPredictions = !isPanelOpen && !idlePredictions.isEmpty
-        statusLabel.isHidden = showPredictions
-        predictionScrollView?.isHidden = !showPredictions
+        // 扇形菜单胶囊浮上来时连状态文字一起藏掉，避免两层字叠在顶部条正中
+        statusLabel.isHidden = showPredictions || isStatusSuppressed
+        predictionScrollView?.isHidden = !showPredictions || isStatusSuppressed
+    }
+
+    /// 扇形菜单状态胶囊出现 / 消失时调用：藏掉 / 恢复工具栏状态文字与联想词。
+    func setStatusSuppressed(_ suppressed: Bool) {
+        guard suppressed != isStatusSuppressed else { return }
+        isStatusSuppressed = suppressed
+        updateMiddleVisibility()
     }
 
     private func applyAppearance() {
@@ -188,6 +237,8 @@ final class IdleToolbarView: UIView {
             settingsButton.setImage(KeyboardSymbolCache.image(named: "chevron.left", pointSize: 16), for: .normal)
             settingsButton.accessibilityLabel = "返回键盘"
 
+            clipboardButton.isHidden = true
+            phraseButton.isHidden = true
             voiceButton.isHidden = true
             splitButton.isHidden = true
 
@@ -207,6 +258,18 @@ final class IdleToolbarView: UIView {
             settingsButton.setImage(KeyboardSymbolCache.image(named: "gearshape", pointSize: 16), for: .normal)
             settingsButton.accessibilityLabel = "快捷设置"
             settingsButton.isHidden = !showsSettingsButton
+
+            clipboardButton.isHidden = !showsClipboardButton
+            if showsClipboardButton {
+                clipboardButton.tintColor = isClipboardActive ? KeyboardTheme.pinnedText : KeyboardTheme.keyText
+                clipboardButton.accessibilityValue = isClipboardActive ? "已展开" : nil
+            }
+
+            phraseButton.isHidden = !showsPhraseButton
+            if showsPhraseButton {
+                phraseButton.tintColor = isPhraseActive ? KeyboardTheme.pinnedText : KeyboardTheme.keyText
+                phraseButton.accessibilityValue = isPhraseActive ? "已展开" : nil
+            }
 
             voiceButton.isHidden = !showsVoiceButton
             if showsVoiceButton {
@@ -250,10 +313,14 @@ final class IdleToolbarView: UIView {
         let rightWidth: CGFloat = 48
         let splitWidth: CGFloat = 42
         let voiceWidth: CGFloat = 42
+        let phraseWidth: CGFloat = 42
+        let clipboardWidth: CGFloat = 42
         let leftWidth: CGFloat = 42
         let deadZone: CGFloat = isPanelOpen ? 0 : (bounds.height >= 46 ? 6 : 3)
         // 视觉上与文字、右侧收起按钮严格同高垂直居中；未展开面板时底部留出 6pt 防误触死区，避免敲击正下方首行键时误触
         settingsButton.bottomDeadZone = deadZone
+        clipboardButton.bottomDeadZone = deadZone
+        phraseButton.bottomDeadZone = deadZone
         voiceButton.bottomDeadZone = deadZone
         splitButton.bottomDeadZone = deadZone
         settingsButton.frame = CGRect(
@@ -290,6 +357,28 @@ final class IdleToolbarView: UIView {
             trailingLimitX = voiceButton.frame.minX
         } else {
             voiceButton.frame = .zero
+        }
+        if !phraseButton.isHidden {
+            phraseButton.frame = CGRect(
+                x: trailingLimitX - phraseWidth,
+                y: 0,
+                width: phraseWidth,
+                height: bounds.height
+            )
+            trailingLimitX = phraseButton.frame.minX
+        } else {
+            phraseButton.frame = .zero
+        }
+        if !clipboardButton.isHidden {
+            clipboardButton.frame = CGRect(
+                x: trailingLimitX - clipboardWidth,
+                y: 0,
+                width: clipboardWidth,
+                height: bounds.height
+            )
+            trailingLimitX = clipboardButton.frame.minX
+        } else {
+            clipboardButton.frame = .zero
         }
         let labelX = settingsButton.isHidden ? horizontalInset + 4 : settingsButton.frame.maxX + 4
         let middleRect = CGRect(

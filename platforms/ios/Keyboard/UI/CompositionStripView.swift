@@ -6,7 +6,7 @@ protocol CompositionStripDelegate: AnyObject {
 
 /// 候选栏上方的音节栏：按音节显示拼音，点哪个音节光标就移到哪；
 /// 当前音节高亮，已选定的音节和整句预览里选定的字用强调色。
-final class CompositionStripView: UIView {
+final class CompositionStripView: UIView, UIScrollViewDelegate {
     weak var delegate: CompositionStripDelegate?
 
     private let scrollView = TouchCancellingScrollView()
@@ -15,6 +15,37 @@ final class CompositionStripView: UIView {
     private var model: CompositionModel?
     private var landscape = false
     private var prominent = false
+    private var alignedHighlight: Set<Int> = []
+    /// 候选栏算好的音节栅格宽度：非空时用它替代字母自然宽，保证与词块行逐列对齐
+    private var widthOverride: [CGFloat] = []
+    /// 编码行被用户横向拖动时把位置同步给候选栏
+    var onScroll: ((CGFloat) -> Void)?
+    private var isSyncingOffset = false
+
+    /// 由控制器把候选栏的滚动位置同步过来，不反向再打回编码行
+    func setScrollOffset(_ x: CGFloat) {
+        guard !isSyncingOffset else { return }
+        isSyncingOffset = true
+        scrollView.contentOffset.x = x
+        isSyncingOffset = false
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard !isSyncingOffset, scrollView.isDragging else { return }
+        onScroll?(scrollView.contentOffset.x)
+    }
+
+    /// 候选栏回写的最低列宽；变化时只重排 chip 位置，不动模型与高亮
+    func applySyllableWidths(_ widths: [CGFloat]) {
+        guard widthOverride != widths else { return }
+        widthOverride = widths
+        layoutContent()
+    }
+
+    /// 整句星语模式下词块行已经展示整句，音节行右侧的这句灰色预览就冗余了，藏掉省空间
+    var showsSentence = true {
+        didSet { if showsSentence != oldValue { layoutContent() } }
+    }
 
     var horizontalInset: CGFloat = 0 {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
@@ -25,6 +56,7 @@ final class CompositionStripView: UIView {
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.alwaysBounceHorizontal = false
         scrollView.delaysContentTouches = false
+        scrollView.delegate = self
         scrollView.hideEdgeEffects()
         addSubview(scrollView)
         sentenceLabel.isAccessibilityElement = true
@@ -36,11 +68,39 @@ final class CompositionStripView: UIView {
     }
 
     func show(_ newModel: CompositionModel, landscape newLandscape: Bool, prominent newProminent: Bool = false) {
-        guard newModel != model || newLandscape != landscape || newProminent != prominent else { return }
+        let modelChanged = newModel != model
+        guard modelChanged || newLandscape != landscape || newProminent != prominent else { return }
+        if modelChanged { highlightSyllables(nil) }
         model = newModel
         landscape = newLandscape
         prominent = newProminent
         layoutContent()
+    }
+
+    /// 音节 chip 的实际宽度，交给词块行按覆盖音节对齐；只返回当前可见的音节
+    var alignedChipWidths: [CGFloat] {
+        guard let model else { return [] }
+        return chips.prefix(model.syllables.count).map(\.preferredWidth)
+    }
+
+    /// 点词块时反查覆盖的音节并高亮；传 nil 清除
+    func highlightSyllables(_ range: Range<Int>?) {
+        let next = Set(range ?? 0..<0)
+        guard next != alignedHighlight else { return }
+        alignedHighlight = next
+        for (i, chip) in chips.enumerated() {
+            chip.alignedHighlight = alignedHighlight.contains(i)
+        }
+    }
+
+    /// 点词块后把覆盖的首个音节滚进视野，与词块行的同步滚动配合
+    func ensureVisibleSyllable(_ index: Int) {
+        guard chips.indices.contains(index), !chips[index].isHidden else { return }
+        let frame = chips[index].frame
+        let visible = scrollView.bounds.width
+        let target = frame.midX - visible / 2
+        scrollView.contentOffset.x = max(0, min(target,
+                                                max(0, scrollView.contentSize.width - visible)))
     }
 
     override func layoutSubviews() {
@@ -71,8 +131,9 @@ final class CompositionStripView: UIView {
         let height = scrollView.bounds.height
         var x: CGFloat = 8
         var focusFrame: CGRect?
+        // 九宫格展开时音节条放大居中；普通模式保持与候选词块行等高，便于逐列对齐
         let chipHeight = prominent ? min(32, max(1, height - 10)) : max(1, height - 2)
-        let chipY = floor((height - chipHeight) / 2)
+        let chipY = prominent ? floor((height - chipHeight) / 2) : 1
         for (i, chip) in chips.enumerated() {
             guard i < syllables.count else {
                 chip.isHidden = true
@@ -81,30 +142,37 @@ final class CompositionStripView: UIView {
             let syllable = syllables[i]
             chip.isHidden = false
             chip.configure(syllable, index: i, font: font)
-            let width = chip.preferredWidth
+            // 候选栏回写栅格后逐列跟它对齐；字母比栅格宽时仍取较宽者，避免编码被压窄。
+            let natural = chip.preferredWidth
+            let width = i < widthOverride.count ? max(natural, widthOverride[i]) : natural
             chip.frame = CGRect(x: x, y: chipY, width: width, height: chipHeight)
             if i == model.scrollFocusIndex { focusFrame = chip.frame }
             x += width + (prominent ? 3 : 1)
         }
 
-        // 整句预览：选定的字用强调色，其余灰色
-        let sentence = NSMutableAttributedString()
-        for part in model.sentence {
-            let color = part.pinned ? KeyboardTheme.pinnedText : KeyboardTheme.secondaryText
-            sentence.append(NSAttributedString(string: part.text, attributes: [.font: font, .foregroundColor: color]))
+        // 整句预览：选定的字用强调色，其余灰色。整句星语模式下由词块行承担，这里不显示
+        let sentenceVisible = showsSentence && !model.sentence.isEmpty
+        if sentenceVisible {
+            let sentence = NSMutableAttributedString()
+            for part in model.sentence {
+                let color = part.pinned ? KeyboardTheme.pinnedText : KeyboardTheme.secondaryText
+                sentence.append(NSAttributedString(string: part.text, attributes: [.font: font, .foregroundColor: color]))
+            }
+            sentenceLabel.attributedText = sentence
+            sentenceLabel.accessibilityLabel = "整句预览：" + sentence.string
+            let sentenceWidth = ceil(sentence.size().width)
+            sentenceLabel.frame = CGRect(x: x + 10, y: 0, width: sentenceWidth, height: height)
         }
-        sentenceLabel.attributedText = sentence
-        sentenceLabel.accessibilityLabel = "整句预览：" + sentence.string
-        let sentenceWidth = ceil(sentence.size().width)
-        sentenceLabel.isHidden = sentence.length == 0
-        sentenceLabel.frame = CGRect(x: x + 10, y: 0, width: sentenceWidth, height: height)
-        let contentWidth = sentence.length == 0 ? x + 8 : x + 10 + sentenceWidth + 8
+        sentenceLabel.isHidden = !sentenceVisible
+        let contentWidth = sentenceVisible
+            ? x + 10 + ceil(sentenceLabel.attributedText?.size().width ?? 0) + 8
+            : x + 8
         scrollView.contentSize = CGSize(width: contentWidth, height: height)
 
         // 让当前选中或正在句中改写的音节露出来；在句尾正常输入时停在末尾（刚打的字母处）
         let visible = scrollView.bounds.width
         let target = focusFrame.map { $0.midX - visible / 2 } ?? (x - visible + 8)
-        scrollView.contentOffset.x = max(0, min(target, contentWidth - visible))
+        scrollView.contentOffset.x = max(0, min(target, max(0, contentWidth - visible)))
     }
 
     @objc private func chipTapped(_ chip: SyllableChip) {

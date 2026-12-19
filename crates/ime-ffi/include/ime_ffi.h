@@ -36,6 +36,7 @@ extern "C" {
 // 7：新增 ime_engine_add_user_word / remove_user_word / list_user_words（键盘「添加词条」入口）
 // 8：新增 ime_engine_reset_nova_tree（上屏/取消亦会自动清 Nova 前缀树）
 // 9：ime_engine_load_nova 增加 tree_cap 参数
+// 9：新增 ime_engine_can_forget_candidate（纯增量，兼容旧版，不升版本号）
 #define IME_FFI_ABI_VERSION 9
 
 typedef struct ime_engine ime_engine;
@@ -102,6 +103,9 @@ char *ime_engine_predict_next(const ime_engine *engine, uint32_t limit);
 // 返回 {"deleted":true,"view":{…}}（用 ime_string_free 释放）；deleted 为 false 表示没有个人记忆可删
 // （系统词库自带的词删不掉，deleted 永远是 false，候选也不变）。不在组合中时返回 deleted=false + 当前视图。
 char *ime_engine_forget_candidate(ime_engine *engine, uint32_t visible_index);
+// 只读判断第 visible_index 个当前页候选能否删掉个人记忆（长按候选先问「能不能删」），
+// 返回 {"ok":true/false}（用 ime_string_free 释放）。不修改引擎状态。
+char *ime_engine_can_forget_candidate(ime_engine *engine, uint32_t visible_index);
 // 清空全部个人记忆（词频、自造词、搭配、上文改选）并重算候选，返回新视图 JSON（用 ime_string_free 释放）。
 // 系统词库不受影响；正在输入的拼音会按清空后的词库重算。
 char *ime_engine_clear_user_dict(ime_engine *engine);

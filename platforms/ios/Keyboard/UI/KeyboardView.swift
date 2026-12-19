@@ -139,6 +139,9 @@ final class KeyboardView: UIView {
     private var arcFanGeometry: SpaceArcFanGeometry?
     private var arcFanSide: SpaceArcFanSide?
     private var arcFanHighlight: SpaceArcFanCell?
+    /// 扇形菜单顶部状态胶囊的内容变化（nil 隐藏）。由根视图接到最上层的浮层胶囊
+    /// （组合态音节栏 / 候选栏排在键盘之上，胶囊不能放在 KeyboardView 里）
+    var onArcFanStatusChange: ((SpaceArcFanStatusView.Content?) -> Void)?
     /// 按键区上方工具栏高度；扇形外半径扫到键盘顶边
     var overlayTopInset: CGFloat = 0 {
         didSet { if overlayTopInset != oldValue { setNeedsLayout() } }
@@ -640,6 +643,9 @@ final class KeyboardView: UIView {
               let geometry = arcFanGeometry else {
             if outcome.arcFanEndedSide != nil {
                 hideArcFan()
+            } else if activated {
+                // 菜单已弹出但落在空格 / 扇环外：提示「松手取消」
+                notifyArcFanStatus()
             }
             return
         }
@@ -663,6 +669,27 @@ final class KeyboardView: UIView {
             }
         }
         arcFanMenu.highlight(cell)
+        notifyArcFanStatus()
+    }
+
+    /// 把当前高亮格同步给顶部状态胶囊：命中给动作短名（与扇面格内文字一致），
+    /// 菜单已弹出但落在空格 / 扇环外时给「松手取消」。
+    private func notifyArcFanStatus() {
+        guard arcFanGeometry != nil, !arcFanMenu.isHidden else {
+            onArcFanStatusChange?(nil)
+            return
+        }
+        guard let cell = arcFanHighlight else {
+            onArcFanStatusChange?(.cancel)
+            return
+        }
+        let slot = cell.ring * SpaceArcFanLayout.cellsPerRing + cell.index
+        guard slot < config.arcFanActions.count,
+              let title = config.arcFanActions[slot].shortTitle, !title.isEmpty else {
+            onArcFanStatusChange?(.cancel)
+            return
+        }
+        onArcFanStatusChange?(.action(title))
     }
 
     private func redrawArcFan() {
@@ -679,6 +706,7 @@ final class KeyboardView: UIView {
         arcFanDim.isHidden = true
         arcFanMenu.isHidden = true
         arcFanMenu.highlight(nil)
+        onArcFanStatusChange?(nil)
     }
 
     private func syncPressedStates() {

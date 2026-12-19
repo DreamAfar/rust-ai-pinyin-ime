@@ -9,12 +9,17 @@ import UIKit
 enum KeyboardToolPanel: Equatable {
     case clipboard
     case phrase
+    case userWords
 }
 
 final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     let toolbar = IdleToolbarView()
     let keyboard = KeyboardView()
     let preview = KeyPreviewView()
+    /// 扇形菜单顶部状态胶囊：浮在根视图最上层。组合态的音节栏 / 候选栏在键盘之上，
+    /// 胶囊放这里才能像扇形菜单一样悬浮在键盘顶部中央、不被候选文字盖住
+    private let arcFanStatus = SpaceArcFanStatusView()
+    private var arcFanStatusContent: SpaceArcFanStatusView.Content?
 
     /// 音节栏、候选栏、展开候选网格、符号面板、快捷设置面板均按需懒加载：
     /// 冷启动唤起键盘时固定处于空闲态（只显示工具栏 + 字母按键区），首帧不创建任何 UIScrollView / UICollectionView / SwiftUI 视图树。
@@ -32,8 +37,11 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     private(set) var t9CandidatePanelIfLoaded: T9CandidatePanelView?
     private(set) var clipboardPanelIfLoaded: ClipboardPanelView?
     private(set) var phrasePanelIfLoaded: PhrasePanelView?
+    private(set) var userWordPanelIfLoaded: UserWordPanelView?
     /// 常用语编辑器：编辑时长在工具栏**上方**（键盘整体长高一截，按键区不缩）
     private(set) var phraseEditorIfLoaded: PhraseEditorBar?
+    /// 添加词条录入栏：同样长在工具栏上方，键盘整体长高一截，按键区不缩
+    private(set) var userWordEditorIfLoaded: UserWordEditorBar?
 
     var onCreateStrip: ((CompositionStripView) -> Void)?
     var onCreateBar: ((CandidateBarView) -> Void)?
@@ -45,6 +53,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     var onCreateClipboardPanel: ((ClipboardPanelView) -> Void)?
     var onCreatePhrasePanel: ((PhrasePanelView) -> Void)?
     var onCreatePhraseEditor: ((PhraseEditorBar) -> Void)?
+    var onCreateUserWordPanel: ((UserWordPanelView) -> Void)?
+    var onCreateUserWordEditor: ((UserWordEditorBar) -> Void)?
 
     var strip: CompositionStripView {
         if let existing = stripIfLoaded { return existing }
@@ -179,6 +189,27 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         return created
     }
 
+    var userWordPanel: UserWordPanelView {
+        if let existing = userWordPanelIfLoaded { return existing }
+        let created = UserWordPanelView()
+        created.isHidden = true
+        userWordPanelIfLoaded = created
+        insertSubview(created, belowSubview: preview)
+        onCreateUserWordPanel?(created)
+        setNeedsLayout()
+        return created
+    }
+
+    var userWordEditor: UserWordEditorBar {
+        if let existing = userWordEditorIfLoaded { return existing }
+        let created = UserWordEditorBar()
+        userWordEditorIfLoaded = created
+        insertSubview(created, belowSubview: preview)
+        onCreateUserWordEditor?(created)
+        setNeedsLayout()
+        return created
+    }
+
     /// 撑出键盘高度的隐形视图
     private let heightSpacer = UIView()
     private let heightConstraint: NSLayoutConstraint
@@ -221,6 +252,16 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     var isEditingPhrase = false {
         didSet {
             guard isEditingPhrase != oldValue else { return }
+            updateVisibility()
+            updateHeightIfNeeded()
+            setNeedsLayout()
+        }
+    }
+
+    /// 正在「添加词条」录入栏里编辑：工具栏上方多一条录入栏，键盘整体长高，按键区保持原样
+    var isEditingUserWord = false {
+        didSet {
+            guard isEditingUserWord != oldValue else { return }
             updateVisibility()
             updateHeightIfNeeded()
             setNeedsLayout()
@@ -290,9 +331,10 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         editorHeight + topHeight(landscape: landscape) + 4 * rowPitch(landscape: landscape, unfolded: unfolded, width: width)
     }
 
-    /// 当前长在工具栏上方的编辑栏高度（常用语编辑栏）
+    /// 当前长在工具栏上方的编辑栏高度（常用语编辑栏 / 添加词条录入栏）
     private var activeEditorHeight: CGFloat {
-        showsPhraseEditor ? PhraseEditorBar.height(landscape: landscape) : 0
+        if showsUserWordEditor { return UserWordEditorBar.height(landscape: landscape) }
+        return showsPhraseEditor ? PhraseEditorBar.height(landscape: landscape) : 0
     }
 
     override init(frame: CGRect) {
@@ -309,6 +351,12 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             addSubview(view)
         }
         keyboard.preview = preview
+        // 状态胶囊加在 preview 之后，保证压在所有按键 / 候选层之上；自身不吃触摸
+        arcFanStatus.isHidden = true
+        addSubview(arcFanStatus)
+        keyboard.onArcFanStatusChange = { [weak self] content in
+            self?.setArcFanStatus(content)
+        }
         addHeightSpacer()
         updateVisibility()
     }
@@ -359,8 +407,10 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         if editorHeight > 0 {
             let editorFrame = CGRect(x: 0, y: 0, width: width, height: editorHeight)
             phraseEditorIfLoaded?.frame = showsPhraseEditor ? editorFrame : .zero
+            userWordEditorIfLoaded?.frame = showsUserWordEditor ? editorFrame : .zero
         } else {
             phraseEditorIfLoaded?.frame = .zero
+            userWordEditorIfLoaded?.frame = .zero
         }
 
         toolbar.frame = CGRect(x: 0, y: editorHeight, width: width, height: Self.topHeight(landscape: landscape))
@@ -402,6 +452,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         settingsPanelIfLoaded?.frame = keysFrame
         clipboardPanelIfLoaded?.frame = keysFrame
         phrasePanelIfLoaded?.frame = keysFrame
+        userWordPanelIfLoaded?.frame = keysFrame
         // 语音输入以整块毛玻璃悬浮层覆盖整个键盘区（含顶栏与键区），底层实时键盘透出柔和虚化背景
         voicePanelIfLoaded?.frame = bounds
         toolbar.horizontalInset = barInset
@@ -414,6 +465,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         settingsPanelIfLoaded?.horizontalInset = barInset
         clipboardPanelIfLoaded?.horizontalInset = barInset
         phrasePanelIfLoaded?.horizontalInset = barInset
+        userWordPanelIfLoaded?.horizontalInset = barInset
+        userWordEditorIfLoaded?.horizontalInset = barInset
         voicePanelIfLoaded?.horizontalInset = barInset
         if unfoldedNineKey {
             keyboard.horizontalInset = 0
@@ -428,11 +481,44 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             keyboard.leftSafeInset = safeAreaInsets.left
             keyboard.rightSafeInset = safeAreaInsets.right
         }
+        layoutArcFanStatus(editorHeight: editorHeight, width: width, barInset: barInset)
+    }
+
+    // MARK: - 扇形菜单状态胶囊
+
+    /// 同步胶囊内容：nil 隐藏。空闲态顺便藏 / 恢复工具栏原本的状态文字，避免两层字叠在一起。
+    private func setArcFanStatus(_ content: SpaceArcFanStatusView.Content?) {
+        guard content != arcFanStatusContent else { return }
+        arcFanStatusContent = content
+        arcFanStatus.setContent(content)
+        toolbar.setStatusSuppressed(content != nil)
+        setNeedsLayout()
+    }
+
+    /// 胶囊悬浮位置：固定在键盘顶部条正中（x = 宽度一半，y 在顶部条内垂直居中）；
+    /// 组合态下仍浮在音节栏 / 候选行之上，不被候选文字盖住。
+    private func layoutArcFanStatus(editorHeight: CGFloat, width: CGFloat, barInset: CGFloat) {
+        guard let content = arcFanStatusContent else { return }
+        let band = Self.topHeight(landscape: landscape)
+        let centerX = width / 2
+        let centerY = editorHeight + band / 2
+        // 顶部条左侧是齿轮（42pt）、右侧是收起键盘（48pt），两侧各留一点安全边距；
+        // 胶囊钉在正中，宽度取左右可用空间里较小的那个再对称，保证不压到两侧按钮。
+        let sideReserve = barInset + 56
+        let maxWidth = max(0, 2 * min(centerX - sideReserve, width - sideReserve - centerX))
+        let size = SpaceArcFanStatusView.size(for: content, maxWidth: maxWidth)
+        arcFanStatus.bounds = CGRect(origin: .zero, size: size)
+        arcFanStatus.center = CGPoint(x: centerX, y: centerY)
     }
 
     /// 常用语编辑栏该不该显示：长在顶部条上方，不与设置/符号/语音面板同框
     private var showsPhraseEditor: Bool {
         isEditingPhrase && toolPanel == .phrase && !isSettingsExpanded && !isSymbolPanelVisible && !isVoiceActive
+    }
+
+    /// 添加词条录入栏该不该显示：长在顶部条上方，不与设置/符号/语音面板同框
+    private var showsUserWordEditor: Bool {
+        isEditingUserWord && !isSettingsExpanded && !isSymbolPanelVisible && !isVoiceActive
     }
 
     private func updateVisibility() {
@@ -442,12 +528,15 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         let showSymbols = isSymbolPanelVisible && !showSettings && !showGrid && !showVoice
         let showT9Panel = unfoldedNineKey && !showSettings && !showSymbols && !showGrid
         let showEditor = showsPhraseEditor
+        let showUserWordEditor = showsUserWordEditor
         // 工具面板与符号/设置/语音/网格面板互斥：都占按键区，同时开只会互相盖住。
         // 编辑常用语时常用语面板让位给编辑栏（按键区照常用于打字）。
         let showClipboard = toolPanel == .clipboard && !isComposing && !showVoice && !showSettings
-            && !showGrid && !showSymbols
+            && !showGrid && !showSymbols && !showUserWordEditor
         let showPhrase = toolPanel == .phrase && !isComposing && !isEditingPhrase && !showVoice
-            && !showSettings && !showGrid && !showSymbols && !showEditor
+            && !showSettings && !showGrid && !showSymbols && !showEditor && !showUserWordEditor
+        let showUserWords = toolPanel == .userWords && !isComposing && !showVoice
+            && !showSettings && !showGrid && !showSymbols && !showUserWordEditor
         toolbar.isHidden = isComposing || showSymbols
         if isComposing {
             _ = strip
@@ -471,7 +560,9 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         if showT9Panel { _ = t9CandidatePanel }
         if showClipboard { _ = clipboardPanel }
         if showPhrase { _ = phrasePanel }
+        if showUserWords { _ = userWordPanel }
         if showEditor { _ = phraseEditor }
+        if showUserWordEditor { _ = userWordEditor }
         gridIfLoaded?.isHidden = !showGrid
         symbolPanelIfLoaded?.isHidden = !showSymbols
         settingsPanelIfLoaded?.isHidden = !showSettings
@@ -479,13 +570,17 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         t9CandidatePanelIfLoaded?.isHidden = !showT9Panel
         clipboardPanelIfLoaded?.isHidden = !showClipboard
         phrasePanelIfLoaded?.isHidden = !showPhrase
+        userWordPanelIfLoaded?.isHidden = !showUserWords
         phraseEditorIfLoaded?.isHidden = !showEditor
+        userWordEditorIfLoaded?.isHidden = !showUserWordEditor
         // 语音态保留底层键盘与顶栏渲染供毛玻璃虚化透出，仅屏蔽底层交互
-        keyboard.isHidden = showGrid || showSettings || showSymbols || showClipboard || showPhrase
+        keyboard.isHidden = showGrid || showSettings || showSymbols || showClipboard || showPhrase || showUserWords
         keyboard.isUserInteractionEnabled = !showVoice
         toolbar.isUserInteractionEnabled = !showVoice
         t9CandidatePanelIfLoaded?.isUserInteractionEnabled = !showVoice
         if keyboard.isHidden || showVoice { preview.hide() }
+        // 键盘被面板盖住时别让扇形状态胶囊悬在面板上面
+        if keyboard.isHidden { setArcFanStatus(nil) }
     }
 
     /// 内存紧张时释放当前不可见的重型面板（UICollectionView 与 SwiftUI 宿主），降低扩展常驻内存
@@ -523,6 +618,14 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         if let existing = phraseEditorIfLoaded, existing.isHidden {
             existing.removeFromSuperview()
             phraseEditorIfLoaded = nil
+        }
+        if let existing = userWordPanelIfLoaded, existing.isHidden {
+            existing.removeFromSuperview()
+            userWordPanelIfLoaded = nil
+        }
+        if let existing = userWordEditorIfLoaded, existing.isHidden {
+            existing.removeFromSuperview()
+            userWordEditorIfLoaded = nil
         }
     }
 }

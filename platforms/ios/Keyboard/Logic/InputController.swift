@@ -32,6 +32,11 @@ final class InputController {
 
     /// 状态变了（视图、模式），界面据此重画
     var onChange: (() -> Void)?
+
+    /// 原样输入模式（「添加词条」录入面板的**编码**栏用）：字母 / 数字 / 标点直接写进 `output`，
+    /// 不进中文解码，也不产生候选。编码是纯 ASCII（如 `github`、`shurufa`），走拼音解码只会
+    /// 变成汉字，没法当编码用。
+    var insertsRawText = false
     /// 引擎建好时通知外面（接 AI 选词）
     var onEngineCreated: ((IMEEngine) -> Void)?
     /// 旧引擎丢掉了（词库换了），外面据此把 AI 从它身上摘下来；新引擎建好时还会有 onEngineCreated
@@ -330,6 +335,11 @@ final class InputController {
 
     /// 字母。大小写已由界面按上档键处理好
     func typeLetter(_ letter: Character) {
+        if insertsRawText {
+            insert(String(letter))
+            notifyChange()
+            return
+        }
         guard isChineseMode else {
             insert(String(letter))
             return
@@ -350,6 +360,11 @@ final class InputController {
 
     /// 数字或标点（ASCII）。中文模式按光标前上文智能判定全/半角标点
     func typeSymbol(_ ascii: String) {
+        if insertsRawText {
+            insert(ascii)
+            notifyChange()
+            return
+        }
         let chinese = isChineseMode
         if chinese, PunctuationMap.usesContext(for: ascii), !context.isFresh {
             // 在提交当前组合前先同步宿主上文，避免 insertText 后同帧读 documentContextBeforeInput 出现宿主延迟
@@ -370,6 +385,11 @@ final class InputController {
 
     /// 原样上屏的字符（中英文模式都不经全角转换，如 x 上划输入半角小数点 `.`）
     func typeLiteral(_ text: String) {
+        if insertsRawText {
+            insert(text)
+            notifyChange()
+            return
+        }
         if let engine, engine.isComposing {
             apply(engine.commitFullSentence())
         }
@@ -386,6 +406,11 @@ final class InputController {
     }
 
     func space() {
+        // 原样输入模式（编码栏）里空格没有意义：编码会去掉分隔符，别让用户以为空格算进去了
+        if insertsRawText {
+            notifyChange()
+            return
+        }
         let wasComposing = engine?.isComposing ?? false
         let aiReady = wasComposing ? (!(engine?.aiPending ?? false) && !pendingAIRefresh) : false
         send(.space) { insert(" ") }
@@ -432,6 +457,11 @@ final class InputController {
     var selectedText: String? { output?.selectedText }
 
     func backspace() {
+        if insertsRawText {
+            deleteBackward()
+            notifyChange()
+            return
+        }
         // 读组合快照 / 上文前先对齐状态。当前引擎同步解码，没有在途字母，无需排空队列。
         let before = view.preeditText
         let wasComposing = engine?.isComposing == true
@@ -626,6 +656,8 @@ final class InputController {
     }
 
     func toggleLanguage() {
+        // 原样输入模式（编码栏）里中英切换没有意义，别让它把引擎的语言偏好改掉
+        guard !insertsRawText else { return }
         pendingRetroactiveDot = false
         let engine = ensureEngine()
         let wasEnglish = engine.isEnglishMode
@@ -639,6 +671,26 @@ final class InputController {
     func selectCandidate(at index: Int) {
         guard let engine, engine.isComposing, let globalIndex = pager.engineIndex(at: index) else { return }
         apply(engine.selectCandidate(at: globalIndex))
+    }
+
+    /// 长按候选先问「能不能删」：系统词库自带的词没有个人记忆，UI 据此不弹删除按钮。
+    /// index 是 pager.candidates 的下标，换算成引擎下标后只读查询。
+    func canForgetCandidate(at index: Int) -> Bool {
+        guard let engine, engine.isComposing, let global = pager.engineIndex(at: index) else { return false }
+        return engine.canForgetCandidate(atVisibleIndex: global)
+    }
+
+    /// 长按候选「删除这个词」：删掉这条个人记忆（词频、自造词、上文改选、搭配）并刷新候选。
+    /// index 是 pager.candidates 的下标；列表会过滤掉显示不出来的候选，先换算成引擎下标。
+    /// 返回是否真的删到了——系统词库自带的词删不掉，这时候候选不会变
+    @discardableResult
+    func forgetCandidate(at index: Int) -> Bool {
+        guard let engine, engine.isComposing, let global = pager.engineIndex(at: index) else { return false }
+        let (deleted, newView) = engine.forgetCandidate(atVisibleIndex: global)
+        guard deleted else { return false }
+        aiRequestedAt = nil
+        setView(newView)
+        return true
     }
 
     /// 选整句面板里某个词块的备选：start/end 是词块在整句里的字符区间，from 是备选起始下标

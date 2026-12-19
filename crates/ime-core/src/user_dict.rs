@@ -398,6 +398,37 @@ impl UserDict {
         removed
     }
 
+    /// 只读判断 `code_key` 下的 `text` 是否存在个人记忆——与 [`Self::forget_word`] 的删除来源一一对应，
+    /// 供长按候选时先问「能不能删」：能在个人记忆里删到才弹删除按钮，纯系统词库词不弹。
+    /// 这里刻意不修改任何数据，也不写脏标记。
+    pub fn has_word(&self, code_key: &str, text: &str) -> bool {
+        let code = Self::normalize_key(code_key);
+        let text = text.trim();
+        if code.is_empty() || text.is_empty() {
+            return false;
+        }
+        if self.records.contains_key(&format!("{code}\t{text}")) {
+            return true;
+        }
+        if self
+            .custom_words
+            .get(&code)
+            .is_some_and(|list| list.iter().any(|w| w == text))
+        {
+            return true;
+        }
+        if self.context_choices.iter().any(|(key, choice)| {
+            key.rsplit_once('\t')
+                .is_some_and(|(_, key_code)| key_code == code && choice.text == text)
+        }) {
+            return true;
+        }
+        self.user_bigrams.keys().any(|key| {
+            let (prev, next) = key.split_once('\t').unwrap_or(("", ""));
+            prev == text || next == text
+        })
+    }
+
     /// 判断候选词条是否为未完成拼音兜底碎片（如 `"可以优化的地 f"`、`"切换的 w 时候"`、`"z 也不对"`）
     /// 或原样小写回显（如 `"p" -> "p"`），此类碎片绝不能写入或召回自个人记忆词库
     pub fn is_polluted_entry(code_key: &str, text: &str) -> bool {

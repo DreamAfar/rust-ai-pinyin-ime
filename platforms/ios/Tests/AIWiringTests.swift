@@ -37,6 +37,7 @@ final class AIWiringTests: XCTestCase {
         XCTAssertNotNil(engine.onChoiceRequest)
         XCTAssertEqual(model.prewarmCount, 1)
         XCTAssertEqual(ai.statusText, "AI 选词 · Apple 端侧模型")
+        XCTAssertNil(ai.topBarNotice, "顶栏不显示正常路由，模型名看空格键")
     }
 
     func testAppleModeWithoutModelLeavesEngineAlone() {
@@ -71,6 +72,7 @@ final class AIWiringTests: XCTestCase {
         XCTAssertNil(engine.onChoiceRequest, "Apple 模型用不了，不应发选词请求")
         XCTAssertEqual(model.prewarmCount, 0)
         XCTAssertEqual(ai.statusText, "AI 选词 · 本地模型（Apple 端侧模型不可用）")
+        XCTAssertNil(ai.topBarNotice, "本地模型正常加载后顶栏只留语言模式")
 
         // Apple 端侧模型好了：换回它，本地模型卸掉
         model.isAvailable = true
@@ -103,6 +105,7 @@ final class AIWiringTests: XCTestCase {
         settings.localModelID = nil
         ai.apply(settings)
         XCTAssertEqual(ai.statusText, "Apple 端侧模型不可用，按词频选词")
+        XCTAssertEqual(ai.topBarNotice, "Apple 智能不可用，按词频选词")
     }
 
     /// 轮询等加载器到某个状态。不像 waitForState 那样换掉 onStateChange：AIController 靠它刷新状态

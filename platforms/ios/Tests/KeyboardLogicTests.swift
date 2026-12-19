@@ -215,6 +215,19 @@ final class KeyboardLogicTests: XCTestCase {
         ])
     }
 
+    func testCompositionSyllableDisplayKeysVsPinyin() {
+        var view = IMEView()
+        view.syllableSpans = [
+            IMESpan(start: 0, end: 2, text: "沙", codeKey: "ua", pinyin: "sha"),
+            IMESpan(start: 2, end: 4, text: "你", codeKey: "ni", pinyin: "ni"),
+        ]
+        XCTAssertEqual(CompositionModel(view: view, display: .keys).syllables.map(\.code), ["ua", "ni"])
+        XCTAssertEqual(CompositionModel(view: view, display: .pinyin).syllables.map(\.code), ["sha", "ni"])
+        // 老 fixture 没有 pinyin 字段时回退到按键字母
+        view.syllableSpans[0].pinyin = nil
+        XCTAssertEqual(CompositionModel(view: view, display: .pinyin).syllables.map(\.code), ["ua", "ni"])
+    }
+
     func testEditedByteRangeHighlightsMultipleSyllablesAndCharacters() {
         var view = IMEView()
         view.visible = true

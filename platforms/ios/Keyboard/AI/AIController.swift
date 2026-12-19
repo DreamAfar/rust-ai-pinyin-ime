@@ -769,6 +769,70 @@ final class AIController {
         }
     }
 
+    /// 顶栏只显示需要注意的状态。正常加载完成不显示：模型名和内存读数都在空格键上。
+    var topBarNotice: String? {
+        switch settings.aiMode {
+        case .off:
+            return nil
+        case .apple:
+            switch appleRoute {
+            case .probing, .apple:
+                return nil
+            case .localFallback:
+                switch localLoader.state {
+                case .loaded:
+                    return nil
+                case .loading:
+                    return "正在加载本地模型…"
+                case .idle where deferredLocalLoadWorkItem != nil:
+                    return "正在加载本地模型…"
+                default:
+                    return "Apple 智能不可用，按词频选词"
+                }
+            case .rules:
+                return "Apple 智能不可用，按词频选词"
+            }
+        case .local:
+            switch localLoader.state {
+            case .loaded:
+                return nil
+            case .loading:
+                return "正在加载本地模型…"
+            case .missing:
+                return "本地模型还没下载"
+            case .failed:
+                return "本地模型加载失败"
+            case .skippedLowMemory:
+                return "内存不足，本地模型未加载"
+            case .unloadedForMemory:
+                return "内存紧张，本地模型已卸载"
+            case .idle:
+                return deferredLocalLoadWorkItem != nil ? "正在加载本地模型…" : "本地模型未加载"
+            }
+        case .nova:
+            switch novaState {
+            case .loaded:
+                let preferred = novaChain(settings.novaModelID).first ?? .lite
+                let active = NovaModel.find(loadedNovaModelID ?? attemptedNovaModelID) ?? preferred
+                guard active.id != preferred.id else { return nil }
+                return "Nova 已回退\(Self.shortReason(novaFallbackReason))"
+            case .loading:
+                return "正在加载 Nova…"
+            case .missing:
+                return "Nova 模型未内置"
+            case .failed:
+                let reason = Self.shortReason(novaLastFailureReason ?? novaFallbackReason)
+                return novaRetryNotBefore != nil ? "Nova 加载失败，正在恢复…\(reason)" : "Nova 加载失败\(reason)"
+            case .skippedLowMemory:
+                return novaRetryNotBefore != nil ? "内存不足，正在恢复…" : "内存不足，Nova 未加载"
+            case .idle:
+                if novaRetryNotBefore != nil { return "正在恢复 Nova…" }
+                if novaRetryCount >= 3 { return "内存紧张，Nova 暂时停用" }
+                return "Nova 未加载"
+            }
+        }
+    }
+
     /// 空格角标上的短标记：一眼区分是内存门槛、加载失败还是文件缺失。
     private static func badgeMark(for failure: NovaAttemptFailure, detail: String) -> String {
         if failure == .lowMemory { return "内存" }

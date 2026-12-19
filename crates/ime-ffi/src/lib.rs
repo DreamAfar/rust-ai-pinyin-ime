@@ -656,6 +656,14 @@ impl ImeEngine {
         view::forget_result_json(removed, &vm)
     }
 
+    /// 只读判断第 `visible_index` 个当前页候选能否删掉个人记忆（长按候选先问「能不能删」）。
+    /// 返回 `{"ok":true/false}`；不修改、不重算、不写盘。
+    pub fn can_forget_candidate(&self, visible_index: usize) -> String {
+        let session = self.session();
+        let can = session.is_composing() && session.can_forget_visible_candidate(visible_index);
+        format!("{{\"ok\":{can}}}")
+    }
+
     /// 清空全部个人记忆（词频、自造词、搭配、上文改选）并重算候选；系统词库不受影响
     pub fn clear_user_dict(&self) -> String {
         let mut session = self.session();
@@ -2000,6 +2008,20 @@ pub unsafe extern "C" fn ime_engine_forget_candidate(
 ) -> *mut c_char {
     // SAFETY: 调用方保证指针有效
     unsafe { call_json(engine, pass_json, |e| e.forget_candidate(visible_index as usize)) }
+}
+
+/// 只读判断第 `visible_index` 个当前页候选能否删掉个人记忆（长按候选先问「能不能删」），
+/// 返回 `{"ok":true/false}`（用 `ime_string_free` 释放）。不修改引擎状态。
+///
+/// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_can_forget_candidate(
+    engine: *mut ime_engine,
+    visible_index: u32,
+) -> *mut c_char {
+    // SAFETY: 调用方保证指针有效
+    unsafe { call_json(engine, pass_json, |e| e.can_forget_candidate(visible_index as usize)) }
 }
 
 /// 清空全部个人记忆（词频、自造词、搭配、上文改选）并重算候选，返回新视图 JSON（用 `ime_string_free` 释放）；

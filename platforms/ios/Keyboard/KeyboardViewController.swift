@@ -32,6 +32,17 @@ final class KeyboardViewController: UIInputViewController {
     private var phraseDraftAlias = ""
     private var phraseField: PhraseEditorBar.Field = .text
 
+    /// 添加词条录入草稿状态
+    private var userWordEditing: EditingBufferOutput?
+    private var wordDraftCode = ""
+    private var wordDraftWord = ""
+    private var wordField: UserWordEditorBar.Field = .code
+    /// 大小写档位；nil 表示逐字改过（自定义，无档位选中）
+    private var wordCaseMode: UserWordDraft.CaseMode?
+    private var wordMessage: String?
+    /// 这次录入是否从快捷设置磁贴进来（结束后回快捷设置）
+    private var wordEditingFromSettings = false
+
     /// AI 控制器与暂存快照均按需懒创建：控制器 `init` / `loadView` / 冷启动 `viewWillAppear` 阶段不触碰
     /// `LocalModelCoordinator.shared`、`AppleChoiceModel`、`AppGroup`（`containermanagerd` XPC）或磁盘路径
     private var aiStorage: AIController?
@@ -44,6 +55,7 @@ final class KeyboardViewController: UIInputViewController {
             let localJustLoaded = loadedNow && !self.localModelWasLoaded
             self.localModelWasLoaded = loadedNow
             self.aiStatus = status
+            self.aiNotice = created.topBarNotice ?? ""
             if localJustLoaded, self.input.isComposing {
                 self.input.requestAIRefresh()
             }
@@ -163,6 +175,13 @@ final class KeyboardViewController: UIInputViewController {
     private var hasLoadedSettings = false
     private var documentID: UUID?
     private var aiStatus = ""
+    /// 顶栏只显示需要注意的 AI 状态；正常加载完成留空，模型名和内存都看空格键
+    private var aiNotice = ""
+    /// 状态行里的临时提示（词库 / AI 状态）：出现后只显示 2 秒就收起，只留模式名。
+    /// 内容没变时不重置计时，避免打字反复 render 让它一直挂着。
+    private var statusNoticeVisible = false
+    private var lastStatusNotice: String?
+    private var statusNoticeHideWork: DispatchWorkItem?
     private var panelNotice: String?
     /// 键盘当前是否处在显示周期内（viewDidAppear 到 viewWillDisappear 之间）
     private var isVisible = false
@@ -178,6 +197,8 @@ final class KeyboardViewController: UIInputViewController {
     private var novaOpenedBlock: Int?
     /// 点音节改字时，展示下标 → pager 候选下标的 1:1 映射
     private var novaLocalCandidateIndices: [Int] = []
+    /// 编码行与候选栏共用栅格、滚动联动，只绑一次
+    private var novaScrollSyncBound = false
     /// 本地模型上一次状态回调时是否已加载：只在「刚加载好」那一下请求按 AI 重排
     private var localModelWasLoaded = false
     /// 快捷设置面板打开的时刻。刚打开的一小段时间内忽略面板上的点按：
@@ -281,6 +302,18 @@ final class KeyboardViewController: UIInputViewController {
         rootView.onCreatePhrasePanel = { [weak self] panel in
             panel.delegate = self
         }
+        rootView.onCreateUserWordPanel = { [weak self] panel in
+            panel.delegate = self
+        }
+        rootView.onCreateUserWordEditor = { [weak self] editor in
+            guard let self else { return }
+            editor.onCancel = { [weak self] in self?.cancelUserWordEditing() }
+            editor.onSave = { [weak self] in self?.saveUserWordEditing() }
+            editor.onSelectField = { [weak self] field in self?.switchUserWordField(to: field) }
+            editor.onSelectCaseMode = { [weak self] mode in self?.applyUserWordCaseMode(mode) }
+            editor.onToggleLetterCase = { [weak self] index in self?.toggleUserWordLetterCase(at: index) }
+            editor.onTouchDown = { [weak self] in self?.feedback.keyDown() }
+        }
         rootView.onCreatePhraseEditor = { [weak self] editor in
             guard let self else { return }
             editor.onCancel = { [weak self] in self?.cancelPhraseEditing() }
@@ -330,6 +363,18 @@ final class KeyboardViewController: UIInputViewController {
             self.voiceStorage?.cancel()
             self.setSettingsExpanded(!self.rootView.isSettingsExpanded)
             self.render()
+        }
+        rootView.toolbar.onToggleClipboard = { [weak self] in
+            guard let self else { return }
+            self.ensureSettingsLoaded()
+            self.feedback.keyDown()
+            self.toggleToolPanel(.clipboard)
+        }
+        rootView.toolbar.onTogglePhrase = { [weak self] in
+            guard let self else { return }
+            self.ensureSettingsLoaded()
+            self.feedback.keyDown()
+            self.toggleToolPanel(.phrase)
         }
         rootView.toolbar.onToggleVoice = { [weak self] in
             guard let self else { return }
@@ -596,6 +641,11 @@ final class KeyboardViewController: UIInputViewController {
         appearSetupPending = false
         resignedWhileVisible = false
         hostInterrupted = true
+        // 状态行的 2 秒提示：撤掉定时器并复位，下次呼出键盘时提示能重新显示一轮
+        statusNoticeHideWork?.cancel()
+        statusNoticeHideWork = nil
+        statusNoticeVisible = false
+        lastStatusNotice = nil
         memoryTicker?.invalidate()
         memoryTicker = nil
         voiceStorage?.cancel()
@@ -869,17 +919,22 @@ final class KeyboardViewController: UIInputViewController {
                 setSettingsExpanded(false)
             }
             let pager = input.pager
-            rootView.strip.show(CompositionModel(view: input.view), landscape: landscape, prominent: unfoldedNineKey)
+            let novaStyleEnabled = settings.candidateStyle == .nova
+            // 整句星语模式下词块行承担整句展示，音节行右侧的灰色预览藏掉省空间
+            rootView.strip.showsSentence = !novaStyleEnabled
+            let composition = CompositionModel(view: input.view, display: settings.syllableDisplay)
+            rootView.strip.show(composition, landscape: landscape, prominent: unfoldedNineKey)
             if !unfoldedNineKey {
-                let novaStyleEnabled = settings.candidateStyle == .nova
                 if novaStyleEnabled {
+                    // 编码行与候选栏共用栅格、滚动联动，只绑一次
+                    bindNovaScrollSyncIfNeeded()
                     // 星语整句词块行：候选 blocks 由引擎 candidateBlocks 提供，点词块展开备选浮层
                     let panel = rootView.novaBar
                     panel.delegate = self
                     let blocks = novaBlocks()
-                    let composition = CompositionModel(view: input.view)
                     let alignment = NovaBlockAlignment(blocks: blocks,
                                                        syllableCount: composition.syllables.count)
+                    let widths = rootView.strip.alignedChipWidths
                     if input.view.activeSyllableIndex != nil {
                         // 点音节改字：改画该音节的整张候选表，隐藏无意义的 0%
                         rootView.novaOverlayIfLoaded?.close()
@@ -888,7 +943,8 @@ final class KeyboardViewController: UIInputViewController {
                     } else {
                         novaOpenedBlock = nil
                         novaLocalCandidateIndices = []
-                        panel.show(blocks, landscape: landscape, openedBlock: nil, alignment: alignment)
+                        panel.show(blocks, landscape: landscape, openedBlock: nil,
+                                   alignment: alignment, syllableWidths: widths)
                         panel.highlightBlock(forSyllable: nil)
                     }
                 } else {
@@ -908,14 +964,40 @@ final class KeyboardViewController: UIInputViewController {
             setGridExpanded(false)
         }
         let mode = chinese ? (nineKey ? "九宫格" : "中文") : "英文"
-        var status = aiStatus.isEmpty ? mode : "\(mode) · \(aiStatus)"
-        if let note = lexiconNote { status = "\(mode) · \(note)" }
+        // 状态行里的临时提示（词库 / AI 状态）只显示 2 秒就自动收起，只留模式名。
+        // 内容不变时不重置计时，免得打字反复 render 把它一直挂住；内容变了（含清空）才重新走一轮。
+        let notice: String? = lexiconNote ?? (aiNotice.isEmpty ? nil : aiNotice)
+        if notice != lastStatusNotice {
+            lastStatusNotice = notice
+            statusNoticeHideWork?.cancel()
+            if let note = notice {
+                statusNoticeVisible = true
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, self.lastStatusNotice == note else { return }
+                    self.statusNoticeVisible = false
+                    self.render()
+                }
+                statusNoticeHideWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
+            } else {
+                statusNoticeVisible = false
+                statusNoticeHideWork = nil
+            }
+        }
+        var status = (statusNoticeVisible && notice != nil) ? "\(mode) · \(notice!)" : mode
         if let vNote = voiceNotice, !composing { status = vNote }
+        if rootView.isEditingUserWord && !composing { status = "添加词条" }
         if rootView.keyboard.isTrackpadActive {
             status = "左右滑动移动光标"
         }
         let voiceActive = voiceStorage?.isActive == true && !composing
         rootView.isVoiceActive = voiceActive
+        // 语音面板占的也是按键区：开语音就把工具面板收掉（编辑中的常用语 / 词条一并作废）
+        if voiceActive {
+            endPhraseEditing()
+            endUserWordEditing()
+            if rootView.toolPanel != nil { rootView.toolPanel = nil }
+        }
         if voiceActive, let vc = voiceStorage {
             status = "语音输入中"
             let panel = rootView.voicePanel
@@ -933,11 +1015,17 @@ final class KeyboardViewController: UIInputViewController {
                 rootView.layoutIfNeeded()
             }
         }
-        if showsMemoryUsage {
-            status += Self.memoryStatus
-        }
         rootView.toolbar.setStatus(status)
-        rootView.toolbar.setVoiceControl(visible: settings.voiceInput && !composing, active: voiceActive)
+        rootView.toolbar.setClipboardControl(
+            visible: settings.toolbarClipboard && !composing && !voiceActive,
+            active: rootView.toolPanel == .clipboard)
+        rootView.toolbar.setPhraseControl(
+            visible: settings.toolbarPhrase && !composing && !voiceActive,
+            active: rootView.toolPanel == .phrase)
+        rootView.toolbar.setVoiceControl(
+            visible: settings.voiceInput && !composing && !rootView.isEditingPhrase
+                && !rootView.isEditingUserWord,
+            active: voiceActive)
         rootView.toolbar.setSettingsControl(visible: settings.toolbarQuickSettings)
         // 展开内屏或横屏都提供分离键盘按钮：展开内屏配 Duo，直板机横屏一键切换整排/分离
         let unfoldedAccessory: IdleToolbarView.UnfoldedAccessory
@@ -1049,19 +1137,6 @@ final class KeyboardViewController: UIInputViewController {
         RunLoop.main.add(timer, forMode: .common)
         memoryTicker = timer
     }
-
-    #if DEBUG
-    /// 调试构建在状态栏末尾显示「已用 / 上限」（MB）。已用就是系统判定键盘扩展是否超限的 phys_footprint，
-    /// 上限 = 已用 + os_proc_available_memory()。真机上一眼能看出离被系统杀掉还有多远；模拟器没有上限，只显示已用
-    private static var memoryStatus: String {
-        let megabyte = 1024.0 * 1024.0
-        let used = Double(RustEngine.memoryFootprint) / megabyte
-        let available = Double(max(0, os_proc_available_memory())) / megabyte
-        return available > 0
-            ? String(format: " · %.0f/%.0fMB", used, used + available)
-            : String(format: " · %.0fMB", used)
-    }
-    #endif
 
     /// 展开 / 收起候选网格。InputController 要知道：网格开着时到达的 AI 结果先压着，收起后再刷新
     private func setGridExpanded(_ expanded: Bool) {
@@ -1201,6 +1276,9 @@ extension KeyboardViewController: KeyboardViewDelegate {
             rootView.toolbar.onToggleVoice?()
         case .quickSettings:
             setSettingsExpanded(!rootView.isSettingsExpanded)
+            // 和工具栏齿轮入口走同一条刷新：扇形菜单是转发到这里来的，
+            // 少了 render() 面板就停在旧状态（默认 apple），跟工具栏进来的信息不一致。
+            render()
         case .phrases:
             toggleToolPanel(.phrase)
         case .clipboard:
@@ -1222,6 +1300,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
         switch panel {
         case .clipboard: refreshClipboardPanel()
         case .phrase: refreshPhrasePanel()
+        case .userWords: refreshUserWordPanel()
         }
         render()
     }
@@ -1470,6 +1549,16 @@ extension KeyboardViewController: KeyboardViewDelegate {
     }
 
     func keyboardViewDidChangeArcFanCell(_ keyboardView: KeyboardView) {
+        // 扇形菜单与整句备选浮层共用顶部空间：扇形一弹出就收起备选
+        if novaOpenedBlock != nil {
+            novaOpenedBlock = nil
+            rootView.novaOverlayIfLoaded?.close()
+            rootView.strip.highlightSyllables(nil)
+            let (alignment, widths) = novaAlignmentAndWidths()
+            rootView.novaBarIfLoaded?.show(novaBlocks(),
+                                           landscape: rootView.landscape, openedBlock: nil,
+                                           alignment: alignment, syllableWidths: widths)
+        }
         feedback.keyDown()
     }
 
@@ -1536,6 +1625,24 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
                                   T9CandidatePanelDelegate, NovaCandidatePanelDelegate, NovaChoiceOverlayDelegate {
     func candidateBar(_ bar: CandidateBarView, didSelect index: Int) {
         pickCandidate(at: index)
+    }
+
+    /// 长按候选：震动一下，并判断这个词是不是个人记忆（只有个人记忆才弹删除按钮）
+    func candidateBar(_ bar: CandidateBarView, didLongPress index: Int) -> Bool {
+        feedback.keyDown()
+        let canDelete = input.canForgetCandidate(at: index)
+        if !canDelete {
+            UIAccessibility.post(notification: .announcement, argument: "这个词来自系统词库，没有个人记忆可删")
+        }
+        return canDelete
+    }
+
+    /// 在删除按钮上点了确认：真正删掉个人记忆并播报
+    func candidateBar(_ bar: CandidateBarView, didConfirmDelete index: Int) {
+        if input.forgetCandidate(at: index) {
+            feedback.keyDown()
+            UIAccessibility.post(notification: .announcement, argument: "已删除这个词的个人记忆")
+        }
     }
 
     func candidateBar(_ bar: CandidateBarView, isTouching: Bool) {
@@ -1607,6 +1714,33 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
                                   uncertain: false, alternatives: [])]
     }
 
+    /// 音节 ↔ 词块对齐数据：音节 chip 的实际宽度 + 词块覆盖关系
+    private func novaAlignmentAndWidths() -> (NovaBlockAlignment, [CGFloat]) {
+        let blocks = novaBlocks()
+        let composition = CompositionModel(view: input.view, display: settings.syllableDisplay)
+        return (NovaBlockAlignment(blocks: blocks, syllableCount: composition.syllables.count),
+                rootView.strip.alignedChipWidths)
+    }
+
+    /// 编码行与词块行共用栅格、滚动联动；只绑一次，setScrollOffset 内部挡回环
+    private func bindNovaScrollSyncIfNeeded() {
+        guard !novaScrollSyncBound else { return }
+        novaScrollSyncBound = true
+        let strip = rootView.strip
+        let panel = rootView.novaBar
+        // 候选栏按内容补足出的列宽回写编码行，两行逐列对齐
+        panel.onSyllableWidthsChanged = { [weak self] widths in
+            self?.rootView.strip.applySyllableWidths(widths)
+        }
+        // 拖动任一行，另一行跟随
+        panel.onScroll = { [weak self] x in
+            self?.rootView.strip.setScrollOffset(x)
+        }
+        strip.onScroll = { [weak self] x in
+            self?.rootView.novaBarIfLoaded?.setScrollOffset(x)
+        }
+    }
+
     /// 点词块展开备选浮层
     func novaPanel(_ panel: NovaCandidatePanelView, didTapBlock index: Int, anchorX: CGFloat) {
         guard settings.candidateStyle == .nova else { return }
@@ -1614,9 +1748,14 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         guard blocks.indices.contains(index), !blocks[index].alternatives.isEmpty else { return }
         feedback.keyDown()
         novaOpenedBlock = index
-        let composition = CompositionModel(view: input.view)
-        let alignment = NovaBlockAlignment(blocks: blocks, syllableCount: composition.syllables.count)
-        panel.show(blocks, landscape: rootView.landscape, openedBlock: index, alignment: alignment)
+        let (alignment, widths) = novaAlignmentAndWidths()
+        panel.show(blocks, landscape: rootView.landscape, openedBlock: index,
+                   alignment: alignment, syllableWidths: widths)
+        // 反向高亮：词块覆盖的音节在编码行里淡蓝标出，并滚到可见处
+        if let range = panel.coveredSyllables(forBlock: index), let first = range.min() {
+            rootView.strip.highlightSyllables(range)
+            rootView.strip.ensureVisibleSyllable(first)
+        }
         let overlay = rootView.novaOverlay
         overlay.delegate = self
         overlay.show(blocks[index].alternatives, candidate: 0, block: index,
@@ -1634,11 +1773,11 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
     func novaChoiceOverlayDidDismiss(_ overlay: NovaChoiceOverlayView) {
         novaOpenedBlock = nil
         overlay.close()
-        let blocks = novaBlocks()
-        let composition = CompositionModel(view: input.view)
-        let alignment = NovaBlockAlignment(blocks: blocks, syllableCount: composition.syllables.count)
-        rootView.novaBarIfLoaded?.show(blocks, landscape: rootView.landscape,
-                                       openedBlock: nil, alignment: alignment)
+        rootView.strip.highlightSyllables(nil)
+        let (alignment, widths) = novaAlignmentAndWidths()
+        rootView.novaBarIfLoaded?.show(novaBlocks(), landscape: rootView.landscape,
+                                       openedBlock: nil, alignment: alignment,
+                                       syllableWidths: widths)
     }
 
     func novaChoiceOverlay(_ overlay: NovaChoiceOverlayView, didPick alternativeIndex: Int,
@@ -1816,6 +1955,23 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
     func quickSettingsPanelDidTouchDownLink(_ panel: QuickSettingsPanelView) {
         guard panelAcceptsTouches else { return }
         feedback.keyDown()
+    }
+
+    func quickSettingsPanelDidTapAddUserWord(_ panel: QuickSettingsPanelView) {
+        guard panelAcceptsTouches else { return }
+        feedback.keyDown()
+        startUserWordEditing(fromSettings: true)
+    }
+
+    func quickSettingsPanelDidTapManageUserWords(_ panel: QuickSettingsPanelView) {
+        guard panelAcceptsTouches else { return }
+        feedback.keyDown()
+        setSettingsExpanded(false)
+        endPhraseEditing()
+        endUserWordEditing()
+        rootView.toolPanel = .userWords
+        refreshUserWordPanel()
+        render()
     }
 
     /// 快捷面板里直接切换输入方案。先读最新设置再改这一项，避免用键盘里的旧副本盖掉 App 端改过的其它设置。
@@ -2003,6 +2159,33 @@ extension KeyboardViewController: PhrasePanelDelegate {
     }
 }
 
+// MARK: - 词条管理
+
+extension KeyboardViewController: UserWordPanelDelegate {
+    func userWordPanel(_ panel: UserWordPanelView, didSelect word: IMEUserWord) {
+        // 面板不收起来，一次可以连着插几条（与常用语、剪贴板一致）
+        input.commitExternalText(word.text)
+        render()
+    }
+
+    func userWordPanel(_ panel: UserWordPanelView, didDelete word: IMEUserWord) {
+        deleteUserWord(word)
+    }
+
+    func userWordPanelDidTapAdd(_ panel: UserWordPanelView) {
+        startUserWordEditing(fromSettings: false)
+    }
+
+    func userWordPanelDidTapClose(_ panel: UserWordPanelView) {
+        rootView.toolPanel = nil
+        render()
+    }
+
+    func userWordPanelDidTouchDown(_ panel: UserWordPanelView) {
+        feedback.keyDown()
+    }
+}
+
 // MARK: - 常用语编辑（键盘内复用自己这盘键输入）
 
 extension KeyboardViewController {
@@ -2021,6 +2204,9 @@ extension KeyboardViewController {
         input.output = capture
         input.hostTextDidChange()
         rootView.isEditingPhrase = true
+        // 编辑栏是 isEditingPhrase 置位时才懒加载的，这里先灌一次草稿，
+        // 否则要等用户敲一下触发 onChange 才会显示已有内容
+        refreshPhraseEditor()
         render()
     }
 
@@ -2095,5 +2281,203 @@ extension KeyboardViewController {
         input.output = proxyOutput
         input.hostTextDidChange()
         rootView.isEditingPhrase = false
+    }
+
+    // MARK: - 添加词条 / 词条管理
+
+    private func refreshUserWordPanel() {
+        let engine = input.ensureEngine()
+        rootView.userWordPanel.apply(.init(
+            words: engine.listUserWords(),
+            landscape: rootView.landscape
+        ))
+    }
+
+    /// 进入「添加词条」录入。`fromSettings` 为 true 表示从快捷设置磁贴进来（结束后回快捷设置），
+    /// false 表示从词条管理面板的「新增」进来（结束后回面板）。
+    ///
+    /// 录入期间把 `input.output` 换成编辑缓冲，复用自己这盘键输入：
+    /// 编码栏走原样输入（`input.insertsRawText = true`，字母直接写进缓冲，不进中文解码）；
+    /// 词栏走正常输入法（中文选候选、英文选原样候选，也可以切英文直通直接打大小写）。
+    private func startUserWordEditing(fromSettings: Bool) {
+        ensureSettingsLoaded()
+        // 正在组合的拼音先记下来当编码预填（全拼 ni'hao → nihao；双拼按键串同样去掉分隔符），
+        // 再清掉组合、切到编辑缓冲 —— 否则它会在切换后被写进编辑缓冲
+        let prefill = UserWordDraft.normalizedCode(input.view.preeditText)
+        input.resetComposition()
+        setSettingsExpanded(false)
+        endPhraseEditing()
+        if fromSettings {
+            rootView.toolPanel = nil
+        }
+        wordEditingFromSettings = fromSettings
+        let capture = EditingBufferOutput()
+        capture.onChange = { [weak self] in self?.handleUserWordBufferChange() }
+        userWordEditing = capture
+        wordDraftCode = prefill
+        wordDraftWord = ""
+        wordField = .code
+        wordCaseMode = nil
+        wordMessage = nil
+        capture.replace(with: wordDraftCode)
+        input.output = capture
+        input.insertsRawText = true
+        input.hostTextDidChange()
+        rootView.isEditingUserWord = true
+        // 录入栏是 isEditingUserWord 置位时才懒加载的，先灌一次预填编码，避免空白要点一下才出
+        refreshUserWordEditor()
+        render()
+    }
+
+    /// 切换「编编码 / 编词条」：把缓冲里那栏写回草稿，再把另一栏装进缓冲
+    private func switchUserWordField(to field: UserWordEditorBar.Field) {
+        guard field != wordField, userWordEditing != nil else { return }
+        // 词栏里还有没选完的拼音：先按当前首选落地，别让刚敲的字母凭空消失
+        if input.isComposing { _ = input.commitCompositionIfNeeded() }
+        commitUserWordFieldBuffer()
+        wordField = field
+        userWordEditing?.replace(with: field == .code ? wordDraftCode : wordDraftWord)
+        input.insertsRawText = field == .code
+        wordMessage = nil
+        // 换栏等于换了上文：引擎要按新的内容重排候选
+        input.hostTextDidChange()
+        refreshUserWordEditor()
+    }
+
+    /// 把编辑缓冲里的内容写回当前这一栏的草稿
+    private func commitUserWordFieldBuffer() {
+        guard let capture = userWordEditing else { return }
+        if wordField == .code {
+            wordDraftCode = capture.text
+        } else {
+            wordDraftWord = capture.text
+        }
+    }
+
+    /// 编辑缓冲内容变了（打字 / 选候选 / 切栏 / 大小写转换）：按档位转换后重画录入栏
+    private func handleUserWordBufferChange() {
+        guard let capture = userWordEditing else { return }
+        // 选了大小写档位时，新打进来的字母也按档位转换（先选 Aa 再打 github → Github）
+        if wordField == .word, let mode = wordCaseMode {
+            let converted = UserWordDraft.applying(mode, to: capture.text)
+            if converted != capture.text {
+                capture.replace(with: converted)
+                return  // replace 会再触发一次 onChange，下一拍统一刷新
+            }
+        }
+        refreshUserWordEditor()
+    }
+
+    private func refreshUserWordEditor() {
+        guard rootView.isEditingUserWord, let capture = userWordEditing else { return }
+        var code = wordDraftCode
+        var word = wordDraftWord
+        if wordField == .code {
+            code = capture.text
+        } else {
+            word = capture.text
+        }
+        rootView.userWordEditor.apply(.init(
+            code: code,
+            word: word,
+            field: wordField,
+            caseMode: wordCaseMode,
+            message: wordMessage,
+            landscape: rootView.landscape
+        ))
+    }
+
+    /// 段控件切大小写档位：整词按档位转换；之后打进来的字母也按这个档位走
+    private func applyUserWordCaseMode(_ mode: UserWordDraft.CaseMode) {
+        guard userWordEditing != nil else { return }
+        if input.isComposing { _ = input.commitCompositionIfNeeded() }
+        commitUserWordFieldBuffer()
+        wordDraftWord = UserWordDraft.applying(mode, to: wordDraftWord)
+        wordCaseMode = mode
+        wordMessage = nil
+        if wordField == .word { userWordEditing?.replace(with: wordDraftWord) }
+        refreshUserWordEditor()
+    }
+
+    /// 点词条里的某个字母：只切换它自己的大小写（GitHub 这类驼峰词），段控件转为「自定义」
+    private func toggleUserWordLetterCase(at index: Int) {
+        guard userWordEditing != nil else { return }
+        commitUserWordFieldBuffer()
+        let toggled = UserWordDraft.togglingCase(wordDraftWord, at: index)
+        guard toggled != wordDraftWord else { return }
+        wordDraftWord = toggled
+        wordCaseMode = nil
+        wordMessage = nil
+        if wordField == .word { userWordEditing?.replace(with: wordDraftWord) }
+        refreshUserWordEditor()
+    }
+
+    private func saveUserWordEditing() {
+        guard userWordEditing != nil else { return }
+        // 词栏里还有没选完的拼音：先按当前首选落地再校验
+        if input.isComposing { _ = input.commitCompositionIfNeeded() }
+        commitUserWordFieldBuffer()
+        let code = wordDraftCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let word = wordDraftWord.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let error = UserWordDraft.validationError(code: code, word: word) {
+            wordMessage = error
+            refreshUserWordEditor()
+            return
+        }
+        let engine = input.ensureEngine()
+        guard engine.addUserWord(code: UserWordDraft.normalizedCode(code), text: word) else {
+            wordMessage = "添加失败，请检查编码与词条"
+            refreshUserWordEditor()
+            return
+        }
+        let fromSettings = wordEditingFromSettings
+        endUserWordEditing()
+        if rootView.toolPanel == .userWords {
+            refreshUserWordPanel()
+            render()
+        } else if fromSettings {
+            // 回到快捷设置，在状态行提示一句
+            setSettingsExpanded(true)
+            panelNotice = "已添加词条：\(word)"
+            render()
+        } else {
+            render()
+        }
+    }
+
+    private func cancelUserWordEditing() {
+        guard userWordEditing != nil else { return }
+        let fromSettings = wordEditingFromSettings
+        endUserWordEditing()
+        if rootView.toolPanel == .userWords {
+            refreshUserWordPanel()
+            render()
+        } else if fromSettings {
+            setSettingsExpanded(true)
+            render()
+        } else {
+            render()
+        }
+    }
+
+    /// 退出添加词条：**先**把组合排空再换回宿主通道，否则排空时落地的在途字母会写进宿主输入框
+    private func endUserWordEditing() {
+        guard userWordEditing != nil else { return }
+        input.resetComposition()
+        input.insertsRawText = false
+        userWordEditing?.onChange = nil
+        userWordEditing = nil
+        wordMessage = nil
+        wordEditingFromSettings = false
+        input.output = proxyOutput
+        // 上文重新按宿主输入框来
+        input.hostTextDidChange()
+        rootView.isEditingUserWord = false
+    }
+
+    private func deleteUserWord(_ word: IMEUserWord) {
+        let engine = input.ensureEngine()
+        guard engine.removeUserWord(code: word.code, text: word.text) else { return }
+        refreshUserWordPanel()
     }
 }

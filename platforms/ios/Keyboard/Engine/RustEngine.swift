@@ -160,6 +160,14 @@ final class RustEngine: IMEEngine {
         }
     }
 
+    func canForgetCandidate(atVisibleIndex index: Int) -> Bool {
+        guard index >= 0,
+              let data = take(ime_engine_can_forget_candidate(handle, UInt32(clamping: index))) else {
+            return false
+        }
+        return (try? IMEEngineJSON.decodeWordOp(data).ok) ?? false
+    }
+
     func forgetCandidate(atVisibleIndex index: Int) -> (deleted: Bool, view: IMEView) {
         guard index >= 0,
               let data = take(ime_engine_forget_candidate(handle, UInt32(clamping: index))) else {

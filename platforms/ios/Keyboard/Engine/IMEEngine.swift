@@ -202,6 +202,9 @@ protocol IMEEngine: AnyObject {
     func selectT9Syllable(_ syllable: String, start: Int, end: Int) -> IMEResult
     /// 空闲态结合当前上文（Bigram + 个人词库 + 高频起手词）预测下一词联想列表
     func predictNextWords(limit: Int) -> [String]
+    /// 只读判断第 index 个**当前页内**候选能否删掉个人记忆（长按候选先问「能不能删」）。
+    /// 系统词库自带的词没有个人记忆，返回 false——UI 据此不弹删除按钮。
+    func canForgetCandidate(atVisibleIndex index: Int) -> Bool
     /// 删掉第 index 个**当前页内**候选对应的个人记忆（长按候选删词），删后引擎自己重算候选。
     /// 返回是否真的删到了：系统词库自带的词删不掉，deleted 为 false（候选也不会变）
     func forgetCandidate(atVisibleIndex index: Int) -> (deleted: Bool, view: IMEView)
@@ -282,6 +285,7 @@ extension IMEEngine {
     func pickNovaChoice(visibleIndex: Int, start: Int, end: Int, from: Int, text: String) -> IMEResult {
         .update(currentView())
     }
+    func canForgetCandidate(atVisibleIndex index: Int) -> Bool { false }
     func forgetCandidate(atVisibleIndex index: Int) -> (deleted: Bool, view: IMEView) {
         (false, currentView())
     }
