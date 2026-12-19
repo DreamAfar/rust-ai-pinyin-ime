@@ -323,6 +323,15 @@ impl NovaTreeScorer {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
         let backend = CString::new(backend_dir).unwrap_or_else(|_| CString::new("").unwrap());
+        #[cfg(target_os = "ios")]
+        {
+            // iOS 键盘扩展的内存上限很低（部分机型约 77 MiB）。tree_lm 在 ARM 上默认把
+            // Q8_0 矩阵权重 repack 到堆上的 REPACK buffer；完整 12 层模型约 110 MB 权重
+            // 再叠加 KV 会被 Jetsam 杀掉。关闭 repack、保留 mmap，常驻匿名内存只剩 KV
+            // 与计算缓冲；PC / macOS 不受影响。
+            env::set_var("NOVA_TREE_NO_REPACK", "1");
+            eprintln!("[nova] tree_lm repack=off on iOS (cap={cap}, threads={threads})");
+        }
         let mut err = vec![0u8; 512];
         let ptr = unsafe {
             (api.load)(

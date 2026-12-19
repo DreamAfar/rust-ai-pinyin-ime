@@ -88,8 +88,19 @@ nova_tree_model *nova_tree_load(const char *model_path, int32_t threads, int32_t
         auto *m = new nova_tree_model();
         m->cap = cap;
         std::string dir = backend_dir ? backend_dir : "";
+        // ARM 上 ggml 会把 Q8_0 矩阵权重 repack 到堆上的 REPACK buffer：Lite 的 ~66 MB
+        // 还能塞进键盘扩展内存上限，但完整 v1 的 ~110 MB 权重再叠加 KV/计算缓冲会被 Jetsam
+        // 杀掉，表现就是「一呼出键盘就切回系统输入法」。保留 mmap、关闭 repack 可让权重
+        // 继续走文件映射，常驻匿名内存只剩 KV 与计算缓冲。
+        bool allow_repack = true;
+        if (const char *v = std::getenv("NOVA_TREE_NO_REPACK");
+            v && v[0] && v[0] != '0') {
+            allow_repack = false;
+        }
         if (!m->lm.load(model_path, threads, cap, dir,
-                        /*want_ent=*/true, /*want_seg=*/true)) {
+                        /*want_ent=*/true, /*want_seg=*/true,
+                        /*allow_repack=*/allow_repack,
+                        /*prefer_gpu=*/false, /*use_mmap=*/true)) {
             write_err(err, err_cap, "tree_lm load failed");
             delete m;
             return nullptr;
