@@ -58,8 +58,12 @@ final class KeyboardView: UIView {
         var nineKey = false
         var t9SideRailMode: T9SideRailView.Mode = .empty
         var isComposing = false
+        /// 空格键右上角角标：当前输入方案短名（全拼 / 小鹤）
+        var schemeBadge: String? = nil
         /// 空格键左上角角标：当前生效的 AI 模型短名（Qwen / GPT-2 / Lite）；AI 关闭或未加载成功时不显示
         var modelBadge: String? = nil
+        /// 空格键右下角角标：键盘内存占用（86/177MB）；调试开关打开时才显示
+        var memoryBadge: String? = nil
         /// 空格弧滑扇形菜单是否启用
         var arcFanEnabled = false
         /// 扇形两圈十格各绑什么动作（内圈五格在前）
@@ -171,6 +175,21 @@ final class KeyboardView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    /// 内存读数每秒都在变，只换空格键右下角那一个角标，不触发整盘键面重配
+    func setMemoryBadge(_ text: String?) {
+        guard config.memoryBadge != text else { return }
+        config.memoryBadge = text
+        var spaceOrdinal = 0
+        for (i, spec) in specs.enumerated() where spec.action == .space {
+            // 分离键盘有两个空格键，角标只挂左边那个
+            if config.split && spaceOrdinal > 0 { break }
+            spaceOrdinal += 1
+            if i < keyViews.count {
+                keyViews[i].setTrailingBottomBadge(text)
+            }
+        }
+    }
+
     func apply(_ newConfig: Config, force: Bool = false) {
         let forceBuild = force || !isConfigured
         guard forceBuild || newConfig != config else { return }
@@ -256,7 +275,9 @@ final class KeyboardView: UIView {
             var face = face(for: spec)
             if spec.action == .space, !newConfig.split || spaceOrdinal == 0 {
                 // 分离键盘有两个空格键，角标只挂在左边那个
+                face.cornerBadge = newConfig.schemeBadge
                 face.topLeadingBadge = newConfig.modelBadge
+                face.trailingBottomBadge = newConfig.memoryBadge
             }
             keyViews[i].configure(face,
                                   accessibilityLabel: accessibilityTitle(for: spec),

@@ -33,6 +33,15 @@ struct InputSettingsView: View {
                         }
                     }
                     .accessibilityIdentifier("toggle-splitUnfoldedKeyboard")
+                    Toggle(isOn: settings.binding(\.splitLandscapeKeyboard)) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("横屏使用分离键盘")
+                            Text("直板机横屏时按键分列左右两侧，底排配双空格；也可在横屏工具栏一键切换")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityIdentifier("toggle-splitLandscapeKeyboard")
                 } else {
                     Toggle(isOn: settings.binding(\.nineKeyRightHanded)) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -45,9 +54,9 @@ struct InputSettingsView: View {
                     .accessibilityIdentifier("toggle-nineKeyRightHanded")
                 }
             } header: {
-                Text("折叠屏与大屏")
+                Text("折叠屏、横屏与大屏")
             } footer: {
-                Text("合盖使用外屏时保持常规单块键盘；展开内屏后也可直接在键盘顶部工具栏一键切换分离/合并或左右手镜像。")
+                Text("合盖外屏竖屏保持常规单块键盘；展开内屏与横屏都可在键盘顶部工具栏一键切换分离/合并。")
             }
 
             Section {
@@ -138,6 +147,21 @@ struct InputSettingsView: View {
                 Text("候选与按键")
             } footer: {
                 Text("表情来自 Unicode CLDR，选中只上屏表情，不记进个人词库。第三方键盘的按键音和触感反馈都需要打开「允许完全访问」才生效（设置 › 通用 › 键盘 › 键盘 › AI 拼音）。按键音还要看手机静音开关与系统「声音与触感」设置。改动立即保存，键盘下次出现时生效。")
+            }
+
+            Section {
+                Toggle("显示快捷设置键", isOn: settings.binding(\.toolbarQuickSettings))
+                    .accessibilityIdentifier("toggle-toolbarQuickSettings")
+                Toggle("显示语音输入键", isOn: settings.binding(\.voiceInput))
+                    .accessibilityIdentifier("toggle-voiceInput")
+                Toggle("显示剪贴板键", isOn: settings.binding(\.toolbarClipboard))
+                    .accessibilityIdentifier("toggle-toolbarClipboard")
+                Toggle("显示常用语键", isOn: settings.binding(\.toolbarPhrase))
+                    .accessibilityIdentifier("toggle-toolbarPhrase")
+            } header: {
+                Text("工具栏按钮")
+            } footer: {
+                Text("关掉快捷设置键后键盘里就没有入口了，只能回到这里重新打开。改动立即保存，键盘下次出现时生效。")
             }
         }
         .navigationTitle("输入设置")

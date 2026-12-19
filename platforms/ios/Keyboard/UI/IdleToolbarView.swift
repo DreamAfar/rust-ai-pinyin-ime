@@ -25,6 +25,8 @@ final class IdleToolbarView: UIView {
 
     private var isPanelOpen = false
     private var showsVoiceButton = false
+    /// 左上角快捷设置（齿轮）键是否显示；面板展开时的返回箭头不受影响
+    private var showsSettingsButton = true
     private var isVoiceActive = false
     private var unfoldedAccessory: UnfoldedAccessory = .hidden
     private var normalStatus = ""
@@ -91,6 +93,14 @@ final class IdleToolbarView: UIView {
         guard accessory != unfoldedAccessory else { return }
         unfoldedAccessory = accessory
         applyAppearance()
+    }
+
+    /// 左上角快捷设置（齿轮）键显不显示；面板展开时的返回箭头不受影响
+    func setSettingsControl(visible: Bool) {
+        guard visible != showsSettingsButton else { return }
+        showsSettingsButton = visible
+        applyAppearance()
+        setNeedsLayout()
     }
 
     func setVoiceControl(visible: Bool, active: Bool) {
@@ -196,6 +206,7 @@ final class IdleToolbarView: UIView {
         } else {
             settingsButton.setImage(KeyboardSymbolCache.image(named: "gearshape", pointSize: 16), for: .normal)
             settingsButton.accessibilityLabel = "快捷设置"
+            settingsButton.isHidden = !showsSettingsButton
 
             voiceButton.isHidden = !showsVoiceButton
             if showsVoiceButton {
@@ -280,7 +291,7 @@ final class IdleToolbarView: UIView {
         } else {
             voiceButton.frame = .zero
         }
-        let labelX = settingsButton.frame.maxX + 4
+        let labelX = settingsButton.isHidden ? horizontalInset + 4 : settingsButton.frame.maxX + 4
         let middleRect = CGRect(
             x: labelX,
             y: 0,

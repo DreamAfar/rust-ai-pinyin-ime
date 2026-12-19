@@ -160,6 +160,11 @@ struct NovaModel {
         self.id == NovaModel.gpt2V1.id ? "GPT-2" : "Lite"
     }
 
+    /// 快捷设置模式磁贴用的名字（一行字放得下）
+    var modeTileTitle: String {
+        self.id == NovaModel.gpt2V1.id ? "Nova GPT-2" : "GPT-2 Lite"
+    }
+
     /// 星语 v1 原始 `gpt2.gguf`：12 层 GPT-2（Q8_0）。
     static let gpt2V1 = NovaModel(
         id: "nova-1-gpt2",

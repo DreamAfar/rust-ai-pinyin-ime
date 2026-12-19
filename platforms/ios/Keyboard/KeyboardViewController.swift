@@ -54,6 +54,22 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private var voiceStorage: VoiceInputController?
+    /// 内存读数开关（纯本机诊断，不进 IMESettings 的 App Group 共享配置）。
+    /// 默认沿用原行为：调试构建显示、正式构建不显示；用户可在快捷设置里覆盖。
+    private var showsMemoryUsage: Bool = {
+        let key = KeyboardViewController.showsMemoryUsageKey
+        if UserDefaults.standard.object(forKey: key) == nil {
+            #if DEBUG
+            return true
+            #else
+            return false
+            #endif
+        }
+        return UserDefaults.standard.bool(forKey: key)
+    }()
+    private static let showsMemoryUsageKey = "keyboard.showsMemoryUsage"
+    /// 内存读数每秒都在变，单独挂一个定时器只刷空格右下角那个角标（不整盘重配键面）
+    private var memoryTicker: Timer?
     /// 剪贴板历史存在键盘自己的容器里
     private let clipboardStore = ClipboardStore()
     private lazy var voicePolisher: VoicePolishing = FallbackVoicePolisher(
@@ -334,10 +350,13 @@ final class KeyboardViewController: UIInputViewController {
             self.ensureSettingsLoaded()
             self.feedback.keyDown()
             self.settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+            // 展开内屏切折叠屏专用开关；直板机横屏切横屏专用开关（竖屏时工具栏不显示这颗键）
             if self.input.isT9ModeActive {
                 self.settings.nineKeyRightHanded.toggle()
-            } else {
+            } else if self.isUnfoldedDisplay {
                 self.settings.splitUnfoldedKeyboard.toggle()
+            } else {
+                self.settings.splitLandscapeKeyboard.toggle()
             }
             self.settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
             self.input.apply(self.settings)
@@ -511,6 +530,7 @@ final class KeyboardViewController: UIInputViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         isVisible = true
+        syncMemoryTicker()
         didRegisterWithCoordinator = true
         KeyboardTrace.event("appear.did",
                             "+\(KeyboardTrace.ms(since: appearStartedAt))ms sinceSpawn=\(KeyboardTrace.sinceProcessSpawnMs)ms")
@@ -576,6 +596,8 @@ final class KeyboardViewController: UIInputViewController {
         appearSetupPending = false
         resignedWhileVisible = false
         hostInterrupted = true
+        memoryTicker?.invalidate()
+        memoryTicker = nil
         voiceStorage?.cancel()
         rootView.keyboard.cancelActiveTouches()
         saveCurrentComposition()
@@ -601,7 +623,8 @@ final class KeyboardViewController: UIInputViewController {
         }
         let nineKey = input.isT9ModeActive
         let unfoldedNineKey = unfolded && !landscape && nineKey
-        let split = unfolded && !nineKey && settings.splitUnfoldedKeyboard
+        // 横屏也支持分离键盘（Nova 行为）：展开内屏跟随 splitUnfoldedKeyboard，直板机横屏跟随 splitLandscapeKeyboard
+        let split = !nineKey && settings.splitKeyboardActive(unfolded: unfolded, landscape: landscape)
         rootView.landscape = landscape
         rootView.unfolded = unfolded
         rootView.updateHeight(landscape: landscape, unfolded: unfolded, width: view.bounds.width)
@@ -793,7 +816,7 @@ final class KeyboardViewController: UIInputViewController {
         let unfolded = rootView.unfolded
         let nineKey = input.isT9ModeActive
         let unfoldedNineKey = unfolded && !landscape && nineKey
-        let split = unfolded && !nineKey && settings.splitUnfoldedKeyboard
+        let split = !nineKey && settings.splitKeyboardActive(unfolded: unfolded, landscape: landscape)
 
         let t9RailMode: T9SideRailView.Mode
         if !nineKey {
@@ -826,8 +849,12 @@ final class KeyboardViewController: UIInputViewController {
         config.nineKey = nineKey
         config.t9SideRailMode = t9RailMode
         config.isComposing = composing
-        // 当前模型短名挂空格左上角；AI 没开/没加载成功时 AIController 返回 nil（短名与工具栏解耦）
+        // 空格键三个角标：右上=输入方案（英文态显示「英文」），左上=模型短名，右下=内存读数（调试开关开时才显示）
+        config.schemeBadge = chinese
+            ? (hasLoadedSettings ? settings.shuangpin.badgeTitle : nil)
+            : "英文"
         config.modelBadge = aiStorage?.activeModelBadge
+        config.memoryBadge = showsMemoryUsage ? KeyboardMemory.badgeText : nil
         config.arcFanEnabled = settings.spaceArcFanEnabled
         config.arcFanActions = settings.spaceArcFanActions
         rootView.keyboard.apply(config)
@@ -906,18 +933,22 @@ final class KeyboardViewController: UIInputViewController {
                 rootView.layoutIfNeeded()
             }
         }
-        #if DEBUG
-        status += Self.memoryStatus
-        #endif
+        if showsMemoryUsage {
+            status += Self.memoryStatus
+        }
         rootView.toolbar.setStatus(status)
         rootView.toolbar.setVoiceControl(visible: settings.voiceInput && !composing, active: voiceActive)
+        rootView.toolbar.setSettingsControl(visible: settings.toolbarQuickSettings)
+        // 展开内屏或横屏都提供分离键盘按钮：展开内屏配 Duo，直板机横屏一键切换整排/分离
         let unfoldedAccessory: IdleToolbarView.UnfoldedAccessory
-        if !unfolded {
-            unfoldedAccessory = .hidden
-        } else if nineKey {
-            unfoldedAccessory = .nineKeyHandedness(rightHanded: settings.nineKeyRightHanded)
-        } else {
+        if nineKey {
+            unfoldedAccessory = unfolded
+                ? .nineKeyHandedness(rightHanded: settings.nineKeyRightHanded)
+                : .hidden
+        } else if unfolded || landscape {
             unfoldedAccessory = .splitKeyboard(isSplit: split)
+        } else {
+            unfoldedAccessory = .hidden
         }
         rootView.toolbar.setUnfoldedAccessory(unfoldedAccessory)
         let showSettings = !composing && !voiceActive && rootView.isSettingsExpanded
@@ -1004,6 +1035,21 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    /// 内存读数每秒都在变，而 render() 只在按键/切态时跑：开着显示时单独挂一个 1 秒定时器，
+    /// 只换空格键右下角那个角标（不整盘重配键面，也不碰工具栏状态行）。
+    /// 用 .common 模式，手指按在候选上滚动时也照常刷新。
+    private func syncMemoryTicker() {
+        memoryTicker?.invalidate()
+        memoryTicker = nil
+        guard showsMemoryUsage else { return }
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self, self.showsMemoryUsage else { return }
+            self.rootView.keyboard.setMemoryBadge(KeyboardMemory.badgeText)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        memoryTicker = timer
+    }
+
     #if DEBUG
     /// 调试构建在状态栏末尾显示「已用 / 上限」（MB）。已用就是系统判定键盘扩展是否超限的 phys_footprint，
     /// 上限 = 已用 + os_proc_available_memory()。真机上一眼能看出离被系统杀掉还有多远；模拟器没有上限，只显示已用
@@ -1074,7 +1120,8 @@ final class KeyboardViewController: UIInputViewController {
             localModelSubtitle: subtitle,
             hasDownloadedLocalModel: active != nil,
             landscape: landscape,
-            isUnfolded: isUnfolded
+            isUnfolded: isUnfolded,
+            showsMemoryUsage: showsMemoryUsage
         )
     }
 
@@ -1703,16 +1750,16 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
         case .splitKeyboard:
             if settings.keyboardLayout == .nineKey {
                 settings.nineKeyRightHanded.toggle()
-            } else {
+            } else if isUnfoldedDisplay {
                 settings.splitUnfoldedKeyboard.toggle()
+            } else {
+                // 直板机横屏（含竖屏预设）切横屏分离开关
+                settings.splitLandscapeKeyboard.toggle()
             }
         case .idlePrediction:
             settings.portraitIdleNextWordBar.toggle()
         case .emoji:
             settings.emojiCandidates.toggle()
-        case .shuangpin:
-            settings.shuangpin = settings.shuangpin == .none ? .xiaohe : .none
-            panelNotice = settings.shuangpin == .none ? "已切换为全拼" : "已切换为小鹤双拼"
         case .typoCorrection:
             guard settings.keyboardLayout != .nineKey else { return }
             settings.fuzzy.typoCorrection.toggle()
@@ -1726,6 +1773,31 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
             if settings.haptics && !hasFullAccess {
                 panelNotice = "触感反馈需开启「允许完全访问」后生效"
             }
+        case .keyPreview:
+            settings.keyPreview.toggle()
+            if !settings.keyPreview { rootView.preview.hide() }
+        case .candidateStyle:
+            settings.candidateStyle = settings.candidateStyle == .nova ? .classic : .nova
+            panelNotice = "候选样式：\(settings.candidateStyle.title)"
+        case .syllablePinyin:
+            settings.syllableDisplay = settings.syllableDisplay == .pinyin ? .keys : .pinyin
+        case .spaceArcFan:
+            settings.spaceArcFanEnabled.toggle()
+        case .toolbarQuickSettings:
+            settings.toolbarQuickSettings.toggle()
+        case .toolbarClipboard:
+            settings.toolbarClipboard.toggle()
+        case .toolbarPhrase:
+            settings.toolbarPhrase.toggle()
+        case .toolbarVoice:
+            settings.voiceInput.toggle()
+        case .memoryReadout:
+            // 内存读数走本机 UserDefaults，不进 IMESettings
+            showsMemoryUsage.toggle()
+            UserDefaults.standard.set(showsMemoryUsage, forKey: Self.showsMemoryUsageKey)
+            syncMemoryTicker()
+            render()
+            return
         }
         settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
         input.apply(settings)
@@ -1744,6 +1816,83 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
     func quickSettingsPanelDidTouchDownLink(_ panel: QuickSettingsPanelView) {
         guard panelAcceptsTouches else { return }
         feedback.keyDown()
+    }
+
+    /// 快捷面板里直接切换输入方案。先读最新设置再改这一项，避免用键盘里的旧副本盖掉 App 端改过的其它设置。
+    func quickSettingsPanelDidTapScheme(_ panel: QuickSettingsPanelView) {
+        guard panelAcceptsTouches else { return }
+        feedback.keyDown()
+        panelNotice = nil
+        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        let all = IMESettings.ShuangpinScheme.pickerOrder
+        let idx = all.firstIndex(of: settings.shuangpin) ?? 0
+        let scheme = all[(idx + 1) % all.count]
+        settings.shuangpin = scheme
+        settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        // 方案换了，拼音串切分规则跟着变；未上屏的输入按旧规则解析会错位，直接放弃
+        input.resetComposition()
+        input.apply(settings)
+        input.ensureEngine()
+        panelNotice = "输入方案：\(scheme.title)"
+        render()
+    }
+
+    func quickSettingsPanelDidTapRestartModel(_ panel: QuickSettingsPanelView) {
+        guard panelAcceptsTouches else { return }
+        feedback.keyDown()
+        panelNotice = nil
+        guard ai.restartNova() else {
+            panelNotice = "只有星语 Nova 模式需要重启模型"
+            render()
+            return
+        }
+        panelNotice = "正在重启星语 Nova 模型…"
+        render()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+            guard let self, self.panelNotice == "正在重启星语 Nova 模型…" else { return }
+            self.panelNotice = nil
+            self.render()
+        }
+    }
+
+    func quickSettingsPanelDidTapNovaTreeCap(_ panel: QuickSettingsPanelView) {
+        guard panelAcceptsTouches else { return }
+        feedback.keyDown()
+        panelNotice = nil
+        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        guard settings.aiMode == .nova else {
+            panelNotice = "只有星语 Nova 模式需要调树容量"
+            render()
+            return
+        }
+        let tiers = IMESettings.NovaTreeCap.allCases
+        let current = tiers.firstIndex(of: settings.novaTreeCap) ?? 0
+        let next = tiers[(current + 1) % tiers.count]
+        settings.novaTreeCap = next
+        settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        input.apply(settings)
+        input.ensureEngine()
+        ai.apply(settings)
+        panelNotice = "树容量 \(next.rawValue)，正在重载模型…"
+        render()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+            guard let self, self.panelNotice == "树容量 \(next.rawValue)，正在重载模型…" else { return }
+            self.panelNotice = nil
+            self.render()
+        }
+    }
+
+    func quickSettingsPanelDidTapClearMemory(_ panel: QuickSettingsPanelView) {
+        guard panelAcceptsTouches else { return }
+        input.clearUserMemory()
+        feedback.keyDown()
+        panelNotice = "已清空个人记忆（系统词库不受影响）"
+        render()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self, self.panelNotice == "已清空个人记忆（系统词库不受影响）" else { return }
+            self.panelNotice = nil
+            self.render()
+        }
     }
 }
 
@@ -1807,6 +1956,13 @@ extension KeyboardViewController: ClipboardPanelDelegate {
         refreshClipboardPanel()
     }
 
+    func clipboardPanelDidRequestDismiss(_ panel: ClipboardPanelView) {
+        // 页脚上滑：和再点一次工具栏剪贴板键等效，收起面板
+        guard rootView.toolPanel == .clipboard else { return }
+        rootView.toolPanel = nil
+        render()
+    }
+
     func clipboardPanelDidTouchDown(_ panel: ClipboardPanelView) {
         feedback.keyDown()
     }
@@ -1833,6 +1989,13 @@ extension KeyboardViewController: PhrasePanelDelegate {
 
     func phrasePanelDidTapAdd(_ panel: PhrasePanelView) {
         startPhraseEditing(nil)
+    }
+
+    func phrasePanelDidRequestDismiss(_ panel: PhrasePanelView) {
+        // 页脚上滑：和再点一次工具栏常用语键等效，收起面板
+        guard rootView.toolPanel == .phrase else { return }
+        rootView.toolPanel = nil
+        render()
     }
 
     func phrasePanelDidTouchDown(_ panel: PhrasePanelView) {

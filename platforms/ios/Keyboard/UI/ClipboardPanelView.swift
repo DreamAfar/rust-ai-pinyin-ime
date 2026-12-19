@@ -7,6 +7,8 @@ protocol ClipboardPanelDelegate: AnyObject {
     /// 左滑里的「锁定 / 解锁」
     func clipboardPanel(_ panel: ClipboardPanelView, didTogglePin id: UUID)
     func clipboardPanelDidTapClear(_ panel: ClipboardPanelView)
+    /// 在底部页脚上滑：收起面板（工具栏上的剪贴板键再点一次也能收起）
+    func clipboardPanelDidRequestDismiss(_ panel: ClipboardPanelView)
     /// 任何点按都给一次触感（面板不知道按键音开没开，交给控制器）
     func clipboardPanelDidTouchDown(_ panel: ClipboardPanelView)
 }
@@ -48,6 +50,8 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
 
     private let footer = UIView()
     private let footerTopLine = UIView()
+    /// 页脚中间的小横条（视觉提示：这里可以上滑收起）。本身不吃触摸，上滑由 footer 上的 pan 统一处理。
+    private let dismissGrabber = UIView()
     private let countLabel = UILabel()
     private let clearButton = UIButton(type: .system)
 
@@ -95,6 +99,19 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         addSubview(footer)
         footerTopLine.backgroundColor = KeyboardTheme.separator
         footer.addSubview(footerTopLine)
+
+        // 页脚上滑收起：和 iOS 系统键盘的候选栏下拉收起同一手感。
+        // 注册在 footer 上（整个页脚都能起手），和「清空」按钮的 tap 不冲突（方向不同）。
+        let dismissPan = UIPanGestureRecognizer(
+            target: self, action: #selector(handleFooterPan(_:)))
+        dismissPan.delegate = self
+        // 不吞掉「清空」按钮的 tap：pan 没达到收起阈值时按钮照常响应
+        dismissPan.cancelsTouchesInView = false
+        footer.addGestureRecognizer(dismissPan)
+
+        dismissGrabber.backgroundColor = KeyboardTheme.separator
+        dismissGrabber.isUserInteractionEnabled = false
+        footer.addSubview(dismissGrabber)
 
         countLabel.font = .systemFont(ofSize: 12)
         countLabel.textColor = KeyboardTheme.secondaryText
@@ -238,7 +255,34 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
             ? "共 \(state.entries.count) 条 · \(pinnedCount) 条锁定"
             : "共 \(state.entries.count) 条"
         clearButton.isHidden = state.entries.isEmpty
+
+        // 小横条放在页脚正中（「共 N 条」和「清空」之间），和上滑热点同一块区域
+        let grabberWidth: CGFloat = 44
+        let grabberHeight = max(3, 1 / max(1, traitCollection.displayScale) * 3)
+        dismissGrabber.frame = CGRect(
+            x: (bounds.width - grabberWidth) / 2,
+            y: (footerHeight - grabberHeight) / 2,
+            width: grabberWidth, height: grabberHeight)
+        dismissGrabber.layer.cornerRadius = grabberHeight / 2
     }
+
+    // MARK: - 页脚上滑收起
+
+    /// 上滑超过阈值就收起面板。只认「向上」且位移够大，避免和「清空」按钮的点击冲突：
+    /// 点击位移几乎为 0，不会触发；横滑也不触发。触发后给一次触感。
+    @objc private func handleFooterPan(_ gesture: UIPanGestureRecognizer) {
+        guard gesture.state == .ended || gesture.state == .changed else { return }
+        let translation = gesture.translation(in: footer)
+        guard translation.y <= -Self.dismissPanThreshold else { return }
+        // 一次手势只触发一次，-ended 之后不要重复发
+        guard !dismissPanFired else { return }
+        dismissPanFired = true
+        delegate?.clipboardPanelDidTouchDown(self)
+        delegate?.clipboardPanelDidRequestDismiss(self)
+    }
+
+    private var dismissPanFired = false
+    private static let dismissPanThreshold: CGFloat = 18
 
     // MARK: - 删除二次确认
 
@@ -372,6 +416,15 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         // 全滑直接触发第一个（删除）太容易误删，必须关掉
         configuration.performsFirstActionWithFullSwipe = false
         return configuration
+    }
+}
+
+extension ClipboardPanelView: UIGestureRecognizerDelegate {
+    /// 新手势开始时重置触发标记。方向判定交给 handleFooterPan 里的位移判断：
+    /// 这里若按初始速度筛，慢速上滑会被挡掉；而点「清空」几乎不产生位移，本来就不会误触发。
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        dismissPanFired = false
+        return true
     }
 }
 

@@ -73,16 +73,34 @@ final class KeyView: UIView {
         var isProminent = false
         /// 上档键锁定 / 单次大写、当前语言等「开启」状态，用字母键底色
         var isOn = false
+        /// 键帽右上角的小角标（空格键显示当前输入方案，如「全拼」「小鹤」）
+        var cornerBadge: String? = nil
+        var cornerBadgeFontSize: CGFloat = 9.5
         /// 键帽左上角的小角标（空格键显示当前模型短名，如「Qwen」「GPT-2」「Lite」；没开就不显示）
         var topLeadingBadge: String? = nil
         var topLeadingBadgeFontSize: CGFloat = 9.5
+        /// 键帽右下角的小角标（空格键显示内存占用，如「86/177MB」；调试开关打开时才显示）
+        var trailingBottomBadge: String? = nil
+        var trailingBottomBadgeFontSize: CGFloat = 8.5
     }
 
     private let subLabel = UILabel()
     private let label = UILabel()
     private let icon = UIImageView()
+    private let cornerLabel = UILabel()
     private let topLeadingLabel = UILabel()
+    private let trailingBottomLabel = UILabel()
     private(set) var face: Face?
+
+    /// 内存读数每秒变，单独更新右下角这一个角标，不触发整盘键面重配
+    func setTrailingBottomBadge(_ text: String?) {
+        guard let current = face, current.trailingBottomBadge != text else { return }
+        var updated = current
+        updated.trailingBottomBadge = text
+        face = updated
+        configureBadgeLabels(updated)
+        setNeedsLayout()
+    }
 
     var isPressed = false {
         didSet { if isPressed != oldValue { updateColors() } }
@@ -96,7 +114,9 @@ final class KeyView: UIView {
             subLabel.alpha = alpha
             label.alpha = alpha
             icon.alpha = alpha
+            cornerLabel.alpha = alpha
             topLeadingLabel.alpha = alpha
+            trailingBottomLabel.alpha = alpha
         }
     }
 
@@ -122,16 +142,30 @@ final class KeyView: UIView {
         label.baselineAdjustment = .alignCenters
         icon.contentMode = .center
 
+        cornerLabel.textAlignment = .right
+        cornerLabel.adjustsFontSizeToFitWidth = true
+        cornerLabel.minimumScaleFactor = 0.7
+        cornerLabel.baselineAdjustment = .alignCenters
+        cornerLabel.isHidden = true
+
         topLeadingLabel.textAlignment = .left
         topLeadingLabel.adjustsFontSizeToFitWidth = true
         topLeadingLabel.minimumScaleFactor = 0.7
         topLeadingLabel.baselineAdjustment = .alignCenters
         topLeadingLabel.isHidden = true
 
+        trailingBottomLabel.textAlignment = .right
+        trailingBottomLabel.adjustsFontSizeToFitWidth = true
+        trailingBottomLabel.minimumScaleFactor = 0.7
+        trailingBottomLabel.baselineAdjustment = .alignCenters
+        trailingBottomLabel.isHidden = true
+
         addSubview(subLabel)
         addSubview(label)
         addSubview(icon)
+        addSubview(cornerLabel)
         addSubview(topLeadingLabel)
+        addSubview(trailingBottomLabel)
 
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: KeyView, _: UITraitCollection) in
             view.updateColors()
@@ -150,8 +184,12 @@ final class KeyView: UIView {
             || newFace.fontSize != face?.fontSize
             || newFace.subFontSize != face?.subFontSize
             || newFace.symbolName != face?.symbolName
+            || newFace.cornerBadge != face?.cornerBadge
+            || newFace.cornerBadgeFontSize != face?.cornerBadgeFontSize
             || newFace.topLeadingBadge != face?.topLeadingBadge
             || newFace.topLeadingBadgeFontSize != face?.topLeadingBadgeFontSize
+            || newFace.trailingBottomBadge != face?.trailingBottomBadge
+            || newFace.trailingBottomBadgeFontSize != face?.trailingBottomBadgeFontSize
         face = newFace
 
         subLabel.text = newFace.subTitle
@@ -160,12 +198,7 @@ final class KeyView: UIView {
             subLabel.font = KeyTypography.font(ofSize: newFace.subFontSize, weight: .regular, for: newFace.subTitle)
         }
 
-        topLeadingLabel.text = newFace.topLeadingBadge
-        topLeadingLabel.isHidden = newFace.topLeadingBadge == nil
-        if let badge = newFace.topLeadingBadge {
-            topLeadingLabel.font = KeyTypography.font(
-                ofSize: newFace.topLeadingBadgeFontSize, weight: .medium, for: badge)
-        }
+        configureBadgeLabels(newFace)
 
         label.isHidden = newFace.title == nil
         if let name = newFace.symbolName,
@@ -178,6 +211,30 @@ final class KeyView: UIView {
         }
         if layoutChanged { setNeedsLayout() }
         updateColors()
+    }
+
+    /// 三个角标的文字 / 字体 / 显隐。configure 和 setTrailingBottomBadge 共用
+    private func configureBadgeLabels(_ face: Face) {
+        cornerLabel.text = face.cornerBadge
+        cornerLabel.isHidden = face.cornerBadge == nil
+        if let badge = face.cornerBadge {
+            cornerLabel.font = KeyTypography.font(
+                ofSize: face.cornerBadgeFontSize, weight: .medium, for: badge)
+        }
+
+        topLeadingLabel.text = face.topLeadingBadge
+        topLeadingLabel.isHidden = face.topLeadingBadge == nil
+        if let badge = face.topLeadingBadge {
+            topLeadingLabel.font = KeyTypography.font(
+                ofSize: face.topLeadingBadgeFontSize, weight: .medium, for: badge)
+        }
+
+        trailingBottomLabel.text = face.trailingBottomBadge
+        trailingBottomLabel.isHidden = face.trailingBottomBadge == nil
+        if let badge = face.trailingBottomBadge {
+            trailingBottomLabel.font = KeyTypography.font(
+                ofSize: face.trailingBottomBadgeFontSize, weight: .regular, for: badge)
+        }
     }
 
     override func layoutSubviews() {
@@ -195,6 +252,22 @@ final class KeyView: UIView {
             label.frame = bounds.insetBy(dx: 2, dy: 0)
         }
         icon.frame = bounds
+        let top: CGFloat = bounds.height < 36 ? 1.5 : 3
+        // 右上角：方案短名
+        if let badge = face?.cornerBadge {
+            let size = (badge as NSString).size(withAttributes: [
+                .font: KeyTypography.font(
+                    ofSize: face?.cornerBadgeFontSize ?? 9.5, weight: .medium, for: badge),
+            ])
+            let badgeWidth = min(bounds.width * 0.5, ceil(size.width) + 2)
+            let badgeHeight = ceil(size.height)
+            cornerLabel.frame = CGRect(
+                x: max(1, bounds.width - badgeWidth - 4), y: top,
+                width: badgeWidth, height: badgeHeight)
+        } else {
+            cornerLabel.frame = .zero
+        }
+        // 左上角：模型短名
         if let badge = face?.topLeadingBadge {
             let size = (badge as NSString).size(withAttributes: [
                 .font: KeyTypography.font(
@@ -202,10 +275,25 @@ final class KeyView: UIView {
             ])
             let badgeWidth = min(bounds.width * 0.5, ceil(size.width) + 2)
             let badgeHeight = ceil(size.height)
-            let top: CGFloat = bounds.height < 36 ? 1.5 : 3
             topLeadingLabel.frame = CGRect(x: 4, y: top, width: badgeWidth, height: badgeHeight)
         } else {
             topLeadingLabel.frame = .zero
+        }
+        // 右下角：内存读数
+        if let badge = face?.trailingBottomBadge {
+            let size = (badge as NSString).size(withAttributes: [
+                .font: KeyTypography.font(
+                    ofSize: face?.trailingBottomBadgeFontSize ?? 8.5, weight: .regular, for: badge),
+            ])
+            let badgeWidth = min(bounds.width * 0.5, ceil(size.width) + 2)
+            let badgeHeight = ceil(size.height)
+            let bottom: CGFloat = bounds.height < 36 ? 1.5 : 2.5
+            trailingBottomLabel.frame = CGRect(
+                x: max(4, bounds.width - badgeWidth - 4),
+                y: bounds.height - badgeHeight - bottom,
+                width: badgeWidth, height: badgeHeight)
+        } else {
+            trailingBottomLabel.frame = .zero
         }
         layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
     }
@@ -226,7 +314,9 @@ final class KeyView: UIView {
         }
         backgroundColor = background
         subLabel.textColor = KeyboardTheme.keyHintText
+        cornerLabel.textColor = KeyboardTheme.keyHintText
         topLeadingLabel.textColor = KeyboardTheme.keyHintText
+        trailingBottomLabel.textColor = KeyboardTheme.keyHintText
         if let title = face.title, let suffix = face.badgeSuffix {
             let text = NSMutableAttributedString(
                 string: title,

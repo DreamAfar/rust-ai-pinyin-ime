@@ -9,6 +9,8 @@ protocol PhrasePanelDelegate: AnyObject {
     func phrasePanel(_ panel: PhrasePanelView, didTapEdit phrase: Phrase)
     /// 点了页脚的新增
     func phrasePanelDidTapAdd(_ panel: PhrasePanelView)
+    /// 在底部页脚上滑：收起面板
+    func phrasePanelDidRequestDismiss(_ panel: PhrasePanelView)
     func phrasePanelDidTouchDown(_ panel: PhrasePanelView)
 }
 
@@ -43,6 +45,8 @@ final class PhrasePanelView: UIView, UITableViewDataSource, UITableViewDelegate 
 
     private let footer = UIView()
     private let footerTopLine = UIView()
+    /// 页脚中间的小横条（视觉提示：这里可以上滑收起）。本身不吃触摸，上滑由 footer 上的 pan 统一处理。
+    private let dismissGrabber = UIView()
     private let countLabel = UILabel()
     private let addButton = UIButton(type: .system)
 
@@ -90,6 +94,18 @@ final class PhrasePanelView: UIView, UITableViewDataSource, UITableViewDelegate 
         addSubview(footer)
         footerTopLine.backgroundColor = KeyboardTheme.separator
         footer.addSubview(footerTopLine)
+
+        // 页脚上滑收起：整条页脚都能起手，和「新增」按钮的 tap 不冲突（方向不同）
+        let dismissPan = UIPanGestureRecognizer(
+            target: self, action: #selector(handleFooterPan(_:)))
+        dismissPan.delegate = self
+        // 不吞掉「新增」按钮的 tap
+        dismissPan.cancelsTouchesInView = false
+        footer.addGestureRecognizer(dismissPan)
+
+        dismissGrabber.backgroundColor = KeyboardTheme.separator
+        dismissGrabber.isUserInteractionEnabled = false
+        footer.addSubview(dismissGrabber)
 
         countLabel.font = .systemFont(ofSize: 12)
         countLabel.textColor = KeyboardTheme.secondaryText
@@ -167,7 +183,32 @@ final class PhrasePanelView: UIView, UITableViewDataSource, UITableViewDelegate 
         addButton.frame = CGRect(
             x: bounds.width - side - 64, y: 0, width: 64, height: footerHeight)
         countLabel.text = "共 \(state.phrases.count) 条"
+
+        // 小横条放在页脚正中（「共 N 条」和「新增」之间），和上滑热点同一块区域
+        let grabberWidth: CGFloat = 44
+        let grabberHeight = max(3, 1 / max(1, traitCollection.displayScale) * 3)
+        dismissGrabber.frame = CGRect(
+            x: (bounds.width - grabberWidth) / 2,
+            y: (footerHeight - grabberHeight) / 2,
+            width: grabberWidth, height: grabberHeight)
+        dismissGrabber.layer.cornerRadius = grabberHeight / 2
     }
+
+    // MARK: - 页脚上滑收起
+
+    /// 上滑超过阈值就收起面板；点「新增」和横滑都不会触发。
+    @objc private func handleFooterPan(_ gesture: UIPanGestureRecognizer) {
+        guard gesture.state == .ended || gesture.state == .changed else { return }
+        let translation = gesture.translation(in: footer)
+        guard translation.y <= -Self.dismissPanThreshold else { return }
+        guard !dismissPanFired else { return }
+        dismissPanFired = true
+        delegate?.phrasePanelDidTouchDown(self)
+        delegate?.phrasePanelDidRequestDismiss(self)
+    }
+
+    private var dismissPanFired = false
+    private static let dismissPanThreshold: CGFloat = 18
 
     // MARK: - 删除二次确认
 
@@ -298,6 +339,14 @@ final class PhrasePanelView: UIView, UITableViewDataSource, UITableViewDelegate 
         // 全滑直接触发第一个（删除）太容易误删，必须关掉
         configuration.performsFirstActionWithFullSwipe = false
         return configuration
+    }
+}
+
+extension PhrasePanelView: UIGestureRecognizerDelegate {
+    /// 新手势开始时重置触发标记；方向由位移判断（慢速上滑也要能触发）
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        dismissPanFired = false
+        return true
     }
 }
 

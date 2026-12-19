@@ -35,6 +35,24 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(loaded.aiMode, .local)
     }
 
+    func testSplitLandscapeKeyboardDefaultsToFalseAndResetsIndependentlyWhenMissing() throws {
+        XCTAssertFalse(IMESettings().splitLandscapeKeyboard, "直板机横屏默认整排键盘，点工具栏分离按钮再切")
+        let loaded = try loadAfterEditing { $0["splitLandscapeKeyboard"] = nil }
+        XCTAssertFalse(loaded.splitLandscapeKeyboard)
+        XCTAssertEqual(loaded.aiMode, .local)
+
+        // 只有展开内屏或横屏才启用分离键盘；竖屏永远整排
+        var settings = IMESettings()
+        XCTAssertTrue(settings.splitKeyboardActive(unfolded: true, landscape: false))
+        XCTAssertFalse(settings.splitKeyboardActive(unfolded: false, landscape: true))
+        XCTAssertFalse(settings.splitKeyboardActive(unfolded: false, landscape: false))
+        settings.splitLandscapeKeyboard = true
+        XCTAssertTrue(settings.splitKeyboardActive(unfolded: false, landscape: true))
+        XCTAssertFalse(settings.splitKeyboardActive(unfolded: false, landscape: false))
+        settings.splitUnfoldedKeyboard = false
+        XCTAssertFalse(settings.splitKeyboardActive(unfolded: true, landscape: false))
+    }
+
     func testVoiceInputDefaultsToTrueWhenDecodingEmptyObject() throws {
         let decoded = try JSONDecoder().decode(IMESettings.self, from: Data("{}".utf8))
         XCTAssertTrue(decoded.voiceInput)

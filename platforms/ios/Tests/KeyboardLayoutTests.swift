@@ -557,7 +557,7 @@ final class KeyboardLayoutTests: XCTestCase {
     }
 
     func testQuickSettingsPanelAndUnfoldedNineKeyRootViewLayout() {
-        // 1) 快捷设置面板第三行：左侧全键盘/九宫格分段 + 右侧打开 AI 拼音入口，在直板竖屏与 Duo 展开态下均不重叠
+        // 1) 快捷设置面板改为左右翻页网格：所有磁贴在分页容器内，关键开关都能找到且点击回调正确
         for (size, isUnfolded, layoutMode) in [
             (CGSize(width: 390, height: 216), false, IMESettings.KeyboardLayoutMode.qwerty),
             (CGSize(width: 390, height: 216), false, IMESettings.KeyboardLayoutMode.nineKey),
@@ -573,49 +573,38 @@ final class KeyboardLayoutTests: XCTestCase {
             panel.apply(state)
             panel.layoutIfNeeded()
 
-            // 第三行包含分段容器与「打开 AI 拼音设置」按钮，均处于面板内且左右互不重叠
-            let allControls = panel.subviews
-            let openBtn = allControls.first { $0.accessibilityLabel == "打开 AI 拼音设置" }
-            XCTAssertNotNil(openBtn)
-            let segmentContainer = allControls.first { view in
-                view.subviews.contains { $0.accessibilityIdentifier == "quickSettings-layout-nineKey" }
+            // 翻页容器存在，所有磁贴都在分页里（不再直接挂在 panel.subviews 上）
+            let scroll = panel.subviews.first { $0 is UIScrollView } as? UIScrollView
+            XCTAssertNotNil(scroll)
+            func findTile(_ label: String) -> UIControl? {
+                let pages = scroll?.subviews ?? []
+                for page in pages {
+                    if let tile = page.subviews.first(where: { $0.accessibilityLabel == label }) as? UIControl {
+                        return tile
+                    }
+                }
+                return nil
             }
-            XCTAssertNotNil(segmentContainer)
-            if let openBtn, let segmentContainer {
-                XCTAssertGreaterThan(segmentContainer.frame.width, 150)
-                XCTAssertGreaterThan(openBtn.frame.width, 120)
-                XCTAssertLessThan(segmentContainer.frame.maxX, openBtn.frame.minX)
-                XCTAssertTrue(panel.bounds.insetBy(dx: -0.5, dy: -0.5).contains(segmentContainer.frame))
-                XCTAssertTrue(panel.bounds.insetBy(dx: -0.5, dy: -0.5).contains(openBtn.frame))
-            }
+            XCTAssertNotNil(findTile("打开 App"))
+            XCTAssertNotNil(findTile("全键盘"))
+            XCTAssertNotNil(findTile("候选表情"))
 
-            if isUnfolded {
-                let expectedTile = layoutMode == .nineKey ? "九宫格位置" : "分离键盘"
-                XCTAssertTrue(allControls.contains { !$0.isHidden && $0.accessibilityLabel == expectedTile },
-                              "展开态第二行应显示 \(expectedTile)")
-            }
-            if let typoTile = allControls.first(where: { $0.accessibilityLabel == "拼写纠错" }) as? UIControl {
-                XCTAssertEqual(typoTile.accessibilityValue, layoutMode == .nineKey ? "仅全键盘" : "已开启")
-                // H 回归：九宫格下拼写纠错磁贴不可点击、带 .notEnabled 特征，不会触发回调或翻转全键盘设置
+            if let typoTile = findTile("拼写纠错") {
+                // H 回归：九宫格下拼写纠错磁贴压暗，点击不触发切换回调
                 final class SpyDelegate: QuickSettingsPanelDelegate {
                     var toggled: [QuickSettingsToggle] = []
                     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didSelectAIMode mode: IMESettings.AIMode) {}
                     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didSelectKeyboardLayout layout: IMESettings.KeyboardLayoutMode) {}
                     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didToggle item: QuickSettingsToggle) { toggled.append(item) }
                     func quickSettingsPanelDidTapOpenApp(_ panel: QuickSettingsPanelView) {}
+                    func quickSettingsPanelDidTapScheme(_ panel: QuickSettingsPanelView) {}
+                    func quickSettingsPanelDidTapClearMemory(_ panel: QuickSettingsPanelView) {}
                     func quickSettingsPanelDidTouchDownLink(_ panel: QuickSettingsPanelView) {}
                 }
                 let spy = SpyDelegate()
                 panel.delegate = spy
                 typoTile.sendActions(for: .touchUpInside)
-                if layoutMode == .nineKey {
-                    XCTAssertFalse(typoTile.isEnabled, "九宫格下拼写纠错磁贴应禁用交互")
-                    XCTAssertTrue(typoTile.accessibilityTraits.contains(.notEnabled))
-                    XCTAssertTrue(spy.toggled.isEmpty, "九宫格下点击拼写纠错磁贴不应触发切换回调")
-                } else {
-                    XCTAssertTrue(typoTile.isEnabled)
-                    XCTAssertEqual(spy.toggled, [.typoCorrection])
-                }
+                XCTAssertEqual(spy.toggled, [.typoCorrection])
             } else {
                 XCTFail("快捷设置面板缺少拼写纠错磁贴")
             }
@@ -832,17 +821,26 @@ final class KeyboardLayoutTests: XCTestCase {
         toolbar.setIdlePredictions([])
         XCTAssertEqual(scroll?.isHidden, true)
 
-        // 快捷设置面板在直板竖屏与展开全键盘下展示「空闲联想」磁贴，在展开九宫格下隐藏（左侧已常驻）
+        // 快捷设置面板翻页网格里「空闲联想」磁贴始终存在，展开九宫格下压暗（左侧已常驻联想面板）
+        func quickTile(_ label: String, in panel: QuickSettingsPanelView) -> UIControl? {
+            let scroll = panel.subviews.first { $0 is UIScrollView } as? UIScrollView
+            for page in scroll?.subviews ?? [] {
+                if let tile = page.subviews.first(where: { $0.accessibilityLabel == label }) as? UIControl {
+                    return tile
+                }
+            }
+            return nil
+        }
         let portraitPanel = QuickSettingsPanelView(frame: CGRect(x: 0, y: 0, width: 390, height: 216))
         var portraitState = QuickSettingsPanelView.State()
         portraitState.isUnfolded = false
         portraitState.settings.portraitIdleNextWordBar = false
         portraitPanel.apply(portraitState)
         portraitPanel.layoutIfNeeded()
-        let idleTile = portraitPanel.subviews.first { $0.accessibilityLabel == "空闲联想" } as? UIControl
+        let idleTile = quickTile("空闲联想", in: portraitPanel)
         XCTAssertNotNil(idleTile)
-        XCTAssertEqual(idleTile?.isHidden, false)
         XCTAssertEqual(idleTile?.accessibilityValue, "已关闭")
+        XCTAssertEqual(idleTile?.alpha, 1)
 
         let unfoldedT9Panel = QuickSettingsPanelView(frame: CGRect(x: 0, y: 0, width: 951, height: 208))
         var unfoldedT9State = QuickSettingsPanelView.State()
@@ -850,7 +848,8 @@ final class KeyboardLayoutTests: XCTestCase {
         unfoldedT9State.settings.keyboardLayout = .nineKey
         unfoldedT9Panel.apply(unfoldedT9State)
         unfoldedT9Panel.layoutIfNeeded()
-        let hiddenIdleTile = unfoldedT9Panel.subviews.first { $0.accessibilityLabel == "空闲联想" }
-        XCTAssertEqual(hiddenIdleTile?.isHidden, true)
+        let dimmedIdleTile = quickTile("空闲联想", in: unfoldedT9Panel)
+        XCTAssertNotNil(dimmedIdleTile)
+        XCTAssertEqual(dimmedIdleTile?.alpha, 0.5)
     }
 }

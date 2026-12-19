@@ -12,6 +12,11 @@ enum KeyboardTheme {
 
     /// 与系统在键盘下方画的那一条（地球键、麦克风）同色，衔接处看不出分界
     static let background = dynamic(light: rgb(224, 225, 232), dark: rgb(32, 32, 32))
+    /// 键盘根视图背景：接近透明（alpha 0.01），让按键浮在系统键盘模糊背景上，和系统原生键盘观感一致。
+    /// **不能设成 `.clear` 或 alpha == 0**：iOS 对 UIInputView / UIView 的全透明背景会做命中测试（Hit-Testing）穿透优化，
+    /// 触摸直接透传到底层宿主页面，键盘（含工具栏）会点不动。留 0.01 的不透明度即可避开这个优化。
+    static let keyboardBackdrop = dynamic(
+        light: rgb(224, 225, 232, 0.01), dark: rgb(32, 32, 32, 0.01))
     static let letterKey = dynamic(light: .white, dark: rgb(108, 108, 112))
     static let functionKey = dynamic(light: rgb(171, 176, 186), dark: rgb(70, 70, 74))
     /// 字母键按下时的颜色（同功能键）；功能键按下时变成字母键的颜色

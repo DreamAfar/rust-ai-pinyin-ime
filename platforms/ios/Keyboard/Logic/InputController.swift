@@ -214,6 +214,13 @@ final class InputController {
         deleteSessionSynced = false
     }
 
+    /// 清空个人记忆词库（系统词库不受影响）
+    func clearUserMemory() {
+        guard let engine else { return }
+        aiRequestedAt = nil
+        setView(engine.clearUserMemory())
+    }
+
     /// 放弃当前输入（键盘收起、换输入框）
     func resetComposition() {
         pendingAIRefresh = false

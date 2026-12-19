@@ -299,7 +299,12 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         heightConstraint = heightSpacer.heightAnchor.constraint(
             equalToConstant: Self.preferredHeight(landscape: false, width: frame.width))
         super.init(frame: frame)
-        backgroundColor = KeyboardTheme.background
+        // 接近透明（alpha 0.01）让按键浮在系统模糊背景上；不能设 .clear / alpha==0，
+        // 否则 iOS 的命中测试穿透优化会让触摸落到宿主页面，键盘（尤其工具栏）点不动。
+        backgroundColor = KeyboardTheme.keyboardBackdrop
+        isOpaque = false
+        // 多指互不影响：一指压着键/候选时另一指点工具栏也要立刻收到触摸
+        isMultipleTouchEnabled = true
         for view in [toolbar, keyboard, preview] as [UIView] {
             addSubview(view)
         }

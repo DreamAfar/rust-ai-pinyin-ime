@@ -41,6 +41,28 @@ struct IMESettings: Codable, Equatable {
             case .nova: return "整句星语"
             }
         }
+
+        var icon: String {
+            switch self {
+            case .classic: return "textformat.abc"
+            case .nova: return "sparkles.rectangle.stack"
+            }
+        }
+    }
+
+    /// 拼音串上面的音节提示显示什么：按键字母 / 对应拼音
+    enum SyllableDisplay: String, Codable, CaseIterable {
+        case keys
+        case pinyin
+
+        static var pickerOrder: [Self] { [.keys, .pinyin] }
+
+        var title: String {
+            switch self {
+            case .keys: return "按键"
+            case .pinyin: return "拼音"
+            }
+        }
     }
 
     /// 一个动作：字母键上划/下划、空格扇形菜单的格子都用它表示。
@@ -153,6 +175,13 @@ struct IMESettings: Codable, Equatable {
         case qwerty
         /// 九宫格（T9 拼音；切到英文或网址/邮箱/密码框时自动切回 26 键英文全键盘）
         case nineKey
+
+        var title: String {
+            switch self {
+            case .qwerty: return "全键盘"
+            case .nineKey: return "九宫格"
+            }
+        }
     }
 
     /// 拼音输入方案：全拼（默认）或小鹤双拼
@@ -162,10 +191,21 @@ struct IMESettings: Codable, Equatable {
         /// 小鹤双拼
         case xiaohe
 
+        /// 设置界面里的顺序（当前分支只有全拼和小鹤）
+        static var pickerOrder: [Self] { [.none, .xiaohe] }
+
         var title: String {
             switch self {
             case .none: return "全拼"
             case .xiaohe: return "小鹤双拼"
+            }
+        }
+
+        /// 空格键右上角的小角标： scheme 短名，半个键宽放得下
+        var badgeTitle: String {
+            switch self {
+            case .none: return "全拼"
+            case .xiaohe: return "小鹤"
             }
         }
     }
@@ -216,6 +256,8 @@ struct IMESettings: Codable, Equatable {
     /// Nova tree_lm 前缀树节点上限挡位
     var novaTreeCap: NovaTreeCap = .cap1024
     var fuzzy = Fuzzy()
+    /// 按住按键时键上方是否显示放大气泡
+    var keyPreview = true
     var keyClickSound = true
     /// 触感反馈需要「允许完全访问」，未开启时自动失效
     var haptics = true
@@ -225,6 +267,8 @@ struct IMESettings: Codable, Equatable {
     var portraitIdleNextWordBar = false
     /// 折叠屏展开内屏（如 iPhone Duo）时自动采用左右两侧分离式键盘，方便双手拇指输入
     var splitUnfoldedKeyboard = true
+    /// 直板机（及折叠屏合盖外屏）横屏时采用左右两侧分离式键盘
+    var splitLandscapeKeyboard = false
     /// 中文拼音键盘布局（默认全键盘，可在键盘快捷设置或 App 设置中切换九宫格）
     var keyboardLayout: KeyboardLayoutMode = .qwerty
     /// 拼音输入方案（默认全拼，可在键盘快捷设置或 App 设置中切换小鹤双拼；仅 26 键全键盘生效）
@@ -233,11 +277,15 @@ struct IMESettings: Codable, Equatable {
     var nineKeyRightHanded = true
     /// 在键盘顶部工具栏显示离线语音输入麦克风按钮
     var voiceInput = true
+    /// 在键盘顶部工具栏显示快捷设置（齿轮）按钮
+    var toolbarQuickSettings = true
     /// 离线语音识别引擎（默认系统自带，可按需下载并切换为本地 SenseVoice 模型）
     var voiceASRMode: VoiceASRMode = .apple
     /// 使用端侧模型最小改动整理语音结果（支持 Apple 智能或已下载的本地千问模型）
     var voicePolish = false
 
+    /// 拼音串提示显示按键字母还是拼音（默认按键，双拼下可切成拼音）
+    var syllableDisplay: SyllableDisplay = .keys
     /// 空格键弧形上滑弹出扇形菜单（内圈五格 + 外圈五格）
     var spaceArcFanEnabled = true
     /// 扇形十格各绑什么动作（内圈五格在前）；坏表由 init(from:) 回退出厂值
@@ -251,6 +299,13 @@ struct IMESettings: Codable, Equatable {
 
     init() {}
 
+    /// 当前姿态是否使用两侧分离键盘：展开内屏跟随 `splitUnfoldedKeyboard`；
+    /// 直板机 / 合盖外屏横屏跟随 `splitLandscapeKeyboard`。竖屏始终用整排键盘。
+    func splitKeyboardActive(unfolded: Bool, landscape: Bool) -> Bool {
+        if unfolded { return splitUnfoldedKeyboard }
+        return landscape && splitLandscapeKeyboard
+    }
+
     /// 逐个字段解码：缺了的键、读不懂的值（比如新版本才有的 aiMode）只让那一个字段回到默认值，
     /// 不会把整份设置连同用户选过的模型、模糊音一起丢掉（App 随后保存时就再也找不回来了）
     init(from decoder: Decoder) throws {
@@ -262,17 +317,21 @@ struct IMESettings: Codable, Equatable {
         novaModelID = c.value(.novaModelID)
         novaTreeCap = c.value(.novaTreeCap) ?? d.novaTreeCap
         fuzzy = c.value(.fuzzy) ?? d.fuzzy
+        keyPreview = c.value(.keyPreview) ?? d.keyPreview
         keyClickSound = c.value(.keyClickSound) ?? d.keyClickSound
         haptics = c.value(.haptics) ?? d.haptics
         emojiCandidates = c.value(.emojiCandidates) ?? d.emojiCandidates
         portraitIdleNextWordBar = c.value(.portraitIdleNextWordBar) ?? d.portraitIdleNextWordBar
         splitUnfoldedKeyboard = c.value(.splitUnfoldedKeyboard) ?? d.splitUnfoldedKeyboard
+        splitLandscapeKeyboard = c.value(.splitLandscapeKeyboard) ?? d.splitLandscapeKeyboard
         keyboardLayout = c.value(.keyboardLayout) ?? d.keyboardLayout
         shuangpin = c.value(.shuangpin) ?? d.shuangpin
         nineKeyRightHanded = c.value(.nineKeyRightHanded) ?? d.nineKeyRightHanded
         voiceInput = c.value(.voiceInput) ?? d.voiceInput
+        toolbarQuickSettings = c.value(.toolbarQuickSettings) ?? d.toolbarQuickSettings
         voiceASRMode = c.value(.voiceASRMode) ?? d.voiceASRMode
         voicePolish = c.value(.voicePolish) ?? d.voicePolish
+        syllableDisplay = c.value(.syllableDisplay) ?? d.syllableDisplay
         spaceArcFanEnabled = c.value(.spaceArcFanEnabled) ?? d.spaceArcFanEnabled
         // 动作表是字符串数组，先按 rawValue 解码再校验十格；坏表只回退这一项
         if let raw: [String] = c.value(.spaceArcFanActions), let fan = SwipeAction.normalizedFanActions(raw) {
