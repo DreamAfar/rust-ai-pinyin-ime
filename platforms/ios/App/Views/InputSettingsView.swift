@@ -4,6 +4,9 @@ import SwiftUI
 struct InputSettingsView: View {
     @EnvironmentObject private var settings: SettingsStore
 
+    /// 常用语条数：在二级页里增删之后返回时要跟着变，所以用 @State + onAppear 重读
+    @State private var phraseCount = PhraseStore.load().count
+
     var body: some View {
         Form {
             Section {
@@ -89,6 +92,24 @@ struct InputSettingsView: View {
             }
 
             Section {
+                NavigationLink {
+                    PhraseListView()
+                } label: {
+                    HStack {
+                        Text("常用语")
+                        Spacer()
+                        Text(phraseCount == 0 ? "未设置" : "\(phraseCount) 条")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityIdentifier("nav-phrases")
+            } header: {
+                Text("内容与词库")
+            } footer: {
+                Text("常用语在键盘面板里点选上屏。设了「隐私别名」的条目在键盘里只显示别名、不显示正文，旁边有人也读不出内容。")
+            }
+
+            Section {
                 Toggle(isOn: settings.binding(\.emojiCandidates)) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("候选里显示表情")
@@ -120,6 +141,7 @@ struct InputSettingsView: View {
             }
         }
         .navigationTitle("输入设置")
+        .onAppear { phraseCount = PhraseStore.load().count }
     }
 
     private var fuzzySummary: String {

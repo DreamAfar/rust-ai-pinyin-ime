@@ -10,6 +10,16 @@ import os
 final class KeyboardViewController: UIInputViewController {
     private let input = InputController(makeEngine: { EngineFactory.makeEngine(source: $0) },
                                         currentLexicon: { EngineFactory.lexiconSource() })
+    /// 键盘写宿主输入框的默认通道。编辑常用语时会临时换成 EditingBufferOutput，结束后换回来。
+    private lazy var proxyOutput: ProxyTextOutput = ProxyTextOutput(controller: self)
+
+    /// 常用语编辑草稿状态
+    private var phraseEditing: EditingBufferOutput?
+    private var phraseDraftID = UUID()
+    private var phraseDraftText = ""
+    private var phraseDraftAlias = ""
+    private var phraseField: PhraseEditorBar.Field = .text
+
     /// AI 控制器与暂存快照均按需懒创建：控制器 `init` / `loadView` / 冷启动 `viewWillAppear` 阶段不触碰
     /// `LocalModelCoordinator.shared`、`AppleChoiceModel`、`AppGroup`（`containermanagerd` XPC）或磁盘路径
     private var aiStorage: AIController?
@@ -239,6 +249,13 @@ final class KeyboardViewController: UIInputViewController {
         rootView.onCreatePhrasePanel = { [weak self] panel in
             panel.delegate = self
         }
+        rootView.onCreatePhraseEditor = { [weak self] editor in
+            guard let self else { return }
+            editor.onCancel = { [weak self] in self?.cancelPhraseEditing() }
+            editor.onSave = { [weak self] in self?.savePhraseEditing() }
+            editor.onSelectField = { [weak self] field in self?.switchPhraseField(to: field) }
+            editor.onTouchDown = { [weak self] in self?.feedback.keyDown() }
+        }
         rootView.onCreateSettingsPanel = { [weak self] panel in
             guard let self else { return }
             panel.delegate = self
@@ -331,7 +348,7 @@ final class KeyboardViewController: UIInputViewController {
             self.render()
         }
 
-        input.output = ProxyTextOutput(controller: self)
+        input.output = proxyOutput
         input.onChange = { [weak self] in self?.render() }
         input.onEngineCreated = { [weak self] engine in self?.ai.attach(engine) }
         input.onEngineDropped = { [weak self] in self?.aiStorage?.detachEngine() }
@@ -1469,14 +1486,109 @@ extension KeyboardViewController: PhrasePanelDelegate {
     }
 
     func phrasePanel(_ panel: PhrasePanelView, didTapEdit phrase: Phrase) {
-        // 编辑栏尚未迁移：占位不动作，编辑走 App 侧
+        startPhraseEditing(phrase)
     }
 
     func phrasePanelDidTapAdd(_ panel: PhrasePanelView) {
-        // 新增栏尚未迁移：占位不动作，编辑走 App 侧
+        startPhraseEditing(nil)
     }
 
     func phrasePanelDidTouchDown(_ panel: PhrasePanelView) {
         feedback.keyDown()
+    }
+}
+
+// MARK: - 常用语编辑（键盘内复用自己这盘键输入）
+
+extension KeyboardViewController {
+    /// 进入编辑：把 input.output 换成假输入框，拼音解码/候选/退格/空格全走原路，只是文字落进缓冲
+    private func startPhraseEditing(_ phrase: Phrase?) {
+        // 宿主那边还挂着的半截拼音先落地上屏，再切通道；否则它会在切换后被写进编辑缓冲
+        input.resetComposition()
+        let capture = EditingBufferOutput()
+        capture.onChange = { [weak self] in self?.refreshPhraseEditor() }
+        phraseEditing = capture
+        phraseDraftID = phrase?.id ?? UUID()
+        phraseDraftText = phrase?.text ?? ""
+        phraseDraftAlias = phrase?.trimmedAlias ?? ""
+        phraseField = .text
+        capture.replace(with: phraseDraftText)
+        input.output = capture
+        input.hostTextDidChange()
+        rootView.isEditingPhrase = true
+        render()
+    }
+
+    /// 切换「编正文 / 编别名」：把当前栏写回草稿，再把另一栏装进缓冲
+    private func switchPhraseField(to field: PhraseEditorBar.Field) {
+        guard field != phraseField, phraseEditing != nil else { return }
+        commitPhraseFieldBuffer()
+        phraseField = field
+        phraseEditing?.replace(with: field == .text ? phraseDraftText : phraseDraftAlias)
+        input.hostTextDidChange()
+        refreshPhraseEditor()
+    }
+
+    private func commitPhraseFieldBuffer() {
+        guard let capture = phraseEditing else { return }
+        if phraseField == .text {
+            phraseDraftText = capture.text
+        } else {
+            phraseDraftAlias = capture.text
+        }
+    }
+
+    private func refreshPhraseEditor() {
+        guard rootView.isEditingPhrase, let capture = phraseEditing else { return }
+        var text = phraseDraftText
+        var alias = phraseDraftAlias
+        if phraseField == .text {
+            text = capture.text
+        } else {
+            alias = capture.text
+        }
+        rootView.phraseEditor.apply(.init(
+            text: text,
+            alias: alias,
+            field: phraseField,
+            landscape: rootView.landscape
+        ))
+    }
+
+    private func savePhraseEditing() {
+        guard phraseEditing != nil else { return }
+        commitPhraseFieldBuffer()
+        let text = phraseDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        let alias = phraseDraftAlias.trimmingCharacters(in: .whitespacesAndNewlines)
+        var phrases = PhraseStore.loadForKeyboard(overrideURL: EngineFactory.phrasesOverrideURL)
+        let entry = Phrase(id: phraseDraftID, text: text, alias: alias.isEmpty ? nil : alias)
+        if let index = phrases.firstIndex(where: { $0.id == phraseDraftID }) {
+            phrases[index] = entry
+        } else {
+            phrases.insert(entry, at: 0)
+        }
+        PhraseStore.saveFromKeyboard(phrases, overrideURL: EngineFactory.phrasesOverrideURL)
+        endPhraseEditing()
+        refreshPhrasePanel()
+        render()
+    }
+
+    private func cancelPhraseEditing() {
+        guard phraseEditing != nil else { return }
+        endPhraseEditing()
+        refreshPhrasePanel()
+        render()
+    }
+
+    /// 退出编辑：先把组合排空再换回宿主通道，否则排空时落地的在途字母会写进宿主输入框
+    private func endPhraseEditing() {
+        guard phraseEditing != nil else { return }
+        input.resetComposition()
+        phraseEditing?.onChange = nil
+        phraseEditing = nil
+        input.output = proxyOutput
+        input.hostTextDidChange()
+        rootView.isEditingPhrase = false
     }
 }
