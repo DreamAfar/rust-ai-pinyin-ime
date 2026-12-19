@@ -1085,13 +1085,17 @@ impl ImeEngine {
         let mut tree_err: Option<String> = None;
         #[cfg(feature = "nova-tree")]
         if requested != "llama" {
+            // tree_lm 的 KV 缓存按 `2 * 层数 * kv_dim * cap * 2B` 一次性分配：
+            // 12 层 GPT-2 在 PC 默认的 cap=4096 下约占 144 MiB，iOS 键盘扩展（上限约 177 MiB）
+            // 加载后必然被 Jetsam 杀掉，表现就是「一呼出键盘就切回系统输入法」。
+            // 1024 时约 36 MiB，足够覆盖 beam 20 的常规整句，并给权重与计算缓冲留足余量。
+            let default_cap: i32 = if cfg!(target_os = "ios") { 1024 } else { 4096 };
             let cap = env::var("IME_NOVA_TREE_CAP")
                 .ok()
                 .and_then(|s| s.parse::<i32>().ok())
                 .filter(|v| *v >= 256)
-                .unwrap_or(4096);
-            // 树节点跨句子累积会让 flush 越来越慢（要 attend 全部旧节点）。2048 在
-            // 「一句内跨击键复用」和「跨句子不退化」之间折中：约 5~6 句自动回收一次。
+                .unwrap_or(default_cap);
+            // 树节点跨句子累积会让 flush 越来越慢（要 attend 全部旧节点）；容量到顶后
             // 回收只在 worker 的 begin 里做，不会打断在途任务。
             let threads: i32 = if cfg!(target_os = "ios") { 1 } else { 0 };
             match NovaTreeScorer::load(model_path, threads, cap) {
