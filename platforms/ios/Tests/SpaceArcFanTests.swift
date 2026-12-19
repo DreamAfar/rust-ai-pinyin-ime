@@ -149,6 +149,7 @@ final class SpaceArcFanTests: XCTestCase {
         XCTAssertNil(r.resolve(start: CGPoint(x: 195, y: 100),
                                current: CGPoint(x: 240, y: 180),
                                activationDistance: 44))
+    }
 
     // MARK: - 动作表校验
 
