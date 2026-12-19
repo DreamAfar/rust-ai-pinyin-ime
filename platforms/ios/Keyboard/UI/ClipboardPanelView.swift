@@ -28,7 +28,7 @@ protocol ClipboardPanelDelegate: AnyObject {
 /// 之前自己写 `UIScrollView` + `SwipeRevealRow` 接管 `UIPanGestureRecognizer`，
 /// 和外层滚动视图抢手势，左滑一直露不出按钮。改用系统 `UITableView` 的左滑操作后，
 /// 「左滑露出按钮、同时只展开一行、和列表滚动互斥」都由 UIKit 负责。
-final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelegate {
+final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelegate, UIGestureRecognizerDelegate {
     struct State: Equatable {
         var entries: [ClipboardEntry] = []
         var landscape = false
@@ -284,6 +284,13 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
     private var dismissPanFired = false
     private static let dismissPanThreshold: CGFloat = 18
 
+    /// 新手势开始时重置触发标记。方向判定交给 handleFooterPan 里的位移判断：
+    /// 这里若按初始速度筛，慢速上滑会被挡掉；而点「清空」几乎不产生位移，本来就不会误触发。
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        dismissPanFired = false
+        return true
+    }
+
     // MARK: - 删除二次确认
 
     /// 第一次点「删除」只记下待确认（不删），返回 true 表示这是第二次点、该动手了。
@@ -416,15 +423,6 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         // 全滑直接触发第一个（删除）太容易误删，必须关掉
         configuration.performsFirstActionWithFullSwipe = false
         return configuration
-    }
-}
-
-extension ClipboardPanelView: UIGestureRecognizerDelegate {
-    /// 新手势开始时重置触发标记。方向判定交给 handleFooterPan 里的位移判断：
-    /// 这里若按初始速度筛，慢速上滑会被挡掉；而点「清空」几乎不产生位移，本来就不会误触发。
-    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        dismissPanFired = false
-        return true
     }
 }
 

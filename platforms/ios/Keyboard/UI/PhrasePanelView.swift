@@ -25,7 +25,7 @@ protocol PhrasePanelDelegate: AnyObject {
 ///
 /// 落盘走 `PhraseStore.saveFromKeyboard`：开了「允许完全访问」就写 App Group（App 也能看到），
 /// 没开就写键盘自己的容器（App 看不到，但键盘里改完立刻生效）。
-final class PhrasePanelView: UIView, UITableViewDataSource, UITableViewDelegate {
+final class PhrasePanelView: UIView, UITableViewDataSource, UITableViewDelegate, UIGestureRecognizerDelegate {
     struct State: Equatable {
         var phrases: [Phrase] = []
         var landscape = false
@@ -210,6 +210,12 @@ final class PhrasePanelView: UIView, UITableViewDataSource, UITableViewDelegate 
     private var dismissPanFired = false
     private static let dismissPanThreshold: CGFloat = 18
 
+    /// 新手势开始时重置触发标记；方向由位移判断（慢速上滑也要能触发）
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        dismissPanFired = false
+        return true
+    }
+
     // MARK: - 删除二次确认
 
     /// 第一次点「删除」只记下待确认（不删），返回 true 表示这是第二次点、该动手了。
@@ -339,14 +345,6 @@ final class PhrasePanelView: UIView, UITableViewDataSource, UITableViewDelegate 
         // 全滑直接触发第一个（删除）太容易误删，必须关掉
         configuration.performsFirstActionWithFullSwipe = false
         return configuration
-    }
-}
-
-extension PhrasePanelView: UIGestureRecognizerDelegate {
-    /// 新手势开始时重置触发标记；方向由位移判断（慢速上滑也要能触发）
-    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        dismissPanFired = false
-        return true
     }
 }
 
