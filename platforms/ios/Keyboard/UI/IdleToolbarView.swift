@@ -44,6 +44,8 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
     private var showsPhraseButton = true
     private var normalStatus = ""
     private var panelNotice: String?
+    /// 快捷设置提示条可点击复制的完整文本（例如 tree_lm 加载失败原文）
+    var noticeCopyText: String?
     /// 当前状态文字是不是「一次性提示」（见 `setStatus(_:transient:)`）
     private var isTransientStatus = false
     /// 扇形菜单展开时状态位由根视图的浮层胶囊占用，原来的状态文字先藏起来，避免两层字叠在一起
@@ -106,6 +108,10 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
         statusLabel.numberOfLines = 2
         statusLabel.lineBreakMode = .byCharWrapping
         statusLabel.adjustsFontSizeToFitWidth = false
+        statusLabel.isUserInteractionEnabled = true
+        let noticeTap = UITapGestureRecognizer(target: self, action: #selector(copyNotice))
+        noticeTap.cancelsTouchesInView = false
+        statusLabel.addGestureRecognizer(noticeTap)
         addSubview(statusLabel)
 
         // 工具栏这一排全部按下即触发：这里没有需要「按住不放」的操作，
@@ -221,6 +227,22 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
         isPanelOpen = open
         panelNotice = notice
         applyAppearance()
+    }
+
+    @objc private func copyNotice() {
+        guard let text = noticeCopyText, !text.isEmpty else { return }
+        UIPasteboard.general.string = text
+        let previous = statusLabel.text
+        statusLabel.text = "已复制完整错误"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            guard let self, self.noticeCopyText == text else { return }
+            statusLabel.text = previous
+        }
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        true
     }
 
     /// 扇形菜单的状态胶囊浮在状态槽位上时，暂时藏掉工具栏自己的状态文字，收起后恢复

@@ -719,11 +719,17 @@ final class AIController {
         return "加载"
     }
 
+    /// 供快捷设置提示条点击复制的完整错误文本。
+    var novaFailureCopyText: String? {
+        novaLastLoadError ?? novaFallbackReason
+    }
+
     /// 状态栏里只放一小段失败原因，避免把整行撑爆；完整原因仍在 trace.log。
     private static func shortReason(_ reason: String?) -> String {
         guard let reason, !reason.isEmpty else { return "" }
         let oneLine = reason.replacingOccurrences(of: "\n", with: " ")
-        let short = oneLine.count > 80 ? String(oneLine.prefix(80)) + "…" : oneLine
+        // 提示位只放短摘要，完整原文点一下复制到剪贴板。
+        let short = oneLine.count > 90 ? String(oneLine.prefix(90)) + "…（点按复制）" : oneLine
         return " [\(short)]"
     }
 

@@ -1007,6 +1007,7 @@ final class KeyboardViewController: UIInputViewController {
         rootView.toolbar.setToolButtons(
             visibleClipboard: settings.toolbarClipboard,
             visiblePhrase: settings.toolbarPhrase)
+        rootView.toolbar.noticeCopyText = showSettings ? aiStorage?.novaFailureCopyText : nil
         rootView.toolbar.setPanelOpen(showSettings, notice: panelNotice)
         if showSettings {
             rootView.settingsPanel.apply(makeSettingsPanelState(landscape: landscape, isUnfolded: unfolded))
