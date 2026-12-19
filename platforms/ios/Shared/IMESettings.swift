@@ -13,6 +13,21 @@ struct IMESettings: Codable, Equatable {
         case local
     }
 
+    /// 候选样式。经典：横向候选栏（默认，走上游既有路径）；
+    /// 整句星语：词块 + 置信度 + 备选浮层（引擎与 UI 尚未接入，先落地设置项与默认值）。
+    /// 默认 classic：旧 settings.json 没有该字段时由 init(from:) 逐字段回退，不会丢整份设置。
+    enum CandidateStyle: String, Codable, CaseIterable {
+        case classic
+        case nova
+
+        var title: String {
+            switch self {
+            case .classic: return "经典候选"
+            case .nova: return "整句星语"
+            }
+        }
+    }
+
     /// 离线语音识别用哪条路线
     enum VoiceASRMode: String, Codable, CaseIterable {
         /// Apple 系统离线语音（iOS 26 SpeechTranscriber 优先，DictationTranscriber 回退）：
@@ -83,6 +98,8 @@ struct IMESettings: Codable, Equatable {
     }
 
     var aiMode: AIMode = .apple
+    /// 候选样式，默认经典候选栏
+    var candidateStyle: CandidateStyle = .classic
     /// 选用的本地模型（ModelCatalog 里的 id）；nil 表示还没选
     var localModelID: String?
     var fuzzy = Fuzzy()
@@ -116,6 +133,7 @@ struct IMESettings: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = IMESettings()
         aiMode = c.value(.aiMode) ?? d.aiMode
+        candidateStyle = c.value(.candidateStyle) ?? d.candidateStyle
         localModelID = c.value(.localModelID)
         fuzzy = c.value(.fuzzy) ?? d.fuzzy
         keyClickSound = c.value(.keyClickSound) ?? d.keyClickSound

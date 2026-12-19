@@ -106,6 +106,27 @@ struct IMET9Syllable: Decodable, Equatable {
     let isLocked: Bool
 }
 
+/// 星语式词块的一个备选。`from` 是句内字符下标，交给引擎时要夹在所属词块的 start..end 内。
+struct IMECandidateAlternative: Decodable, Equatable {
+    let text: String
+    let confidence: Float
+    let from: Int?
+}
+
+/// 星语式词块。语义色由绑定决定，界面不要自己算置信度。
+/// 经典候选下引擎输出空数组，界面走原候选栏路径即可。
+struct IMECandidateBlock: Decodable, Equatable {
+    let text: String
+    let start: Int
+    let end: Int
+    let confidence: Float
+    let pinned: Bool
+    let focused: Bool
+    let corrected: Bool
+    let uncertain: Bool
+    var alternatives: [IMECandidateAlternative] = []
+}
+
 /// 界面渲染所需的全部状态，对应 Rust 侧 CandidateWindowViewModel 的 JSON。
 /// 用 JSONDecoder.keyDecodingStrategy = .convertFromSnakeCase 解码。
 struct IMEView: Decodable, Equatable {
@@ -118,6 +139,8 @@ struct IMEView: Decodable, Equatable {
     var totalCandidates = 0
     /// 当前页的候选
     var visibleCandidates: [IMECandidate] = []
+    /// 与 visibleCandidates 一一对应的星语式词块；经典候选下每项为空数组
+    var candidateBlocks: [[IMECandidateBlock]] = []
     /// 当前页内的高亮下标
     var selectedCandidateIndex = 0
     /// 实时整句预览
