@@ -122,24 +122,26 @@ enum AuxBridgeLoader {
     }
 
     private static func loadFrameworkIfNeeded() {
-        // 键盘扩展的 @rpath 不保证包含主 App 的 Frameworks 目录，必须同时给绝对路径。
-        // 只用 Bundle.load() 会以 RTLD_LOCAL 加载，Rust 侧从 RTLD_DEFAULT 取不到 nova_tree_*。
+        // 框架只嵌在主 App（AIPinyin.app/Frameworks），键盘扩展里没有。
+        // Bundle.main 在扩展里可能是 .appex，也可能是宿主 App，全部候选都试一遍。
         let binary = "AIPinyinAux.framework/AIPinyinAux"
         let mainURL = Bundle.main.bundleURL
+        let appURL = mainURL.deletingLastPathComponent().deletingLastPathComponent()
         var paths: [String] = [
-            // AIPinyin.app/PlugIns/AIPinyinKeyboard.appex → ../../Frameworks/AIPinyinAux.framework
-            mainURL.deletingLastPathComponent().deletingLastPathComponent()
-                .appendingPathComponent("Frameworks/" + binary, isDirectory: false).path,
+            mainURL.appendingPathComponent("Frameworks/" + binary, isDirectory: false).path,
+            appURL.appendingPathComponent("Frameworks/" + binary, isDirectory: false).path,
             mainURL.deletingLastPathComponent()
                 .appendingPathComponent("Frameworks/" + binary, isDirectory: false).path,
+            mainURL.appendingPathComponent("PlugIns/AIPinyinKeyboard.appex/Frameworks/" + binary, isDirectory: false).path,
+            "@rpath/" + binary,
+            "@executable_path/../../Frameworks/" + binary,
+            "@executable_path/Frameworks/" + binary,
         ]
         if let privateFrameworks = Bundle.main.privateFrameworksURL {
             paths.append(privateFrameworks.appendingPathComponent(binary, isDirectory: false).path)
         }
-        paths.append("@rpath/" + binary)
         for path in paths {
-            let handle = path.withCString { dlopen($0, RTLD_LAZY | RTLD_GLOBAL) }
-            if handle != nil { return }
+            if path.withCString({ dlopen($0, RTLD_LAZY | RTLD_GLOBAL) }) != nil { return }
         }
     }
 }
