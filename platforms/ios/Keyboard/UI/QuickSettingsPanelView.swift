@@ -38,6 +38,7 @@ final class QuickSettingsPanelView: UIView {
 
     private let appleCard = ModeCardButton()
     private let localCard = ModeCardButton()
+    private let novaCard = ModeCardButton()
     private let offCard = ModeCardButton()
 
     private let splitTile = ToggleTileButton()
@@ -67,6 +68,7 @@ final class QuickSettingsPanelView: UIView {
         let modePairs: [(ModeCardButton, IMESettings.AIMode)] = [
             (appleCard, .apple),
             (localCard, .local),
+            (novaCard, .nova),
             (offCard, .off),
         ]
         for (card, mode) in modePairs {
@@ -191,6 +193,14 @@ final class QuickSettingsPanelView: UIView {
             title: "本地模型",
             subtitle: newState.localModelSubtitle,
             selected: s.aiMode == .local && newState.hasDownloadedLocalModel,
+            compact: compact
+        )
+        let nova = NovaModel.resolved(preferenceID: s.novaModelID)
+        novaCard.configure(
+            icon: "sparkles.rectangle.stack",
+            title: nova.tileTitle,
+            subtitle: nova.isReady ? "进程内整句" : "未内置",
+            selected: s.aiMode == .nova,
             compact: compact
         )
         offCard.configure(
@@ -390,9 +400,9 @@ final class QuickSettingsPanelView: UIView {
         let toggleHeight = round(usableHeight * 0.44)
         let openHeight = max(0, usableHeight - aiHeight - toggleHeight)
 
-        // 第一行：3 个 AI 选词模式卡片
-        let modeCards = [appleCard, localCard, offCard]
-        let modeWidth = max(0, floor((contentWidth - 2 * colGap) / 3))
+        // 第一行：4 个 AI 选词模式卡片
+        let modeCards = [appleCard, localCard, novaCard, offCard]
+        let modeWidth = max(0, floor((contentWidth - 3 * colGap) / 4))
         for (idx, card) in modeCards.enumerated() {
             let x = padX + CGFloat(idx) * (modeWidth + colGap)
             let w = idx == modeCards.count - 1 ? max(0, padX + contentWidth - x) : modeWidth

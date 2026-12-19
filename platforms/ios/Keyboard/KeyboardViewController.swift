@@ -158,6 +158,10 @@ final class KeyboardViewController: UIInputViewController {
     private var resignedWhileVisible = false
     /// 本轮输入是否进入过组合态：只在组合结束瞬间按需清理暂存快照，空闲态每次 `render()` 不再做磁盘 `stat`
     private var hadActiveComposition = false
+    /// 星语整句样式：当前展开备选的词块下标（每次输入重绘都收起）
+    private var novaOpenedBlock: Int?
+    /// 点音节改字时，展示下标 → pager 候选下标的 1:1 映射
+    private var novaLocalCandidateIndices: [Int] = []
     /// 本地模型上一次状态回调时是否已加载：只在「刚加载好」那一下请求按 AI 重排
     private var localModelWasLoaded = false
     /// 快捷设置面板打开的时刻。刚打开的一小段时间内忽略面板上的点按：
@@ -822,9 +826,14 @@ final class KeyboardViewController: UIInputViewController {
         config.nineKey = nineKey
         config.t9SideRailMode = t9RailMode
         config.isComposing = composing
+        // 当前模型短名挂空格左上角；AI 没开/没加载成功时 AIController 返回 nil（短名与工具栏解耦）
+        config.modelBadge = aiStorage?.activeModelBadge
         config.arcFanEnabled = settings.spaceArcFanEnabled
         config.arcFanActions = settings.spaceArcFanActions
         rootView.keyboard.apply(config)
+
+        // 候选样式由快捷设置切换：经典候选栏 / 星语整句词块行，两者同框不同时可见
+        rootView.setCandidateStyle(settings.candidateStyle)
 
         rootView.isComposing = composing
         if composing {
@@ -835,7 +844,29 @@ final class KeyboardViewController: UIInputViewController {
             let pager = input.pager
             rootView.strip.show(CompositionModel(view: input.view), landscape: landscape, prominent: unfoldedNineKey)
             if !unfoldedNineKey {
-                rootView.bar.show(pager.candidates, hasMore: pager.hasMore, landscape: landscape)
+                let novaStyleEnabled = settings.candidateStyle == .nova
+                if novaStyleEnabled {
+                    // 星语整句词块行：候选 blocks 由引擎 candidateBlocks 提供，点词块展开备选浮层
+                    let panel = rootView.novaBar
+                    panel.delegate = self
+                    let blocks = novaBlocks()
+                    let composition = CompositionModel(view: input.view)
+                    let alignment = NovaBlockAlignment(blocks: blocks,
+                                                       syllableCount: composition.syllables.count)
+                    if input.view.activeSyllableIndex != nil {
+                        // 点音节改字：改画该音节的整张候选表，隐藏无意义的 0%
+                        rootView.novaOverlayIfLoaded?.close()
+                        novaLocalCandidateIndices = Array(pager.candidates.indices)
+                        panel.showLocalCandidates(pager.candidates.map(\.text), landscape: landscape)
+                    } else {
+                        novaOpenedBlock = nil
+                        novaLocalCandidateIndices = []
+                        panel.show(blocks, landscape: landscape, openedBlock: nil, alignment: alignment)
+                        panel.highlightBlock(forSyllable: nil)
+                    }
+                } else {
+                    rootView.bar.show(pager.candidates, hasMore: pager.hasMore, landscape: landscape)
+                }
                 if rootView.isGridExpanded {
                     rootView.grid.show(pager.candidates, hasMore: pager.hasMore, landscape: landscape)
                 }
@@ -967,6 +998,9 @@ final class KeyboardViewController: UIInputViewController {
                 return "本地模型（\(model.title)）"
             }
             return "本地模型（未下载）"
+        case .nova:
+            let model = NovaModel.resolved(preferenceID: settings.novaModelID)
+            return "星语 Nova（\(model.shortTitle)）"
         }
     }
 
@@ -1451,7 +1485,8 @@ extension KeyboardViewController: KeyboardViewDelegate {
 
 // MARK: - 候选与音节
 
-extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, CompositionStripDelegate, T9CandidatePanelDelegate {
+extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, CompositionStripDelegate,
+                                  T9CandidatePanelDelegate, NovaCandidatePanelDelegate, NovaChoiceOverlayDelegate {
     func candidateBar(_ bar: CandidateBarView, didSelect index: Int) {
         pickCandidate(at: index)
     }
@@ -1511,6 +1546,71 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         ensureSettingsLoaded()
         feedback.keyDown()
     }
+
+    // MARK: 星语整句候选
+
+    /// 当前首选整句的词块。引擎没给词块时退化成一个整句块，面板不至于空白。
+    private func novaBlocks() -> [IMECandidateBlock] {
+        let blocks = input.view.candidateBlocks.first ?? []
+        if !blocks.isEmpty { return blocks }
+        let text = input.view.composedFullSentence
+        guard !text.isEmpty else { return [] }
+        return [IMECandidateBlock(text: text, start: 0, end: text.count, confidence: 0,
+                                  pinned: false, focused: false, corrected: false,
+                                  uncertain: false, alternatives: [])]
+    }
+
+    /// 点词块展开备选浮层
+    func novaPanel(_ panel: NovaCandidatePanelView, didTapBlock index: Int, anchorX: CGFloat) {
+        guard settings.candidateStyle == .nova else { return }
+        let blocks = novaBlocks()
+        guard blocks.indices.contains(index), !blocks[index].alternatives.isEmpty else { return }
+        feedback.keyDown()
+        novaOpenedBlock = index
+        let composition = CompositionModel(view: input.view)
+        let alignment = NovaBlockAlignment(blocks: blocks, syllableCount: composition.syllables.count)
+        panel.show(blocks, landscape: rootView.landscape, openedBlock: index, alignment: alignment)
+        let overlay = rootView.novaOverlay
+        overlay.delegate = self
+        overlay.show(blocks[index].alternatives, candidate: 0, block: index,
+                     highlighted: 0, landscape: rootView.landscape)
+    }
+
+    /// 点音节局部候选：面板此时画的是候选表，下标直接交给 pager 选词
+    func novaPanel(_ panel: NovaCandidatePanelView, didSelectLocalCandidate index: Int) {
+        guard settings.candidateStyle == .nova, input.view.activeSyllableIndex != nil,
+              novaLocalCandidateIndices.indices.contains(index) else { return }
+        feedback.keyDown()
+        input.selectCandidate(at: novaLocalCandidateIndices[index])
+    }
+
+    func novaChoiceOverlayDidDismiss(_ overlay: NovaChoiceOverlayView) {
+        novaOpenedBlock = nil
+        overlay.close()
+        let blocks = novaBlocks()
+        let composition = CompositionModel(view: input.view)
+        let alignment = NovaBlockAlignment(blocks: blocks, syllableCount: composition.syllables.count)
+        rootView.novaBarIfLoaded?.show(blocks, landscape: rootView.landscape,
+                                       openedBlock: nil, alignment: alignment)
+    }
+
+    func novaChoiceOverlay(_ overlay: NovaChoiceOverlayView, didPick alternativeIndex: Int,
+                           candidateIndex: Int, blockIndex: Int) {
+        let blocks = novaBlocks()
+        guard blocks.indices.contains(blockIndex),
+              blocks[blockIndex].alternatives.indices.contains(alternativeIndex) else {
+            novaChoiceOverlayDidDismiss(overlay)
+            return
+        }
+        feedback.keyDown()
+        let block = blocks[blockIndex]
+        let alternative = block.alternatives[alternativeIndex]
+        input.pickNovaChoice(visibleIndex: candidateIndex,
+                             start: block.start, end: block.end,
+                             from: alternative.from ?? block.start, text: alternative.text)
+        novaOpenedBlock = nil
+        overlay.close()
+    }
 }
 
 // MARK: - 快捷设置面板
@@ -1547,6 +1647,23 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
             if ai.chooser.knownAvailability == false {
                 panelNotice = "当前设备或系统设置未启用 Apple 智能"
             }
+
+        case .nova:
+            guard NovaModel.resolved(preferenceID: settings.novaModelID).isReady else {
+                panelNotice = "当前构建未内置可用的星语 Nova 模型"
+                render()
+                return
+            }
+            // 再点一次「星语 Nova」就在内置的两个模型间轮换
+            if settings.aiMode == .nova {
+                let available = NovaModel.all.filter(\.isReady)
+                if available.count > 1 {
+                    let current = NovaModel.resolved(preferenceID: settings.novaModelID)
+                    let idx = available.firstIndex(where: { $0.id == current.id }) ?? 0
+                    settings.novaModelID = available[(idx + 1) % available.count].id
+                }
+            }
+            settings.aiMode = .nova
 
         case .off:
             settings.aiMode = .off

@@ -30,12 +30,13 @@ extern "C" {
 // 2：新增 ime_engine_candidates、ime_engine_reload_user_dict；空格和 refresh_after_ai 先回到第 0 页；
 //    正在输入时整句上屏一定上屏、光标键不再 pass；load_llm 先卸载已有模型；拼音串有长度上限
 // 3：新增 ime_engine_voice_vocabulary、ime_engine_correct_voice_text
-// 4：新增桌面键码（UP/DOWN/DIGIT/DELETE/TAB/HOME/END/CURSOR_RIGHT_CHAR/SPACE_SELECTED）、
-//    ime_engine_set_english、ime_engine_refresh_after_ai_desktop、ime_engine_user_dict_count，
-//    以及可选配置字段 touch_syllable_editing / ghost_text
-// 5：新增 ime_local_llm_generate、ime_local_llm_cancel_generate（端侧本地模型文本生成与可选 LoRA 挂载）
-// 6：新增九宫格（T9）输入模式（t9_mode 配置项、t9_syllables 视图字段、ime_engine_select_t9_syllable）与空闲上下文联想 ime_engine_predict_next
-#define IME_FFI_ABI_VERSION 6
+// 4：新增桌面键码、ime_engine_set_english、ime_engine_refresh_after_ai_desktop、个人记忆删除
+// 5：新增 ime_local_llm_generate / cancel_generate、星语进程内 Nova 整句生成
+// 6：新增九宫格（T9）输入模式与空闲联想 ime_engine_predict_next；视图 JSON 新增 candidate_blocks
+// 7：新增 ime_engine_add_user_word / remove_user_word / list_user_words（键盘「添加词条」入口）
+// 8：新增 ime_engine_reset_nova_tree（上屏/取消亦会自动清 Nova 前缀树）
+// 9：ime_engine_load_nova 增加 tree_cap 参数
+#define IME_FFI_ABI_VERSION 9
 
 typedef struct ime_engine ime_engine;
 
@@ -83,6 +84,12 @@ void ime_engine_free(ime_engine *engine);
 char *ime_engine_key(ime_engine *engine, int32_t kind, uint32_t value);
 // 点选候选，global_index 是全部候选里的下标（与 ime_engine_candidates 的下标一致）
 char *ime_engine_select_candidate(ime_engine *engine, uint32_t global_index);
+// 选整句面板里某个词块的备选：visible_index 是当前页内候选下标，start/end 是词块在整句里的字符区间，
+// from 是备选起始字符下标（引擎夹到 start..end），alt_text 是 UTF-8 备选文字。
+// 覆盖整段输入时直接上屏，否则锁住这一段继续组句。返回动作信封 JSON。
+char *ime_engine_pick_nova_choice(ime_engine *engine, uint32_t visible_index,
+                                  uint32_t start, uint32_t end, uint32_t from,
+                                  const char *alt_text);
 // 点击预编辑栏的第 index 个音节；再点一次同一个音节回到整句。
 // 在点的音节上选字之后回到整句（选到句尾且整句都已选定时直接上屏）；点着已选定的音节按退格，撤销那里的选字
 char *ime_engine_tap_syllable(ime_engine *engine, uint32_t index);
@@ -90,6 +97,24 @@ char *ime_engine_tap_syllable(ime_engine *engine, uint32_t index);
 char *ime_engine_select_t9_syllable(ime_engine *engine, const char *syllable, uint32_t start, uint32_t end);
 // 空闲态结合当前光标前上文（Bigram + 个人习惯 + 高频词）返回至多 limit 条下一词联想 JSON 数组（如 ["天气","晚上"]）
 char *ime_engine_predict_next(const ime_engine *engine, uint32_t limit);
+// 忘掉第 visible_index 个当前页内候选对应的个人记忆（桌面上 Shift+Delete、触屏上长按删词）：
+// 连同它的词频、自造词、上文改选、搭配加成一起清掉，然后按新词库重算候选。
+// 返回 {"deleted":true,"view":{…}}（用 ime_string_free 释放）；deleted 为 false 表示没有个人记忆可删
+// （系统词库自带的词删不掉，deleted 永远是 false，候选也不变）。不在组合中时返回 deleted=false + 当前视图。
+char *ime_engine_forget_candidate(ime_engine *engine, uint32_t visible_index);
+// 清空全部个人记忆（词频、自造词、搭配、上文改选）并重算候选，返回新视图 JSON（用 ime_string_free 释放）。
+// 系统词库不受影响；正在输入的拼音会按清空后的词库重算。
+char *ime_engine_clear_user_dict(ime_engine *engine);
+// 手动添加一条个人词条（键盘「添加词条」入口）。code 是敲击编码（英文如 github），
+// text 保留原样大小写（如 GitHub，不会被改成小写）。按主动改选权重写入并立即落盘。
+// 返回 {"ok":true} 或 {"ok":false,"error":…}（编码为空、或纯小写英文回显被过滤时），用 ime_string_free 释放。
+// 两个参数必须 NUL 结尾的 UTF-8。
+char *ime_engine_add_user_word(ime_engine *engine, const char *code, const char *text);
+// 删除一条个人词条，返回 {"ok":true,"removed":bool}，删完立即落盘。
+char *ime_engine_remove_user_word(ime_engine *engine, const char *code, const char *text);
+// 列出手动添加的全部个人词条（打字学来的不列），按最近使用倒序，返回
+//   {"words":[{"code":…,"text":…,"count":…},…]}
+char *ime_engine_list_user_words(ime_engine *engine);
 // 把当前整句预览上屏；没有输入时返回 pass。正在输入时一定返回 commit：解码不出整句时
 // （在已选定的片段里再次改选之后可能没有任何候选），上屏的是「已选定的词 + 剩余字母原样」，与 IME_KEY_ENTER 相同
 char *ime_engine_commit_full_sentence(ime_engine *engine);
@@ -198,6 +223,25 @@ int32_t ime_engine_load_llm(ime_engine *engine, const char *model_path, int32_t 
 // 反复加载 / 卸载几轮后稳定在约 41–46 MiB；留下的内存下次加载会复用，不会无限增长。
 void ime_engine_unload_llm(ime_engine *engine);
 bool ime_engine_llm_loaded(const ime_engine *engine);
+
+// 星语式进程内 Nova 整句生成：逐字 beam + 全词表精确 logprob + 读音先验，不依赖 llama-server。
+// 与本地模型打分（LlmScorer）互斥占用同一本地模型槽位（iOS 内存放不下两个 backend）：
+// 加载 Nova 会先卸掉 LlmScorer，加载 LlmScorer 也会先卸掉 Nova；二者不会同时驻留。
+// 需要 libs 编译时启用 llama / llama-dlopen 特性，否则 ime_llm_supported() 为 false，加载返回错误。
+//   model_path    GPT-2 / Nova GGUF（如内置 nova-1-gpt2.gguf）
+//   charmap_path  双拼码→汉字表（nova-gpt2-v1-charmap.tsv）
+//   beam_width    束宽，0 用默认 20，范围 1..32
+//   tree_cap      tree_lm 前缀树节点上限；0 用平台默认（iOS 1024 / PC 4096）。
+//                 挡位切换必须先 unload_nova，再以新 cap 调用本接口。
+// 与 load_llm 一样在调用线程上完成、期间不占引擎锁，不要在主线程调用。
+// 成功返回 0；失败返回 -1，*error_out（可为 NULL）得到说明，用 ime_string_free 释放。
+int32_t ime_engine_load_nova(ime_engine *engine, const char *model_path, const char *charmap_path,
+                             int32_t beam_width, int32_t tree_cap, char **error_out);
+void ime_engine_unload_nova(ime_engine *engine);
+bool ime_engine_nova_loaded(const ime_engine *engine);
+// 等后台整句生成结束后截掉 Nova 前缀树，清掉跨句累积的节点。普通上屏 / 取消无需调用，
+// 引擎内部已经异步清过；宿主只在手动重启 / 切模型等需要同步确认的场景使用。
+void ime_engine_reset_nova_tree(ime_engine *engine);
 
 // 宿主选词器。request_json 非 NULL 时是一次请求：
 //     {"id":7,"context":"上文","pinyin":"shiyan","candidates":["实验","誓言"]}

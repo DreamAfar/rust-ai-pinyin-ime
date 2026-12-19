@@ -64,6 +64,8 @@ pub(crate) fn split_raw_pinyin_to_char_spans(
                 } else {
                     code_piece
                 },
+    ..Default::default()
+
             });
             cur = next_end;
         }
@@ -107,6 +109,8 @@ pub(super) fn split_edge_into_syllables(
             } else {
                 raw_code.to_string()
             },
+    ..Default::default()
+
         }];
     }
 
@@ -135,6 +139,8 @@ pub(super) fn split_edge_into_syllables(
                     end: e,
                     text: ch_text,
                     code_key: syls[idx].to_string(),
+    ..Default::default()
+
                 });
             }
             if !aligned_out.is_empty() {
@@ -177,6 +183,8 @@ pub(super) fn split_edge_into_syllables(
                     } else {
                         actual_code
                     },
+    ..Default::default()
+
                 });
             }
             if !aligned_out.is_empty() {
@@ -270,6 +278,8 @@ pub(super) fn split_edge_into_syllables(
                 } else {
                     actual_code
                 },
+    ..Default::default()
+
             });
             cur = next_end;
         }
@@ -281,6 +291,8 @@ pub(super) fn split_edge_into_syllables(
             end: edge.end,
             text: edge.text.clone(),
             code_key: edge.code_key.clone(),
+    ..Default::default()
+
         });
     }
     out
@@ -380,6 +392,8 @@ fn split_shuangpin_edge_into_syllables(input: &str, edge: &LatticeEdge) -> Vec<S
             end: edge.end,
             text: edge.text.clone(),
             code_key: edge.code_key.clone(),
+    ..Default::default()
+
         }];
     }
     let syls: Vec<&str> = edge
@@ -412,6 +426,8 @@ fn split_shuangpin_edge_into_syllables(input: &str, edge: &LatticeEdge) -> Vec<S
             end,
             text,
             code_key,
+    ..Default::default()
+
         });
         cur = end;
         idx += 1;
@@ -422,6 +438,8 @@ fn split_shuangpin_edge_into_syllables(input: &str, edge: &LatticeEdge) -> Vec<S
             end: edge.end,
             text: edge.text.clone(),
             code_key: edge.code_key.clone(),
+    ..Default::default()
+
         }]
     } else {
         out

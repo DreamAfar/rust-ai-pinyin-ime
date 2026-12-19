@@ -184,6 +184,8 @@ pub(super) fn collect_full_candidates(
                 end: e.end,
                 text: e.text.clone(),
                 code_key: e.code_key.clone(),
+    ..Default::default()
+
             })
             .collect();
 
@@ -1320,12 +1322,16 @@ pub(super) fn append_prefix_and_fallback_candidates(
                                             .map(|s| s.code_key.as_str())
                                             .collect::<Vec<_>>()
                                             .join("'"),
+    ..Default::default()
+
                                     },
                                     SegmentSpan {
                                         start: first_two_end,
                                         end: stem_end,
                                         text: alt_particle.to_string(),
                                         code_key: stem_syls.last().unwrap().code_key.clone(),
+    ..Default::default()
+
                                     },
                                 ];
                                 if !stem_text.is_empty()
@@ -1403,6 +1409,8 @@ pub(super) fn append_prefix_and_fallback_candidates(
                 end: edge.end,
                 text: edge.text.clone(),
                 code_key: edge.code_key.clone(),
+    ..Default::default()
+
             }],
             syllable_spans: syl_spans,
             l1_colloc_bonus: 0.0,
@@ -1756,12 +1764,16 @@ pub(super) fn apply_post_ranking_policies(
                         end: n,
                         text: raw_text,
                         code_key: lower_key.clone(),
+    ..Default::default()
+
                     }],
                     syllable_spans: vec![SegmentSpan {
                         start: 0,
                         end: n,
                         text: lattice.input.clone(),
                         code_key: lower_key,
+    ..Default::default()
+
                     }],
                     l1_colloc_bonus: 0.0,
                     l1_inferred_colloc_bonus: 0.0,
@@ -1868,6 +1880,8 @@ pub(super) fn apply_post_ranking_policies(
                                     end: n,
                                     text: urec.text.clone(),
                                     code_key: lattice.input.clone(),
+    ..Default::default()
+
                                 }]
                             })
                     });
@@ -1890,6 +1904,8 @@ pub(super) fn apply_post_ranking_policies(
                                 end: n,
                                 text: urec.text,
                                 code_key: lattice.input.clone(),
+    ..Default::default()
+
                             }],
                             syllable_spans: fallback_syls,
                             l1_colloc_bonus: 0.0,
@@ -1923,6 +1939,8 @@ pub(super) fn apply_post_ranking_policies(
                         end: n,
                         text: assoc.text.clone(),
                         code_key: lattice.input.clone(),
+    ..Default::default()
+
                     }]
                 });
             let assoc_score = candidates
@@ -1950,6 +1968,8 @@ pub(super) fn apply_post_ranking_policies(
                         end: n,
                         text: assoc.text,
                         code_key: lattice.input.clone(),
+    ..Default::default()
+
                     }],
                     syllable_spans: base_syls,
                     l1_colloc_bonus: 0.0,
@@ -2014,6 +2034,8 @@ pub(super) fn apply_post_ranking_policies(
                             end: n,
                             text: colloc_text,
                             code_key: colloc_preedit,
+    ..Default::default()
+
                         }],
                         syllable_spans: base_syls,
                         l1_colloc_bonus: 0.0,

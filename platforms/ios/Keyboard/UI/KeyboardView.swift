@@ -58,6 +58,8 @@ final class KeyboardView: UIView {
         var nineKey = false
         var t9SideRailMode: T9SideRailView.Mode = .empty
         var isComposing = false
+        /// 空格键左上角角标：当前生效的 AI 模型短名（Qwen / GPT-2 / Lite）；AI 关闭或未加载成功时不显示
+        var modelBadge: String? = nil
         /// 空格弧滑扇形菜单是否启用
         var arcFanEnabled = false
         /// 扇形两圈十格各绑什么动作（内圈五格在前）
@@ -251,7 +253,12 @@ final class KeyboardView: UIView {
         }
         var spaceOrdinal = 0
         for (i, spec) in specs.enumerated() {
-            keyViews[i].configure(face(for: spec),
+            var face = face(for: spec)
+            if spec.action == .space, !newConfig.split || spaceOrdinal == 0 {
+                // 分离键盘有两个空格键，角标只挂在左边那个
+                face.topLeadingBadge = newConfig.modelBadge
+            }
+            keyViews[i].configure(face,
                                   accessibilityLabel: accessibilityTitle(for: spec),
                                   accessibilityHint: accessibilityHint(for: spec))
             // 地球键的无障碍与触摸统一由覆盖其上的原生 globeButton 承担，避免重复朗读/命中

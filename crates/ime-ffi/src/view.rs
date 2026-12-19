@@ -182,6 +182,21 @@ pub(crate) fn idle_view_json() -> String {
     serde_json::to_string(&ViewOut::new(&idle)).unwrap_or_else(|_| "{}".to_string())
 }
 
+/// `ime_engine_forget_candidate` 的返回值：是否删到了个人记忆 + 删后视图。
+#[derive(Serialize)]
+struct ForgetOut<'a> {
+    deleted: bool,
+    view: ViewOut<'a>,
+}
+
+pub(crate) fn forget_result_json(deleted: bool, vm: &CandidateWindowViewModel) -> String {
+    serde_json::to_string(&ForgetOut {
+        deleted,
+        view: ViewOut::new(vm),
+    })
+    .unwrap_or_else(|_| view_json(vm))
+}
+
 /// 一次按键 / 选词的结果。`after` 是动作完成之后的视图（上屏之后通常已经空闲）
 pub(crate) fn action_json(action: &KeyAction, after: &CandidateWindowViewModel) -> String {
     let envelope = match action {

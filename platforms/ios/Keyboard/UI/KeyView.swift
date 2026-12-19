@@ -73,11 +73,15 @@ final class KeyView: UIView {
         var isProminent = false
         /// 上档键锁定 / 单次大写、当前语言等「开启」状态，用字母键底色
         var isOn = false
+        /// 键帽左上角的小角标（空格键显示当前模型短名，如「Qwen」「GPT-2」「Lite」；没开就不显示）
+        var topLeadingBadge: String? = nil
+        var topLeadingBadgeFontSize: CGFloat = 9.5
     }
 
     private let subLabel = UILabel()
     private let label = UILabel()
     private let icon = UIImageView()
+    private let topLeadingLabel = UILabel()
     private(set) var face: Face?
 
     var isPressed = false {
@@ -92,6 +96,7 @@ final class KeyView: UIView {
             subLabel.alpha = alpha
             label.alpha = alpha
             icon.alpha = alpha
+            topLeadingLabel.alpha = alpha
         }
     }
 
@@ -116,9 +121,17 @@ final class KeyView: UIView {
         label.minimumScaleFactor = 0.6
         label.baselineAdjustment = .alignCenters
         icon.contentMode = .center
+
+        topLeadingLabel.textAlignment = .left
+        topLeadingLabel.adjustsFontSizeToFitWidth = true
+        topLeadingLabel.minimumScaleFactor = 0.7
+        topLeadingLabel.baselineAdjustment = .alignCenters
+        topLeadingLabel.isHidden = true
+
         addSubview(subLabel)
         addSubview(label)
         addSubview(icon)
+        addSubview(topLeadingLabel)
 
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: KeyView, _: UITraitCollection) in
             view.updateColors()
@@ -137,12 +150,21 @@ final class KeyView: UIView {
             || newFace.fontSize != face?.fontSize
             || newFace.subFontSize != face?.subFontSize
             || newFace.symbolName != face?.symbolName
+            || newFace.topLeadingBadge != face?.topLeadingBadge
+            || newFace.topLeadingBadgeFontSize != face?.topLeadingBadgeFontSize
         face = newFace
 
         subLabel.text = newFace.subTitle
         subLabel.isHidden = newFace.subTitle == nil
         if newFace.subTitle != nil {
             subLabel.font = KeyTypography.font(ofSize: newFace.subFontSize, weight: .regular, for: newFace.subTitle)
+        }
+
+        topLeadingLabel.text = newFace.topLeadingBadge
+        topLeadingLabel.isHidden = newFace.topLeadingBadge == nil
+        if let badge = newFace.topLeadingBadge {
+            topLeadingLabel.font = KeyTypography.font(
+                ofSize: newFace.topLeadingBadgeFontSize, weight: .medium, for: badge)
         }
 
         label.isHidden = newFace.title == nil
@@ -173,6 +195,18 @@ final class KeyView: UIView {
             label.frame = bounds.insetBy(dx: 2, dy: 0)
         }
         icon.frame = bounds
+        if let badge = face?.topLeadingBadge {
+            let size = (badge as NSString).size(withAttributes: [
+                .font: KeyTypography.font(
+                    ofSize: face?.topLeadingBadgeFontSize ?? 9.5, weight: .medium, for: badge),
+            ])
+            let badgeWidth = min(bounds.width * 0.5, ceil(size.width) + 2)
+            let badgeHeight = ceil(size.height)
+            let top: CGFloat = bounds.height < 36 ? 1.5 : 3
+            topLeadingLabel.frame = CGRect(x: 4, y: top, width: badgeWidth, height: badgeHeight)
+        } else {
+            topLeadingLabel.frame = .zero
+        }
         layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
     }
 
@@ -192,6 +226,7 @@ final class KeyView: UIView {
         }
         backgroundColor = background
         subLabel.textColor = KeyboardTheme.keyHintText
+        topLeadingLabel.textColor = KeyboardTheme.keyHintText
         if let title = face.title, let suffix = face.badgeSuffix {
             let text = NSMutableAttributedString(
                 string: title,

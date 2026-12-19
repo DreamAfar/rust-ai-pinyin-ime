@@ -107,12 +107,35 @@ impl AppScene {
 }
 
 /// 句子中单个分词片段的起止字节范围与文本（用于支持鼠标点击任意分词块进行局部换词修改）
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SegmentSpan {
     pub start: usize,
     pub end: usize,
     pub text: String,
     pub code_key: String,
+    /// 该片段对应的全拼（双拼下 `code_key` 是按键、这里是全拼；全拼模式下两者相同）。
+    /// Nova 整句生成据此把拼音约束到音节上；旧构造点留空时等价于 `code_key`。
+    #[serde(default)]
+    pub pinyin: String,
+}
+
+impl SegmentSpan {
+    /// 只有按键、没有独立全拼信息（全拼模式下 `code_key` 本身就是拼音）。
+    pub fn plain(start: usize, end: usize, text: impl Into<String>, code_key: impl Into<String>) -> Self {
+        let code_key = code_key.into();
+        Self { start, end, text: text.into(), pinyin: code_key.clone(), code_key }
+    }
+
+    /// 按键与全拼不同的场景（双拼下 `code_key` 是按键、`pinyin` 是全拼）。
+    pub fn with_pinyin(
+        start: usize,
+        end: usize,
+        text: impl Into<String>,
+        code_key: impl Into<String>,
+        pinyin: impl Into<String>,
+    ) -> Self {
+        Self { start, end, text: text.into(), code_key: code_key.into(), pinyin: pinyin.into() }
+    }
 }
 
 /// 解码输出的单个候选项
@@ -1301,4 +1324,53 @@ fn t9_soft_anchor_penalty(
         }
     }
     penalty
+}
+
+/// 把双拼按键串的一段切成逐音节的 `(start, end, 全拼)`。
+/// 供个人词库按全拼记忆（与全拼输入共用同一份记忆），以及 Nova 整句按音节约束使用。
+pub fn decode_shuangpin_slice(
+    input: &str,
+    start: usize,
+    end: usize,
+    scheme: crate::pinyin::ShuangpinScheme,
+) -> Option<Vec<(usize, usize, String)>> {
+    let table = scheme.scheme()?;
+    let bytes = input.as_bytes();
+    let end = end.min(bytes.len());
+    if start >= end {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut i = start;
+    while i < end {
+        while i < end && bytes[i] == b'\'' {
+            i += 1;
+        }
+        if i >= end {
+            break;
+        }
+        let s = i;
+        let mut keys = [0u8; 2];
+        let mut picked = 0usize;
+        while i < end && picked < 2 {
+            let b = bytes[i];
+            if b == b'\'' {
+                i += 1;
+                continue;
+            }
+            if !(b.is_ascii_lowercase() || b == b';') {
+                return None;
+            }
+            keys[picked] = b;
+            picked += 1;
+            i += 1;
+        }
+        if picked != 2 {
+            return None;
+        }
+        let decoded = table.decode(keys[0], keys[1]);
+        let pinyin = decoded.first()?.to_string();
+        out.push((s, i, pinyin));
+    }
+    (!out.is_empty()).then_some(out)
 }

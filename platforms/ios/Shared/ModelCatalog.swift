@@ -92,3 +92,101 @@ enum ModelCatalog {
         return all.first { $0.isDownloaded }
     }
 }
+
+/// 星语式进程内 Nova 整句生成模型（逐字 beam，不依赖 llama-server）。
+///
+/// 与 `LocalModel`（Qwen 整句重排）互斥：两者都是本地 GGUF backend，iOS 内存放不下两个，
+/// Rust 层 `ime_engine_load_nova` / `ime_engine_load_llm` 已保证互斥卸载。
+///
+/// 自签 / 无 App Group 键盘共享权限时，模型和 charmap 直接内置进键盘 bundle：
+/// `bundleURL` 只依赖 `Bundle.main`，不需要 App Group（见 `resolvedModelURL`）。
+struct NovaModel {
+    let id: String
+    let title: String
+    let modelFileName: String
+    let charmapFileName: String
+    /// 权重只读 mmap 不计入 phys_footprint，这里只作界面说明：Lite 66 MB，12 层 v1 约 112 MB。
+    let residentMiB: Int
+    /// 加载前要求的最小剩余可用内存（MiB）。tree_lm 后端一次性分配的是前缀树 KV 缓存
+    /// （`2 * 层数 * kv_dim * cap * 2B`）、掩码矩阵和计算缓冲；权重只读 mmap 不计入 phys_footprint。
+    let minimumAvailableMiB: Int
+    let note: String
+
+    /// 内置资源在键盘 bundle 中的 URL（自签场景唯一可靠来源）。
+    func bundleURL(for fileName: String) -> URL? {
+        Bundle.main.url(forResource: fileName, withExtension: nil)
+            ?? Bundle.main.resourceURL?.appendingPathComponent(fileName)
+    }
+
+    /// 优先用键盘 bundle 内置文件；没有则从 App Group 下载目录取（有共享权限时）。
+    func resolvedModelURL() -> URL? {
+        bundleURL(for: modelFileName)
+            ?? AppGroup.modelsDirectory?.appendingPathComponent(modelFileName)
+    }
+
+    func resolvedCharmapURL() -> URL? {
+        bundleURL(for: charmapFileName)
+            ?? AppGroup.modelsDirectory?.appendingPathComponent(charmapFileName)
+    }
+
+    var isReady: Bool {
+        guard let model = resolvedModelURL(), let charmap = resolvedCharmapURL() else { return false }
+        return FileManager.default.fileExists(atPath: model.path)
+            && FileManager.default.fileExists(atPath: charmap.path)
+    }
+
+    static let lite = NovaModel(
+        id: "nova-1-lite",
+        title: "星语 · Nova Lite",
+        modelFileName: "nova-1-lite.gguf",
+        charmapFileName: "nova-gpt2-v1-charmap.tsv",
+        residentMiB: 66,
+        minimumAvailableMiB: 20,
+        note: "6 层 GPT-2，逐字 beam，整句准确率高于 Qwen，66 MB，可内置进键盘 bundle"
+    )
+
+    /// 键盘状态栏等窄位置用的短名
+    var shortTitle: String {
+        self.id == NovaModel.gpt2V1.id ? "星语 Nova-1（12 层）" : "星语 Nova Lite"
+    }
+
+    /// 快捷设置磁贴（一行字）用的更短名字
+    var tileTitle: String {
+        self.id == NovaModel.gpt2V1.id ? "Nova-1 12层" : "Nova Lite"
+    }
+
+    /// 空格键左上角角标用的最短名（对应本地模型 Qwen）
+    var badgeShortName: String {
+        self.id == NovaModel.gpt2V1.id ? "GPT-2" : "Lite"
+    }
+
+    /// 星语 v1 原始 `gpt2.gguf`：12 层 GPT-2（Q8_0）。
+    static let gpt2V1 = NovaModel(
+        id: "nova-1-gpt2",
+        title: "星语 · Nova-1 GPT-2（12 层）",
+        modelFileName: "nova-1-gpt2.gguf",
+        charmapFileName: "nova-gpt2-v1-charmap.tsv",
+        residentMiB: 112,
+        minimumAvailableMiB: 32,
+        note: "12 层 GPT-2（完整 156 张量，tree_lm 前缀树），更占内存、更慢，仅用于真机对比测试；需构建时内置 nova-1-gpt2.gguf"
+    )
+
+    static let all: [NovaModel] = [lite, gpt2V1]
+
+    static func find(_ id: String?) -> NovaModel? {
+        all.first { $0.id == id }
+    }
+
+    /// 设置里选中的模型。没选、或选中的模型文件没随包内置时回退 Lite
+    static func resolved(preferenceID: String?) -> NovaModel {
+        guard let preferred = find(preferenceID), preferred.isReady else { return lite }
+        return preferred
+    }
+
+    /// Nova 模式按顺序尝试加载的模型链：选中的模型 → 回退用的 Lite。
+    static func loadChain(preferenceID: String?) -> [NovaModel] {
+        let preferred = resolved(preferenceID: preferenceID)
+        guard preferred.id != lite.id else { return [lite] }
+        return lite.isReady ? [preferred, lite] : [preferred]
+    }
+}

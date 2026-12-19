@@ -634,6 +634,14 @@ final class InputController {
         apply(engine.selectCandidate(at: globalIndex))
     }
 
+    /// 选整句面板里某个词块的备选：start/end 是词块在整句里的字符区间，from 是备选起始下标
+    func pickNovaChoice(visibleIndex: Int, start: Int, end: Int, from: Int, text: String) {
+        guard let engine, engine.isComposing, end > start else { return }
+        let clampedFrom = max(start, min(from, end - 1))
+        apply(engine.pickNovaChoice(visibleIndex: visibleIndex,
+                                    start: start, end: end, from: clampedFrom, text: text))
+    }
+
     func tapSyllable(at index: Int) {
         guard let engine, engine.isComposing else { return }
         let result = engine.tapSyllable(at: index)

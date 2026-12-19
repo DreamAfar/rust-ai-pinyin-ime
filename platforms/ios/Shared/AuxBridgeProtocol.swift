@@ -128,6 +128,13 @@ enum AuxBridgeLoader {
         }
     }
 
+    /// 只把 AIPinyinAux.framework 映射进进程并暴露 C ABI 符号，不实例化 Swift 桥接对象。
+    /// Nova/tree_lm 在键盘冷启动时调用：Rust 侧从全局符号表解析 nova_tree_*，
+    /// 避免 Rust 自己 dlopen 框架带来的 dyld / 初始化风险。
+    static func preloadNativeSymbols() {
+        loadFrameworkIfNeeded()
+    }
+
     private static func instantiateBridge() -> AuxBridgeProviding? {
         if let cls = NSClassFromString("AIPinyinAuxBridge") as? AuxBridgeProviding.Type {
             return cls.init()
@@ -140,20 +147,26 @@ enum AuxBridgeLoader {
     }
 
     private static func loadFrameworkIfNeeded() {
+        // 框架同时嵌在主 App 与键盘扩展里（自签名无共享权限时只 .appex 内有）。
+        // Bundle.main 在扩展里可能是 .appex，也可能是宿主 App，全部候选都试一遍。
+        let binary = "AIPinyinAux.framework/AIPinyinAux"
         let mainURL = Bundle.main.bundleURL
-        var candidates: [URL] = [
-            // 键盘扩展位于 AIPinyin.app/PlugIns/AIPinyinKeyboard.appex → ../../Frameworks/AIPinyinAux.framework
-            mainURL.deletingLastPathComponent().deletingLastPathComponent()
-                .appendingPathComponent("Frameworks/AIPinyinAux.framework", isDirectory: true),
+        let appURL = mainURL.deletingLastPathComponent().deletingLastPathComponent()
+        var paths: [String] = [
+            mainURL.appendingPathComponent("Frameworks/" + binary, isDirectory: false).path,
+            appURL.appendingPathComponent("Frameworks/" + binary, isDirectory: false).path,
+            mainURL.deletingLastPathComponent()
+                .appendingPathComponent("Frameworks/" + binary, isDirectory: false).path,
+            mainURL.appendingPathComponent("PlugIns/AIPinyinKeyboard.appex/Frameworks/" + binary, isDirectory: false).path,
+            "@rpath/" + binary,
+            "@executable_path/../../Frameworks/" + binary,
+            "@executable_path/Frameworks/" + binary,
         ]
         if let privateFrameworks = Bundle.main.privateFrameworksURL {
-            candidates.append(privateFrameworks.appendingPathComponent("AIPinyinAux.framework", isDirectory: true))
+            paths.append(privateFrameworks.appendingPathComponent(binary, isDirectory: false).path)
         }
-        for fwURL in candidates {
-            if let bundle = Bundle(url: fwURL), bundle.load() {
-                return
-            }
+        for path in paths {
+            if path.withCString({ dlopen($0, RTLD_LAZY | RTLD_GLOBAL) }) != nil { return }
         }
-        _ = dlopen("@rpath/AIPinyinAux.framework/AIPinyinAux", RTLD_LAZY | RTLD_GLOBAL)
     }
 }

@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// AI 模型服务商类型
@@ -132,6 +133,108 @@ pub struct LocalEndpointStatus {
     pub online: bool,
 }
 
+/// 从 API Base URL 解析 llama.cpp 原生接口根地址（`127.0.0.1:port`）。
+///
+/// 供 Nova 字对齐束搜索等需要 `/tokenize` 与 `/completion` top logprobs 的调用方使用；
+/// Ollama / LM Studio 不提供这些原生接口，返回 `None`。
+pub fn llama_native_root_for(api_base: &str, provider: AiProvider) -> Option<String> {
+    if !matches!(provider, AiProvider::LocalQwen | AiProvider::CustomCloud) {
+        return None;
+    }
+    let base = api_base.trim().trim_end_matches('/');
+    let rest = base.strip_prefix("http://")?;
+    if !(rest.starts_with("127.0.0.1") || rest.starts_with("localhost")) {
+        return None;
+    }
+    if rest.contains(":11434") || rest.contains(":1234") {
+        return None;
+    }
+    Some(rest.split('/').next()?.to_string())
+}
+
+/// 查询前缀之后概率最高的 N 个 token（含解码文本）的自由函数封装。
+pub fn llama_next_token_top_logprobs_full(
+    root: &str,
+    prompt: &[i64],
+    top_k: usize,
+    timeout_ms: u64,
+) -> Result<Vec<LlamaTopLogprob>, String> {
+    OpenAiCompatibleClient::llama_next_token_top_logprobs_full(root, prompt, top_k, timeout_ms)
+}
+
+/// 顺序查询多个 token 前缀之后的 Top-K 对数概率，返回顺序与 `prompts` 一致。
+///
+/// 调用方应先把 `prompts` 按 token 序列字典序排列：llama-server 的 `cache_prompt` 会挑选
+/// 最长公共前缀命中的 slot，相邻请求共享前缀时 prefill 可被复用，显著低于并发分散请求。
+/// 实测并发（即使 -np 4）会让请求落到不同 slot、从头 prefill，反而比串行更慢。
+pub fn llama_next_token_top_logprobs_batch(
+    root: &str,
+    prompts: &[Vec<i64>],
+    top_k: usize,
+    timeout_ms: u64,
+) -> Vec<Arc<Vec<(i64, f64)>>> {
+    prompts
+        .iter()
+        .map(|prompt| {
+            Arc::new(
+                llama_next_token_top_logprobs_full(root, prompt, top_k, timeout_ms)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|t| (t.id, t.logprob))
+                .collect(),
+            )
+        })
+        .collect()
+}
+
+/// 用本机 llama-server 的原生 `/tokenize` 把文本切成 token id。
+pub fn llama_tokenize_text(
+    root: &str,
+    text: &str,
+    timeout_ms: u64,
+) -> Result<Vec<i64>, String> {
+    OpenAiCompatibleClient::llama_tokenize(root, text, timeout_ms)
+}
+
+/// 查询前缀之后下一个 token 的 Top-K 对数概率，按概率降序返回 `(token_id, logprob)`。
+///
+/// Nova 式束搜索用它把每一步限制在当前拼音音节允许的汉字 token 上。
+pub fn llama_next_token_top_logprobs(
+    root: &str,
+    prompt_tokens: &[i64],
+    top_k: usize,
+    timeout_ms: u64,
+) -> Result<Vec<(i64, f64)>, String> {
+    let n_probs = top_k.clamp(1, 256) as u64;
+    let body = serde_json::json!({
+        "prompt": prompt_tokens,
+        "n_predict": 1,
+        "n_probs": n_probs,
+        "temperature": 0.0,
+        "cache_prompt": true,
+    })
+    .to_string();
+    let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+    let resp = http_post_local_tcp(&format!("{root}/completion"), &headers, &body, timeout_ms)?;
+    let v: serde_json::Value =
+        serde_json::from_str(resp.trim()).map_err(|e| format!("completion 响应解析失败: {e}"))?;
+    let tops = v["completion_probabilities"][0]["top_logprobs"]
+        .as_array()
+        .ok_or_else(|| "completion 响应缺少 top_logprobs".to_string())?;
+    let mut out: Vec<(i64, f64)> = tops
+        .iter()
+        .filter_map(|t| {
+            Some((
+                t["id"].as_i64()?,
+                t["logprob"].as_f64().unwrap_or(-30.0),
+            ))
+        })
+        .collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1));
+    out.truncate(top_k);
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenAiCompatibleConfig {
     /// 当前选中的 AI 服务商
@@ -173,6 +276,23 @@ impl Default for OpenAiCompatibleConfig {
 }
 
 impl OpenAiCompatibleConfig {
+    /// 清洗历史配置中可能残留的远程云端地址：若 `api_base` 不是合法的本机回环 HTTP 地址，
+    /// 则重置为默认本地配置并关闭大模型开关，防止升级后尝试外连或反复报错。
+    ///
+    /// 这是「AI 只走本机」这条产品约束的执行点：调用方读到配置后先跑一次，
+    /// 手改配置文件塞进远程地址也会被拦回本地。
+    pub fn sanitize_local_only(&mut self) {
+        self.provider = AiProvider::LocalQwen;
+        if !is_loopback_http_url(&self.api_base) {
+            self.api_base = AiProvider::LocalQwen.default_base_url().to_string();
+            self.model = AiProvider::LocalQwen.default_model().to_string();
+            self.enabled = false;
+        }
+        if self.model.trim().is_empty() {
+            self.model = AiProvider::LocalQwen.default_model().to_string();
+        }
+        self.timeout_ms = self.timeout_ms.clamp(200, 5000);
+    }
     /// 将当前输入框内容同步至当前 provider 的档案，并切换到新的 provider
     pub fn switch_provider(&mut self, next_provider: AiProvider) {
         self.save_current_to_profile();
@@ -208,6 +328,68 @@ impl OpenAiCompatibleConfig {
     }
 }
 
+/// 判断给定 URL 是否为合法的本机回环 HTTP 地址（严格拦截 `https://`、远程域名、公网/局域网 IP 及 `@` 伪装主机）
+pub fn is_loopback_http_url(url: &str) -> bool {
+    parse_loopback_http_url(url).is_ok()
+}
+
+/// 校验并提取本机回环 HTTP 地址的 `host[:port]/path` 部分（不含 `http://`）
+pub fn parse_loopback_http_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("无效的本机服务地址（包含空白或控制字符）: {trimmed}"));
+    }
+    let rest = trimmed
+        .strip_prefix("http://")
+        .ok_or_else(|| "仅支持本机回环 HTTP 服务（例如 http://127.0.0.1:18434/v1），已禁止远程或 HTTPS 云端地址".to_string())?;
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('?')
+        || authority.contains('#')
+    {
+        return Err(format!("无效的本机服务地址: {trimmed}"));
+    }
+    let (host, port_opt) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_bracket.split_once(']') else {
+            return Err(format!("无效的 IPv6 地址: {trimmed}"));
+        };
+        if ipv6 != "::1" {
+            return Err(format!(
+                "仅允许本机回环地址 (127.0.0.1 / localhost / [::1])，已拒绝: {trimmed}"
+            ));
+        }
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err(format!("无效的端口格式: {trimmed}"));
+        };
+        ("[::1]", port)
+    } else if let Some((h, p)) = authority.split_once(':') {
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+
+    if let Some(port_str) = port_opt {
+        let parsed_port = port_str.parse::<u16>().ok().filter(|&p| p > 0);
+        if parsed_port.is_none() {
+            return Err(format!("无效的端口号 ({port_str}): {trimmed}"));
+        }
+    }
+
+    let is_local_host =
+        host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host == "[::1]";
+    if !is_local_host {
+        return Err(format!(
+            "仅允许连接本机回环地址 (127.0.0.1 / localhost)，已拒绝远程地址: {trimmed}"
+        ));
+    }
+    Ok(rest.to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
@@ -222,12 +404,53 @@ pub struct ChatCompletionRequest {
     pub max_tokens: u32,
 }
 
+/// llama-server 返回的单个候选 token 及其对数概率。
+#[derive(Debug, Clone)]
+pub struct LlamaTopLogprob {
+    pub id: i64,
+    /// token 解码后的文本；Qwen/Nova 的中文 token 可能是单字，也可能是「我们」这样的多字词。
+    pub token: String,
+    pub logprob: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct OpenAiCompatibleClient {
     pub config: OpenAiCompatibleConfig,
 }
 
 impl OpenAiCompatibleClient {
+    /// 查询给定 token 前缀之后概率最高的 N 个 token（含解码文本）。
+    pub fn llama_next_token_top_logprobs_full(
+        root: &str,
+        prompt: &[i64],
+        top_k: usize,
+        timeout_ms: u64,
+    ) -> Result<Vec<LlamaTopLogprob>, String> {
+        let n_probs = top_k.clamp(1, 256);
+        let body = serde_json::json!({
+            "prompt": prompt,
+            "n_predict": 1,
+            "n_probs": n_probs,
+            "temperature": 0.0,
+            "cache_prompt": true,
+        })
+        .to_string();
+        let headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+        let resp = http_post_local_tcp(&format!("{root}/completion"), &headers, &body, timeout_ms)?;
+        let v: serde_json::Value =
+            serde_json::from_str(resp.trim()).map_err(|e| format!("completion 响应解析失败: {e}"))?;
+        let tops = v["completion_probabilities"][0]["top_logprobs"]
+            .as_array()
+            .ok_or_else(|| "completion 响应缺少 top_logprobs".to_string())?;
+        Ok(tops
+            .iter()
+            .map(|t| LlamaTopLogprob {
+                id: t["id"].as_i64().unwrap_or(-1),
+                token: t["token"].as_str().unwrap_or_default().to_string(),
+                logprob: t["logprob"].as_f64().unwrap_or(-30.0),
+            })
+            .collect())
+    }
     pub fn new(config: OpenAiCompatibleConfig) -> Self {
         Self { config }
     }

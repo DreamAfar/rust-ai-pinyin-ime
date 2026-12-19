@@ -30,9 +30,65 @@ struct AIChoiceView: View {
                 AppleModelSection()
             case .local:
                 LocalModelSection()
+            case .nova:
+                Section {
+                    ForEach(NovaModel.all, id: \.id) { model in
+                        novaModelRow(model)
+                    }
+                } header: {
+                    Text("Nova 模型")
+                } footer: {
+                    Text("Lite 随键盘内置，66 MB。GPT-2 v1 是星语 v1 原始 12 层模型（完整 156 张量，tree_lm 前缀树直读），约 111 MB，内存占用和生成耗时都明显更高，仅用于真机对比测试；没打包 v1 或可用内存不足时自动回退 Lite，Lite 也用不了时才关闭模型。切换模型后重新呼出键盘生效。")
+                }
+                Section {
+                    Text("\(selectedNovaModel.title)：\(selectedNovaModel.note)。与「本地模型」互斥，同一时刻只运行一个。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    if !selectedNovaModel.isReady {
+                        Label("当前构建没有内置 \(selectedNovaModel.modelFileName)，请用 \(selectedNovaModel.id == NovaModel.gpt2V1.id ? "NOVA_GPT2_MODEL" : "NOVA_LITE_MODEL") 指定模型后重新构建键盘。", systemImage: "exclamationmark.triangle")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
+                } header: {
+                    Text("星语 Nova")
+                }
             }
         }
         .navigationTitle("AI 选词")
+    }
+
+    private var selectedNovaModel: NovaModel {
+        NovaModel.find(settings.settings.novaModelID) ?? NovaModel.lite
+    }
+
+    private func novaModelRow(_ model: NovaModel) -> some View {
+        let selectedID = settings.settings.novaModelID ?? NovaModel.lite.id
+        let selected = selectedID == model.id
+        let ready = model.isReady
+        return Button {
+            settings.update { $0.novaModelID = model.id }
+        } label: {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                    .font(.title3)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(model.title).font(.headline).foregroundStyle(.primary)
+                    Text(model.note).font(.footnote).foregroundStyle(.secondary)
+                    if !ready {
+                        Text("当前构建未内置 \(model.modelFileName)")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!ready)
+        .accessibilityIdentifier("nova-model-\(model.id)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func modeRow(_ mode: IMESettings.AIMode) -> some View {
@@ -62,6 +118,7 @@ struct AIChoiceView: View {
         case .off: return "关闭"
         case .apple: return "Apple 端侧模型"
         case .local: return "本地模型"
+        case .nova: return "星语 Nova（内置）"
         }
     }
 
@@ -70,6 +127,7 @@ struct AIChoiceView: View {
         case .off: return "只按规则选词，不使用任何模型。"
         case .apple: return "用系统自带的 Apple 智能模型。不用下载，几乎不占键盘内存；需要支持 Apple 智能的设备。实测选词不如本地模型准，每次约等半秒。"
         case .local: return "下载一个开源小模型，在键盘里运行。要下载约 400–500 MB，键盘运行时多占 50–80 MB 内存；实测选词更准，约 0.1 秒出结果。"
+        case .nova: return "星语 Nova Lite 直接内置在键盘里，无需下载和联网，自签也能用。逐字 beam 整句生成，准确率比本地 Qwen 更高。"
         }
     }
 }

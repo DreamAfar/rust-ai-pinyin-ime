@@ -130,6 +130,10 @@ pub struct UserWordRecord {
     /// 精确区分同串多切分歧义词（如「反感」vs「方案」），旧版本词库缺省为 `None`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub syllable_code: Option<String>,
+    /// 是否为用户在键盘「添加词条」里手动添加的（不是打字学来的）。
+    /// 词条管理列表只列这些；旧版本写出的词库没有这个字段，按 false 读入。
+    #[serde(default)]
+    pub manual: bool,
 }
 
 /// 用户在某段上文下主动改选的结果（上文相关的纠正记忆）
@@ -352,6 +356,48 @@ impl UserDict {
             .to_ascii_lowercase()
     }
 
+    /// 忘掉 `code_key` 下的 `text`（用户明确不要这个词了）。返回是否真的删到了个人记忆。
+    pub fn forget_word(&mut self, code_key: &str, text: &str) -> bool {
+        let code = Self::normalize_key(code_key);
+        let text = text.trim();
+        if code.is_empty() || text.is_empty() {
+            return false;
+        }
+        let mut removed = false;
+
+        if self.records.remove(&format!("{code}\t{text}")).is_some() {
+            removed = true;
+        }
+        if let Some(list) = self.custom_words.get_mut(&code) {
+            let before = list.len();
+            list.retain(|w| w != text);
+            removed |= list.len() != before;
+            if list.is_empty() {
+                self.custom_words.remove(&code);
+            }
+        }
+
+        // 上文改选的键是「上文尾 3 字 \t 编码」，只清编码匹配、且选的就是这个词的项
+        let ctx_before = self.context_choices.len();
+        self.context_choices.retain(|key, choice| {
+            let Some((_, key_code)) = key.rsplit_once('\t') else {
+                return true;
+            };
+            !(key_code == code && choice.text == text)
+        });
+        removed |= self.context_choices.len() != ctx_before;
+
+        // 搭配加成：键是「前词 \t 后词」，任一端是这个被否定的词就整条丢掉
+        let bigram_before = self.user_bigrams.len();
+        self.user_bigrams.retain(|key, _| {
+            let (prev, next) = key.split_once('\t').unwrap_or(("", ""));
+            prev != text && next != text
+        });
+        removed |= self.user_bigrams.len() != bigram_before;
+
+        removed
+    }
+
     /// 判断候选词条是否为未完成拼音兜底碎片（如 `"可以优化的地 f"`、`"切换的 w 时候"`、`"z 也不对"`）
     /// 或原样小写回显（如 `"p" -> "p"`），此类碎片绝不能写入或召回自个人记忆词库
     pub fn is_polluted_entry(code_key: &str, text: &str) -> bool {
@@ -514,6 +560,7 @@ impl UserDict {
             last_seq: cur_seq,
             explicit_count: 0,
             syllable_code: explicit_syl_code.clone(),
+            manual: false,
         });
 
         let elapsed = now_secs.saturating_sub(rec.last_updated_secs) as f32;
@@ -1378,6 +1425,7 @@ mod tests {
                 last_seq: 99,
                 explicit_count: 1,
                 syllable_code: None,
+                manual: false,
             },
         );
         dirty

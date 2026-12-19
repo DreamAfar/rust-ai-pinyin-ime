@@ -11,8 +11,9 @@ pub mod user_dict;
 pub mod voice;
 
 pub use decoder::{
-    is_classifier_phrase, is_countable_single_noun, is_ungrammatical_after_classifier, AppScene,
-    BilingualDecoder, Candidate, DecoderConfig, SegmentSpan,
+    decode_shuangpin_slice, is_classifier_phrase, is_countable_single_noun,
+    is_ungrammatical_after_classifier, AppScene, BilingualDecoder, Candidate, DecoderConfig,
+    SegmentSpan,
 };
 pub use lattice::{BilingualLattice, EdgeKind, LatticeEdge};
 pub use pinyin::{FuzzyPinyinConfig, PhonotacticDetector, ShuangpinScheme};
@@ -1083,6 +1084,8 @@ impl ImeCoreEngine {
                     end: end_clamped,
                     text: urec.text.clone(),
                     code_key: raw_slice.to_string(),
+    ..Default::default()
+
                 };
                 let hint = crate::corrector::lookup_hint_flat(raw_slice, &urec.text).map(str::to_string);
                 out.push(Candidate {
@@ -1128,6 +1131,8 @@ impl ImeCoreEngine {
                 end: e.end,
                 text: e.text.clone(),
                 code_key: e.code_key.clone(),
+    ..Default::default()
+
             };
             let hint = e.pronunciation_hint.map(str::to_string);
             out.push(Candidate {
@@ -1163,6 +1168,8 @@ impl ImeCoreEngine {
                         end: end_clamped,
                         text: en_variant.clone(),
                         code_key: raw_slice.to_string(),
+    ..Default::default()
+
                     };
                     out.push(Candidate {
                         text: en_variant.clone(),
@@ -1214,6 +1221,52 @@ impl ImeCoreEngine {
     /// 仅学习「上一个词 -> 本词」的个人搭配习惯（句中单字改选时使用）
     pub fn learn_bigram(&mut self, prev_word: &str, text: &str) {
         self.user_dict.record_bigram(prev_word, text);
+        self.mark_user_dict_dirty();
+    }
+
+    /// 忘掉 `input_code` 下的 `text`（用户明确不要这个词了）。返回是否真的删到了个人记忆。
+    /// 写盘由调用方在合适的时机交给 [`Self::flush_user_dict`]。
+    pub fn forget_user_word(&mut self, input_code: &str, text: &str) -> bool {
+        let removed = self.user_dict.forget_word(input_code, text);
+        if removed {
+            self.mark_user_dict_dirty();
+        }
+        removed
+    }
+
+    /// 手动添加一条个人词条（键盘「添加词条」入口用），按主动改选权重写入。
+    pub fn add_user_word(&mut self, input_code: &str, text: &str) -> bool {
+        if input_code.is_empty() || text.is_empty() {
+            return false;
+        }
+        if UserDict::is_polluted_entry(input_code, text) {
+            return false;
+        }
+        self.user_dict.record_commit_ex(input_code, text, None, true);
+        let key = format!("{}\t{}", UserDict::normalize_key(input_code), text);
+        if let Some(rec) = self.user_dict.records.get_mut(&key) {
+            rec.manual = true;
+        }
+        self.mark_user_dict_dirty();
+        true
+    }
+
+    /// 列出手动添加的全部个人词条，按最近使用序号倒序：`(code_key, text, commit_count)`。
+    pub fn list_user_words(&self) -> Vec<(String, String, u32)> {
+        let mut rows: Vec<(String, String, u32, u64)> = self
+            .user_dict
+            .records
+            .values()
+            .filter(|r| r.manual)
+            .map(|r| (r.code_key.clone(), r.text.clone(), r.commit_count, r.last_seq))
+            .collect();
+        rows.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| b.2.cmp(&a.2)));
+        rows.into_iter().map(|(c, t, n, _)| (c, t, n)).collect()
+    }
+
+    /// 清空全部个人记忆（词频、自造词、搭配、上文改选），保留系统词库
+    pub fn clear_user_dict(&mut self) {
+        self.user_dict = UserDict::new();
         self.mark_user_dict_dirty();
     }
 }

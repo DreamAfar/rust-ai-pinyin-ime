@@ -651,8 +651,9 @@ impl FuzzyPinyinConfig {
 }
 
 /// 双拼方案支持（键位表见 [`crate::shuangpin`]）
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum ShuangpinScheme {
+    #[default]
     None,
     Xiaohe,
     Ziranma,

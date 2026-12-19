@@ -20,6 +20,11 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     /// 冷启动唤起键盘时固定处于空闲态（只显示工具栏 + 字母按键区），首帧不创建任何 UIScrollView / UICollectionView / SwiftUI 视图树。
     private(set) var stripIfLoaded: CompositionStripView?
     private(set) var barIfLoaded: CandidateBarView?
+    /// 星语整句词块行与备选浮层（候选样式 = nova 时替代经典候选栏）
+    private(set) var novaBarIfLoaded: NovaCandidatePanelView?
+    private(set) var novaOverlayIfLoaded: NovaChoiceOverlayView?
+    /// 当前是否处于星语候选样式（决定组字态加载哪条候选视图）
+    private var novaStyleActive = false
     private(set) var gridIfLoaded: CandidateGridView?
     private(set) var symbolPanelIfLoaded: SymbolPanelView?
     private(set) var settingsPanelIfLoaded: QuickSettingsPanelView?
@@ -60,6 +65,36 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         onCreateBar?(created)
         setNeedsLayout()
         return created
+    }
+
+    var novaBar: NovaCandidatePanelView {
+        if let existing = novaBarIfLoaded { return existing }
+        let created = NovaCandidatePanelView()
+        novaBarIfLoaded = created
+        insertSubview(created, belowSubview: preview)
+        setNeedsLayout()
+        return created
+    }
+
+    var novaOverlay: NovaChoiceOverlayView {
+        if let existing = novaOverlayIfLoaded { return existing }
+        let created = NovaChoiceOverlayView()
+        novaOverlayIfLoaded = created
+        insertSubview(created, belowSubview: preview)
+        setNeedsLayout()
+        return created
+    }
+
+    /// 候选样式切换：经典候选栏与星语词块行互斥。
+    /// 这里只记样式，显隐统一交给 `updateVisibility()`：空闲态 `isComposing` 值没变时其 didSet 不跑，
+    /// 直接改 isHidden 会让另一条候选栏残留在工具栏上叠加。
+    func setCandidateStyle(_ style: IMESettings.CandidateStyle) {
+        let changed = novaStyleActive != (style == .nova)
+        novaStyleActive = style == .nova
+        if changed {
+            updateVisibility()
+            setNeedsLayout()
+        }
     }
 
     var grid: CandidateGridView {
@@ -332,6 +367,13 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             stripIfLoaded?.frame = CGRect(x: 0, y: editorHeight + 1, width: width, height: stripHeight)
             barIfLoaded?.frame = CGRect(x: 0, y: editorHeight + stripHeight + 1, width: width,
                                         height: max(0, top - editorHeight - stripHeight - 1))
+            // 星语词块行与经典候选栏同框同高；备选浮层盖住音节行 + 候选行，但不改变键盘高度
+            let candidateFrame = CGRect(x: 0, y: editorHeight + stripHeight + 1, width: width,
+                                        height: max(0, top - editorHeight - stripHeight - 1))
+            novaBarIfLoaded?.frame = candidateFrame
+            novaOverlayIfLoaded?.frame = CGRect(x: 0, y: editorHeight, width: width,
+                                                height: max(0, top - editorHeight))
+            novaOverlayIfLoaded?.rowHeight = candidateFrame.height
         }
         let keysFrame = CGRect(x: 0, y: top, width: width, height: max(0, bounds.height - top))
         // 扇形菜单的外半径 = 按键区高度 + 顶部工具栏高度，扇面扫到键盘顶边（含候选栏）。
@@ -360,6 +402,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         toolbar.horizontalInset = barInset
         stripIfLoaded?.horizontalInset = barInset
         barIfLoaded?.horizontalInset = barInset
+        novaBarIfLoaded?.horizontalInset = barInset
+        novaOverlayIfLoaded?.horizontalInset = barInset
         gridIfLoaded?.horizontalInset = barInset
         symbolPanelIfLoaded?.horizontalInset = barInset
         settingsPanelIfLoaded?.horizontalInset = barInset
@@ -403,11 +447,15 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         if isComposing {
             _ = strip
             if !unfoldedNineKey {
-                _ = bar
+                // 组字态按当前候选样式只加载用到的那条候选视图，另一条根本不建
+                _ = novaStyleActive ? novaBar : bar
             }
         }
         stripIfLoaded?.isHidden = !isComposing
-        barIfLoaded?.isHidden = !isComposing || unfoldedNineKey
+        // 经典候选栏与星语词块行同框互斥；显隐只在这里定，setCandidateStyle 不再插手
+        barIfLoaded?.isHidden = !isComposing || unfoldedNineKey || novaStyleActive
+        novaBarIfLoaded?.isHidden = !isComposing || unfoldedNineKey || !novaStyleActive
+        if !isComposing || !novaStyleActive { novaOverlayIfLoaded?.close() }
         if showGrid { _ = grid }
         if showSymbols { _ = symbolPanel }
         if showSettings { _ = settingsPanel }
@@ -437,6 +485,14 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
 
     /// 内存紧张时释放当前不可见的重型面板（UICollectionView 与 SwiftUI 宿主），降低扩展常驻内存
     func releaseHiddenPanels() {
+        if let existing = novaOverlayIfLoaded, existing.isHidden {
+            existing.removeFromSuperview()
+            novaOverlayIfLoaded = nil
+        }
+        if let existing = novaBarIfLoaded, existing.isHidden {
+            existing.removeFromSuperview()
+            novaBarIfLoaded = nil
+        }
         if let existing = gridIfLoaded, existing.isHidden {
             existing.removeFromSuperview()
             gridIfLoaded = nil
