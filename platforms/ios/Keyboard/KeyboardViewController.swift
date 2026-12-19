@@ -11,7 +11,19 @@ final class KeyboardViewController: UIInputViewController {
     private let input = InputController(makeEngine: { EngineFactory.makeEngine(source: $0) },
                                         currentLexicon: { EngineFactory.lexiconSource() })
     /// 键盘写宿主输入框的默认通道。编辑常用语时会临时换成 EditingBufferOutput，结束后换回来。
-    private lazy var proxyOutput: ProxyTextOutput = ProxyTextOutput(controller: self)
+    private lazy var proxyOutput: ProxyTextOutput = {
+        let output = ProxyTextOutput(controller: self)
+        // 键盘自己写文档就是一次主动操作：组字全选态到此结束，不再把它当宿主丢弃去恢复。
+        output.onWrite = { [weak self] in self?.remarkedSelectionText = nil }
+        return output
+    }()
+    /// 浮动提示条：划动动作被挡下时（没开完全访问、没选中文字、剪贴板是空的）用它说话。
+    private var noticeLabel: UILabel?
+    private var noticeHideWork: DispatchWorkItem?
+    /// 「全选」在宿主给不出选区时记下的全文。紧接的复制、剪切拿它顶替选区，用前先比对当前正文是否还是这一份。
+    private var fullSelectionBuffer: String?
+    /// 组字重绘（全选第三档）成功后记下的全文，宿主丢弃 marked text 时据此写回。
+    private var remarkedSelectionText: String?
 
     /// 常用语编辑草稿状态
     private var phraseEditing: EditingBufferOutput?
@@ -622,15 +634,22 @@ final class KeyboardViewController: UIInputViewController {
         guard isViewLoaded else { return }
         guard let newID = currentDocumentID else {
             // 宿主切后台、截图或输入框收起瞬间 documentIdentifier 可能短暂为 nil：先保存快照，不清空屏幕上的未完成输入
+            // 此时不恢复组字：换输入框后把旧框全文写进新框是错的，只把标志作废
+            remarkedSelectionText = nil
             hostInterrupted = true
             saveCurrentComposition()
             return
         }
         if newID != documentID || currentTraits() != traits {
+            // 换了输入框：组字全选态作废，避免把旧框内容恢复到新框
+            remarkedSelectionText = nil
             // 换了输入框（或同一输入框在消失后重新获得焦点）：首帧前或异步收尾未完时不抢做磁盘/XPC
             let policy: RestorePolicy = (!isVisible || appearSetupPending) ? .deferAll : .immediate
             syncField(policy: policy)
         } else {
+            // 同一个输入框：组字全选后宿主若丢弃了 marked text，正文会被清空，这里把全文写回。
+            // 键盘自己写文档会先清标志，故标志还在就说明变化来自宿主，不会误伤用户主动输入/删除。
+            restoreRemarkedSelectionIfDiscarded()
             hostInterrupted = false
             input.hostTextDidChange()
             render()
@@ -1081,21 +1100,21 @@ extension KeyboardViewController: KeyboardViewDelegate {
         case .globe:
             break
         case .newline:
-            input.typeLiteral("\n")
+            input.insertNewline()
+            render()
         case .commitFirstCandidate:
             if !input.pager.candidates.isEmpty { pickCandidate(at: 0) }
         case .clearComposition:
-            _ = input.clearComposition()
+            if input.clearComposition() { feedback.deleteStep() }
             render()
         case .paste:
-            // 剪贴板文字原样上屏；需要完全访问，读不到就静默跳过
-            if let text = UIPasteboard.general.string, !text.isEmpty {
-                input.typeLiteral(text)
-                render()
-            }
-        case .selectAll, .copy, .cut:
-            // 依赖完整的选区/完全访问基础设施，当前分支尚未迁移：占位不动作
-            break
+            pasteFromPasteboard()
+        case .selectAll:
+            selectAllDocumentText()
+        case .copy:
+            copySelection(cutting: false)
+        case .cut:
+            copySelection(cutting: true)
         case .voiceInput:
             // 复用工具栏的语音开关
             rootView.toolbar.onToggleVoice?()
@@ -1151,6 +1170,212 @@ extension KeyboardViewController: KeyboardViewDelegate {
         guard !text.isEmpty else { return }
         input.typeLiteral(text)
         render()
+    }
+
+    // MARK: - 划动动作：全选 / 复制 / 剪切 / 粘贴
+
+    /// 复制或剪切输入框里选中的内容。
+    /// 宿主给不出选区时，用「全选」记下的全文顶替——用前先比对正文还是不是缓存那一份，改过就不算数。
+    /// 组字中不剪切，先把字选上屏。
+    private func copySelection(cutting: Bool) {
+        let selected = input.selectedText ?? ""
+        let buffered = fullSelectionBuffer == documentTextAroundCursor() ? (fullSelectionBuffer ?? "") : ""
+        let target = selected.isEmpty ? buffered : selected
+        guard !target.isEmpty else {
+            showTransientNotice("先在输入框里选中要\(cutting ? "剪切" : "复制")的文字，或先划「全选」")
+            return
+        }
+        guard effectiveHasFullAccess else {
+            showTransientNotice("请在系统键盘设置里开启「允许完全访问」")
+            return
+        }
+        if cutting, input.isComposing {
+            showTransientNotice("组字时不能剪切，先把字选上屏")
+            return
+        }
+        UIPasteboard.general.string = target
+        if cutting {
+            // 有真选区时 deleteBackward 删的就是选区；走全选缓存时选区为空，得删整段
+            if selected.isEmpty {
+                guard deleteWholeDocument() else {
+                    showTransientNotice("整段没删干净，文字已放进剪贴板")
+                    return
+                }
+            } else {
+                input.output?.deleteBackward()
+            }
+            input.hostTextDidChange()
+            fullSelectionBuffer = nil
+        }
+        // 剪切动了正文，组字全选态结束；否则随后的 textDidChange 会把刚删掉的内容误当丢弃恢复回来
+        if cutting { remarkedSelectionText = nil }
+        feedback.keyDown()
+        showTransientNotice(cutting ? "已剪切" : "已复制 \(target.count) 个字")
+        render()
+    }
+
+    /// 全选输入框里的文字。`UITextDocumentProxy` 没有设置选区的公开接口，按四档走，哪档真成了就停：
+    /// 1. 代理对象实际实现了 UITextInput 时直接写选区；2. 转发宿主的 selectAll: 编辑动作；
+    /// 3. 短文本且光标在末尾时做组字重绘，让宿主画出高亮；4. 都不成时只把全文记进缓存，让紧接的复制/剪切仍能工作。
+    private func selectAllDocumentText() {
+        // 预编辑是自绘的、不进宿主正文，先落地才选得到正在打的这段字
+        if input.commitCompositionIfNeeded() { render() }
+        let text = documentTextAroundCursor()
+        guard !text.isEmpty else {
+            fullSelectionBuffer = nil
+            showTransientNotice("输入框里没有可全选的文字")
+            return
+        }
+        if selectWholeDocumentViaTextInput() { return }
+        if forwardSelectAllAction() { return }
+        fullSelectionBuffer = text
+        if remarkDocumentAsSelection(text) { return }
+        feedback.keyDown()
+        showTransientNotice("已选中全文 \(text.count) 字，可接着划「复制」或「剪切」")
+    }
+
+    /// 光标前后的整段文字。宿主只给插入点附近的上下文，长文可能被截断，这里拿到的是「能看到的全部」。
+    private func documentTextAroundCursor() -> String {
+        (textDocumentProxy.documentContextBeforeInput ?? "")
+            + (textDocumentProxy.selectedText ?? "")
+            + (textDocumentProxy.documentContextAfterInput ?? "")
+    }
+
+    /// 部分编辑器把代理对象做成真的 UITextInput（iOS 18 的富文本那一层），这时可以像普通输入框一样写选区。
+    /// 写完读一次 selectedText 验证，读不回来就当没选上，不假装成功。
+    private func selectWholeDocumentViaTextInput() -> Bool {
+        guard let input = textDocumentProxy as? UITextInput,
+              input.responds(to: NSSelectorFromString("setSelectedTextRange:")),
+              let range = input.textRange(from: input.beginningOfDocument, to: input.endOfDocument),
+              !range.isEmpty else { return false }
+        input.selectedTextRange = range
+        guard !(textDocumentProxy.selectedText ?? "").isEmpty else { return false }
+        feedback.keyDown()
+        UIAccessibility.post(notification: .announcement,
+                             argument: "已全选 \((textDocumentProxy.selectedText ?? "").count) 个字")
+        return true
+    }
+
+    /// 把宿主的 selectAll: 标准编辑动作转过去。多数 App 不实现。转完读一次 selectedText 确认。
+    private func forwardSelectAllAction() -> Bool {
+        let selector = #selector(UIResponderStandardEditActions.selectAll(_:))
+        if let object = textDocumentProxy as? NSObject, object.responds(to: selector) {
+            _ = object.perform(selector, with: nil)
+            if !(textDocumentProxy.selectedText ?? "").isEmpty {
+                feedback.keyDown()
+                return true
+            }
+        }
+        if let responder = textDocumentProxy as? UIResponder,
+           responder.canPerformAction(selector, withSender: nil) {
+            _ = responder.perform(selector, with: nil)
+            if !(textDocumentProxy.selectedText ?? "").isEmpty {
+                feedback.keyDown()
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 组字重绘：删掉正文，再以组字状态把全文写回去并全选组字区，宿主把组字区画成选中态。
+    /// 逐字删除只适合短文本，范围由 SelectAllPolicy 卡住；写回去后读一遍确认，没写成就补回原文。
+    private func remarkDocumentAsSelection(_ text: String) -> Bool {
+        let caretAtEnd = (textDocumentProxy.documentContextAfterInput ?? "").isEmpty
+        guard SelectAllPolicy.canRemark(documentLength: text.count, caretAtEnd: caretAtEnd) else { return false }
+        guard deleteWholeDocument() else { return false }
+        textDocumentProxy.setMarkedText(text, selectedRange: NSRange(location: 0, length: (text as NSString).length))
+        let restored = documentTextAroundCursor()
+        guard restored == text else {
+            // 宿主不吃组字：取消标记，把手上这份正文原样写回去，不留空白
+            textDocumentProxy.unmarkText()
+            if restored.isEmpty { textDocumentProxy.insertText(text) }
+            return false
+        }
+        // 键盘自己的后续输入会经 proxyOutput.onWrite 清掉这个标志，不会误判成丢弃
+        remarkedSelectionText = text
+        input.hostTextDidChange()
+        feedback.keyDown()
+        UIAccessibility.post(notification: .announcement, argument: "已全选 \(text.count) 个字")
+        return true
+    }
+
+    /// 宿主在组字全选后丢弃 marked text 时，把全文作为普通正文写回去，避免点击文本令内容消失。
+    private func restoreRemarkedSelectionIfDiscarded() {
+        guard let marked = remarkedSelectionText else { return }
+        remarkedSelectionText = nil
+        guard SelectAllPolicy.shouldRestoreDiscardedSelection(
+            marked: marked,
+            currentText: documentTextAroundCursor()
+        ) else { return }
+        fullSelectionBuffer = nil
+        textDocumentProxy.insertText(marked)
+        input.hostTextDidChange()
+        render()
+        UIAccessibility.post(notification: .announcement, argument: "已恢复全选的文字")
+    }
+
+    /// 删掉整段正文：先把插入点挪到光标后内容的末尾，再逐字删除。删完还读得到文字就算失败。
+    private func deleteWholeDocument() -> Bool {
+        let after = (textDocumentProxy.documentContextAfterInput ?? "").count
+        if after > 0 { textDocumentProxy.adjustTextPosition(byCharacterOffset: after) }
+        var deleted = 0
+        while let before = textDocumentProxy.documentContextBeforeInput, !before.isEmpty, deleted < 20_000 {
+            textDocumentProxy.deleteBackward()
+            deleted += 1
+        }
+        return documentTextAroundCursor().isEmpty
+    }
+
+    private func pasteFromPasteboard() {
+        guard effectiveHasFullAccess else {
+            showTransientNotice("请在系统键盘设置里开启「允许完全访问」")
+            return
+        }
+        guard let text = UIPasteboard.general.string, !text.isEmpty else {
+            showTransientNotice("剪贴板里没有文字")
+            return
+        }
+        input.commitExternalText(text)
+        render()
+    }
+
+    /// 键盘上方浮一行提示，1.6 秒后自己淡出。键盘扩展里弹不出 UIAlertController，只能这样回话。
+    private func showTransientNotice(_ text: String) {
+        let label: UILabel
+        if let existing = noticeLabel {
+            label = existing
+        } else {
+            label = UILabel()
+            label.backgroundColor = UIColor.black.withAlphaComponent(0.78)
+            label.textColor = .white
+            label.font = .systemFont(ofSize: 13, weight: .medium)
+            label.textAlignment = .center
+            label.numberOfLines = 2
+            label.layer.cornerRadius = 10
+            label.layer.cornerCurve = .continuous
+            label.clipsToBounds = true
+            label.isUserInteractionEnabled = false
+            label.alpha = 0
+            view.addSubview(label)
+            noticeLabel = label
+        }
+        label.text = text
+        label.sizeToFit()
+        let maxWidth = max(120, view.bounds.width - 32)
+        var size = label.bounds.size
+        size.width = min(size.width + 28, maxWidth)
+        size.height = max(32, size.height + 14)
+        label.bounds = CGRect(origin: .zero, size: size)
+        label.center = CGPoint(x: view.bounds.midX, y: max(size.height / 2 + 8, view.bounds.height * 0.3))
+        view.bringSubviewToFront(label)
+        UIView.animate(withDuration: 0.15) { label.alpha = 1 }
+        noticeHideWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let label = self.noticeLabel else { return }
+            UIView.animate(withDuration: 0.25, animations: { label.alpha = 0 })
+        }
+        noticeHideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: work)
     }
 
     // MARK: - 空格弧滑扇形菜单

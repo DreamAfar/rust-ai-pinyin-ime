@@ -168,12 +168,12 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     var toolPanel: KeyboardToolPanel? {
         didSet {
             guard toolPanel != oldValue else { return }
-            // 编辑常用语时面板让位给编辑栏，按键区照常用于打字
-            let editingPhrase = toolPanel == .phrase && isEditingPhrase
-            clipboardPanelIfLoaded?.isHidden = toolPanel != .clipboard || editingPhrase
-            phrasePanelIfLoaded?.isHidden = toolPanel != .phrase || editingPhrase
-            keyboard.isHidden = toolPanel != nil && !editingPhrase
+            // 面板显隐统一由 updateVisibility 决定（那里会按需懒加载面板并设 isHidden）。
+            // 不能在这里直接写 xxxPanelIfLoaded?.isHidden：didSet 触发时面板往往还没加载（nil），
+            // 而懒加载创建时 isHidden=true，之后就再没人把它设回 false，面板会一直空白。
+            updateVisibility()
             updateHeightIfNeeded()
+            setNeedsLayout()
         }
     }
 
@@ -393,7 +393,12 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         let showSymbols = isSymbolPanelVisible && !showSettings && !showGrid && !showVoice
         let showT9Panel = unfoldedNineKey && !showSettings && !showSymbols && !showGrid
         let showEditor = showsPhraseEditor
-        // 编辑常用语时面板让位给编辑栏；其余工具面板逻辑不变
+        // 工具面板与符号/设置/语音/网格面板互斥：都占按键区，同时开只会互相盖住。
+        // 编辑常用语时常用语面板让位给编辑栏（按键区照常用于打字）。
+        let showClipboard = toolPanel == .clipboard && !isComposing && !showVoice && !showSettings
+            && !showGrid && !showSymbols
+        let showPhrase = toolPanel == .phrase && !isComposing && !isEditingPhrase && !showVoice
+            && !showSettings && !showGrid && !showSymbols && !showEditor
         toolbar.isHidden = isComposing || showSymbols
         if isComposing {
             _ = strip
@@ -411,15 +416,19 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             insertSubview(vp, belowSubview: preview)
         }
         if showT9Panel { _ = t9CandidatePanel }
+        if showClipboard { _ = clipboardPanel }
+        if showPhrase { _ = phrasePanel }
         if showEditor { _ = phraseEditor }
         gridIfLoaded?.isHidden = !showGrid
         symbolPanelIfLoaded?.isHidden = !showSymbols
         settingsPanelIfLoaded?.isHidden = !showSettings
         voicePanelIfLoaded?.isHidden = !showVoice
         t9CandidatePanelIfLoaded?.isHidden = !showT9Panel
+        clipboardPanelIfLoaded?.isHidden = !showClipboard
+        phrasePanelIfLoaded?.isHidden = !showPhrase
         phraseEditorIfLoaded?.isHidden = !showEditor
         // 语音态保留底层键盘与顶栏渲染供毛玻璃虚化透出，仅屏蔽底层交互
-        keyboard.isHidden = showGrid || showSettings || showSymbols
+        keyboard.isHidden = showGrid || showSettings || showSymbols || showClipboard || showPhrase
         keyboard.isUserInteractionEnabled = !showVoice
         toolbar.isUserInteractionEnabled = !showVoice
         t9CandidatePanelIfLoaded?.isUserInteractionEnabled = !showVoice

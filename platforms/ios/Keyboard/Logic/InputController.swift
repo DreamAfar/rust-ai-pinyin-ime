@@ -270,10 +270,13 @@ final class InputController {
         apply(result)
     }
 
-    /// 九宫格「重输」键：一键清空当前未上屏组合
-    func clearComposition() {
-        guard isComposing else { return }
+    /// 九宫格「重输」键：一键清空当前未上屏组合。
+    /// 返回是否真的清了（没在组字时返回 false，供调用方决定是否给反馈）。
+    @discardableResult
+    func clearComposition() -> Bool {
+        guard isComposing else { return false }
         resetComposition()
+        return true
     }
 
     /// 空闲态点选折叠屏左侧面板的联想词或高频起手词：直接上屏并继续联动下一词联想
@@ -387,6 +390,39 @@ final class InputController {
     func returnKey() {
         send(.enter) { insert("\n") }
     }
+
+    /// 外部来源的文字上屏：剪贴板、常用语。原样插入，不做标点全半角转换。
+    func commitExternalText(_ text: String) {
+        guard !text.isEmpty else { return }
+        if let engine, engine.isComposing {
+            apply(engine.commitFullSentence())
+        }
+        pendingRetroactiveDot = false
+        insert(text)
+    }
+
+    /// 软换行：先把正在组合的拼音落地，再写 `\n`。不走引擎的 `.enter`，
+    /// 避免宿主把回车当「发送」时误发消息。
+    func insertNewline() {
+        if let engine, engine.isComposing {
+            apply(engine.commitFullSentence())
+        }
+        pendingRetroactiveDot = false
+        insert("\n")
+    }
+
+    /// 把正在组的拼音原样上屏（全选 / 剪切前落地）。当前预编辑是自绘的、不进宿主正文，
+    /// 全选要选宿主里的正文，先落地才不会把这段字漏掉。没在组字时返回 false。
+    @discardableResult
+    func commitCompositionIfNeeded() -> Bool {
+        guard let engine, engine.isComposing else { return false }
+        apply(engine.commitFullSentence())
+        pendingRetroactiveDot = false
+        return true
+    }
+
+    /// 输入框里当前选中的文字（只读宿主选区）。没选中时为 nil。
+    var selectedText: String? { output?.selectedText }
 
     func backspace() {
         // 读组合快照 / 上文前先对齐状态。当前引擎同步解码，没有在途字母，无需排空队列。
