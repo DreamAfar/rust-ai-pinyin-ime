@@ -1089,7 +1089,8 @@ impl ImeEngine {
             // 12 层 GPT-2 在 PC 默认的 cap=4096 下约占 144 MiB，iOS 键盘扩展（上限约 177 MiB）
             // 加载后必然被 Jetsam 杀掉，表现就是「一呼出键盘就切回系统输入法」。
             // 1024 时约 36 MiB，足够覆盖 beam 20 的常规整句，并给权重与计算缓冲留足余量。
-            let default_cap: i32 = if cfg!(target_os = "ios") { 1024 } else { 4096 };
+            // 键盘扩展实测：cap=1024 仍会切键盘，先收到允许的最小值 256（KV 约 9 MiB）验证内存假说。
+            let default_cap: i32 = if cfg!(target_os = "ios") { 256 } else { 4096 };
             let cap = env::var("IME_NOVA_TREE_CAP")
                 .ok()
                 .and_then(|s| s.parse::<i32>().ok())
@@ -1168,10 +1169,15 @@ impl ImeEngine {
         if !Self::nova_supported() {
             return Err("当前构建未包含进程内 Nova 支持".to_string());
         }
-        // beam_width=0 表示默认：PC 与 iOS 统一用星语活跃敲键值 20，保证同一模型 + 同一上文的
-        // 候选构造在两端一致。内存峰值交给 Swift 侧的分级回退兜底，不再靠缩小 beam 省内存。
+        // beam_width=0 表示平台默认。PC 用星语活跃敲键值 20；iOS 键盘扩展在 6c95158 之前
+        // 用的是 8（上限 12），那套参数配合 tree_lm 小容量时最稳。这里把 iOS 恢复到安全档，
+        // beam 只影响逐字展开的并行分支数，不改变模型与后端（仍是 tree_lm）。
+        #[cfg(target_os = "ios")]
+        let default_beam = 8;
+        #[cfg(not(target_os = "ios"))]
+        let default_beam = 20;
         let width = if beam_width == 0 {
-            20
+            default_beam
         } else {
             beam_width.clamp(1, 32)
         };
