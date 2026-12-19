@@ -63,7 +63,9 @@ use std::time::{Duration, Instant, SystemTime};
 /// 6：视图 JSON 新增 `candidate_blocks`（词块与备选），新增 `ime_engine_pick_nova_choice`
 /// 7：新增 `ime_engine_add_user_word` / `ime_engine_remove_user_word` / `ime_engine_list_user_words`
 /// （键盘「添加词条」入口，支持手动录入带大小写的英文词）
-pub const IME_FFI_ABI_VERSION: i32 = 7;
+/// 8：新增 `ime_engine_reset_nova_tree`（宿主显式清掉 Nova 前缀树，上屏/取消亦会自动调用）
+/// 9：`ime_engine_load_nova` 增加 `tree_cap` 参数（宿主挡位切换必须按新 cap 重载）
+pub const IME_FFI_ABI_VERSION: i32 = 9;
 
 pub const IME_KEY_CHAR: i32 = 0;
 pub const IME_KEY_SPACE: i32 = 1;
@@ -315,6 +317,8 @@ struct CachedNova {
     charmap_len: u64,
     charmap_modified: Option<SystemTime>,
     beam_width: usize,
+    /// 前缀树节点上限：挡位切换必须重新加载，不能复用旧 cap 的 scorer。
+    tree_cap: i32,
     backend: NovaBackendKind,
     scorer: Arc<NovaScorerHandle>,
 }
@@ -479,6 +483,11 @@ impl ImeEngine {
         if !session.is_composing() && self.llm_backend_active() {
             // 输入已经结束（上屏或取消），还在算的结果没人要了
             session.ai.cancel_pending_llm_work();
+            // tree_lm 的前缀节点跨句累积会把 1024 节点逐渐吃满，长句打分中途 append 失败。
+            // 上屏 / 取消后把清树排到 worker 队尾；非阻塞，不拖慢按键线程。
+            if let Some(nova) = session.nova.as_ref() {
+                nova.reset_tree_async();
+            }
         }
         match &action {
             KeyAction::EatAndCommit { .. } => {
@@ -771,6 +780,9 @@ impl ImeEngine {
         session.cancel_composition();
         if self.llm_backend_active() {
             session.ai.cancel_pending_llm_work();
+            if let Some(nova) = session.nova.as_ref() {
+                nova.reset_tree_async();
+            }
         }
         self.sync_flags(&session);
     }
@@ -1074,7 +1086,10 @@ impl ImeEngine {
     fn load_nova_backend(
         model_path: &Path,
         beam_width: usize,
+        requested_cap: i32,
     ) -> Result<Arc<NovaScorerHandle>, String> {
+        // 无 nova-tree 特性的构建里下面整段 cap 解析被 cfg 掉，这里显式消费参数避免警告。
+        let _ = requested_cap;
         let requested = env::var("IME_NOVA_BACKEND")
             .unwrap_or_default()
             .trim()
@@ -1086,20 +1101,25 @@ impl ImeEngine {
         #[cfg(feature = "nova-tree")]
         if requested != "llama" {
             // tree_lm 的 cap 是「前缀树节点数」，不是字数：shim 在每次 begin 时按
-            // beam*句子 + 24*句子 预留节点（nova_tree_shim.cpp 里硬编码 700 余量），
-            // cap 低于该值会在 beam 展开到 5–8 字时触发 tree full、append 返回 -1，
-            // 表现为模型突然不生效、概率 0%。所以 iOS 必须保持 cap=1024（KV≈36MiB）。
+            // 12*句子 + 24*句子 预留节点，iOS 保留 cap-128 余量以覆盖最长 24 字句子。
+            // cap 太低会在长句中途触发 tree full、append 返回 -1，表现为概率 0%。
             // 之前切键盘的真因是 ARM REPACK 把约 110MB 权重复制进匿名堆，已在
             // NovaTreeScorer::load 用 NOVA_TREE_NO_REPACK 关掉，权重继续走 mmap。
-            // PC 仍 4096。
+            // 宿主挡位默认 1024（实测安全），PC 默认 4096。
             let default_cap: i32 = if cfg!(target_os = "ios") { 1024 } else { 4096 };
-            let cap = env::var("IME_NOVA_TREE_CAP")
-                .ok()
-                .and_then(|s| s.parse::<i32>().ok())
-                .filter(|v| *v >= 256)
-                .unwrap_or(default_cap);
-            // 树节点跨句子累积会让 flush 越来越慢（要 attend 全部旧节点）；容量到顶后
-            // 回收只在 worker 的 begin 里做，不会打断在途任务。
+            // 宿主挡位优先（快捷设置里的 1024/1280/1536/2048）；0 表示沿用平台默认。
+            // 环境变量仍保留给 PC 调试，但只有在宿主没显式给挡位时才生效。
+            let cap = if requested_cap > 0 {
+                requested_cap.clamp(256, 8192)
+            } else {
+                env::var("IME_NOVA_TREE_CAP")
+                    .ok()
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .filter(|v| *v >= 256)
+                    .unwrap_or(default_cap)
+            };
+            // 树节点跨句子累积会让 flush 越来越慢（要 attend 全部旧节点）；回收在
+            // worker 的 begin 里按余量触发，并在上屏 / 取消时异步清树，不会打断在途任务。
             let threads: i32 = if cfg!(target_os = "ios") { 1 } else { 0 };
             match NovaTreeScorer::load(model_path, threads, cap) {
                 Ok(scorer) => {
@@ -1163,6 +1183,7 @@ impl ImeEngine {
         model_path: &Path,
         charmap_path: &Path,
         beam_width: usize,
+        tree_cap: i32,
     ) -> Result<(), String> {
         // 与 load_llm 共用进程级串行锁与实例锁，避免两个后端同时载入
         let _process_loading = lock_ignoring_poison(&LLM_LOAD_LOCK);
@@ -1200,6 +1221,7 @@ impl ImeEngine {
                         && cached.charmap_len == *clen
                         && cached.charmap_modified == *cmod
                         && cached.beam_width == width
+                        && cached.tree_cap == tree_cap
                         && cached.backend == preferred_backend)
                         .then(|| Arc::clone(&cached.scorer))
                 })
@@ -1218,7 +1240,7 @@ impl ImeEngine {
                 {
                     *lock_ignoring_poison(&SHARED_NOVA) = None;
                 }
-                let loaded = Self::load_nova_backend(model_path, width)?;
+                let loaded = Self::load_nova_backend(model_path, width, tree_cap)?;
                 if let (Some((mp, mlen, mmod)), Some((cp, clen, cmod))) = (&model_key, &charmap_key) {
                     *lock_ignoring_poison(&SHARED_NOVA) = Some(CachedNova {
                         model_path: mp.clone(),
@@ -1228,6 +1250,7 @@ impl ImeEngine {
                         charmap_len: *clen,
                         charmap_modified: *cmod,
                         beam_width: width,
+                        tree_cap,
                         backend: loaded.kind,
                         scorer: Arc::clone(&loaded),
                     });
@@ -2200,6 +2223,7 @@ pub unsafe extern "C" fn ime_engine_load_nova(
     model_path: *const c_char,
     charmap_path: *const c_char,
     beam_width: i32,
+    tree_cap: i32,
     error_out: *mut *mut c_char,
 ) -> i32 {
     if !error_out.is_null() {
@@ -2216,6 +2240,7 @@ pub unsafe extern "C" fn ime_engine_load_nova(
                 Path::new(model),
                 Path::new(charmap),
                 beam_width.max(0) as usize,
+                tree_cap,
             )
         }))
         .unwrap_or_else(|_| Err("加载 Nova 时发生内部错误".to_string())),
@@ -2248,6 +2273,19 @@ pub unsafe extern "C" fn ime_engine_unload_nova(engine: *mut ime_engine) {
 #[no_mangle]
 pub unsafe extern "C" fn ime_engine_nova_loaded(engine: *const ime_engine) -> bool {
     unsafe { engine.as_ref() }.is_some_and(ImeEngine::is_nova_loaded)
+}
+
+/// 安全清掉 Nova 前缀树：等 worker 手上的整句生成结束后再截树，避免旧节点句柄失效。
+/// 引擎内部已在上屏 / 取消时异步调用；此接口给宿主在切模型 / 重启时显式调用。
+///
+/// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_reset_nova_tree(engine: *mut ime_engine) {
+    let Some(engine) = (unsafe { engine.as_ref() }) else {
+        return;
+    };
+    let _ = catch_unwind(AssertUnwindSafe(|| engine.reset_nova_tree()));
 }
 
 #[no_mangle]

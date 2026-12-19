@@ -17,6 +17,18 @@ struct IMESettings: Codable, Equatable {
     }
 
     /// 候选样式。经典：横向候选栏；星语整句：词块 + 置信度 + 按需备选浮层。
+    /// tree_lm 前缀树节点上限挡位。只在 Nova 模式生效；切换挡位会卸载模型并按新 cap 重载。
+    /// 1024 是实测安全档；更高挡位更抗长句，但 KV 内存按节点线性增长，低端机型可能被 Jetsam 杀掉。
+    enum NovaTreeCap: Int, Codable, CaseIterable {
+        case cap1024 = 1024
+        case cap1280 = 1280
+        case cap1536 = 1536
+        case cap2048 = 2048
+
+        /// 快捷设置磁贴只有一行，标题必须短。
+        var quickTitle: String { "树\(rawValue)" }
+    }
+
     enum CandidateStyle: String, Codable, CaseIterable {
         case classic
         case nova
@@ -322,6 +334,8 @@ struct IMESettings: Codable, Equatable {
     var localModelID: String?
     /// 选用的星语 Nova 模型（NovaModel.all 里的 id）；nil 表示默认 Lite
     var novaModelID: String?
+    /// tree_lm 前缀树节点挡位；默认 1024 是当前真机已验证的安全值
+    var novaTreeCap: NovaTreeCap = .cap1024
     var fuzzy = Fuzzy()
     /// 输入方案：全拼或双拼
     var shuangpin: ShuangpinScheme = .none
@@ -381,6 +395,7 @@ struct IMESettings: Codable, Equatable {
         aiMode = c.value(.aiMode) ?? d.aiMode
         localModelID = c.value(.localModelID)
         novaModelID = c.value(.novaModelID)
+        novaTreeCap = c.value(.novaTreeCap) ?? d.novaTreeCap
         fuzzy = c.value(.fuzzy) ?? d.fuzzy
         shuangpin = c.value(.shuangpin) ?? d.shuangpin
         keyClickSound = c.value(.keyClickSound) ?? d.keyClickSound

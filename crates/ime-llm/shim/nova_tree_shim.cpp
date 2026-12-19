@@ -159,16 +159,25 @@ nova_tree_session *nova_tree_begin(nova_tree_model *m, const int32_t *base_token
             const char *bytes = reinterpret_cast<const char *>(&base_tokens[i]);
             key.append(bytes, sizeof(int32_t));
         }
+        // One generation needs roughly beam*sentence + 24*sentence nodes. Recycle at every
+        // generation boundary once free space drops below that budget -- not only when the
+        // base prefix is new. A stable base prefix across keystrokes otherwise keeps the old
+        // (already near-full) tree alive, and append() fails mid-beam on a long sentence.
+        if (m->cap > 0) {
+            // Worst case for one full generation: 12 char-beam nodes + 24 word-candidate
+            // nodes per syllable, and max_syllables is 24 -> ~864 nodes plus the base prefix.
+            // On iOS (cap 1024) reserve cap-128 = 896 so even the longest configured sentence
+            // fits without an append failure; PC (cap 4096) keeps the cheaper 700 reserve.
+            const int reserve = m->cap <= 1100 ? (m->cap > 128 ? m->cap - 128 : m->cap) : 700;
+            if (m->lm.size() + reserve > m->cap) {
+                clear_tree(m);
+            }
+        }
         auto it = m->base_nodes.find(key);
         int root = -1;
         if (it != m->base_nodes.end()) {
             root = it->second;
         } else {
-            // One generation needs roughly beam*sentence + 24*sentence nodes. Keep a margin,
-            // then recycle the whole tree at a generation boundary instead of failing mid-beam.
-            if (m->cap > 0 && m->lm.size() + 700 > m->cap) {
-                clear_tree(m);
-            }
             for (int i = 0; i < n_base; ++i) {
                 root = add_or_reuse(m, root < 0 ? -1 : root, base_tokens[i]);
                 if (root < 0) {

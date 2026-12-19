@@ -299,11 +299,13 @@ final class RustEngine: IMEEngine {
     /// 加载 Nova 整句模型（逐字 beam + 全词表精确 logprob + 读音先验）。
     /// 与 `loadLocalModel` 互斥：加载 Nova 会先卸掉整句重排模型，反之亦然（iOS 内存限制）。
     /// 在调用线程上完成，调用方放到后台队列。`beamWidth` 传 0 用默认 20。
-    func loadNovaModel(model modelURL: URL, charmap charmapURL: URL, beamWidth: Int32 = 0) throws {
+    func loadNovaModel(model modelURL: URL, charmap charmapURL: URL, beamWidth: Int32 = 0,
+                       treeCap: Int32 = 0) throws {
         var errorMessage: UnsafeMutablePointer<CChar>?
         let status = modelURL.path.withCString { modelPath in
             charmapURL.path.withCString { charmapPath in
-                ime_engine_load_nova(handle, modelPath, charmapPath, beamWidth, &errorMessage)
+                ime_engine_load_nova(handle, modelPath, charmapPath, beamWidth, treeCap,
+                                     &errorMessage)
             }
         }
         guard status == 0 else {
@@ -318,6 +320,10 @@ final class RustEngine: IMEEngine {
     }
 
     var isNovaLoaded: Bool { ime_engine_nova_loaded(handle) }
+
+    func resetNovaTree() {
+        ime_engine_reset_nova_tree(handle)
+    }
 
     /// 最近一次按键是否还在等本地模型 / 宿主选词的结果。结果被采纳（随即 onAsyncUpdate）、本地模型打分失败、
     /// 宿主答复 nil 或答复不在候选里、请求作废（新的按键不需要结果、reset、上屏、加载 / 卸载模型；

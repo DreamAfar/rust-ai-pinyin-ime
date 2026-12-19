@@ -234,7 +234,8 @@ final class RecordingEngine: IMEEngine {
         set { novaLock.withLock { _failingNovaModels = newValue } }
     }
 
-    func loadNovaModel(model modelURL: URL, charmap charmapURL: URL, beamWidth: Int32) throws {
+    func loadNovaModel(model modelURL: URL, charmap charmapURL: URL, beamWidth: Int32,
+                       treeCap: Int32) throws {
         try novaLock.withLock {
             _novaEvents.append(.load(model: modelURL, charmap: charmapURL))
             _loadedNova = nil

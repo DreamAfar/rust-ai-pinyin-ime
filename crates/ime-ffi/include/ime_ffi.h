@@ -34,7 +34,9 @@ extern "C" {
 // 5：新增 ime_engine_load_nova / unload_nova / nova_loaded（进程内星语整句生成）
 // 6：视图 JSON 新增 candidate_blocks（词块与备选），新增 ime_engine_pick_nova_choice
 // 7：新增 ime_engine_add_user_word / remove_user_word / list_user_words（键盘「添加词条」入口）
-#define IME_FFI_ABI_VERSION 7
+// 8：新增 ime_engine_reset_nova_tree（显式清掉 Nova 前缀树；上屏/取消亦会自动异步清）
+// 9：ime_engine_load_nova 增加 tree_cap 参数（挡位切换需按新 cap 重载）
+#define IME_FFI_ABI_VERSION 9
 
 typedef struct ime_engine ime_engine;
 
@@ -206,12 +208,17 @@ bool ime_engine_llm_loaded(const ime_engine *engine);
 //   model_path    GPT-2 / Nova GGUF（如内置 nova-1-gpt2.gguf）
 //   charmap_path  双拼码→汉字表（nova-gpt2-v1-charmap.tsv）
 //   beam_width    束宽，0 用默认 20，范围 1..32
+//   tree_cap      tree_lm 前缀树节点上限；0 用平台默认（iOS 1024 / PC 4096）。
+//                 挡位切换必须先 unload_nova，再以新 cap 调用本接口。
 // 与 load_llm 一样在调用线程上完成、期间不占引擎锁，不要在主线程调用。
 // 成功返回 0；失败返回 -1，*error_out（可为 NULL）得到说明，用 ime_string_free 释放。
 int32_t ime_engine_load_nova(ime_engine *engine, const char *model_path, const char *charmap_path,
-                             int32_t beam_width, char **error_out);
+                             int32_t beam_width, int32_t tree_cap, char **error_out);
 void ime_engine_unload_nova(ime_engine *engine);
 bool ime_engine_nova_loaded(const ime_engine *engine);
+// 等后台整句生成结束后截掉 Nova 前缀树，清掉跨句累积的节点。普通上屏 / 取消无需调用，
+// 引擎内部已经异步清过；宿主只在手动重启 / 切模型等需要同步确认的场景使用。
+void ime_engine_reset_nova_tree(ime_engine *engine);
 
 // 宿主选词器。request_json 非 NULL 时是一次请求：
 //     {"id":7,"context":"上文","pinyin":"shiyan","candidates":["实验","誓言"]}

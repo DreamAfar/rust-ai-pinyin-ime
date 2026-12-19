@@ -1520,10 +1520,12 @@ final class KeyboardViewController: UIInputViewController {
 extension KeyboardViewController: KeyboardViewDelegate {
     func keyboardView(_ keyboardView: KeyboardView, didTrigger action: KeyAction) {
         ensureSettingsLoaded()
+        // 模型被 Jetsam 卸掉后，任何按键都要给一次补加载机会；之前只有字母键会触发，
+        // 退格 / 符号 / 空格 / 上屏之后模型一直不回来。
+        if isVisible { aiStorage?.restoreLocalModelIfYielded() }
         switch action {
         case .letter(let c):
             restoreDeferredPendingCompositionIfNeeded()
-            if isVisible { aiStorage?.restoreLocalModelIfYielded() }
             let letter = shift.isUppercase ? Character(c.uppercased()) : c
             shift.didTypeLetter()
             input.typeLetter(letter)
@@ -2290,6 +2292,33 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
         render()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
             guard let self, self.panelNotice == "正在重启星语 Nova 模型…" else { return }
+            self.panelNotice = nil
+            self.render()
+        }
+    }
+
+    func quickSettingsPanelDidTapNovaTreeCap(_ panel: QuickSettingsPanelView) {
+        feedback.keyDown()
+        panelNotice = nil
+        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        guard settings.aiMode == .nova else {
+            panelNotice = "只有星语 Nova 模式需要调树容量"
+            render()
+            return
+        }
+        let tiers = IMESettings.NovaTreeCap.allCases
+        let current = tiers.firstIndex(of: settings.novaTreeCap) ?? 0
+        let next = tiers[(current + 1) % tiers.count]
+        settings.novaTreeCap = next
+        settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        input.apply(settings)
+        input.ensureEngine()
+        // apply 检测到 cap 变化会卸载旧后端并按新 cap 重新加载。
+        ai.apply(settings)
+        panelNotice = "树容量 \(next.rawValue)，正在重载模型…"
+        render()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+            guard let self, self.panelNotice == "树容量 \(next.rawValue)，正在重载模型…" else { return }
             self.panelNotice = nil
             self.render()
         }

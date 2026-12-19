@@ -37,6 +37,8 @@ protocol QuickSettingsPanelDelegate: AnyObject {
     func quickSettingsPanelDidTouchDownLink(_ panel: QuickSettingsPanelView)
     /// 星语 Nova 掉线后手动重启模型
     func quickSettingsPanelDidTapRestartModel(_ panel: QuickSettingsPanelView)
+    /// 循环切换 tree_lm 前缀树节点上限挡位（切挡会按新 cap 重载模型）
+    func quickSettingsPanelDidTapNovaTreeCap(_ panel: QuickSettingsPanelView)
     /// 打开「添加词条」录入栏（手动添加带大小写的英文词 / 自定义中文词）
     func quickSettingsPanelDidTapAddUserWord(_ panel: QuickSettingsPanelView)
     /// 打开「词条管理」面板（查看 / 删除手动添加的词条）
@@ -45,6 +47,7 @@ protocol QuickSettingsPanelDelegate: AnyObject {
 
 extension QuickSettingsPanelDelegate {
     func quickSettingsPanelDidTapRestartModel(_ panel: QuickSettingsPanelView) {}
+    func quickSettingsPanelDidTapNovaTreeCap(_ panel: QuickSettingsPanelView) {}
     func quickSettingsPanelDidTapAddUserWord(_ panel: QuickSettingsPanelView) {}
     func quickSettingsPanelDidTapManageUserWords(_ panel: QuickSettingsPanelView) {}
 }
@@ -75,6 +78,7 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         case scheme
         case toggle(QuickSettingsToggle)
         case restartModel
+        case novaTreeCap
         case addUserWord
         case manageUserWords
         case clearMemory
@@ -242,6 +246,9 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         if s.aiMode == .nova {
             configure(.restartModel, icon: "arrow.triangle.2.circlepath", title: "重启模型",
                       isOn: false, dimmed: !nova.isReady, compact: compact)
+            // 树容量挡位：长句撞树时手动升一档；KV 内存线性增长，低端机要留神。
+            configure(.novaTreeCap, icon: "square.stack.3d.up", title: s.novaTreeCap.quickTitle,
+                      isOn: false, dimmed: !nova.isReady, compact: compact)
         }
 
         // 方案切换排在最前面：没有 App Group 权限时这是键盘内唯一能改输入方案的地方。
@@ -334,6 +341,7 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         case .scheme: return "scheme"
         case .toggle(let item): return "toggle.\(item)"
         case .restartModel: return "restartModel"
+        case .novaTreeCap: return "novaTreeCap"
         case .addUserWord: return "addUserWord"
         case .manageUserWords: return "manageUserWords"
         case .clearMemory: return "clearMemory"
@@ -379,6 +387,8 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
             delegate?.quickSettingsPanel(self, didToggle: toggle)
         case .restartModel:
             delegate?.quickSettingsPanelDidTapRestartModel(self)
+        case .novaTreeCap:
+            delegate?.quickSettingsPanelDidTapNovaTreeCap(self)
         case .addUserWord:
             delegate?.quickSettingsPanelDidTapAddUserWord(self)
         case .manageUserWords:
@@ -431,7 +441,9 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
     /// 展开内屏与横屏直接切换当前键盘布局，竖屏用来预设横屏默认是整排还是分离
     private func currentItems() -> [Item] {
         var items: [Item] = [.mode(.apple), .mode(.local), .mode(.nova), .mode(.off)]
-        if state.settings.aiMode == .nova { items.append(.restartModel) }
+        if state.settings.aiMode == .nova {
+            items.append(contentsOf: [.restartModel, .novaTreeCap])
+        }
         // 候选样式紧跟方案：打字时最常想切的就是它，别埋到第二页去
         items.append(contentsOf: [.scheme, .toggle(.candidateStyle), .toggle(.splitKeyboard)])
         items.append(contentsOf: [

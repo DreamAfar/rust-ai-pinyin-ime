@@ -11,7 +11,7 @@
 //! 当前实现走 HTTP 原生 `/tokenize` + `/completion`，可以直接复用已下载的 Qwen / Nova GGUF，
 //! 不需要在 Windows 上另编 llama.cpp 静态库。默认关闭；`KeySession::set_nova_generator` 显式安装后才工作。
 
-use crate::inprocess::NovaScorer;
+use crate::inprocess::{NovaScoreSession, NovaScorer};
 use crate::openai_client::{
     llama_next_token_top_logprobs_batch, llama_native_root_for, llama_tokenize_text, AiProvider,
 };
@@ -839,6 +839,33 @@ impl NovaGenerator {
         }
     }
 
+    /// 开启一次打分会话；tree_lm 树满导致 begin 失败时，安全地 reset 后重试一次。
+    ///
+    /// 调用方必须保证此刻 worker 上没有别的 generate 在跑（NovaScheduler 单 worker 满足）。
+    /// reset 会让上一次的持久节点句柄失效，所以同时清掉所有跨击键缓存。
+    fn begin_scorer_with_retry(
+        &self,
+        scorer: &Arc<dyn NovaScorer>,
+        base: &[i64],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Box<dyn NovaScoreSession>, String> {
+        for attempt in 0..2 {
+            if cancelled() {
+                return Err("打分已取消".to_string());
+            }
+            match scorer.begin(base) {
+                Ok(session) => return Ok(session),
+                Err(e) if attempt == 0 => {
+                    eprintln!("[nova] begin 失败，reset 后重试一次: {e}");
+                    scorer.reset();
+                    self.clear_beam_reuse();
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err("begin 重试后仍失败".to_string())
+    }
+
     /// 是否安装了进程内打分后端。
     pub fn has_scorer(&self) -> bool {
         self.scorer.is_some()
@@ -1214,7 +1241,7 @@ impl NovaGenerator {
             scorer.model_id(),
             prefix.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",")
         );
-        let mut session = match scorer.begin(&prefix) {
+        let mut session = match self.begin_scorer_with_retry(scorer, &prefix, cancelled) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("[nova] 词库整句打分会话创建失败: {e}");
@@ -1596,16 +1623,39 @@ impl NovaGenerator {
             let timing = std::env::var_os("NOVA_DEBUG_TIMING").is_some();
             let t0 = std::time::Instant::now();
             let word_candidate_count = word_candidates.len();
-            let char_out = self.char_beam_inprocess(scorer, context, syllables, cancelled);
+            let mut char_out = self.char_beam_inprocess(scorer, context, syllables, cancelled);
             let t1 = std::time::Instant::now();
-            let word_out = self.rank_word_candidates_inprocess(
+            let mut word_out = self.rank_word_candidates_inprocess(
                 scorer,
                 context,
-                word_candidates,
+                word_candidates.clone(),
                 syllables,
                 cancelled,
             );
             let t2 = std::time::Instant::now();
+            // tree_lm 可能在打分中途撞到节点上限：append 失败后两条路径都会返回空。
+            // 这时清树再从零算一次，避免整句概率变成 0%、用户要退格碰运气才恢复。
+            // 取消时不重试：新击键已经到来，旧帧的结果本来就要丢弃。
+            if !cancelled()
+                && word_candidate_count > 0
+                && (char_out.is_empty() || word_out.is_empty())
+            {
+                eprintln!(
+                    "[nova] 整句打分为空（char={} word={}），reset 后重试一次",
+                    char_out.len(),
+                    word_out.len()
+                );
+                scorer.reset();
+                self.clear_beam_reuse();
+                char_out = self.char_beam_inprocess(scorer, context, syllables, cancelled);
+                word_out = self.rank_word_candidates_inprocess(
+                    scorer,
+                    context,
+                    word_candidates,
+                    syllables,
+                    cancelled,
+                );
+            }
             if timing {
                 eprintln!(
                     "[nova:time] syllables={} char_beam={:.1}ms word_rank={:.1}ms candidates={}",
@@ -1812,7 +1862,7 @@ impl NovaGenerator {
         );
         // begin 可能因前缀树容量不足而 truncate + epoch++，必须在 begin 之后再读 epoch，
         // 否则会拿旧纪元的节点句柄去读已经被回收的 KV。
-        let mut session = match scorer.begin(&base) {
+        let mut session = match self.begin_scorer_with_retry(scorer, &base, cancelled) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("[nova] 进程内打分会话创建失败: {e}");
@@ -2297,7 +2347,8 @@ impl NovaScheduler {
 
     /// 一条输入结束（上屏 / 取消 / 删空）时只清结果缓存与增量索引。
     /// 不能直接调 `scorer.reset()`：tree_lm 的持久任务可能还在跑，reset 会让
-    /// 它手里的节点句柄失效并崩溃。前缀树的回收统一由 worker 在 `begin` 时按 cap 触发。
+    /// 它手里的节点句柄失效并崩溃。前缀树的回收走 worker 队列（见 `reset_tree_async`），
+    /// 或在 `begin` 时按余量触发。
     pub fn reset_for_new_sentence(&self) {
         self.clear_cache();
         self.inner.generator.clear_beam_reuse();
@@ -2311,6 +2362,13 @@ impl NovaScheduler {
             return;
         }
         let _ = reply_rx.recv_timeout(Duration::from_secs(5));
+    }
+
+    /// 非阻塞版本：上屏 / 取消时从按键线程调用，把清树排到 worker 队尾即可，
+    /// 不等待在途生成结束（worker 自己会在当前任务完成后处理 Reset）。
+    pub fn reset_tree_async(&self) {
+        let (reply_tx, _reply_rx) = mpsc::channel();
+        let _ = self.tx.send(NovaMessage::Reset(reply_tx));
     }
 
     /// 提交一次整句生成；命中缓存时直接返回结果，否则返回 `None` 并在后台计算。
