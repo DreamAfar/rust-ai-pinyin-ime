@@ -149,10 +149,6 @@ targets:
       - path: Resources/nova-1-gpt2.gguf
         optional: true
         buildPhase: resources
-      # 裁剪 148 张量版：iOS 键盘的 12 层 GPT-2 走 llama.cpp 加载这份（llama 不认 ent/seg 辅助头）。
-      - path: Resources/nova-1-gpt2-stripped.gguf
-        optional: true
-        buildPhase: resources
     preBuildScripts:
       # 两样都由 scripts/build-rust.sh 生成。缺了给一句看得懂的错误，而不是链接或拷贝资源时的报错
       - name: 检查 Rust 引擎和词库

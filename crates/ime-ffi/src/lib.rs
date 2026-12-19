@@ -1079,19 +1079,12 @@ impl ImeEngine {
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
-        // iOS 键盘扩展内存上限约 177 MiB：完整 12 层 GPT-2 走 tree_lm 会顶爆（即使把
-        // cap 降到 1024 仍复现「一呼出就切回系统输入法」）。改用之前真机验证可用的
-        // llama.cpp + 裁剪版模型（bundle 里的 nova-1-gpt2-stripped.gguf）。
-        // Lite 与 PC 的行为不变，仍优先 tree_lm。
-        let ios_full_gpt2 = cfg!(target_os = "ios")
-            && model_path.file_name().and_then(|n| n.to_str()) == Some("nova-1-gpt2.gguf");
-        let tree_disabled = requested == "llama" || ios_full_gpt2;
         // 记录 tree_lm 失败原因：若 llama.cpp 回退也失败，把两段错误一起返回，
         // 便于从 trace.log 的 nova.loadFailed 一眼看出是垫片缺失还是模型张量不兼容。
         #[allow(unused_mut)]
         let mut tree_err: Option<String> = None;
         #[cfg(feature = "nova-tree")]
-        if !tree_disabled {
+        if requested != "llama" {
             // tree_lm 的 KV 缓存按 `2 * 层数 * kv_dim * cap * 2B` 一次性分配：
             // 12 层 GPT-2 在 PC 默认的 cap=4096 下约占 144 MiB，iOS 键盘扩展（上限约 177 MiB）
             // 加载后必然被 Jetsam 杀掉，表现就是「一呼出键盘就切回系统输入法」。
