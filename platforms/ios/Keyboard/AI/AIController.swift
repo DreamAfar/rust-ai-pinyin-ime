@@ -60,6 +60,8 @@ final class AIController {
     private var novaRetryNotBefore: Date?
     private var novaRetryCount = 0
     private var novaLastFailureReason: String?
+    /// GPT-2 失败并降级到 Lite 时保留第一段失败原因（加载成功后不清掉，便于界面直接看到）
+    private var novaFallbackReason: String?
     /// 冷启动或从后台重载本地模型时，等待键盘滑入动画与 InputUI 握手完成后再启动加载（秒）
     private let coldLocalLoadDelay: TimeInterval
     /// 首次自动重试延迟，测试可注入（真机 1 秒）
@@ -472,12 +474,14 @@ final class AIController {
         let next = index + 1
         if next < chain.count {
             let nextModel = chain[next]
+            novaFallbackReason = "\(failedModel.tileTitle)：\(failure.traceReason)"
             KeyboardTrace.event("nova.fallback", "from=\(failedModel.id) to=\(nextModel.id) reason=\(failure.traceReason)")
             tryNovaCandidate(chain, index: next, preferred: preferred, engine: engine,
                              generation: generation, initialDelay: 0)
             return
         }
         novaFallbackFromID = nil
+        novaFallbackReason = "\(failedModel.tileTitle)：\(failure.traceReason)"
         novaState = failure.finalState
         KeyboardTrace.event("nova.off", "model=\(failedModel.id) reason=\(failure.traceReason)")
         // 文件缺失重试也没用；内存不足和加载失败都安排一次自动重试。
@@ -666,15 +670,16 @@ final class AIController {
             switch novaState {
             case .loaded:
                 if active.id != preferred.id {
-                    return "AI 选词 · \(active.shortTitle)（已从 \(preferred.tileTitle) 回退）"
+                    return "AI 选词 · \(active.shortTitle)（已从 \(preferred.tileTitle) 回退）\(Self.shortReason(novaFallbackReason))"
                 }
                 return "AI 选词 · \(active.shortTitle)（进程内）"
             case .loading: return "正在加载 \(active.shortTitle)…"
             case .missing: return "\(preferred.shortTitle) 模型未内置，AI 选词已关闭"
             case .failed:
+                let reason = Self.shortReason(novaLastFailureReason ?? novaFallbackReason)
                 return novaRetryNotBefore != nil
-                    ? "\(active.shortTitle) 加载失败，正在恢复…"
-                    : "\(active.shortTitle) 加载失败，AI 选词已关闭"
+                    ? "\(active.shortTitle) 加载失败，正在恢复…\(reason)"
+                    : "\(active.shortTitle) 加载失败，AI 选词已关闭\(reason)"
             case .skippedLowMemory:
                 return novaRetryNotBefore != nil ? "内存不足，正在恢复…" : "内存不足，AI 选词已关闭"
             case .idle:
@@ -683,6 +688,14 @@ final class AIController {
                 return "\(preferred.shortTitle) 未加载"
             }
         }
+    }
+
+    /// 状态栏里只放一小段失败原因，避免把整行撑爆；完整原因仍在 trace.log。
+    private static func shortReason(_ reason: String?) -> String {
+        guard let reason, !reason.isEmpty else { return "" }
+        let oneLine = reason.replacingOccurrences(of: "\n", with: " ")
+        let short = oneLine.count > 80 ? String(oneLine.prefix(80)) + "…" : oneLine
+        return " [\(short)]"
     }
 
     private func statusChanged() {
