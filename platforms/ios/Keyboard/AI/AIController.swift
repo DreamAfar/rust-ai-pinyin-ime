@@ -225,9 +225,6 @@ final class AIController {
             localLoader.keyboardWillAppear()
             scheduleLocalLoad(localModelURL(newSettings), into: engine, deferIfCold: deferColdLocalLoad)
         case .nova:
-            // 先让 Swift 以 RTLD_GLOBAL 加载 AIPinyinAux.framework，Rust 侧 tree_lm 只从全局符号表
-            // 解析 nova_tree_*，不再自己 dlopen 框架（后者在键盘冷启动时会导致系统切输入法）。
-            AuxBridgeLoader.preloadNativeSymbols()
             // Nova 与 Apple 宿主选词器互斥；整句生成走的逐字 beam 不用候选重排回调。
             engine.onChoiceRequest = nil
             chooser.cancel()
@@ -413,7 +410,11 @@ final class AIController {
                 DispatchQueue.global(qos: .userInitiated).async {
                     guard let engine = engineBox.engine else { return }
                     do {
-                        // beamWidth 传 0：Rust 默认 20（与 PC 统一，保证两端候选一致）。
+                        // 先让 Swift 以 RTLD_GLOBAL 加载 AIPinyinAux.framework，Rust 侧 tree_lm
+                        // 只从全局符号表解析 nova_tree_*，不再自己 dlopen。
+                        // 这里已经在后台队列，避免 dlopen 阻塞主线程触发键盘看门狗。
+                        AuxBridgeLoader.preloadNativeSymbols()
+                        // beamWidth 传 0：Rust 按平台取默认（iOS 8 / PC 20）。
                         let start = KeyboardTrace.now
                         if engine.isNovaLoaded { engine.unloadNovaModel() }
                         try engine.loadNovaModel(model: urls.model, charmap: urls.charmap, beamWidth: 0)
