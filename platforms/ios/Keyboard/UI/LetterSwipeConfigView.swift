@@ -216,9 +216,11 @@ final class LetterSwipeConfigView: UIView {
     /// 其余区域（键区）交回下面的主键盘，用户才能点字母键选中要配置的键。
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard !isHidden, alpha > 0 else { return nil }
+        // 顺序至关重要：列表必须排在遮罩前面。遮罩覆盖整块键区（含列表所在区域），
+        // 若先命中遮罩，列表上的触摸全被它吃掉——表现为「列表看得到但滚不动、点不选」。
         let interactive: [UIView] = editingDirection == nil
             ? [upButton, downButton, saveButton, finishButton]
-            : [upButton, downButton, saveButton, finishButton, dimView, listContainer]
+            : [listContainer, upButton, downButton, saveButton, finishButton, dimView]
         for view in interactive {
             let local = convert(point, to: view)
             if view.bounds.contains(local), let hit = view.hitTest(local, with: event) {
