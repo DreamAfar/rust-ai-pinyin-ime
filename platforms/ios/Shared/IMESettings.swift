@@ -28,6 +28,100 @@ struct IMESettings: Codable, Equatable {
         }
     }
 
+    /// 一个动作：字母键上划/下划、空格扇形菜单的格子都用它表示。
+    /// 目前只有扇形菜单用到（上划/下划绑定推迟到后续阶段）；这里先落全表，
+    /// 让扇形动作表能存进 settings.json 且逐字段容错。
+    enum SwipeAction: String, Codable, CaseIterable {
+        case none
+        case numbersAndSymbols
+        case commitFirstCandidate
+        case backspace
+        case newline
+        case returnKey
+        case symbolPage
+        case numberPage
+        case toggleLanguage
+        case voiceInput
+        case phrases
+        case clipboard
+        case clearComposition
+        case selectAll
+        case copy
+        case paste
+        case cut
+        case quickSettings
+
+        /// 扇形可选的十格动作：去掉「无」和「数字与符号」（扇形一格只有一个动作，这两样没有落点）。
+        static var fanOptions: [Self] {
+            allCases.filter { $0 != .none && $0 != .numbersAndSymbols }
+        }
+
+        /// 出厂十格（内圈五格在前）：剪切/复制/粘贴/全选/快捷设置，
+        /// 外圈 上屏首选/常用语/剪贴板/符号页/中英切换。
+        static let defaultFanActions: [Self] = [
+            .cut, .copy, .paste, .selectAll, .quickSettings,
+            .commitFirstCandidate, .phrases, .clipboard, .symbolPage, .toggleLanguage,
+        ]
+
+        /// 校验一整份扇形动作表：长度十格、每格都是扇形可选动作；坏表返回 nil 让调用方回退出厂值。
+        static func normalizedFanActions(_ raw: [String]) -> [Self]? {
+            guard raw.count == defaultFanActions.count else { return nil }
+            var result: [Self] = []
+            for id in raw {
+                guard let action = Self(rawValue: id), fanOptions.contains(action) else { return nil }
+                result.append(action)
+            }
+            return result
+        }
+
+        var title: String {
+            switch self {
+            case .none: return "无"
+            case .numbersAndSymbols: return "数字与符号"
+            case .commitFirstCandidate: return "上屏首选"
+            case .backspace: return "退格"
+            case .newline: return "换行"
+            case .returnKey: return "回车"
+            case .symbolPage: return "切换到符号页"
+            case .numberPage: return "切换到数字页"
+            case .toggleLanguage: return "中英切换"
+            case .voiceInput: return "语音输入"
+            case .phrases: return "常用语"
+            case .clipboard: return "剪贴板"
+            case .clearComposition: return "清空编码"
+            case .selectAll: return "全选"
+            case .copy: return "复制选中内容"
+            case .paste: return "粘贴"
+            case .cut: return "剪切选中内容"
+            case .quickSettings: return "打开快捷设置"
+            }
+        }
+
+        /// 扇形格子上的短标题（键帽放不下长标题）；nil 表示该动作不在扇形里显示
+        var shortTitle: String? {
+            switch self {
+            case .none: return nil
+            case .numbersAndSymbols: return nil
+            case .commitFirstCandidate: return "首选"
+            case .backspace: return "退格"
+            case .newline: return "换行"
+            case .returnKey: return "回车"
+            case .symbolPage: return "符号"
+            case .numberPage: return "123"
+            case .toggleLanguage: return "中英"
+            case .voiceInput: return "语音"
+            case .phrases: return "常用语"
+            case .clipboard: return "剪贴板"
+            case .clearComposition: return "清空"
+            case .selectAll: return "全选"
+            case .copy: return "复制"
+            case .paste: return "粘贴"
+            case .cut: return "剪切"
+            case .quickSettings: return "设置"
+            }
+        }
+    }
+
     /// 离线语音识别用哪条路线
     enum VoiceASRMode: String, Codable, CaseIterable {
         /// Apple 系统离线语音（iOS 26 SpeechTranscriber 优先，DictationTranscriber 回退）：
@@ -125,6 +219,17 @@ struct IMESettings: Codable, Equatable {
     /// 使用端侧模型最小改动整理语音结果（支持 Apple 智能或已下载的本地千问模型）
     var voicePolish = false
 
+    /// 空格键弧形上滑弹出扇形菜单（内圈五格 + 外圈五格）
+    var spaceArcFanEnabled = true
+    /// 扇形十格各绑什么动作（内圈五格在前）；坏表由 init(from:) 回退出厂值
+    var spaceArcFanActions: [SwipeAction] = SwipeAction.defaultFanActions
+    /// 扇形格子底色不透明度（0–100）
+    var spaceArcFanBackgroundPercent = 80
+    /// 工具栏显示剪贴板按钮
+    var toolbarClipboard = true
+    /// 工具栏显示常用语按钮
+    var toolbarPhrase = true
+
     init() {}
 
     /// 逐个字段解码：缺了的键、读不懂的值（比如新版本才有的 aiMode）只让那一个字段回到默认值，
@@ -147,6 +252,16 @@ struct IMESettings: Codable, Equatable {
         voiceInput = c.value(.voiceInput) ?? d.voiceInput
         voiceASRMode = c.value(.voiceASRMode) ?? d.voiceASRMode
         voicePolish = c.value(.voicePolish) ?? d.voicePolish
+        spaceArcFanEnabled = c.value(.spaceArcFanEnabled) ?? d.spaceArcFanEnabled
+        // 动作表是字符串数组，先按 rawValue 解码再校验十格；坏表只回退这一项
+        if let raw: [String] = c.value(.spaceArcFanActions), let fan = SwipeAction.normalizedFanActions(raw) {
+            spaceArcFanActions = fan
+        } else {
+            spaceArcFanActions = d.spaceArcFanActions
+        }
+        spaceArcFanBackgroundPercent = c.value(.spaceArcFanBackgroundPercent) ?? d.spaceArcFanBackgroundPercent
+        toolbarClipboard = c.value(.toolbarClipboard) ?? d.toolbarClipboard
+        toolbarPhrase = c.value(.toolbarPhrase) ?? d.toolbarPhrase
     }
 
     static func load() -> IMESettings {

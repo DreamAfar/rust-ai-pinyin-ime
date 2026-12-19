@@ -494,6 +494,16 @@ struct KeyboardTouchTracker {
         var trackpadActivated = false
         var trackpadEnded = false
         var trackpadCursorDelta = 0
+        /// 空格弧滑：本帧确认左右手方向，调用方据此弹菜单
+        var arcFanActivatedSide: SpaceArcFanSide? = nil
+        /// 空格弧滑进行中的触点（命中与高亮用）
+        var arcFanPoint: CGPoint? = nil
+        /// 空格弧滑起手点（横屏据此定圆心）
+        var arcFanStart: CGPoint? = nil
+        /// 空格弧滑当前方向（每帧带，调用方据此重画）
+        var arcFanActiveSide: SpaceArcFanSide? = nil
+        /// 空格弧滑抬手：调用方据此执行命中格动作并收起菜单
+        var arcFanEndedSide: SpaceArcFanSide? = nil
     }
 
     private struct TrackedTouch {
@@ -502,12 +512,20 @@ struct KeyboardTouchTracker {
         var lastPoint: CGPoint
         var isSwipedUp: Bool
         var consumed: Bool
+        /// 空格弧滑判向状态（连续同号帧确认）
+        var arcFanResolver = SpaceArcFanResolver()
+        /// 扇形菜单已弹出的方向
+        var arcFanSide: SpaceArcFanSide? = nil
     }
 
     var specs: [KeySpec] = []
     var frames: [KeyboardGeometry.KeyFrame] = []
     /// 触控板每步横向滑动阈值（pt）
     var trackpadStepWidth: CGFloat = KeyboardTouchTracker.defaultTrackpadStepWidth
+    /// 空格弧滑是否启用（关闭后空格上滑交还原有手势）
+    var arcFanEnabled = false
+    /// 弧滑起手判向所需位移（pt），由视图按键盘高度传入
+    var arcFanActivationDistance: CGFloat = 44
     private var tracked: [AnyHashable: TrackedTouch] = [:]
     private var pendingSpaceTrackpadID: AnyHashable?
     private var activeTrackpadTouchID: AnyHashable?
@@ -654,14 +672,57 @@ struct KeyboardTouchTracker {
         guard var state = tracked[id], !state.consumed else { return out }
         state.lastPoint = point
         tracked[id] = state
+        if let fanSide = state.arcFanSide {
+            out.arcFanActiveSide = fanSide
+            out.arcFanPoint = point
+            out.arcFanStart = state.anchorPoint
+            return out
+        }
         let spec = specs[state.keyIndex]
         if spec.action == .globe {
             out.forwardGlobe = true
             return out
         }
         if id == pendingSpaceTrackpadID {
-            let dx = abs(point.x - state.anchorPoint.x)
-            let dy = abs(point.y - state.anchorPoint.y)
+            let rawDx = point.x - state.anchorPoint.x
+            let rawDy = point.y - state.anchorPoint.y
+            // 空格弧滑：按住空格往上带弧度划弹扇形菜单。
+            // 判向交给 resolver：滑够 0.2h、弦横向偏离连续三帧同号才认。
+            // 方向没定之前不弹菜单，也不能被下面「上滑过大就取消」拦掉。
+            // 只要有向上分量就喂给 resolver（含纯上滑，让它自己判横向偏移）
+            if arcFanEnabled, -rawDy > 0 {
+                if let side = state.arcFanResolver.resolve(
+                    start: state.anchorPoint, current: point,
+                    activationDistance: arcFanActivationDistance) {
+                    // 方向确认：归扇形菜单，不再进触控板 / 不再输入空格
+                    state.arcFanSide = side
+                    state.consumed = true
+                    tracked[id] = state
+                    pendingSpaceTrackpadID = nil
+                    out.cancelSpaceTrackpad = true
+                    out.hidePreview = true
+                    out.arcFanActivatedSide = side
+                    out.arcFanActiveSide = side
+                    out.arcFanPoint = point
+                    out.arcFanStart = state.anchorPoint
+                    return out
+                }
+                if state.arcFanResolver.isPending {
+                    // 还在攒方向：停长按计时器但保留 pending，后续帧继续喂 resolver
+                    tracked[id] = state
+                    out.cancelSpaceTrackpad = true
+                    return out
+                }
+            }
+            // 扇形已弹出：每帧上报当前方向/触点，供视图高亮命中格
+            if let fanSide = state.arcFanSide {
+                out.arcFanActiveSide = fanSide
+                out.arcFanPoint = point
+                out.arcFanStart = state.anchorPoint
+                return out
+            }
+            let dx = abs(rawDx)
+            let dy = abs(rawDy)
             if dx > Self.trackpadCancelDistanceX || dy > Self.trackpadCancelDistanceY {
                 pendingSpaceTrackpadID = nil
                 out.cancelSpaceTrackpad = true
@@ -727,9 +788,16 @@ struct KeyboardTouchTracker {
         guard let state = tracked.removeValue(forKey: id) else { return out }
         let spec = specs[state.keyIndex]
         if spec.action == .backspace { out.stopBackspaceRepeat = true }
-        if spec.action == .globe {
+        if let fanSide = state.arcFanSide {
+            // 弧滑抬手：执行命中格动作（由视图算）并收起菜单；这次不输入空格
+            out.arcFanEndedSide = fanSide
+            out.arcFanPoint = state.lastPoint
+            out.arcFanStart = state.anchorPoint
+            out.hidePreview = true
+        } else if spec.action == .globe {
             out.forwardGlobe = true
-        } else if trigger, !state.consumed {
+        } else if trigger, !state.consumed, !state.arcFanResolver.isPending {
+            // 判向进行到一半就抬手：别把这次触摸当空格上屏
             out.triggered.append(effectiveAction(for: state))
         }
         if !tracked.values.contains(where: { (specs[$0.keyIndex].showsPreview || $0.isSwipedUp) && !$0.consumed }) {

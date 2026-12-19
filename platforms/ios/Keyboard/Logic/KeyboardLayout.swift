@@ -29,6 +29,43 @@ enum KeyAction: Equatable {
     case globe
     case toggleLanguage
     case page(KeyboardPage)
+    /// 以下为扇形菜单动作（部分依赖更完整的基础设施，VC 里按能力降级处理）
+    case newline
+    case commitFirstCandidate
+    case clearComposition
+    case selectAll
+    case copy
+    case cut
+    case paste
+    case voiceInput
+    case phrases
+    case clipboard
+    case quickSettings
+}
+
+/// 扇形菜单动作 → 按键动作。放在键盘 target 里：KeyAction 只有键盘用得到。
+extension IMESettings.SwipeAction {
+    var keyAction: KeyAction? {
+        switch self {
+        case .none, .numbersAndSymbols: return nil
+        case .commitFirstCandidate: return .commitFirstCandidate
+        case .backspace: return .backspace
+        case .newline: return .newline
+        case .returnKey: return .returnKey
+        case .symbolPage: return .page(.symbols)
+        case .numberPage: return .page(.numbers)
+        case .toggleLanguage: return .toggleLanguage
+        case .voiceInput: return .voiceInput
+        case .phrases: return .phrases
+        case .clipboard: return .clipboard
+        case .clearComposition: return .clearComposition
+        case .selectAll: return .selectAll
+        case .copy: return .copy
+        case .paste: return .paste
+        case .cut: return .cut
+        case .quickSettings: return .quickSettings
+        }
+    }
 }
 
 /// 键宽：unit 是「一个字母键宽」的倍数；flexible 平分这一行剩下的宽度

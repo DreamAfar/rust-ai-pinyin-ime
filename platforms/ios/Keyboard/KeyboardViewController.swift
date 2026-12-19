@@ -32,6 +32,8 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private var voiceStorage: VoiceInputController?
+    /// 剪贴板历史存在键盘自己的容器里
+    private let clipboardStore = ClipboardStore()
     private lazy var voicePolisher: VoicePolishing = FallbackVoicePolisher(
         apple: AppleVoicePolisher(),
         local: LocalLLMVoicePolisher(preferredModelID: { [weak self] in
@@ -229,6 +231,12 @@ final class KeyboardViewController: UIInputViewController {
             grid.delegate = self
         }
         rootView.onCreateSymbolPanel = { [weak self] panel in
+            panel.delegate = self
+        }
+        rootView.onCreateClipboardPanel = { [weak self] panel in
+            panel.delegate = self
+        }
+        rootView.onCreatePhrasePanel = { [weak self] panel in
             panel.delegate = self
         }
         rootView.onCreateSettingsPanel = { [weak self] panel in
@@ -778,6 +786,8 @@ final class KeyboardViewController: UIInputViewController {
         config.nineKey = nineKey
         config.t9SideRailMode = t9RailMode
         config.isComposing = composing
+        config.arcFanEnabled = settings.spaceArcFanEnabled
+        config.arcFanActions = settings.spaceArcFanActions
         rootView.keyboard.apply(config)
 
         rootView.isComposing = composing
@@ -1053,7 +1063,91 @@ extension KeyboardViewController: KeyboardViewDelegate {
             render()
         case .globe:
             break
+        case .newline:
+            input.typeLiteral("\n")
+        case .commitFirstCandidate:
+            if !input.pager.candidates.isEmpty { pickCandidate(at: 0) }
+        case .clearComposition:
+            _ = input.clearComposition()
+            render()
+        case .paste:
+            // 剪贴板文字原样上屏；需要完全访问，读不到就静默跳过
+            if let text = UIPasteboard.general.string, !text.isEmpty {
+                input.typeLiteral(text)
+                render()
+            }
+        case .selectAll, .copy, .cut:
+            // 依赖完整的选区/完全访问基础设施，当前分支尚未迁移：占位不动作
+            break
+        case .voiceInput:
+            // 复用工具栏的语音开关
+            rootView.toolbar.onToggleVoice?()
+        case .quickSettings:
+            setSettingsExpanded(!rootView.isSettingsExpanded)
+        case .phrases:
+            toggleToolPanel(.phrase)
+        case .clipboard:
+            toggleToolPanel(.clipboard)
         }
+    }
+
+
+    // MARK: - 工具面板（剪贴板 / 常用语）
+
+    private func toggleToolPanel(_ panel: KeyboardToolPanel) {
+        setSettingsExpanded(false)
+        if rootView.toolPanel == panel {
+            rootView.toolPanel = nil
+            render()
+            return
+        }
+        rootView.toolPanel = panel
+        switch panel {
+        case .clipboard: refreshClipboardPanel()
+        case .phrase: refreshPhrasePanel()
+        }
+        render()
+    }
+
+    /// 打开面板时读一次系统剪贴板（iOS 不允许键盘后台监听，读一次弹一次「允许粘贴」）
+    private func refreshClipboardPanel() {
+        var hint: String?
+        if clipboardStore.ingestPasteboard() == .empty {
+            hint = "剪贴板里没有文字\n若刚才点了「不允许粘贴」，重新打开面板再允许一次"
+        }
+        rootView.clipboardPanel.apply(.init(
+            entries: clipboardStore.entries,
+            landscape: rootView.landscape,
+            hint: hint
+        ))
+    }
+
+    private func refreshPhrasePanel() {
+        rootView.phrasePanel.apply(.init(
+            phrases: PhraseStore.loadForKeyboard(overrideURL: EngineFactory.phrasesOverrideURL),
+            landscape: rootView.landscape
+        ))
+    }
+
+    /// 面板里点了一条文字：原样上屏（不走标点全半角转换）
+    private func insertPanelText(_ text: String) {
+        guard !text.isEmpty else { return }
+        input.typeLiteral(text)
+        render()
+    }
+
+    // MARK: - 空格弧滑扇形菜单
+
+    func keyboardView(_ keyboardView: KeyboardView, didSelectArcFanAction action: IMESettings.SwipeAction) {
+        ensureSettingsLoaded()
+        feedback.keyDown()
+        if let keyAction = action.keyAction {
+            self.keyboardView(keyboardView, didTrigger: keyAction)
+        }
+    }
+
+    func keyboardViewDidChangeArcFanCell(_ keyboardView: KeyboardView) {
+        feedback.keyDown()
     }
 
     func keyboardViewDidTouchDownKey(_ keyboardView: KeyboardView) {
@@ -1301,6 +1395,62 @@ extension KeyboardViewController: SymbolPanelDelegate {
 
     func symbolPanelDidTouchDown(_ panel: SymbolPanelView) {
         ensureSettingsLoaded()
+        feedback.keyDown()
+    }
+}
+
+// MARK: - 剪贴板面板
+
+extension KeyboardViewController: ClipboardPanelDelegate {
+    func clipboardPanel(_ panel: ClipboardPanelView, didSelect text: String) {
+        // 面板只占按键区，上屏后不收起：连续粘贴几条更顺手
+        insertPanelText(text)
+    }
+
+    func clipboardPanel(_ panel: ClipboardPanelView, didDelete id: UUID) {
+        guard clipboardStore.remove(id: id) else { return }
+        refreshClipboardPanel()
+    }
+
+    func clipboardPanel(_ panel: ClipboardPanelView, didTogglePin id: UUID) {
+        clipboardStore.togglePin(id: id)
+        refreshClipboardPanel()
+    }
+
+    func clipboardPanelDidTapClear(_ panel: ClipboardPanelView) {
+        guard clipboardStore.removeAll() else { return }
+        refreshClipboardPanel()
+    }
+
+    func clipboardPanelDidTouchDown(_ panel: ClipboardPanelView) {
+        feedback.keyDown()
+    }
+}
+
+// MARK: - 常用语面板
+
+extension KeyboardViewController: PhrasePanelDelegate {
+    func phrasePanel(_ panel: PhrasePanelView, didSelect phrase: Phrase) {
+        // 隐私别名只影响显示，上屏仍用正文
+        insertPanelText(phrase.text)
+    }
+
+    func phrasePanel(_ panel: PhrasePanelView, didDelete phrase: Phrase) {
+        let phrases = PhraseStore.loadForKeyboard(overrideURL: EngineFactory.phrasesOverrideURL)
+        let remaining = phrases.filter { $0.id != phrase.id }
+        _ = PhraseStore.saveFromKeyboard(remaining, overrideURL: EngineFactory.phrasesOverrideURL)
+        refreshPhrasePanel()
+    }
+
+    func phrasePanel(_ panel: PhrasePanelView, didTapEdit phrase: Phrase) {
+        // 编辑栏尚未迁移：占位不动作，编辑走 App 侧
+    }
+
+    func phrasePanelDidTapAdd(_ panel: PhrasePanelView) {
+        // 新增栏尚未迁移：占位不动作，编辑走 App 侧
+    }
+
+    func phrasePanelDidTouchDown(_ panel: PhrasePanelView) {
         feedback.keyDown()
     }
 }

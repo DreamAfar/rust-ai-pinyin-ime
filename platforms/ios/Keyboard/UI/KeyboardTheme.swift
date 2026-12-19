@@ -37,6 +37,12 @@ enum KeyboardTheme {
     static let panelCardPressed = dynamic(light: rgb(198, 202, 212), dark: rgb(96, 98, 106))
     static let panelAccentFill = dynamic(light: rgb(0, 122, 255, 0.13), dark: rgb(10, 132, 255, 0.24))
     static let panelAccentBorder = dynamic(light: rgb(0, 122, 255, 0.55), dark: rgb(100, 170, 255, 0.65))
+    /// 删除待二次确认时的卡片底色（浅红，和红色按钮呼应）
+    static let destructiveSoft = dynamic(light: rgb(255, 59, 48, 0.13), dark: rgb(255, 69, 58, 0.24))
+    /// 扇形菜单顶部状态胶囊底色（用不透明色，盖在候选文字上不透出来）
+    static let arcFanStatusFill = dynamic(light: rgb(230, 240, 255), dark: rgb(34, 56, 96))
+    /// 扇形菜单未高亮格的底色
+    static let arcFanCell = dynamic(light: .white, dark: rgb(70, 70, 74))
     /// 折叠屏展开态左右分离键盘的半区托盘底色
     static let splitBankPlate = dynamic(light: rgb(210, 213, 222, 0.78), dark: rgb(46, 46, 50, 0.88))
     /// 九宫格左侧竖条（标点/音节筛选）与展开态候选面板底色

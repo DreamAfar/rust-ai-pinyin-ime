@@ -5,6 +5,12 @@ import UIKit
 ///
 /// 从上到下：音节栏 + 候选栏（输入中）或工具条（空闲），下面是按键区；展开候选时网格盖住按键区。
 /// 子视图全部手动排布，首帧快；只有决定键盘高度的那个隐形视图用 Auto Layout（见 updateHeight）。
+/// 工具栏上可切换的工具面板
+enum KeyboardToolPanel: Equatable {
+    case clipboard
+    case phrase
+}
+
 final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     let toolbar = IdleToolbarView()
     let keyboard = KeyboardView()
@@ -19,6 +25,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     private(set) var settingsPanelIfLoaded: QuickSettingsPanelView?
     private(set) var voicePanelIfLoaded: VoiceInputPanelView?
     private(set) var t9CandidatePanelIfLoaded: T9CandidatePanelView?
+    private(set) var clipboardPanelIfLoaded: ClipboardPanelView?
+    private(set) var phrasePanelIfLoaded: PhrasePanelView?
 
     var onCreateStrip: ((CompositionStripView) -> Void)?
     var onCreateBar: ((CandidateBarView) -> Void)?
@@ -27,6 +35,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     var onCreateSettingsPanel: ((QuickSettingsPanelView) -> Void)?
     var onCreateVoicePanel: ((VoiceInputPanelView) -> Void)?
     var onCreateT9CandidatePanel: ((T9CandidatePanelView) -> Void)?
+    var onCreateClipboardPanel: ((ClipboardPanelView) -> Void)?
+    var onCreatePhrasePanel: ((PhrasePanelView) -> Void)?
 
     var strip: CompositionStripView {
         if let existing = stripIfLoaded { return existing }
@@ -99,6 +109,28 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         return created
     }
 
+    var clipboardPanel: ClipboardPanelView {
+        if let existing = clipboardPanelIfLoaded { return existing }
+        let created = ClipboardPanelView()
+        created.isHidden = true
+        clipboardPanelIfLoaded = created
+        insertSubview(created, belowSubview: preview)
+        onCreateClipboardPanel?(created)
+        setNeedsLayout()
+        return created
+    }
+
+    var phrasePanel: PhrasePanelView {
+        if let existing = phrasePanelIfLoaded { return existing }
+        let created = PhrasePanelView()
+        created.isHidden = true
+        phrasePanelIfLoaded = created
+        insertSubview(created, belowSubview: preview)
+        onCreatePhrasePanel?(created)
+        setNeedsLayout()
+        return created
+    }
+
     /// 撑出键盘高度的隐形视图
     private let heightSpacer = UIView()
     private let heightConstraint: NSLayoutConstraint
@@ -116,6 +148,16 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             guard isGridExpanded != oldValue else { return }
             barIfLoaded?.setExpanded(isGridExpanded)
             updateVisibility()
+        }
+    }
+
+    /// 当前打开的工具面板（剪贴板 / 常用语）；只占按键区，工具栏保留
+    var toolPanel: KeyboardToolPanel? {
+        didSet {
+            guard toolPanel != oldValue else { return }
+            clipboardPanelIfLoaded?.isHidden = toolPanel != .clipboard
+            phrasePanelIfLoaded?.isHidden = toolPanel != .phrase
+            keyboard.isHidden = toolPanel != nil
         }
     }
 
@@ -261,6 +303,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         gridIfLoaded?.frame = keysFrame
         symbolPanelIfLoaded?.frame = isComposing ? keysFrame : bounds
         settingsPanelIfLoaded?.frame = keysFrame
+        clipboardPanelIfLoaded?.frame = keysFrame
+        phrasePanelIfLoaded?.frame = keysFrame
         // 语音输入以整块毛玻璃悬浮层覆盖整个键盘区（含顶栏与键区），底层实时键盘透出柔和虚化背景
         voicePanelIfLoaded?.frame = bounds
         toolbar.horizontalInset = barInset
@@ -269,6 +313,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         gridIfLoaded?.horizontalInset = barInset
         symbolPanelIfLoaded?.horizontalInset = barInset
         settingsPanelIfLoaded?.horizontalInset = barInset
+        clipboardPanelIfLoaded?.horizontalInset = barInset
+        phrasePanelIfLoaded?.horizontalInset = barInset
         voicePanelIfLoaded?.horizontalInset = barInset
         if unfoldedNineKey {
             keyboard.horizontalInset = 0

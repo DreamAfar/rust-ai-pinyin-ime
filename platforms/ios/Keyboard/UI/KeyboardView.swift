@@ -3,6 +3,10 @@ import UIKit
 protocol KeyboardViewDelegate: AnyObject {
     /// 键被触发（字母、字符、空格等在抬手时；上档、退格在按下时；退格按住会反复触发）
     func keyboardView(_ keyboardView: KeyboardView, didTrigger action: KeyAction)
+    /// 空格弧滑扇形菜单：抬手落在某一格，执行该格绑定的动作
+    func keyboardView(_ keyboardView: KeyboardView, didSelectArcFanAction action: IMESettings.SwipeAction)
+    /// 扇形菜单高亮格变化（换格才振一次）
+    func keyboardViewDidChangeArcFanCell(_ keyboardView: KeyboardView)
     /// 有键被按下（用于按键音、触感）
     func keyboardViewDidTouchDownKey(_ keyboardView: KeyboardView)
     /// 长按空格进入 / 退出触控板光标控制模式
@@ -16,6 +20,8 @@ protocol KeyboardViewDelegate: AnyObject {
 }
 
 extension KeyboardViewDelegate {
+    func keyboardView(_ keyboardView: KeyboardView, didSelectArcFanAction action: IMESettings.SwipeAction) {}
+    func keyboardViewDidChangeArcFanCell(_ keyboardView: KeyboardView) {}
     func keyboardView(_ keyboardView: KeyboardView, didChangeTrackpadActive active: Bool) {}
     func keyboardView(_ keyboardView: KeyboardView, didMoveCursorBy offset: Int) {}
     func keyboardView(_ keyboardView: KeyboardView, didSelectT9Punctuation symbol: String) {}
@@ -37,6 +43,10 @@ final class KeyboardView: UIView {
         var nineKey = false
         var t9SideRailMode: T9SideRailView.Mode = .empty
         var isComposing = false
+        /// 空格弧滑扇形菜单是否启用
+        var arcFanEnabled = false
+        /// 扇形两圈十格各绑什么动作（内圈五格在前）
+        var arcFanActions: [IMESettings.SwipeAction] = []
     }
 
     weak var delegate: KeyboardViewDelegate?
@@ -102,6 +112,17 @@ final class KeyboardView: UIView {
     private var spaceTrackpadTimer: Timer?
     private(set) var isTrackpadActive = false
 
+    /// 空格弧滑扇形菜单：遮罩与扇环都不吃触摸，铺到整个键盘。
+    private let arcFanDim = SpaceArcFanMenuView.makeDimView()
+    private lazy var arcFanMenu = SpaceArcFanMenuView()
+    private var arcFanGeometry: SpaceArcFanGeometry?
+    private var arcFanSide: SpaceArcFanSide?
+    private var arcFanHighlight: SpaceArcFanCell?
+    /// 按键区上方工具栏高度；扇形外半径扫到键盘顶边
+    var overlayTopInset: CGFloat = 0 {
+        didSet { if overlayTopInset != oldValue { setNeedsLayout() } }
+    }
+
     static let repeatDelay: TimeInterval = 0.45
     static let repeatInterval: TimeInterval = 0.08
     static let spaceTrackpadDelay: TimeInterval = 0.35
@@ -123,6 +144,10 @@ final class KeyboardView: UIView {
         globeButton.addTarget(self, action: #selector(globeButtonTouchEnd),
                               for: [.touchUpInside, .touchUpOutside, .touchCancel, .touchDragExit])
         addSubview(globeButton)
+        for view in [arcFanDim, arcFanMenu] {
+            view.isHidden = true
+            addSubview(view)
+        }
     }
 
     required init?(coder: NSCoder) {
@@ -146,6 +171,9 @@ final class KeyboardView: UIView {
         touchTracker.trackpadStepWidth = newConfig.isComposing
             ? Self.composingTrackpadStepWidth
             : KeyboardTouchTracker.defaultTrackpadStepWidth
+        // 空格弧滑：满十格动作表才允许弹菜单；判向位移随键盘高度走
+        touchTracker.arcFanEnabled = newConfig.arcFanEnabled && newConfig.arcFanActions.count == 10
+        touchTracker.arcFanActivationDistance = max(20, bounds.height * 0.2)
         if structuralRowsChanged {
             cancelAllTouches()
             if newConfig.nineKey {
@@ -273,6 +301,14 @@ final class KeyboardView: UIView {
             }
             keyFrames = KeyboardGeometry.layout(rows: rows, in: bounds, metrics: metrics)
         }
+        // 扇形遮罩/扇环向上铺到顶部工具栏：bounds 顶部扩到 -overlayTopInset
+        let overlayTop = max(0, overlayTopInset)
+        let overlayWidth = bounds.width
+        let overlayHeight = bounds.height + overlayTop
+        for view in [arcFanDim, arcFanMenu] {
+            view.bounds = CGRect(x: 0, y: -overlayTop, width: overlayWidth, height: overlayHeight)
+            view.center = CGPoint(x: overlayWidth / 2, y: (bounds.height - overlayTop) / 2)
+        }
         touchTracker.specs = specs
         touchTracker.frames = keyFrames
         for (i, frame) in keyFrames.enumerated() where i < keyViews.count {
@@ -398,6 +434,8 @@ final class KeyboardView: UIView {
             case .numbers: face.title = "123"
             case .symbols: face.title = config.chineseMode ? "符号" : "#+="
             }
+        default:
+            face.title = nil
         }
         return face
     }
@@ -423,6 +461,7 @@ final class KeyboardView: UIView {
             case .numbers: return "数字"
             case .symbols: return "符号"
             }
+        default: return nil
         }
     }
 
@@ -505,6 +544,7 @@ final class KeyboardView: UIView {
         if outcome.trackpadEnded {
             setTrackpadActive(false)
         }
+        applyArcFan(outcome)
         for action in outcome.triggered {
             delegate?.keyboardView(self, didTrigger: action)
         }
@@ -514,6 +554,71 @@ final class KeyboardView: UIView {
         } else if outcome.hidePreview {
             preview?.hide()
         }
+    }
+
+
+    // MARK: - 空格弧滑扇形菜单
+
+    /// 处理 TouchTracker 上报的弧滑事件：确认方向时弹菜单、移动时高亮命中格、抬手时执行动作。
+    private func applyArcFan(_ outcome: KeyboardTouchTracker.Outcome) {
+        let activated = outcome.arcFanActivatedSide != nil
+        if let side = outcome.arcFanActivatedSide,
+           let start = outcome.arcFanStart,
+           let geometry = SpaceArcFanGeometry.make(
+            viewWidth: bounds.width, viewHeight: bounds.height,
+            topInset: overlayTopInset, start: start) {
+            arcFanGeometry = geometry
+            arcFanSide = side
+            arcFanHighlight = nil
+            arcFanDim.isHidden = false
+            arcFanMenu.isHidden = false
+            bringSubviewToFront(arcFanDim)
+            bringSubviewToFront(arcFanMenu)
+            redrawArcFan()
+        }
+        guard let side = outcome.arcFanActiveSide ?? outcome.arcFanEndedSide,
+              let geometry = arcFanGeometry else {
+            if outcome.arcFanEndedSide != nil {
+                hideArcFan()
+            }
+            return
+        }
+        let point = outcome.arcFanPoint ?? .zero
+        let cell = SpaceArcFanLayout.cell(at: point, side: side, geometry: geometry)
+        if outcome.arcFanEndedSide != nil {
+            if let cell = cell {
+                let slot = cell.ring * SpaceArcFanLayout.cellsPerRing + cell.index
+                if slot < config.arcFanActions.count {
+                    delegate?.keyboardView(self, didSelectArcFanAction: config.arcFanActions[slot])
+                }
+            }
+            hideArcFan()
+            return
+        }
+        // 换格才振一次：同一格内移动不重复反馈
+        if cell != arcFanHighlight {
+            arcFanHighlight = cell
+            if cell != nil {
+                delegate?.keyboardViewDidChangeArcFanCell(self)
+            }
+        }
+        arcFanMenu.highlight(cell)
+    }
+
+    private func redrawArcFan() {
+        guard let geometry = arcFanGeometry, let side = arcFanSide else { return }
+        let titles = config.arcFanActions.map { $0.shortTitle ?? "" }
+        arcFanMenu.configure(side: side, geometry: geometry, titles: titles,
+                             backgroundAlpha: 0.8, highlighted: arcFanHighlight)
+    }
+
+    private func hideArcFan() {
+        arcFanGeometry = nil
+        arcFanSide = nil
+        arcFanHighlight = nil
+        arcFanDim.isHidden = true
+        arcFanMenu.isHidden = true
+        arcFanMenu.highlight(nil)
     }
 
     private func syncPressedStates() {
@@ -531,6 +636,7 @@ final class KeyboardView: UIView {
     private func cancelAllTouches() {
         stopRepeating()
         stopSpaceTrackpadTimer()
+        hideArcFan()
         touchTracker.cancelAll()
         setTrackpadActive(false)
         for i in 0..<keyViews.count {
