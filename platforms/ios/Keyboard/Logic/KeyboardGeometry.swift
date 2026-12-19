@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 
 /// 折叠屏姿态判定（不依赖 UIKit，便于单元测试覆盖各机型与姿态）
 enum KeyboardPosture {
@@ -476,6 +477,21 @@ struct KeyboardTouchTracker {
     /// 触控板模式下横向每滑动多少 pt 移动一格光标（空闲态逐字，组合态由 KeyboardView 放宽为按音节步进）
     static let defaultTrackpadStepWidth: CGFloat = 10
 
+    /// 删除键按住后横向滑多少 pt 进入「滑动删除」（不到这个位移仍算普通长按连删）
+    static let deleteSlideActivateDistance: CGFloat = 12
+    /// 滑动删除的基准灵敏度：每滑这么多 pt 删一个字。
+    /// 取 10pt 是因为删除键贴在右边缘，往右滑只有四十来 pt 的余量，太粗的话根本还不回几个字
+    static let deleteSlideStepWidth: CGFloat = 10
+    /// 删除键竖向滑多少（相对键高）触发上滑清空 / 下滑撤销
+    static let deleteVerticalActivateRatio: CGFloat = 0.45
+    /// 滑动速度对删除量的放大上限：同样一段位移，划得越快删得越多
+    static let deleteSlideMaxBoost: CGFloat = 2.5
+    /// 低于这个速度（pt/s）不加速，到这个速度吃满放大倍数
+    static let deleteSlideBoostStartSpeed: CGFloat = 500
+    static let deleteSlideBoostFullSpeed: CGFloat = 2200
+    /// 一次触摸事件里最多还原几个字。还原不加速，再加这道上限，避免手指一抖吐出好几个字
+    static let deleteSlideMaxRestorePerEvent = 2
+
     struct Preview: Equatable {
         let keyIndex: Int
         let action: KeyAction
@@ -489,6 +505,16 @@ struct KeyboardTouchTracker {
         var forwardGlobe = false
         var startBackspaceRepeat = false
         var stopBackspaceRepeat = false
+        /// 删除键横向滑动：正数还原（右滑）、负数删除（左滑），单位是字符
+        var deleteSteps = 0
+        /// 刚进入横向滑动删除（用于触感提示、停掉长按连删）
+        var deleteSlideBegan = false
+        /// 删除键上滑：清空拼音组合与输入框内容
+        var clearAll = false
+        /// 删除键下滑：撤销刚才删除 / 清空的内容
+        var undoAll = false
+        /// 删除手势结束（抬手），调用方据此结束撤销批次
+        var deleteSessionEnded = false
         var startSpaceTrackpad = false
         var cancelSpaceTrackpad = false
         var trackpadActivated = false
@@ -506,12 +532,28 @@ struct KeyboardTouchTracker {
         var arcFanEndedSide: SpaceArcFanSide? = nil
     }
 
+    /// 删除键按住后滑动的方向锁定：竖向一旦触发就锁住，直到抬手
+    private enum BackspaceSwipe: Equatable {
+        case none
+        case up
+        case down
+    }
+
     private struct TrackedTouch {
         var keyIndex: Int
         var anchorPoint: CGPoint
         var lastPoint: CGPoint
         var isSwipedUp: Bool
         var consumed: Bool
+        /// 删除键专用：是否已进入横向滑动删除
+        var deleteSliding = false
+        /// 删除键专用：竖向滑动的锁定状态
+        var deleteSwipe: BackspaceSwipe = .none
+        /// 滑动删除上一次采样的横坐标与时刻（算速度用）
+        var deleteLastX: CGFloat = 0
+        var deleteLastTime: TimeInterval?
+        /// 还没攒够一个字符的位移余量
+        var deleteRemainder: CGFloat = 0
         /// 空格弧滑判向状态（连续同号帧确认）
         var arcFanResolver = SpaceArcFanResolver()
         /// 扇形菜单已弹出的方向
@@ -546,6 +588,12 @@ struct KeyboardTouchTracker {
 
     var swipeUpCancelDistance: CGFloat {
         max(8, (swipeUpActivateDistance * 0.55).rounded())
+    }
+
+    /// 删除键上滑清空 / 下滑撤销的纵向阈值
+    var deleteVerticalActivateDistance: CGFloat {
+        let keyHeight = frames.first?.frame.height ?? 42
+        return max(16, (keyHeight * Self.deleteVerticalActivateRatio).rounded())
     }
 
     func keyIndex(at point: CGPoint) -> Int? {
@@ -651,7 +699,7 @@ struct KeyboardTouchTracker {
         return out
     }
 
-    mutating func move(id: AnyHashable, to point: CGPoint) -> Outcome {
+    mutating func move(id: AnyHashable, to point: CGPoint, at time: TimeInterval? = nil) -> Outcome {
         var out = Outcome()
         if id == activeTrackpadTouchID {
             let dx = point.x - trackpadLastX
@@ -669,15 +717,26 @@ struct KeyboardTouchTracker {
             return out
         }
         guard !isTrackpadActive else { return out }
-        guard var state = tracked[id], !state.consumed else { return out }
-        state.lastPoint = point
-        tracked[id] = state
+        guard var state = tracked[id] else { return out }
+        // 删除键在按下时就被标记为 consumed（连删已经启动），这里必须排在 consumed 判断之前
+        if specs[state.keyIndex].action == .backspace {
+            state.lastPoint = point
+            tracked[id] = state
+            return moveBackspace(id: id, to: point, at: time)
+        }
+        // 扇形菜单已弹出：这次触摸已被消费（不再输入空格 / 不进触控板），
+        // 但每一帧触点还要报给视图做命中与高亮，所以排在 consumed 判断之前。
         if let fanSide = state.arcFanSide {
+            state.lastPoint = point
+            tracked[id] = state
             out.arcFanActiveSide = fanSide
             out.arcFanPoint = point
             out.arcFanStart = state.anchorPoint
             return out
         }
+        guard !state.consumed else { return out }
+        state.lastPoint = point
+        tracked[id] = state
         let spec = specs[state.keyIndex]
         if spec.action == .globe {
             out.forwardGlobe = true
@@ -707,8 +766,12 @@ struct KeyboardTouchTracker {
                     out.arcFanStart = state.anchorPoint
                     return out
                 }
-                if state.arcFanResolver.isPending {
-                    // 还在攒方向：停长按计时器但保留 pending，后续帧继续喂 resolver
+                if state.arcFanResolver.isPending || abs(rawDy) > Self.trackpadCancelDistanceY {
+                    // 还在攒方向，或者已明显上划但位移还没够判向阈值：
+                    // 真机上两帧之间只移动几个点，手指从取消阈值（14pt）滑到判向阈值（0.2h）
+                    // 这段必然经过「还没 pending、但 dy 已超过取消阈值」的区域。
+                    // 这里必须保留 pendingSpaceTrackpadID、不标 consumed，只停长按计时器，
+                    // 否则下一帧就掉出这个分支、后面永远进不了判向 —— 扇形弹不出来的根因。
                     tracked[id] = state
                     out.cancelSpaceTrackpad = true
                     return out
@@ -774,6 +837,81 @@ struct KeyboardTouchTracker {
         return out
     }
 
+    /// 删除键按住后的滑动：上滑清空、下滑撤销、横向按位移与速度删除 / 还原。
+    /// 竖向一旦触发就锁住（不会既清空又删除）；横向进入滑动删除后停掉长按连删，免得两种删除叠加。
+    private mutating func moveBackspace(id: AnyHashable, to point: CGPoint, at time: TimeInterval?) -> Outcome {
+        var out = Outcome()
+        guard var state = tracked[id] else { return out }
+        let dx = point.x - state.anchorPoint.x
+        let dy = point.y - state.anchorPoint.y
+
+        // 已经在横向滑动删除 / 还原时，从这里开始只认横向。
+        // 右滑到头往回带一下（dx 变小，dy 相对占优）不该被当成「下滑撤销整批」把手势锁死。
+        if !state.deleteSliding {
+            if state.deleteSwipe != .none {
+                // 已经触发清空 / 撤销：这一下不再产生别的动作，直到抬手
+                return out
+            }
+            let threshold = deleteVerticalActivateDistance
+            // 竖向要明显比横向陡（约 56°）才算数：斜着滑、或者按住后手往下沉，都不该触发清空 / 撤销
+            if -dy >= threshold, -dy > abs(dx) * 1.5 {
+                state.deleteSwipe = .up
+                tracked[id] = state
+                out.clearAll = true
+                out.stopBackspaceRepeat = true
+                out.hidePreview = true
+                return out
+            }
+            if dy >= threshold, dy > abs(dx) * 1.5 {
+                state.deleteSwipe = .down
+                tracked[id] = state
+                out.undoAll = true
+                out.stopBackspaceRepeat = true
+                out.hidePreview = true
+                return out
+            }
+        }
+
+        if !state.deleteSliding {
+            guard abs(dx) >= Self.deleteSlideActivateDistance, abs(dx) > abs(dy) else { return out }
+            state.deleteSliding = true
+            // 从按下的位置起算，进入滑动模式前那一段位移也算删除量，用户不会觉得「先白滑了一截」
+            state.deleteLastX = state.anchorPoint.x
+            state.deleteLastTime = time
+            state.deleteRemainder = 0
+            out.deleteSlideBegan = true
+            out.stopBackspaceRepeat = true
+            out.hidePreview = true
+        }
+
+        let segment = point.x - state.deleteLastX
+        var seconds: CGFloat = 0
+        if let time, let last = state.deleteLastTime, time > last {
+            seconds = CGFloat(time - last)
+        }
+        state.deleteLastX = point.x
+        state.deleteLastTime = time
+
+        // 速度放大：同一段位移，划得越快删得越多（慢滑 1 倍，快滑最多 2.5 倍）。
+        // **只放大「删」，不放大「还原」**：右滑还原是精确对位的操作，用户划一下就想回一个字。
+        var boost: CGFloat = 1
+        if segment < 0, seconds > 0 {
+            let speed = abs(segment) / seconds
+            let span = Self.deleteSlideBoostFullSpeed - Self.deleteSlideBoostStartSpeed
+            let ratio = min(max((speed - Self.deleteSlideBoostStartSpeed) / span, 0), 1)
+            boost = 1 + (Self.deleteSlideMaxBoost - 1) * ratio
+        }
+        state.deleteRemainder += segment * boost
+        let steps = Int((state.deleteRemainder / Self.deleteSlideStepWidth).rounded(.towardZero))
+        if steps != 0 {
+            state.deleteRemainder -= CGFloat(steps) * Self.deleteSlideStepWidth
+            // 一次事件里累计的还原量再兜一道：手指抖动 / 帧率抖动下也别一口气吐好几个字
+            out.deleteSteps = steps > 0 ? min(steps, Self.deleteSlideMaxRestorePerEvent) : steps
+        }
+        tracked[id] = state
+        return out
+    }
+
     mutating func end(id: AnyHashable, trigger: Bool = true) -> Outcome {
         var out = Outcome()
         if id == pendingSpaceTrackpadID {
@@ -787,7 +925,10 @@ struct KeyboardTouchTracker {
         }
         guard let state = tracked.removeValue(forKey: id) else { return out }
         let spec = specs[state.keyIndex]
-        if spec.action == .backspace { out.stopBackspaceRepeat = true }
+        if spec.action == .backspace {
+            out.stopBackspaceRepeat = true
+            out.deleteSessionEnded = true
+        }
         if let fanSide = state.arcFanSide {
             // 弧滑抬手：执行命中格动作（由视图算）并收起菜单；这次不输入空格
             out.arcFanEndedSide = fanSide

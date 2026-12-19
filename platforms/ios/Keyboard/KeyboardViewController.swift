@@ -1170,6 +1170,32 @@ extension KeyboardViewController: KeyboardViewDelegate {
         }
     }
 
+    // MARK: - 删除键滑动
+
+    func keyboardView(_ keyboardView: KeyboardView, didSlideDelete steps: Int) {
+        ensureSettingsLoaded()
+        if input.slideDelete(steps) { feedback.deleteStep() }
+    }
+
+    func keyboardViewDidBeginDeleteSlide(_ keyboardView: KeyboardView) {
+        ensureSettingsLoaded()
+        feedback.deleteSlideBegan()
+    }
+
+    func keyboardViewDidRequestClearAll(_ keyboardView: KeyboardView) {
+        ensureSettingsLoaded()
+        if input.clearAll() { feedback.deleteBurst() }
+    }
+
+    func keyboardViewDidRequestUndoAll(_ keyboardView: KeyboardView) {
+        ensureSettingsLoaded()
+        if input.undoLastDeletion() { feedback.deleteBurst() }
+    }
+
+    func keyboardViewDidEndDeleteSession(_ keyboardView: KeyboardView) {
+        input.sealDeleteBurst()
+    }
+
     func keyboardView(_ keyboardView: KeyboardView, didSelectT9Punctuation symbol: String) {
         ensureSettingsLoaded()
         input.typeLiteral(symbol)

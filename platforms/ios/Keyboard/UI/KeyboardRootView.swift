@@ -287,6 +287,9 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             barIfLoaded?.frame = CGRect(x: 0, y: stripHeight + 1, width: width, height: top - stripHeight - 1)
         }
         let keysFrame = CGRect(x: 0, y: top, width: width, height: max(0, bounds.height - top))
+        // 扇形菜单的外半径 = 按键区高度 + 顶部工具栏高度，扇面扫到键盘顶边（含候选栏）。
+        // 不赋值时 overlayTopInset 恒为 0，外半径只到按键区，覆盖不到候选栏 / 工具栏。
+        keyboard.overlayTopInset = top
         if unfoldedNineKey {
             let splitFrames = KeyboardGeometry.layoutUnfoldedNineKey(
                 in: keysFrame,

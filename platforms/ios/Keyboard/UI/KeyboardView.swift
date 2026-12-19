@@ -17,6 +17,16 @@ protocol KeyboardViewDelegate: AnyObject {
     func keyboardView(_ keyboardView: KeyboardView, didSelectT9Punctuation symbol: String)
     /// 九宫格左侧音节筛选竖栏点选音节
     func keyboardView(_ keyboardView: KeyboardView, didSelectT9Syllable syllable: IMET9Syllable)
+    /// 删除键按住横向滑动：正数还原（右滑）、负数删除（左滑），单位是字符
+    func keyboardView(_ keyboardView: KeyboardView, didSlideDelete steps: Int)
+    /// 刚进入横向滑动删除（触感提示用）
+    func keyboardViewDidBeginDeleteSlide(_ keyboardView: KeyboardView)
+    /// 删除键上滑：清空拼音组合与输入框内容
+    func keyboardViewDidRequestClearAll(_ keyboardView: KeyboardView)
+    /// 删除键下滑：撤销刚才删除 / 清空的内容
+    func keyboardViewDidRequestUndoAll(_ keyboardView: KeyboardView)
+    /// 删除手势结束（抬手），据此结束撤销批次
+    func keyboardViewDidEndDeleteSession(_ keyboardView: KeyboardView)
 }
 
 extension KeyboardViewDelegate {
@@ -26,6 +36,11 @@ extension KeyboardViewDelegate {
     func keyboardView(_ keyboardView: KeyboardView, didMoveCursorBy offset: Int) {}
     func keyboardView(_ keyboardView: KeyboardView, didSelectT9Punctuation symbol: String) {}
     func keyboardView(_ keyboardView: KeyboardView, didSelectT9Syllable syllable: IMET9Syllable) {}
+    func keyboardView(_ keyboardView: KeyboardView, didSlideDelete steps: Int) {}
+    func keyboardViewDidBeginDeleteSlide(_ keyboardView: KeyboardView) {}
+    func keyboardViewDidRequestClearAll(_ keyboardView: KeyboardView) {}
+    func keyboardViewDidRequestUndoAll(_ keyboardView: KeyboardView) {}
+    func keyboardViewDidEndDeleteSession(_ keyboardView: KeyboardView) {}
 }
 
 /// 按键区。所有键是一组复用的 KeyView，排布由 KeyboardGeometry 计算，触摸在这里统一处理：
@@ -490,7 +505,9 @@ final class KeyboardView: UIView {
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
-            applyOutcome(touchTracker.move(id: ObjectIdentifier(touch), to: touch.location(in: self)), event: event)
+            applyOutcome(
+                touchTracker.move(id: ObjectIdentifier(touch), to: touch.location(in: self), at: touch.timestamp),
+                event: event)
         }
     }
 
@@ -511,8 +528,8 @@ final class KeyboardView: UIView {
         applyOutcome(touchTracker.begin(id: id, at: point), event: nil)
     }
 
-    func dispatchTouchMove(id: AnyHashable, to point: CGPoint) {
-        applyOutcome(touchTracker.move(id: id, to: point), event: nil)
+    func dispatchTouchMove(id: AnyHashable, to point: CGPoint, at time: TimeInterval? = nil) {
+        applyOutcome(touchTracker.move(id: id, to: point, at: time), event: nil)
     }
 
     func dispatchTouchEnd(id: AnyHashable, trigger: Bool = true) {
@@ -543,6 +560,21 @@ final class KeyboardView: UIView {
         }
         if outcome.trackpadEnded {
             setTrackpadActive(false)
+        }
+        if outcome.deleteSlideBegan {
+            delegate?.keyboardViewDidBeginDeleteSlide(self)
+        }
+        if outcome.deleteSteps != 0 {
+            delegate?.keyboardView(self, didSlideDelete: outcome.deleteSteps)
+        }
+        if outcome.clearAll {
+            delegate?.keyboardViewDidRequestClearAll(self)
+        }
+        if outcome.undoAll {
+            delegate?.keyboardViewDidRequestUndoAll(self)
+        }
+        if outcome.deleteSessionEnded {
+            delegate?.keyboardViewDidEndDeleteSession(self)
         }
         applyArcFan(outcome)
         for action in outcome.triggered {
