@@ -64,6 +64,8 @@ final class AIController {
     private var novaFallbackReason: String?
     /// 最近一次 loadNovaModel 抛出的原始错误（含 tree_lm / llama.cpp 两段原因）
     private var novaLastLoadError: String?
+    /// 回退类型，直接显示在空格角标（内存 / 加载失败 / 文件缺失）
+    private var novaFallbackMark: String?
     /// 冷启动或从后台重载本地模型时，等待键盘滑入动画与 InputUI 握手完成后再启动加载（秒）
     private let coldLocalLoadDelay: TimeInterval
     /// 首次自动重试延迟，测试可注入（真机 1 秒）
@@ -178,6 +180,9 @@ final class AIController {
         settings = newSettings
         if newSettings.aiMode != previous.aiMode || newSettings.novaModelID != previous.novaModelID {
             clearNovaRetryState()
+            novaFallbackReason = nil
+            novaFallbackMark = nil
+            novaLastLoadError = nil
         }
         applyGeneration &+= 1
         probeTask?.cancel()
@@ -482,6 +487,7 @@ final class AIController {
                 ? (novaLastLoadError ?? failure.traceReason)
                 : failure.traceReason
             novaFallbackReason = "\(failedModel.tileTitle)：\(detail)"
+            novaFallbackMark = Self.badgeMark(for: failure, detail: detail)
             KeyboardTrace.event("nova.fallback", "from=\(failedModel.id) to=\(nextModel.id) reason=\(failure.traceReason)")
             tryNovaCandidate(chain, index: next, preferred: preferred, engine: engine,
                              generation: generation, initialDelay: 0)
@@ -492,6 +498,7 @@ final class AIController {
             ? (novaLastLoadError ?? failure.traceReason)
             : failure.traceReason
         novaFallbackReason = "\(failedModel.tileTitle)：\(detail)"
+        novaFallbackMark = Self.badgeMark(for: failure, detail: detail)
         novaState = failure.finalState
         KeyboardTrace.event("nova.off", "model=\(failedModel.id) reason=\(failure.traceReason)")
         // 文件缺失重试也没用；内存不足和加载失败都安排一次自动重试。
@@ -638,10 +645,8 @@ final class AIController {
             let base = NovaModel.find(id)?.badgeShortName
                 ?? NovaModel.resolved(preferenceID: settings.novaModelID).badgeShortName
             // 空格角标必须短，但要一眼看出是不是降级以及卡在哪条后端路径。
-            guard let reason = novaFallbackReason else { return base }
-            if reason.contains("tree_lm") { return base + "⚠树" }
-            if reason.contains("llama.cpp") { return base + "⚠llama" }
-            return base + "⚠"
+            guard let mark = novaFallbackMark else { return base }
+            return base + "⚠" + mark
         }
     }
 
@@ -703,6 +708,15 @@ final class AIController {
                 return "\(preferred.shortTitle) 未加载"
             }
         }
+    }
+
+    /// 空格角标上的短标记：一眼区分是内存门槛、加载失败还是文件缺失。
+    private static func badgeMark(for failure: NovaAttemptFailure, detail: String) -> String {
+        if failure == .lowMemory { return "内存" }
+        if failure == .missing { return "缺文件" }
+        if detail.contains("tree_lm") { return "树" }
+        if detail.contains("llama.cpp") { return "llama" }
+        return "加载"
     }
 
     /// 状态栏里只放一小段失败原因，避免把整行撑爆；完整原因仍在 trace.log。

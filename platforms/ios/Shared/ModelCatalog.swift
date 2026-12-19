@@ -147,7 +147,7 @@ struct NovaModel {
         modelFileName: "nova-1-gpt2.gguf",
         charmapFileName: "nova-gpt2-v1-charmap.tsv",
         residentMiB: 112,
-        minimumAvailableMiB: 80,
+        minimumAvailableMiB: 32,
         note: "12 层 GPT-2（完整 156 张量，tree_lm 前缀树），更占内存、更慢，仅用于真机对比测试；需构建时内置 nova-1-gpt2.gguf"
     )
 
