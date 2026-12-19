@@ -122,25 +122,24 @@ enum AuxBridgeLoader {
     }
 
     private static func loadFrameworkIfNeeded() {
+        // 键盘扩展的 @rpath 不保证包含主 App 的 Frameworks 目录，必须同时给绝对路径。
+        // 只用 Bundle.load() 会以 RTLD_LOCAL 加载，Rust 侧从 RTLD_DEFAULT 取不到 nova_tree_*。
+        let binary = "AIPinyinAux.framework/AIPinyinAux"
         let mainURL = Bundle.main.bundleURL
-        var candidates: [URL] = [
-            // 键盘扩展位于 AIPinyin.app/PlugIns/AIPinyinKeyboard.appex → ../../Frameworks/AIPinyinAux.framework
+        var paths: [String] = [
+            // AIPinyin.app/PlugIns/AIPinyinKeyboard.appex → ../../Frameworks/AIPinyinAux.framework
             mainURL.deletingLastPathComponent().deletingLastPathComponent()
-                .appendingPathComponent("Frameworks/AIPinyinAux.framework", isDirectory: true),
+                .appendingPathComponent("Frameworks/" + binary, isDirectory: false).path,
+            mainURL.deletingLastPathComponent()
+                .appendingPathComponent("Frameworks/" + binary, isDirectory: false).path,
         ]
         if let privateFrameworks = Bundle.main.privateFrameworksURL {
-            candidates.append(privateFrameworks.appendingPathComponent("AIPinyinAux.framework", isDirectory: true))
+            paths.append(privateFrameworks.appendingPathComponent(binary, isDirectory: false).path)
         }
-        var loaded = false
-        for fwURL in candidates {
-            if let bundle = Bundle(url: fwURL), bundle.load() {
-                loaded = true
-                break
-            }
+        paths.append("@rpath/" + binary)
+        for path in paths {
+            let handle = path.withCString { dlopen($0, RTLD_LAZY | RTLD_GLOBAL) }
+            if handle != nil { return }
         }
-        // Bundle.load() 不保证 RTLD_GLOBAL：tree_lm 的 C ABI 符号必须在全局符号表里，
-        // 否则 Rust 会退回自己 dlopen。无论 bundle 是否已加载，都显式 dlopen 一次全局版本。
-        _ = dlopen("@rpath/AIPinyinAux.framework/AIPinyinAux", RTLD_LAZY | RTLD_GLOBAL)
-        _ = loaded
     }
 }
