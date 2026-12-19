@@ -114,6 +114,13 @@ enum AuxBridgeLoader {
         return cls.init()
     }
 
+    /// 只把 AIPinyinAux.framework 映射进进程并暴露 C ABI 符号，不实例化 Swift 桥接对象。
+    /// Nova/tree_lm 在键盘冷启动时调用：Rust 侧从全局符号表解析 nova_tree_*，
+    /// 避免 Rust 自己 dlopen 框架带来的 dyld / 初始化风险。
+    static func preloadNativeSymbols() {
+        loadFrameworkIfNeeded()
+    }
+
     private static func loadFrameworkIfNeeded() {
         let mainURL = Bundle.main.bundleURL
         var candidates: [URL] = [
@@ -124,11 +131,16 @@ enum AuxBridgeLoader {
         if let privateFrameworks = Bundle.main.privateFrameworksURL {
             candidates.append(privateFrameworks.appendingPathComponent("AIPinyinAux.framework", isDirectory: true))
         }
+        var loaded = false
         for fwURL in candidates {
             if let bundle = Bundle(url: fwURL), bundle.load() {
-                return
+                loaded = true
+                break
             }
         }
+        // Bundle.load() 不保证 RTLD_GLOBAL：tree_lm 的 C ABI 符号必须在全局符号表里，
+        // 否则 Rust 会退回自己 dlopen。无论 bundle 是否已加载，都显式 dlopen 一次全局版本。
         _ = dlopen("@rpath/AIPinyinAux.framework/AIPinyinAux", RTLD_LAZY | RTLD_GLOBAL)
+        _ = loaded
     }
 }

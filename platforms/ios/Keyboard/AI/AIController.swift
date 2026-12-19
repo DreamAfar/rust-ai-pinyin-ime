@@ -225,6 +225,9 @@ final class AIController {
             localLoader.keyboardWillAppear()
             scheduleLocalLoad(localModelURL(newSettings), into: engine, deferIfCold: deferColdLocalLoad)
         case .nova:
+            // 先让 Swift 以 RTLD_GLOBAL 加载 AIPinyinAux.framework，Rust 侧 tree_lm 只从全局符号表
+            // 解析 nova_tree_*，不再自己 dlopen 框架（后者在键盘冷启动时会导致系统切输入法）。
+            AuxBridgeLoader.preloadNativeSymbols()
             // Nova 与 Apple 宿主选词器互斥；整句生成走的逐字 beam 不用候选重排回调。
             engine.onChoiceRequest = nil
             chooser.cancel()
