@@ -129,6 +129,39 @@ impl VirtualKey {
     }
 }
 
+/// 星语式词块视图：平台层只按语义 flag 选颜色，不自己算置信度。
+/// 当前由上游解码器产出空数组（经典候选栏不走这里）；数据结构先落地，
+/// 后续接入 Nova 整句引擎时直接填充，无需再改 FFI / Swift 协议。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CandidateBlockAlternative {
+    pub text: String,
+    pub confidence: f32,
+    /// 备选起始音节（句内字符下标）。`None` 表示与所属词块同起点。
+    #[serde(default)]
+    pub from: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CandidateBlockView {
+    pub text: String,
+    /// 句内字符下标 `[start, end)`，用于把点击热区映射回输入按键区间。
+    pub start: usize,
+    pub end: usize,
+    pub confidence: f32,
+    #[serde(default)]
+    pub alternatives: Vec<CandidateBlockAlternative>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub focused: bool,
+    /// 词频首选被模型推翻：紫。
+    #[serde(default)]
+    pub corrected: bool,
+    /// 模型认同度低于 tau：橙。
+    #[serde(default)]
+    pub uncertain: bool,
+}
+
 /// 候选框悬浮窗渲染所需的完整视图数据
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CandidateWindowViewModel {
@@ -138,6 +171,9 @@ pub struct CandidateWindowViewModel {
     pub page_size: usize,
     pub total_candidates: usize,
     pub visible_candidates: Vec<Candidate>,
+    /// 与 `visible_candidates` 一一对应的星语式词块；经典候选下为空数组。
+    #[serde(default)]
+    pub candidate_blocks: Vec<Vec<CandidateBlockView>>,
     /// 当前页内通过上下键高亮的候选项下标 (`0..visible_candidates.len()`)
     pub selected_candidate_index: usize,
     /// 是否通过按上方向键 `↑` 选中了第 2 行的「整句」预览项（选中时按空格直接将整句上屏）
@@ -2696,6 +2732,7 @@ impl KeySession {
             page_size: self.page_size,
             total_candidates: self.current_candidates.len(),
             visible_candidates,
+            candidate_blocks: Vec::new(),
             selected_candidate_index: selected_idx,
             full_sentence_selected: self.full_sentence_selected,
             active_scene_label: self.active_scene.label().to_string(),
@@ -4594,6 +4631,38 @@ mod tests {
         let _ = sp.process_key(VirtualKey::Space);
         assert!(!sp.core.user_dict.top_user_records("nihao").is_empty());
         assert!(sp.core.user_dict.top_user_records("nihc").is_empty());
+    }
+
+    /// 双拼三音节整句不能被 2 音节前缀词挤掉（issue: `wodezz` 只显示「我的」、第三字丢失）。
+    /// 小鹤下 `zz`=`zou`，6 键 = 3 音节；L1 首位是全长整句，但 `[整句备选]` 分数低于 2 字前缀词，
+    /// L2 重排会把前缀词顶上首位。这里锁定「首选覆盖整串输入 + 预编辑含 3 个音节」。
+    #[test]
+    fn test_shuangpin_three_syllable_full_length_wins_over_prefix() {
+        let mut sp = new_test_session();
+        sp.set_shuangpin(ime_core::ShuangpinScheme::Xiaohe);
+        // (双拼编码, 期望首选整句, 全拼对照)
+        let cases = [
+            ("wodezz", "我的走", "wodezou"),
+            ("dazizz", "打字走", "dazizou"),
+            ("wowozz", "我我走", "wowozou"),
+        ];
+        for (keys, expected, full_keys) in cases {
+            sp.cancel_composition();
+            type_str(&mut sp, keys);
+            let vm = sp.build_view_model();
+            let top = &vm.visible_candidates[0];
+            assert_eq!(top.text, expected, "双拼 {keys} 首选应为三字整句");
+            assert_eq!(top.consumed_len, keys.len(), "双拼 {keys} 首选必须覆盖整串输入");
+            assert_eq!(vm.syllable_spans.len(), 3, "双拼 {keys} 预编辑应有 3 个音节");
+
+            // 与全拼对照：同一全拼串的首选字应一致
+            let mut full = new_test_session();
+            type_str(&mut full, full_keys);
+            assert_eq!(
+                full.current_candidates[0].text, expected,
+                "全拼 {full_keys} 对照首选"
+            );
+        }
     }
 
     #[test]

@@ -413,6 +413,42 @@ impl DualModeAiOrchestrator {
             .local_engine
             .rerank_candidates(surrounding_context, scene, l1_candidates);
 
+        // 双拼三字整句保护：`wodezz`（小鹤，`zz`=`zou`）解出 wo'de'zou，L1 首位是全长整句「我的走」，
+        // 但 `[整句备选]` 分数低于 2 音节前缀词「我的」，端侧重排会把前缀词顶上首位、第三个字丢失。
+        // 判定双拼：输入是全小写字母、偶数长度 >=6，且全长候选的 preedit 去掉分隔符后与输入字母串不同
+        // （全拼下二者相同）。此时若首选是更短前缀、而列表里有覆盖整串的 3 音节以上中文整句，把它提回首位。
+        // 只在双拼 + 首选被更短前缀占据时生效，绝不碰全拼的句中改字、英文整词与 2 音节整句排序。
+        let input_lower = pinyin_input.to_ascii_lowercase();
+        let looks_shuangpin = input_lower.len() >= 6
+            && input_lower.len() % 2 == 0
+            && input_lower.bytes().all(|b| b.is_ascii_lowercase());
+        if looks_shuangpin
+            && report.candidates.first().is_some_and(|c| {
+                c.consumed_len < pinyin_input.len() && !c.text.is_ascii()
+            })
+        {
+            let n = pinyin_input.len();
+            if let Some(full_pos) = report.candidates.iter().position(|c| {
+                c.consumed_len == n
+                    && !c.text.is_ascii()
+                    && !c.tag.starts_with("[纠错")
+                    && c.syllable_spans.len() >= 3
+                    && {
+                        let pre: String = c
+                            .preedit
+                            .chars()
+                            .filter(|ch| ch.is_ascii_alphabetic())
+                            .collect();
+                        pre.to_ascii_lowercase() != input_lower
+                    }
+            }) {
+                if full_pos > 0 {
+                    let item = report.candidates.remove(full_pos);
+                    report.candidates.insert(0, item);
+                }
+            }
+        }
+
         // 若首选已经是用户个人记忆词（`[记忆·X次]`），始终尊重用户个人词频记忆，不让大模型覆盖
         let top_is_user_memory = report
             .candidates
