@@ -77,10 +77,11 @@ struct NovaModel {
     let charmapFileName: String
     /// 权重只读 mmap 不计入 phys_footprint，这里只作界面说明：Lite 66 MB，12 层 v1 约 112 MB。
     let residentMiB: Int
-    /// 加载前要求的最小剩余可用内存（MiB）。tree_lm 后端一次性分配的是前缀树 KV 缓存
-    /// （`2 * 层数 * kv_dim * cap * 2B`）、掩码矩阵和计算缓冲；权重只读 mmap 不计入 phys_footprint。
-    /// iOS 的 cap 已从 PC 默认的 4096 降到 1024：Lite（6 层）KV 约 18 MiB，v1（12 层）约 36 MiB。
-    /// 门槛按各自稳态再加一截余量，避免可用内存刚好够稳态、却没有瞬时峰值余量而被 Jetsam 杀掉。
+    /// 加载前要求的最小剩余可用内存（MiB）。真正一次性分配的是 llama 上下文（KV / logits / 计算缓冲）
+    /// 与词表 HashMap：Lite（6 层）实测约 15–25 MiB，先按 20 MiB 留最后防线；
+    /// v1（12 层）的 KV 与计算缓冲约翻倍，先按 40 MiB 拦一次，真机再用 trace 里的实测值校准。
+    /// 已把 iOS 的 Nova 上下文从 256 收到 128、并行序列按 2*beam 收紧；beam 与 PC 统一为 20
+    /// 后 v1 的额外分配有所回升，门槛保持在 32 MiB，真机仍以 trace 里的实测值为准。
     let minimumAvailableMiB: Int
     let note: String
 
@@ -147,7 +148,7 @@ struct NovaModel {
         modelFileName: "nova-1-gpt2.gguf",
         charmapFileName: "nova-gpt2-v1-charmap.tsv",
         residentMiB: 112,
-        minimumAvailableMiB: 80,
+        minimumAvailableMiB: 32,
         note: "12 层 GPT-2（完整 156 张量，tree_lm 前缀树），更占内存、更慢，仅用于真机对比测试；需构建时内置 nova-1-gpt2.gguf"
     )
 

@@ -66,12 +66,14 @@ jobs:
       NOVA_LITE_PLUGIN_URL: 'https://github.com/nova-ime/nova-model/releases/download/nova-1/nova-1-lite.novaplugin'
       NOVA_LITE_PLUGIN_SHA256: 'a40a601db4da9eb63765c602923c8cc4dd00fbb4171413890bc9de6859d95206'
       NOVA_LITE_GGUF_SHA256: '77e88db3a790baac8aad4b89c949b97cc134a18f65c6fe2198f769a9eed59bd6'
-      # 星语 v1 完整 gpt2.gguf（12 层，156 张量，含 ent/seg 附加头）：tree_lm 后端直接加载，
-      # 与 PC 同款前缀树，是准确率追平星语的关键。iOS 只内置这一份完整版，不再内置裁剪版——
-      # 裁剪版仅供 llama.cpp 回退路径用（默认不走 tree_lm 失败才回退），再内置一份要多占约 105MB。
-      # 哈希锁住上游权重，评测成绩才可复现。
+      # 星语 v1 完整 gpt2.gguf（12 层，156 张量，含 ent/seg 附加头）：tree_lm / PC 用；
+      # 同时内置裁剪版（148 张量）——iOS 键盘的 GPT-2 走 llama.cpp + 裁剪版（之前真机验证可用），
+      # tree_lm 在键盘扩展内存上限下会顶爆。哈希锁住上游权重，评测成绩才可复现。
       NOVA_GPT2_URL: 'https://github.com/nova-ime/nova-model/releases/download/v1/gpt2.gguf'
       NOVA_GPT2_RAW_SHA256: 'b72e0c8728e05454677373c700aba7860c8595c589d73b39683e3de2671708e3'
+      # 裁剪版（去掉 llama.cpp 不认识的 ent/seg 辅助头）哈希：iOS 的 12 层 GPT-2 走 llama.cpp 回退路径，
+      # tree_lm 在键盘扩展的内存上限下不稳定，这份裁剪版是之前真机验证可用的那份。
+      NOVA_GPT2_STRIPPED_SHA256: '5f76983e19ce70d680a08cd899013aad79938ef756ba8e20f8b7b0eab6ad00e8'
       # 手动触发用弹窗里选的；打 tag 出包用 Release；分支推送用 Debug（不做 LTO / 剥离，编得快，
       # 产物里还带完整词库，可以直接装机验证）
       CONFIGURATION: ${{ inputs.configuration || (startsWith(github.ref, 'refs/tags/') && 'Release' || 'Debug') }}
@@ -195,10 +197,10 @@ jobs:
           echo "NOVA_LITE_MODEL=$RUNNER_TEMP/nova-1-lite.gguf" >> "$GITHUB_ENV"
           du -h "$RUNNER_TEMP/nova-1-lite.gguf"
 
-      # 星语 v1 完整 gpt2.gguf（12 层，156 张量，含 ent/seg 辅助头）：iOS 默认走 tree_lm
-      # 后端（完整张量直读，与 PC 同款前缀树），内置这一份即可。不再内置裁剪版（148 张量，
-      # 仅供 llama.cpp 回退用），省约 105MB 包体积；回退路径找不到裁剪版时会拒载，属已知取舍。
-      - name: 取星语 Nova-1 GPT-2 完整模型（v1 gpt2.gguf → 内置键盘）
+      # 星语 v1 完整 gpt2.gguf（12 层，156 张量，含 ent/seg 辅助头）+ 裁剪版（148 张量）：
+      # iOS 键盘上 GPT-2 走 llama.cpp + 裁剪版（之前真机验证可用），tree_lm 路径留给 Lite / PC。
+      # 裁剪用宿主 cargo 跑 ime-ai 的 nova-strip-gpt2，与桌面端导入星语模型同一份代码。
+      - name: 取星语 Nova-1 GPT-2 完整模型 + 裁剪备选（v1 gpt2.gguf → 内置键盘）
         run: |
           set -euo pipefail
           set +e
@@ -215,9 +217,18 @@ jobs:
             echo "error: 原始 gpt2.gguf SHA-256 不符（$actual_raw）" >&2
             exit 1
           fi
-          # 完整 156 张量版：tree_lm 后端专用（默认），保留原始文件名 nova-1-gpt2.gguf。
+          # 完整 156 张量版：保留原始文件名 nova-1-gpt2.gguf（tree_lm / PC 用）。
           echo "NOVA_GPT2_MODEL=$RUNNER_TEMP/gpt2.raw.gguf" >> "$GITHUB_ENV"
           du -h "$RUNNER_TEMP/gpt2.raw.gguf"
+          # 裁剪 148 张量版：iOS 的 GPT-2 实际加载这份（llama.cpp 不认 ent/seg 辅助头）。
+          cargo run --release -q -p ime-ai --features managed-llm --bin nova-strip-gpt2 -- \
+            "$RUNNER_TEMP/gpt2.raw.gguf" "$RUNNER_TEMP/nova-1-gpt2-stripped.gguf"
+          actual_stripped="$(shasum -a 256 "$RUNNER_TEMP/nova-1-gpt2-stripped.gguf" | cut -d' ' -f1)"
+          if [ "$actual_stripped" != "$NOVA_GPT2_STRIPPED_SHA256" ]; then
+            echo "error: 裁剪后的模型 SHA-256 不符（$actual_stripped）" >&2
+            exit 1
+          fi
+          echo "NOVA_GPT2_STRIPPED_MODEL=$RUNNER_TEMP/nova-1-gpt2-stripped.gguf" >> "$GITHUB_ENV"
 
       - name: 编译 Rust 引擎并打包 ImeFFI.xcframework
         run: zsh platforms/ios/scripts/build-rust.sh

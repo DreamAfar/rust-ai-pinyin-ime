@@ -75,8 +75,8 @@ if [[ -n "$NOVA_LITE_MODEL" && -f "$NOVA_LITE_MODEL" ]]; then
 else
     echo "  跳过 nova-1-lite.gguf（设置 NOVA_LITE_MODEL=<gguf 路径> 可内置进 bundle）"
 fi
-# nova-1-gpt2.gguf 是星语 v1 原始 12 层 gpt2.gguf 的**完整 156 张量版**（111,465,824 字节，约 106MiB），
-# 含 ent/seg 辅助头：默认 tree_lm 后端直读完整张量（与 PC 同款），因此内置原版不裁剪。
+# nova-1-gpt2.gguf 是星语 v1 原始 12 层 gpt2.gguf 的完整 156 张量版（111,465,824 字节，约 106MiB），
+# 含 ent/seg 辅助头：tree_lm / PC 用；iOS 键盘实际走裁剪版 + llama.cpp（见下方）。
 # 设置 NOVA_GPT2_MODEL=<完整 gguf 路径> 才随键盘内置（CI 见 .github/workflows/ios-ipa.yml）。
 NOVA_GPT2_MODEL="${NOVA_GPT2_MODEL:-}"
 if [[ -n "$NOVA_GPT2_MODEL" && -f "$NOVA_GPT2_MODEL" ]]; then
@@ -86,9 +86,16 @@ if [[ -n "$NOVA_GPT2_MODEL" && -f "$NOVA_GPT2_MODEL" ]]; then
 else
     echo "  跳过 nova-1-gpt2.gguf（设置 NOVA_GPT2_MODEL=<完整 gguf 路径> 可内置测试）"
 fi
-# 裁剪版（148 张量）不再内置：iOS 默认 tree_lm 直读完整版，llama 回退属极端兜底，
-# 为它多带一份约 105MB 不划算。清理本地可能残留的旧文件，避免被误打进 bundle。
-rm -f "$IOS_DIR/Resources/nova-1-gpt2-stripped.gguf"
+# 裁剪 148 张量版：iOS 键盘的 12 层 GPT-2 实际走 llama.cpp + 这份模型，
+# 避免 tree_lm 在键盘扩展内存上限下顶爆；缺失时 llama 只能加载旧版单模型包。
+NOVA_GPT2_STRIPPED_MODEL="${NOVA_GPT2_STRIPPED_MODEL:-}"
+if [[ -n "$NOVA_GPT2_STRIPPED_MODEL" && -f "$NOVA_GPT2_STRIPPED_MODEL" ]]; then
+    cp "$NOVA_GPT2_STRIPPED_MODEL" "$IOS_DIR/Resources/nova-1-gpt2-stripped.gguf.tmp"
+    mv -f "$IOS_DIR/Resources/nova-1-gpt2-stripped.gguf.tmp" "$IOS_DIR/Resources/nova-1-gpt2-stripped.gguf"
+    echo "  已内置 nova-1-gpt2-stripped.gguf（llama 回退用，$(du -h "$IOS_DIR/Resources/nova-1-gpt2-stripped.gguf" | cut -f1))"
+else
+    echo "  跳过 nova-1-gpt2-stripped.gguf（设置 NOVA_GPT2_STRIPPED_MODEL 可内置 llama 版）"
+fi
 
 echo "== 3/4 构建静态库（iOS $IPHONEOS_DEPLOYMENT_TARGET，${FEATURES[*]:-不含 llama}）"
 for target in aarch64-apple-ios aarch64-apple-ios-sim; do
