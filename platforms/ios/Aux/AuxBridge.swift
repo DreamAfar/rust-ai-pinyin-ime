@@ -4,6 +4,13 @@ import SwiftUI
 import UIKit
 import WebKit
 
+// 注意（对比上游 ios-port 的兼容修复）：GenerationOptions 的采样参数标签在新版 Xcode 26 的
+// FoundationModels SDK 里从 sampling: 改名为 sampling:。上游代码写的是 sampling:，
+// 在 Xcode 26.6（macos-26 runner 默认版本）下归档会报
+//   error: incorrect argument label in call (have 'sampling:', expected 'sampling:')
+// 此处采用新标签，否则 IPA 工作流无法通过。
+
+
 private final class TaskCancellableBox: NSObject, AuxCancellable, @unchecked Sendable {
     private let cancelClosure: @Sendable () -> Void
 
@@ -135,7 +142,7 @@ public final class AuxBridge: NSObject, AuxBridgeProviding {
                     to: prompt,
                     schema: schema,
                     includeSchemaInPrompt: true,
-                    options: GenerationOptions(samplingMode: .greedy)
+                    options: GenerationOptions(sampling: .greedy)
                 )
                 try Task.checkCancellation()
                 let chosen = try response.content.value(String.self)
@@ -181,7 +188,7 @@ public final class AuxBridge: NSObject, AuxBridgeProviding {
                 let maxTokens = min(512, text.count * 2 + 32)
                 let response = try await session.respond(
                     to: text,
-                    options: GenerationOptions(samplingMode: .greedy, temperature: nil, maximumResponseTokens: maxTokens)
+                    options: GenerationOptions(sampling: .greedy, temperature: nil, maximumResponseTokens: maxTokens)
                 )
                 try Task.checkCancellation()
                 completion(response.content, nil)
