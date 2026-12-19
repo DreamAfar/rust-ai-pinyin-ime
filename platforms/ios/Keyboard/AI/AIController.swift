@@ -62,6 +62,8 @@ final class AIController {
     private var novaLastFailureReason: String?
     /// GPT-2 失败并降级到 Lite 时保留第一段失败原因（加载成功后不清掉，便于界面直接看到）
     private var novaFallbackReason: String?
+    /// 最近一次 loadNovaModel 抛出的原始错误（含 tree_lm / llama.cpp 两段原因）
+    private var novaLastLoadError: String?
     /// 冷启动或从后台重载本地模型时，等待键盘滑入动画与 InputUI 握手完成后再启动加载（秒）
     private let coldLocalLoadDelay: TimeInterval
     /// 首次自动重试延迟，测试可注入（真机 1 秒）
@@ -448,11 +450,13 @@ final class AIController {
                         }
                     } catch {
                         KeyboardTrace.event("nova.loadFailed", "model=\(model.id) \(error.localizedDescription)")
+                        let detail = error.localizedDescription
                         Task { @MainActor [weak self] in
                             guard let self else { return }
                             guard let engine = engineBox.engine else { return }
                             guard self.novaGeneration == generation, self.settings.aiMode == .nova,
                                   self.novaChain(self.settings.novaModelID).first?.id == preferred.id else { return }
+                            self.novaLastLoadError = detail
                             self.fallbackNova(.loadFailed, chain: chain, index: index, preferred: preferred,
                                               engine: engine, generation: generation)
                         }
@@ -474,14 +478,20 @@ final class AIController {
         let next = index + 1
         if next < chain.count {
             let nextModel = chain[next]
-            novaFallbackReason = "\(failedModel.tileTitle)：\(failure.traceReason)"
+            let detail = failure == .loadFailed
+                ? (novaLastLoadError ?? failure.traceReason)
+                : failure.traceReason
+            novaFallbackReason = "\(failedModel.tileTitle)：\(detail)"
             KeyboardTrace.event("nova.fallback", "from=\(failedModel.id) to=\(nextModel.id) reason=\(failure.traceReason)")
             tryNovaCandidate(chain, index: next, preferred: preferred, engine: engine,
                              generation: generation, initialDelay: 0)
             return
         }
         novaFallbackFromID = nil
-        novaFallbackReason = "\(failedModel.tileTitle)：\(failure.traceReason)"
+        let detail = failure == .loadFailed
+            ? (novaLastLoadError ?? failure.traceReason)
+            : failure.traceReason
+        novaFallbackReason = "\(failedModel.tileTitle)：\(detail)"
         novaState = failure.finalState
         KeyboardTrace.event("nova.off", "model=\(failedModel.id) reason=\(failure.traceReason)")
         // 文件缺失重试也没用；内存不足和加载失败都安排一次自动重试。
@@ -625,8 +635,13 @@ final class AIController {
         case .nova:
             guard novaState == .loaded else { return nil }
             let id = loadedNovaModelID ?? attemptedNovaModelID
-            return NovaModel.find(id)?.badgeShortName
+            let base = NovaModel.find(id)?.badgeShortName
                 ?? NovaModel.resolved(preferenceID: settings.novaModelID).badgeShortName
+            // 空格角标必须短，但要一眼看出是不是降级以及卡在哪条后端路径。
+            guard let reason = novaFallbackReason else { return base }
+            if reason.contains("tree_lm") { return base + "⚠树" }
+            if reason.contains("llama.cpp") { return base + "⚠llama" }
+            return base + "⚠"
         }
     }
 
