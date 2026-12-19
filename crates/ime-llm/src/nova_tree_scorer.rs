@@ -238,10 +238,8 @@ fn load_api(model_path: &Path) -> Result<TreeApi, String> {
         if let Some(api) = load_api_from_global() {
             return Ok(api);
         }
-        // iOS 上由 Swift 的 AuxBridgeLoader.preloadNativeSymbols() 以 RTLD_GLOBAL 加载框架，
-        // 这里只从全局符号表取；不再由 Rust 自己 dlopen（键盘冷启动时会导致系统切输入法）。
-        // load_api_from_aux_framework() 保留给非键盘宿主 / 调试用。
-        #[cfg(not(target_os = "ios"))]
+        // 自签名键盘里 AIPinyinAux.framework 已嵌入 .appex/Frameworks，Rust 直接从该路径
+        // dlopen 取符号（Swift 预加载可能失败，不能只靠全局符号表）。
         if let Some(api) = load_api_from_aux_framework() {
             return Ok(api);
         }
