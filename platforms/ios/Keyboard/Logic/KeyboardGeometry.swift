@@ -544,6 +544,8 @@ struct KeyboardTouchTracker {
         var anchorPoint: CGPoint
         var lastPoint: CGPoint
         var isSwipedUp: Bool
+        /// 字母键下滑（只有配了 swipeDownAction 的键才会进入，默认键向下滑仍是换键）
+        var isSwipedDown = false
         var consumed: Bool
         /// 删除键专用：是否已进入横向滑动删除
         var deleteSliding = false
@@ -616,14 +618,20 @@ struct KeyboardTouchTracker {
         if state.isSwipedUp, let swipeUp = spec.swipeUpAction {
             return swipeUp
         }
+        if state.isSwipedDown, let swipeDown = spec.swipeDownAction {
+            return swipeDown
+        }
         return spec.action
     }
 
-    private func preview(for index: Int, swipedUp: Bool) -> Preview? {
+    private func preview(for index: Int, swipedUp: Bool, swipedDown: Bool = false) -> Preview? {
         guard index < specs.count else { return nil }
         let spec = specs[index]
         if swipedUp, let swipeUp = spec.swipeUpAction {
             return Preview(keyIndex: index, action: swipeUp)
+        }
+        if swipedDown, let swipeDown = spec.swipeDownAction {
+            return Preview(keyIndex: index, action: swipeDown)
         }
         guard spec.showsPreview else { return nil }
         return Preview(keyIndex: index, action: spec.action)
@@ -813,12 +821,39 @@ struct KeyboardTouchTracker {
             } else {
                 if -dy >= swipeUpActivateDistance && -dy >= abs(dx) {
                     state.isSwipedUp = true
+                    state.isSwipedDown = false
                     tracked[id] = state
                     out.preview = preview(for: state.keyIndex, swipedUp: true)
                     return out
                 }
                 // 朝上方直滑途中，不切到上一行的键
                 if dy < -4 && -dy >= abs(dx) {
+                    return out
+                }
+            }
+        }
+
+        // 字母键下滑：只有显式配了 swipeDownAction 的键才拦截，默认键向下滑仍是换键。
+        // 与上滑互斥：锁定后即使滑进下一行也不换键，滑回键帽才解锁。
+        if spec.swipeDownAction != nil {
+            if state.isSwipedDown {
+                if dy < swipeUpCancelDistance {
+                    state.isSwipedDown = false
+                    tracked[id] = state
+                    if let p = preview(for: state.keyIndex, swipedUp: false, swipedDown: false) {
+                        out.preview = p
+                    } else {
+                        out.hidePreview = true
+                    }
+                } else {
+                    return out
+                }
+            } else {
+                if dy >= swipeUpActivateDistance && dy >= abs(dx) {
+                    state.isSwipedDown = true
+                    state.isSwipedUp = false
+                    tracked[id] = state
+                    out.preview = preview(for: state.keyIndex, swipedUp: false, swipedDown: true)
                     return out
                 }
             }
@@ -832,8 +867,9 @@ struct KeyboardTouchTracker {
         state.keyIndex = index
         state.anchorPoint = point
         state.isSwipedUp = false
+        state.isSwipedDown = false
         tracked[id] = state
-        out.preview = preview(for: index, swipedUp: false)
+        out.preview = preview(for: index, swipedUp: false, swipedDown: false)
         return out
     }
 
@@ -941,7 +977,7 @@ struct KeyboardTouchTracker {
             // 判向进行到一半就抬手：别把这次触摸当空格上屏
             out.triggered.append(effectiveAction(for: state))
         }
-        if !tracked.values.contains(where: { (specs[$0.keyIndex].showsPreview || $0.isSwipedUp) && !$0.consumed }) {
+        if !tracked.values.contains(where: { (specs[$0.keyIndex].showsPreview || $0.isSwipedUp || $0.isSwipedDown) && !$0.consumed }) {
             out.hidePreview = true
         }
         return out

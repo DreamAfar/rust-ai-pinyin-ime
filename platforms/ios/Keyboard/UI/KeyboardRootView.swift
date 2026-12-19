@@ -38,6 +38,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     private(set) var clipboardPanelIfLoaded: ClipboardPanelView?
     private(set) var phrasePanelIfLoaded: PhrasePanelView?
     private(set) var userWordPanelIfLoaded: UserWordPanelView?
+    /// 字母滑动设置面板：设置模式下盖在候选栏位置，header 之下透明穿透让键区字母可点
+    private(set) var letterSwipeConfigIfLoaded: LetterSwipeConfigView?
     /// 常用语编辑器：编辑时长在工具栏**上方**（键盘整体长高一截，按键区不缩）
     private(set) var phraseEditorIfLoaded: PhraseEditorBar?
     /// 添加词条录入栏：同样长在工具栏上方，键盘整体长高一截，按键区不缩
@@ -55,6 +57,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     var onCreatePhraseEditor: ((PhraseEditorBar) -> Void)?
     var onCreateUserWordPanel: ((UserWordPanelView) -> Void)?
     var onCreateUserWordEditor: ((UserWordEditorBar) -> Void)?
+    var onCreateLetterSwipeConfig: ((LetterSwipeConfigView) -> Void)?
 
     var strip: CompositionStripView {
         if let existing = stripIfLoaded { return existing }
@@ -210,6 +213,17 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         return created
     }
 
+    var letterSwipeConfig: LetterSwipeConfigView {
+        if let existing = letterSwipeConfigIfLoaded { return existing }
+        let created = LetterSwipeConfigView()
+        created.isHidden = true
+        letterSwipeConfigIfLoaded = created
+        insertSubview(created, belowSubview: preview)
+        onCreateLetterSwipeConfig?(created)
+        setNeedsLayout()
+        return created
+    }
+
     /// 撑出键盘高度的隐形视图
     private let heightSpacer = UIView()
     private let heightConstraint: NSLayoutConstraint
@@ -286,6 +300,16 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     var isVoiceActive = false {
         didSet {
             guard isVoiceActive != oldValue else { return }
+            updateVisibility()
+            setNeedsLayout()
+        }
+    }
+
+    /// 字母滑动设置模式：header 盖在候选栏处，键区照常显示供点字母
+    var isLetterSwipeConfigMode = false {
+        didSet {
+            guard isLetterSwipeConfigMode != oldValue else { return }
+            if isLetterSwipeConfigMode { _ = letterSwipeConfig }
             updateVisibility()
             setNeedsLayout()
         }
@@ -455,6 +479,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         userWordPanelIfLoaded?.frame = keysFrame
         // 语音输入以整块毛玻璃悬浮层覆盖整个键盘区（含顶栏与键区），底层实时键盘透出柔和虚化背景
         voicePanelIfLoaded?.frame = bounds
+        letterSwipeConfigIfLoaded?.frame = bounds
         toolbar.horizontalInset = barInset
         stripIfLoaded?.horizontalInset = barInset
         barIfLoaded?.horizontalInset = barInset
@@ -522,6 +547,29 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     }
 
     private func updateVisibility() {
+        // 字母滑动设置模式：主键盘保持可见可点，只在候选栏位置盖配置 header；
+        // 其余占键区/顶栏的面板全部让位，避免和配置面板互相盖住。
+        if isLetterSwipeConfigMode {
+            toolbar.isHidden = true
+            stripIfLoaded?.isHidden = true
+            barIfLoaded?.isHidden = true
+            novaBarIfLoaded?.isHidden = true
+            novaOverlayIfLoaded?.close()
+            gridIfLoaded?.isHidden = true
+            symbolPanelIfLoaded?.isHidden = true
+            settingsPanelIfLoaded?.isHidden = true
+            clipboardPanelIfLoaded?.isHidden = true
+            phrasePanelIfLoaded?.isHidden = true
+            userWordPanelIfLoaded?.isHidden = true
+            voicePanelIfLoaded?.isHidden = true
+            letterSwipeConfigIfLoaded?.isHidden = false
+            keyboard.isHidden = false
+            keyboard.isUserInteractionEnabled = true
+            setArcFanStatus(nil)
+            return
+        }
+        letterSwipeConfigIfLoaded?.isHidden = true
+
         let showGrid = isComposing && isGridExpanded && !unfoldedNineKey
         let showVoice = isVoiceActive && !isComposing
         let showSettings = !isComposing && isSettingsExpanded && !showVoice

@@ -326,6 +326,9 @@ final class KeyboardViewController: UIInputViewController {
             panel.delegate = self
             panel.installLinkHosts(in: self)
         }
+        rootView.onCreateLetterSwipeConfig = { [weak self] panel in
+            panel.delegate = self
+        }
         rootView.onCreateVoicePanel = { [weak self] panel in
             guard let self else { return }
             panel.installLinkHost(in: self)
@@ -907,6 +910,7 @@ final class KeyboardViewController: UIInputViewController {
         config.memoryBadge = showsMemoryUsage ? KeyboardMemory.badgeText : nil
         config.arcFanEnabled = settings.spaceArcFanEnabled
         config.arcFanActions = settings.spaceArcFanActions
+        config.letterSwipeMap = settings.letterSwipeMap.isEmpty ? nil : settings.letterSwipeMap
         rootView.keyboard.apply(config)
 
         // 候选样式由快捷设置切换：经典候选栏 / 星语整句词块行，两者同框不同时可见
@@ -1213,6 +1217,15 @@ final class KeyboardViewController: UIInputViewController {
 extension KeyboardViewController: KeyboardViewDelegate {
     func keyboardView(_ keyboardView: KeyboardView, didTrigger action: KeyAction) {
         ensureSettingsLoaded()
+        // 字母滑动设置模式：键盘只作「选字母」用，其余输入动作一律屏蔽，
+        // 避免配置过程中误上屏 / 误触发模型加载；面板本身的按钮由面板自己处理。
+        if rootView.isLetterSwipeConfigMode {
+            if case .letter(let c) = action {
+                feedback.keyDown()
+                rootView.letterSwipeConfig.selectLetter(String(c))
+            }
+            return
+        }
         switch action {
         case .letter(let c):
             restoreDeferredPendingCompositionIfNeeded()
@@ -2009,6 +2022,49 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
             self.panelNotice = nil
             self.render()
         }
+    }
+
+    // MARK: - 字母滑动设置模式
+
+    func quickSettingsPanelDidTapLetterSwipe(_ panel: QuickSettingsPanelView) {
+        guard panelAcceptsTouches else { return }
+        feedback.keyDown()
+        panelNotice = nil
+        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        // 组字中途不进设置：先清空未上屏编码，避免配置状态下候选栏状态错乱
+        if input.isComposing { _ = input.clearComposition() }
+        setSettingsExpanded(false)
+        // 显示主键盘（字母页）：配置的是字母键，符号页没有可配置的字母
+        page = .letters
+        shift.reset()
+        rootView.isLetterSwipeConfigMode = true
+        let configView = rootView.letterSwipeConfig
+        configView.configure(map: settings.letterSwipeMap, letter: "q")
+        render()
+    }
+
+    func letterSwipeConfigDidChangeLetter(_ letter: String) {
+        // 只更新提示（面板自己已刷新 header），无需整盘 render
+        _ = letter
+    }
+
+    func letterSwipeConfig(_ view: LetterSwipeConfigView, didApply map: [String: IMESettings.LetterSwipe]) {
+        feedback.keyDown()
+        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        settings.letterSwipeMap = map
+        settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        // render 会把新的 letterSwipeMap 传给键盘，字母键上滑/下滑即时生效
+        render()
+    }
+
+    func letterSwipeConfigDidFinish(_ view: LetterSwipeConfigView) {
+        feedback.keyDown()
+        exitLetterSwipeConfigMode()
+    }
+
+    private func exitLetterSwipeConfigMode() {
+        rootView.isLetterSwipeConfigMode = false
+        render()
     }
 
     func quickSettingsPanelDidTapNovaTreeCap(_ panel: QuickSettingsPanelView) {

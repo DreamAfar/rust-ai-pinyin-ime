@@ -45,6 +45,8 @@ protocol QuickSettingsPanelDelegate: AnyObject {
     func quickSettingsPanelDidTapAddUserWord(_ panel: QuickSettingsPanelView)
     /// 打开「词条管理」面板（查看 / 删除手动添加的词条）
     func quickSettingsPanelDidTapManageUserWords(_ panel: QuickSettingsPanelView)
+    /// 进入字母键上下滑设置模式（键盘侧配置，写入键盘容器持久化）
+    func quickSettingsPanelDidTapLetterSwipe(_ panel: QuickSettingsPanelView)
 }
 
 extension QuickSettingsPanelDelegate {
@@ -52,6 +54,7 @@ extension QuickSettingsPanelDelegate {
     func quickSettingsPanelDidTapNovaTreeCap(_ panel: QuickSettingsPanelView) {}
     func quickSettingsPanelDidTapAddUserWord(_ panel: QuickSettingsPanelView) {}
     func quickSettingsPanelDidTapManageUserWords(_ panel: QuickSettingsPanelView) {}
+    func quickSettingsPanelDidTapLetterSwipe(_ panel: QuickSettingsPanelView) {}
 }
 
 /// 点击工具栏齿轮后，在按键区原位展开的快捷配置面板（不改变键盘高度、不跳出宿主应用）。
@@ -83,6 +86,7 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         case toggle(QuickSettingsToggle)
         case restartModel
         case novaTreeCap
+        case letterSwipe
         case addUserWord
         case manageUserWords
         case clearMemory
@@ -312,6 +316,10 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         configure(.scheme, icon: "keyboard", title: s.shuangpin.title,
                   isOn: s.shuangpin != .none, dimmed: false, compact: compact)
 
+        // 字母滑动设置：键盘侧配置每个字母的上/下滑动作，写键盘容器持久化，不依赖共享目录
+        configure(.letterSwipe, icon: "hand.draw", title: "滑动设置",
+                  isOn: false, dimmed: false, compact: compact)
+
         // 键盘布局：点一下在全键盘 / 九宫格之间切换（标题直接写当前布局）
         configure(.keyboardLayout, icon: "square.grid.3x3", title: s.keyboardLayout.title,
                   isOn: s.keyboardLayout == .nineKey, dimmed: false, compact: compact)
@@ -407,6 +415,7 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         case .toggle(let item): return "toggle.\(item)"
         case .restartModel: return "restartModel"
         case .novaTreeCap: return "novaTreeCap"
+        case .letterSwipe: return "letterSwipe"
         case .addUserWord: return "addUserWord"
         case .manageUserWords: return "manageUserWords"
         case .clearMemory: return "clearMemory"
@@ -457,6 +466,8 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
             delegate?.quickSettingsPanelDidTapRestartModel(self)
         case .novaTreeCap:
             delegate?.quickSettingsPanelDidTapNovaTreeCap(self)
+        case .letterSwipe:
+            delegate?.quickSettingsPanelDidTapLetterSwipe(self)
         case .addUserWord:
             delegate?.quickSettingsPanelDidTapAddUserWord(self)
         case .manageUserWords:
@@ -513,7 +524,7 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
             items.append(contentsOf: [.restartModel, .novaTreeCap])
         }
         // 候选样式紧跟方案：打字时最常想切的就是它，别埋到第二页去
-        items.append(contentsOf: [.scheme, .keyboardLayout, .toggle(.candidateStyle), .toggle(.splitKeyboard)])
+        items.append(contentsOf: [.scheme, .letterSwipe, .keyboardLayout, .toggle(.candidateStyle), .toggle(.splitKeyboard)])
         items.append(contentsOf: [
             .toggle(.idlePrediction),
             .toggle(.emoji), .toggle(.typoCorrection), .toggle(.keyClickSound),

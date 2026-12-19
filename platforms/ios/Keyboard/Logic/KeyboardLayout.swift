@@ -44,6 +44,17 @@ enum KeyAction: Equatable {
 }
 
 /// 扇形菜单动作 → 按键动作。放在键盘 target 里：KeyAction 只有键盘用得到。
+extension IMESettings.LetterSwipeAction {
+    /// 转成键盘动作。字符用 literal 原样上屏（数字/符号都不做中文标点替换）；
+    /// 功能动作复用扇形菜单那张表。方向「恢复默认」由调用方用 nil 表示，不进这里。
+    var keyAction: KeyAction? {
+        switch self {
+        case .character(let s): return .literal(s)
+        case .action(let a): return a.keyAction
+        }
+    }
+}
+
 extension IMESettings.SwipeAction {
     var keyAction: KeyAction? {
         switch self {
@@ -77,12 +88,20 @@ enum KeyWidth: Equatable {
 struct KeySpec: Equatable {
     let action: KeyAction
     let swipeUpAction: KeyAction?
+    let swipeDownAction: KeyAction?
     let width: KeyWidth
 
-    init(_ action: KeyAction, swipeUp: KeyAction? = nil, _ width: KeyWidth = .unit(1)) {
+    init(_ action: KeyAction, swipeUp: KeyAction? = nil, swipeDown: KeyAction? = nil,
+         _ width: KeyWidth = .unit(1)) {
         self.action = action
         self.swipeUpAction = swipeUp
+        self.swipeDownAction = swipeDown
         self.width = width
+    }
+
+    /// 用可配置的滑动动作覆盖某一键的上下滑（只用于字母键；不影响出厂默认）。
+    func withSwipes(up: KeyAction?, down: KeyAction?) -> KeySpec {
+        KeySpec(action, swipeUp: up, swipeDown: down, width)
     }
 
     /// 字母键和字符键按下时显示放大气泡
@@ -119,20 +138,40 @@ struct SplitRowSpec: Equatable {
 
 /// 各页面的键位。只有数据，没有界面，方便测试
 enum KeyboardLayout {
-    static func rows(for page: KeyboardPage, chineseMode: Bool, showsGlobe: Bool) -> [[KeySpec]] {
+    /// `swipeMap` 为 nil 时完全沿用出厂动作（测试与未接入设置的调用走这条）。
+    static func rows(for page: KeyboardPage, chineseMode: Bool, showsGlobe: Bool,
+                     swipeMap: [String: IMESettings.LetterSwipe]? = nil) -> [[KeySpec]] {
         switch page {
-        case .letters: return letterRows(showsGlobe: showsGlobe)
+        case .letters: return letterRows(showsGlobe: showsGlobe).map { applySwipeMap($0, swipeMap) }
         case .numbers: return numberRows(chineseMode: chineseMode, showsGlobe: showsGlobe)
         case .symbols: return symbolRows(chineseMode: chineseMode, showsGlobe: showsGlobe)
         }
     }
 
     /// 折叠屏展开态（如 iPhone Duo）的两侧分离式键位：按 T|Y、G|H、V|B 拆开，底排左右各配一个空格键
-    static func splitRows(for page: KeyboardPage, chineseMode: Bool, showsGlobe: Bool) -> [SplitRowSpec] {
+    static func splitRows(for page: KeyboardPage, chineseMode: Bool, showsGlobe: Bool,
+                          swipeMap: [String: IMESettings.LetterSwipe]? = nil) -> [SplitRowSpec] {
         switch page {
-        case .letters: return splitLetterRows(showsGlobe: showsGlobe)
+        case .letters:
+            return splitLetterRows(showsGlobe: showsGlobe).map {
+                SplitRowSpec(left: applySwipeMap($0.left, swipeMap), right: applySwipeMap($0.right, swipeMap))
+            }
         case .numbers: return splitNumberRows(chineseMode: chineseMode, showsGlobe: showsGlobe)
         case .symbols: return splitSymbolRows(chineseMode: chineseMode, showsGlobe: showsGlobe)
+        }
+    }
+
+    /// 把用户配置的滑动动作覆盖到字母键上。只覆盖映射里显式给出的方向：
+    /// 没配的键、没配的方向保留出厂值，保证旧配置与未自定义键行为完全不变。
+    private static func applySwipeMap(_ specs: [KeySpec],
+                                      _ swipeMap: [String: IMESettings.LetterSwipe]?) -> [KeySpec] {
+        guard let swipeMap, !swipeMap.isEmpty else { return specs }
+        return specs.map { spec in
+            guard case .letter(let ch) = spec.action,
+                  let entry = swipeMap[String(ch).lowercased()] else { return spec }
+            let up = entry.up?.keyAction ?? spec.swipeUpAction
+            let down = entry.down?.keyAction ?? spec.swipeDownAction
+            return spec.withSwipes(up: up, down: down)
         }
     }
 

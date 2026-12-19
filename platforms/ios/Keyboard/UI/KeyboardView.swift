@@ -68,6 +68,8 @@ final class KeyboardView: UIView {
         var arcFanEnabled = false
         /// 扇形两圈十格各绑什么动作（内圈五格在前）
         var arcFanActions: [IMESettings.SwipeAction] = []
+        /// 字母键上下滑自定义映射；nil / 空表用出厂动作
+        var letterSwipeMap: [String: IMESettings.LetterSwipe]? = nil
     }
 
     weak var delegate: KeyboardViewDelegate?
@@ -201,6 +203,7 @@ final class KeyboardView: UIView {
             || newConfig.showsGlobe != config.showsGlobe
             || newConfig.split != config.split
             || newConfig.nineKey != config.nineKey
+            || newConfig.letterSwipeMap != config.letterSwipeMap
             || (newConfig.page != .letters && newConfig.chineseMode != config.chineseMode)
         let nineKeyComposingChanged = !structuralRowsChanged
             && newConfig.nineKey
@@ -230,12 +233,14 @@ final class KeyboardView: UIView {
             } else if newConfig.split {
                 rows = []
                 splitRows = KeyboardLayout.splitRows(for: newConfig.page, chineseMode: newConfig.chineseMode,
-                                                     showsGlobe: newConfig.showsGlobe)
+                                                     showsGlobe: newConfig.showsGlobe,
+                                                     swipeMap: newConfig.letterSwipeMap)
                 specs = splitRows.flatMap { $0.left + $0.right }
             } else {
                 splitRows = []
                 rows = KeyboardLayout.rows(for: newConfig.page, chineseMode: newConfig.chineseMode,
-                                           showsGlobe: newConfig.showsGlobe)
+                                           showsGlobe: newConfig.showsGlobe,
+                                           swipeMap: newConfig.letterSwipeMap)
                 specs = rows.flatMap { $0 }
             }
             while keyViews.count < specs.count {

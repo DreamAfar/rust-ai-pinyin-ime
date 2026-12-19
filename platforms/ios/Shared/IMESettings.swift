@@ -16,6 +16,29 @@ struct IMESettings: Codable, Equatable {
         case nova
     }
 
+    /// 字母键上滑/下滑可绑定什么动作。两种：直接上屏一个字符（数字/标点/字母），或执行一个功能动作。
+    /// 用带关联值的 enum 让 Swift 自动合成 Codable（编码成 {"character":"1"} / {"action":"copy"}），
+    /// 存在键盘自己的 settings_override.json 里，自签名无共享目录也能读写。
+    enum LetterSwipeAction: Codable, Equatable {
+        case character(String)
+        case action(SwipeAction)
+
+        /// 供配置面板滚动列表展示的标题
+        var title: String {
+            switch self {
+            case .character(let s): return s
+            case .action(let a): return a.title
+            }
+        }
+    }
+
+    /// 单个字母的上下滑绑定。两个都 nil 表示「用出厂默认」（上滑数字/符号、下滑无），
+    /// 这样旧配置文件解码后行为完全不变，只有被用户改过的字母才写进映射表。
+    struct LetterSwipe: Codable, Equatable {
+        var up: LetterSwipeAction? = nil
+        var down: LetterSwipeAction? = nil
+    }
+
     /// tree_lm 前缀树节点上限挡位。只在 Nova 模式生效；切换挡位会卸载模型并按新 cap 重载。
     /// 1024 是实测安全档；更高挡位更抗长句，但 KV 内存按节点线性增长，低端机型可能被 Jetsam 杀掉。
     enum NovaTreeCap: Int, Codable, CaseIterable {
@@ -288,6 +311,9 @@ struct IMESettings: Codable, Equatable {
     var syllableDisplay: SyllableDisplay = .keys
     /// 空格键弧形上滑弹出扇形菜单（内圈五格 + 外圈五格）
     var spaceArcFanEnabled = true
+    /// 字母键上下滑自定义映射：key 是小写字母字符串（"q"），value 是上/下滑动作。
+    /// 空表表示全部沿用出厂上滑数字/符号、下滑无；只存用户改过的键，旧配置解码得到空表行为不变。
+    var letterSwipeMap: [String: LetterSwipe] = [:]
     /// 扇形十格各绑什么动作（内圈五格在前）；坏表由 init(from:) 回退出厂值
     var spaceArcFanActions: [SwipeAction] = SwipeAction.defaultFanActions
     /// 扇形格子底色不透明度（0–100）
@@ -332,6 +358,7 @@ struct IMESettings: Codable, Equatable {
         voiceASRMode = c.value(.voiceASRMode) ?? d.voiceASRMode
         voicePolish = c.value(.voicePolish) ?? d.voicePolish
         syllableDisplay = c.value(.syllableDisplay) ?? d.syllableDisplay
+        letterSwipeMap = c.value(.letterSwipeMap) ?? d.letterSwipeMap
         spaceArcFanEnabled = c.value(.spaceArcFanEnabled) ?? d.spaceArcFanEnabled
         // 动作表是字符串数组，先按 rawValue 解码再校验十格；坏表只回退这一项
         if let raw: [String] = c.value(.spaceArcFanActions), let fan = SwipeAction.normalizedFanActions(raw) {

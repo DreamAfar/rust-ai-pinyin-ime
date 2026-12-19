@@ -59,6 +59,25 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertFalse(decoded.voicePolish)
     }
 
+    func testLetterSwipeMapRoundTrip() throws {
+        var settings = IMESettings()
+        settings.letterSwipeMap = [
+            "q": IMESettings.LetterSwipe(up: .character("1"), down: .action(.copy)),
+            "a": IMESettings.LetterSwipe(up: .action(.backspace)),
+        ]
+        try settings.save(to: fileURL)
+        let loaded = IMESettings.load(from: fileURL)
+        XCTAssertEqual(loaded.letterSwipeMap["q"]?.up, .character("1"))
+        XCTAssertEqual(loaded.letterSwipeMap["q"]?.down, .action(.copy))
+        XCTAssertEqual(loaded.letterSwipeMap["a"]?.up, .action(.backspace))
+        XCTAssertNil(loaded.letterSwipeMap["a"]?.down)
+    }
+
+    func testLetterSwipeMapDefaultsEmptyWhenMissing() throws {
+        let decoded = try JSONDecoder().decode(IMESettings.self, from: Data("{}".utf8))
+        XCTAssertTrue(decoded.letterSwipeMap.isEmpty)
+    }
+
     func testMissingOrBrokenFileGivesDefaults() throws {
         XCTAssertEqual(IMESettings.load(from: fileURL), IMESettings())
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
