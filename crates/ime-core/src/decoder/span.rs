@@ -31,6 +31,17 @@ pub(super) fn format_segments<T: std::borrow::Borrow<LatticeEdge>>(edges: &[T], 
 }
 
 
+/// 回填音节的全拼信息：当前分支把所有 span 的 `code_key` 都规范成全拼（含双拼模式），
+/// 构造点用了 `..Default::default()` 导致 `pinyin` 留空。Nova 整句生成要求每个音节都有全拼
+/// （见 ime-session 的 `nova_spans` 判定），因此在返回前统一用 `code_key` 补齐。
+fn fill_pinyin(spans: &mut [SegmentSpan]) {
+    for sp in spans.iter_mut() {
+        if sp.pinyin.is_empty() {
+            sp.pinyin = sp.code_key.clone();
+        }
+    }
+}
+
 /// 将无 `'` 分隔符的用户词条原始拼音区间 `[start..end]` 按汉字个数拆分为逐字对应的 `SegmentSpan`
 pub(crate) fn split_raw_pinyin_to_char_spans(
     input: &str,
@@ -70,6 +81,7 @@ pub(crate) fn split_raw_pinyin_to_char_spans(
             cur = next_end;
         }
     }
+    fill_pinyin(&mut out);
     (out.len() == k).then_some(out)
 }
 
@@ -295,6 +307,7 @@ pub(super) fn split_edge_into_syllables(
 
         });
     }
+    fill_pinyin(&mut out);
     out
 }
 
@@ -442,6 +455,7 @@ fn split_shuangpin_edge_into_syllables(input: &str, edge: &LatticeEdge) -> Vec<S
 
         }]
     } else {
+        fill_pinyin(&mut out);
         out
     }
 }

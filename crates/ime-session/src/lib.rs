@@ -8496,4 +8496,59 @@ mod tests {
         );
     }
 
+
+
+
+    /// 回归：拼音切分 span 必须回填 pinyin，否则 nova_spans 判定恒失败，
+    /// 多字整句输入时 GPT 模型整句永远不提交（单字恰好走别的路径才生效）。
+    /// 全拼与双拼都必须让模型整句成为首位、带 Nova tag 与对齐词块。
+    #[test]
+    fn nova_multi_syllable_generator_is_submitted_with_full_pinyin_spans() {
+        use ime_ai::{NovaConfig, NovaEngine, NovaGenerator};
+        use std::time::{Duration, Instant};
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent().unwrap().parent().unwrap().to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(root).unwrap();
+        let pairs = [("na", '那'), ("shi", '是'), ("yong", '用'), ("qi", '起'), ("lai", '来')];
+        let (model_path, charmap_path) = write_fixed_nova_model("fullpinyin", &pairs);
+        let cfg = NovaConfig {
+            enabled: true,
+            engine: NovaEngine::Gpt2Charmap,
+            model_path: model_path.to_string_lossy().to_string(),
+            charmap_path: charmap_path.to_string_lossy().to_string(),
+            prompt_prefix: String::new(),
+            ..NovaConfig::default()
+        };
+
+        for scheme in [ShuangpinScheme::None, ShuangpinScheme::Xiaohe] {
+            let generator = NovaGenerator::new(cfg.clone(), &lexicon)
+                .unwrap()
+                .with_scorer(Arc::new(FixedNovaScorer));
+            let mut session = strict_session(&lexicon, scheme);
+            session.set_nova_generator(Some(generator));
+            let input = match scheme {
+                ShuangpinScheme::None => "nashiyongqilai".to_string(),
+                _ => keys_for(scheme, &["na", "shi", "yong", "qi", "lai"]).unwrap(),
+            };
+            type_str(&mut session, &input);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while session.nova_result_pending() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            session.refresh_candidates_after_ai();
+            let vm = session.build_view_model();
+            let top = vm.visible_candidates.first().expect("应有候选");
+            assert_eq!(top.text, "那是用起来", "{scheme:?} 模型整句应为首选");
+            assert!(top.tag.contains("Nova"), "{scheme:?} 首选必须来自 Nova 模型而非词库: {}", top.tag);
+            let blocks: Vec<&str> = vm.candidate_blocks.first().map(|b| {
+                b.iter().map(|x| x.text.as_str()).collect()
+            }).unwrap_or_default();
+            assert_eq!(blocks.concat(), "那是用起来", "{scheme:?} 词块应拼出模型整句");
+        }
+
+        let _ = std::fs::remove_file(&model_path);
+        let _ = std::fs::remove_file(&charmap_path);
+    }
+
 }
