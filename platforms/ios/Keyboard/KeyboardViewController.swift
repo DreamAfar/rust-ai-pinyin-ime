@@ -327,6 +327,7 @@ final class KeyboardViewController: UIInputViewController {
             panel.installLinkHosts(in: self)
         }
         rootView.onCreateLetterSwipeConfig = { [weak self] panel in
+            guard let self else { return }
             panel.delegate = self
         }
         rootView.onCreateVoicePanel = { [weak self] panel in
@@ -1814,7 +1815,7 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
 
 // MARK: - 快捷设置面板
 
-extension KeyboardViewController: QuickSettingsPanelDelegate {
+extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigDelegate {
     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didSelectAIMode mode: IMESettings.AIMode) {
         guard panelAcceptsTouches else { return }
         feedback.keyDown()
