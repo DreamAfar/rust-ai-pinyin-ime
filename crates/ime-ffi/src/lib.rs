@@ -1085,13 +1085,14 @@ impl ImeEngine {
         let mut tree_err: Option<String> = None;
         #[cfg(feature = "nova-tree")]
         if requested != "llama" {
-            // tree_lm 的 KV 缓存按 `2 * 层数 * kv_dim * cap * 2B` 一次性分配匿名内存：
-            // 12 层 GPT-2 在 cap=1024 时单项就约 36 MiB，再加 mask(cap²×2B≈2MiB)、
-            // 计算图和键盘自身 27–31MiB，已超过 iPhone 13 类机型约 77MiB 的扩展上限，
-            // 会被 Jetsam 杀掉，表现就是「一呼出键盘就切回系统输入法」。cap=512 时
-            // KV≈18MiB、mask≈0.5MiB，与 Lite 稳态相当；同时 iOS 关闭 ARM REPACK，
-            // 不再把完整模型 ~110MB 权重复制进匿名堆。PC 仍保持 4096。
-            let default_cap: i32 = if cfg!(target_os = "ios") { 512 } else { 4096 };
+            // tree_lm 的 cap 是「前缀树节点数」，不是字数：shim 在每次 begin 时按
+            // beam*句子 + 24*句子 预留节点（nova_tree_shim.cpp 里硬编码 700 余量），
+            // cap 低于该值会在 beam 展开到 5–8 字时触发 tree full、append 返回 -1，
+            // 表现为模型突然不生效、概率 0%。所以 iOS 必须保持 cap=1024（KV≈36MiB）。
+            // 之前切键盘的真因是 ARM REPACK 把约 110MB 权重复制进匿名堆，已在
+            // NovaTreeScorer::load 用 NOVA_TREE_NO_REPACK 关掉，权重继续走 mmap。
+            // PC 仍 4096。
+            let default_cap: i32 = if cfg!(target_os = "ios") { 1024 } else { 4096 };
             let cap = env::var("IME_NOVA_TREE_CAP")
                 .ok()
                 .and_then(|s| s.parse::<i32>().ok())

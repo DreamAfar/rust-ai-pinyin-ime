@@ -79,8 +79,10 @@ struct NovaModel {
     let residentMiB: Int
     /// 加载前要求的最小剩余可用内存（MiB）。tree_lm 后端一次性分配的是前缀树 KV 缓存
     /// （`2 * 层数 * kv_dim * cap * 2B`）、掩码矩阵和计算缓冲；权重只读 mmap 不计入 phys_footprint。
-    /// iOS 的 cap 已从 PC 默认的 4096 降到 512：Lite（6 层）KV 约 9 MiB，v1（12 层）约 18 MiB；
-    /// 同时 iOS 关闭 ARM REPACK，避免把完整模型约 110 MB 权重再复制一份进匿名堆。
+    /// iOS 的 cap 保持 1024：Lite（6 层）KV 约 18 MiB，v1（12 层）约 36 MiB。
+    /// 不能降到 512——tree_lm 每次生成要预留约 700 个前缀树节点，低于该值会在 5–8 字时
+    /// tree full，导致模型不生效、概率 0%。iOS 关闭 ARM REPACK，避免把完整模型约
+    /// 110 MB 权重再复制一份进匿名堆，这才是之前一呼出就切键盘的主因。
     /// 门槛按各自稳态再加一截余量，避免可用内存刚好够稳态、却没有瞬时峰值余量而被 Jetsam 杀掉。
     let minimumAvailableMiB: Int
     let note: String
