@@ -16,12 +16,19 @@ final class KeyboardViewController: UIInputViewController {
     private var ai: AIController {
         if let existing = aiStorage { return existing }
         let created = AIController()
-        created.onStatusChange = { [weak self] _ in
+        created.onStatusChange = { [weak self] text in
             guard let self else { return }
             let loadedNow = created.localLoader.state == .loaded
             let localJustLoaded = loadedNow && !self.localModelWasLoaded
             self.localModelWasLoaded = loadedNow
-            // AI 状态只用来触发重绘（刷新模型角标）；长文本不再上工具栏
+            // 星语模型降级 / 失败时，把含失败原因的一行放到快捷设置的提示位，
+            // 方便直接看出 tree_lm 到底为什么没加载 GPT-2（工具条平时不放长文本）。
+            if self.settings.aiMode == .nova,
+               self.panelNotice == nil || self.panelNotice?.hasPrefix("已切换") == true,
+               text.contains("回退") || text.contains("加载失败"),
+               let reason = text.firstIndex(of: "[") {
+                self.panelNotice = String(text[reason...])
+            }
             if localJustLoaded, self.input.isComposing {
                 self.input.requestAIRefresh()
             }
