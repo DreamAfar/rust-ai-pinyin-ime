@@ -461,7 +461,7 @@ final class KeyboardView: UIView {
             case .numbers: return "数字"
             case .symbols: return "符号"
             }
-        default: return nil
+        default: return ""
         }
     }
 
