@@ -1934,6 +1934,12 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
             panelNotice = "候选样式：\(settings.candidateStyle.title)"
         case .syllablePinyin:
             settings.syllableDisplay = settings.syllableDisplay == .pinyin ? .keys : .pinyin
+            panelNotice = settings.syllableDisplay == .pinyin
+                ? "音节栏：拼音编码"
+                : "音节栏：输入编码"
+            if settings.shuangpin == .none {
+                panelNotice = (panelNotice ?? "") + "（全拼下两者相同）"
+            }
         case .spaceArcFan:
             settings.spaceArcFanEnabled.toggle()
         case .toolbarQuickSettings:

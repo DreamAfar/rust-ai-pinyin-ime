@@ -12,7 +12,7 @@ enum QuickSettingsToggle: CaseIterable {
     case keyPreview
     /// 候选样式：经典候选栏 / 星语整句词块，点一下循环切换
     case candidateStyle
-    /// 音节栏显示拼音（关掉是显示按键）。全拼下两者一样，开了也没变化
+    /// 音节栏显示拼音编码（关掉是显示输入编码）。全拼下两者一样，但开关本身始终可见
     case syllablePinyin
     /// 空格弧形上滑扇形菜单
     case spaceArcFan
@@ -350,17 +350,19 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
                   isOn: s.haptics, dimmed: s.haptics && !newState.hasFullAccess, compact: compact)
         configure(.toggle(.keyPreview), icon: "bubble.left", title: "按键气泡",
                   isOn: s.keyPreview, dimmed: false, compact: compact)
-        // 全拼下按键就是拼音，这一格开着也不会有什么变化，压暗提示一下
         // 候选样式：磁贴标题直接写当前样式，亮起表示星语整句词块
         configure(.toggle(.candidateStyle),
                   icon: s.candidateStyle.icon,
                   title: s.candidateStyle.title,
                   isOn: s.candidateStyle == .nova, dimmed: false, compact: compact)
+        // 音节栏显示：标题直接写当前显示的是「输入编码」还是「拼音编码」。
+        // 全拼下两者内容一样，但不压暗——否则用户会以为这个开关坏了；
+        // 双拼下才会看到 `li ua xb qu` ↔ `li sha xin qu` 的区别。
         configure(.toggle(.syllablePinyin),
                   icon: s.syllableDisplay == .pinyin ? "textformat.abc" : "keyboard",
-                  title: s.syllableDisplay == .pinyin ? "拼音音节" : "按键音节",
+                  title: s.syllableDisplay == .pinyin ? "拼音编码" : "输入编码",
                   isOn: s.syllableDisplay == .pinyin,
-                  dimmed: s.shuangpin == .none, compact: compact)
+                  dimmed: false, compact: compact)
         configure(.toggle(.spaceArcFan),
                   icon: s.spaceArcFanEnabled ? "circle.hexagongrid.fill" : "circle.hexagongrid",
                   title: "扇形菜单",
@@ -532,6 +534,7 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
             .toggle(.memoryReadout),
             .toggle(.toolbarQuickSettings), .toggle(.toolbarClipboard),
             .toggle(.toolbarPhrase), .toggle(.toolbarVoice),
+            .addUserWord, .manageUserWords,
             .clearMemory, .openApp,
         ])
         return items
