@@ -181,6 +181,11 @@ targets:
           fi
           du -h "$resources/merged_lexicon.bin" "$resources/fallback_lexicon.bin"
     dependencies:
+      # 自签名键盘没有 App Group，不能从主 App 的 Frameworks 加载动态库：
+      # AIPinyinAux（tree_lm / llama.cpp / FoundationModels shim）必须嵌进 .appex 自身。
+      - target: AIPinyinAux
+        embed: true
+        codeSign: true
       # Rust 引擎的静态库和 C 头文件（纯 Rust，本地模型由 AIPinyinAux.framework 按需 dlopen）
       - framework: Frameworks/ImeFFI.xcframework
         embed: false
