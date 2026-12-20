@@ -110,6 +110,32 @@ struct IMESettings: Codable, Equatable {
         case paste
         case cut
         case quickSettings
+        // 以下把快捷设置里的常用入口也开放给字母上下滑 / 扇形菜单
+        case cycleInputScheme
+        case toggleKeyboardLayout
+        case cycleAIMode
+        case cycleCandidateStyle
+        case restartModel
+        case cycleNovaTreeCap
+        case toggleSyllableDisplay
+        case addUserWord
+        case manageUserWords
+        case letterSwipeSettings
+        case openAppSettings
+        case clearMemory
+        case toggleSplitKeyboard
+        case toggleIdlePrediction
+        case toggleEmoji
+        case toggleTypoCorrection
+        case toggleKeyClickSound
+        case toggleHaptics
+        case toggleKeyPreview
+        case toggleSpaceArcFan
+        case toggleMemoryReadout
+        case toggleToolbarQuickSettings
+        case toggleToolbarClipboard
+        case toggleToolbarPhrase
+        case toggleToolbarVoice
 
         /// 扇形可选的十格动作：去掉「无」和「数字与符号」（扇形一格只有一个动作，这两样没有落点）。
         static var fanOptions: [Self] {
@@ -154,6 +180,31 @@ struct IMESettings: Codable, Equatable {
             case .paste: return "粘贴"
             case .cut: return "剪切选中内容"
             case .quickSettings: return "打开快捷设置"
+            case .cycleInputScheme: return "切换输入方案"
+            case .toggleKeyboardLayout: return "切换键盘布局"
+            case .cycleAIMode: return "切换 AI 模式"
+            case .cycleCandidateStyle: return "切换候选样式"
+            case .restartModel: return "重启星语模型"
+            case .cycleNovaTreeCap: return "切换树容量"
+            case .toggleSyllableDisplay: return "切换音节编码"
+            case .addUserWord: return "添加词条"
+            case .manageUserWords: return "词条管理"
+            case .letterSwipeSettings: return "滑动设置"
+            case .openAppSettings: return "打开 App 设置"
+            case .clearMemory: return "清空个人记忆"
+            case .toggleSplitKeyboard: return "切换分离键盘"
+            case .toggleIdlePrediction: return "切换空闲联想"
+            case .toggleEmoji: return "切换候选表情"
+            case .toggleTypoCorrection: return "切换拼写纠错"
+            case .toggleKeyClickSound: return "切换按键音"
+            case .toggleHaptics: return "切换触感反馈"
+            case .toggleKeyPreview: return "切换按键气泡"
+            case .toggleSpaceArcFan: return "切换扇形菜单"
+            case .toggleMemoryReadout: return "切换内存读数"
+            case .toggleToolbarQuickSettings: return "切换快捷菜单键"
+            case .toggleToolbarClipboard: return "切换剪贴板键"
+            case .toggleToolbarPhrase: return "切换常用语键"
+            case .toggleToolbarVoice: return "切换语音键"
             }
         }
 
@@ -178,6 +229,31 @@ struct IMESettings: Codable, Equatable {
             case .paste: return "粘贴"
             case .cut: return "剪切"
             case .quickSettings: return "设置"
+            case .cycleInputScheme: return "方案"
+            case .toggleKeyboardLayout: return "布局"
+            case .cycleAIMode: return "AI"
+            case .cycleCandidateStyle: return "候选"
+            case .restartModel: return "重启"
+            case .cycleNovaTreeCap: return "树容量"
+            case .toggleSyllableDisplay: return "音节"
+            case .addUserWord: return "加词"
+            case .manageUserWords: return "词条"
+            case .letterSwipeSettings: return "滑动"
+            case .openAppSettings: return "设置页"
+            case .clearMemory: return "清空"
+            case .toggleSplitKeyboard: return "分离"
+            case .toggleIdlePrediction: return "联想"
+            case .toggleEmoji: return "表情"
+            case .toggleTypoCorrection: return "纠错"
+            case .toggleKeyClickSound: return "按键音"
+            case .toggleHaptics: return "触感"
+            case .toggleKeyPreview: return "气泡"
+            case .toggleSpaceArcFan: return "扇形"
+            case .toggleMemoryReadout: return "内存"
+            case .toggleToolbarQuickSettings: return "设置键"
+            case .toggleToolbarClipboard: return "剪贴键"
+            case .toggleToolbarPhrase: return "常用语"
+            case .toggleToolbarVoice: return "语音键"
             }
         }
     }

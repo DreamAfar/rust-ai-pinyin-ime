@@ -81,6 +81,7 @@ impl<'a> CandidateBlockOut<'a> {
 pub(crate) struct ViewOut<'a> {
     visible: bool,
     preedit_text: &'a str,
+    raw_input: &'a str,
     page_index: usize,
     page_size: usize,
     total_candidates: usize,
@@ -108,6 +109,7 @@ impl<'a> ViewOut<'a> {
         Self {
             visible: vm.visible,
             preedit_text: &vm.preedit_text,
+            raw_input: &vm.raw_input,
             page_index: vm.page_index,
             page_size: vm.page_size,
             total_candidates: vm.total_candidates,

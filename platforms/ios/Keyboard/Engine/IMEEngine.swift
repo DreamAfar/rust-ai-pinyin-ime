@@ -144,6 +144,9 @@ struct IMEView: Decodable, Equatable {
     var visible = false
     /// 预编辑串（已按音节加分隔）
     var preeditText = ""
+    /// 用户真正敲进去的原始按键串。双拼下 `syllableSpans[].codeKey` 可能是展开后的全拼，
+    /// 要显示输入按键必须按 span 的字节区间从这里切；老 fixture 没有这个字段，所以是可选的。
+    var rawInput: String? = nil
     var pageIndex = 0
     var pageSize = 0
     var totalCandidates = 0

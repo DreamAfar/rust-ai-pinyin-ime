@@ -12,7 +12,7 @@ enum QuickSettingsToggle: CaseIterable {
     case keyPreview
     /// 候选样式：经典候选栏 / 星语整句词块，点一下循环切换
     case candidateStyle
-    /// 音节栏显示拼音编码（关掉是显示输入编码）。全拼下两者一样，但开关本身始终可见
+    /// 音节栏显示拼音编码（关掉是显示输入编码）。只在双拼下显示，全拼下两者相同
     case syllablePinyin
     /// 空格弧形上滑扇形菜单
     case spaceArcFan
@@ -356,7 +356,7 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
                   title: s.candidateStyle.title,
                   isOn: s.candidateStyle == .nova, dimmed: false, compact: compact)
         // 音节栏显示：标题直接写当前显示的是「输入编码」还是「拼音编码」。
-        // 全拼下两者内容一样，但不压暗——否则用户会以为这个开关坏了；
+        // 全拼下两者内容一样，这一格由 currentItems() 直接不显示；
         // 双拼下才会看到 `li ua xb qu` ↔ `li sha xin qu` 的区别。
         configure(.toggle(.syllablePinyin),
                   icon: s.syllableDisplay == .pinyin ? "textformat.abc" : "keyboard",
@@ -527,10 +527,14 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         }
         // 候选样式紧跟方案：打字时最常想切的就是它，别埋到第二页去
         items.append(contentsOf: [.scheme, .letterSwipe, .keyboardLayout, .toggle(.candidateStyle), .toggle(.splitKeyboard)])
+        // 「输入编码 / 拼音编码」只在双拼下有区别：全拼本来敲的就是完整拼音，放这格只会误导。
+        if state.settings.shuangpin != .none {
+            items.append(.toggle(.syllablePinyin))
+        }
         items.append(contentsOf: [
             .toggle(.idlePrediction),
             .toggle(.emoji), .toggle(.typoCorrection), .toggle(.keyClickSound),
-            .toggle(.haptics), .toggle(.keyPreview), .toggle(.syllablePinyin), .toggle(.spaceArcFan),
+            .toggle(.haptics), .toggle(.keyPreview), .toggle(.spaceArcFan),
             .toggle(.memoryReadout),
             .toggle(.toolbarQuickSettings), .toggle(.toolbarClipboard),
             .toggle(.toolbarPhrase), .toggle(.toolbarVoice),
@@ -656,6 +660,26 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         if pageControl.currentPage != page {
             pageControl.currentPage = min(pageControl.numberOfPages - 1, max(0, page))
         }
+        // 不在这里调 layoutLinkHost()：SwiftUI Link 浮层跟着 contentOffset 每帧重设 frame，
+        // 在首屏右滑时会和 paging 的位移动画互相打断，表现为左右抖。
+    }
+
+    /// 拖动期间先藏起跳 App 的 Link 浮层，等翻页稳定后再归位，避免逐帧改 frame 抖动。
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        openAppLinkHost?.viewController.view.isHidden = true
+        localModelLinkHost?.viewController.view.isHidden = true
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        guard !decelerate else { return }
+        layoutLinkHost()
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        layoutLinkHost()
+    }
+
+    func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
         layoutLinkHost()
     }
 }

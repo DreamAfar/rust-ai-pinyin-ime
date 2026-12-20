@@ -41,6 +41,20 @@ enum KeyAction: Equatable {
     case phrases
     case clipboard
     case quickSettings
+    // 快捷设置里的动作也开放给上下滑 / 扇形菜单
+    case cycleInputScheme
+    case toggleKeyboardLayout
+    case cycleAIMode
+    case cycleCandidateStyle
+    case restartModel
+    case cycleNovaTreeCap
+    case toggleSyllableDisplay
+    case addUserWord
+    case manageUserWords
+    case letterSwipeSettings
+    case openAppSettings
+    case clearMemory
+    case toggleQuickSetting(QuickSettingsToggle)
 }
 
 /// 扇形菜单动作 → 按键动作。放在键盘 target 里：KeyAction 只有键盘用得到。
@@ -75,6 +89,31 @@ extension IMESettings.SwipeAction {
         case .paste: return .paste
         case .cut: return .cut
         case .quickSettings: return .quickSettings
+        case .cycleInputScheme: return .cycleInputScheme
+        case .toggleKeyboardLayout: return .toggleKeyboardLayout
+        case .cycleAIMode: return .cycleAIMode
+        case .cycleCandidateStyle: return .cycleCandidateStyle
+        case .restartModel: return .restartModel
+        case .cycleNovaTreeCap: return .cycleNovaTreeCap
+        case .toggleSyllableDisplay: return .toggleSyllableDisplay
+        case .addUserWord: return .addUserWord
+        case .manageUserWords: return .manageUserWords
+        case .letterSwipeSettings: return .letterSwipeSettings
+        case .openAppSettings: return .openAppSettings
+        case .clearMemory: return .clearMemory
+        case .toggleSplitKeyboard: return .toggleQuickSetting(.splitKeyboard)
+        case .toggleIdlePrediction: return .toggleQuickSetting(.idlePrediction)
+        case .toggleEmoji: return .toggleQuickSetting(.emoji)
+        case .toggleTypoCorrection: return .toggleQuickSetting(.typoCorrection)
+        case .toggleKeyClickSound: return .toggleQuickSetting(.keyClickSound)
+        case .toggleHaptics: return .toggleQuickSetting(.haptics)
+        case .toggleKeyPreview: return .toggleQuickSetting(.keyPreview)
+        case .toggleSpaceArcFan: return .toggleQuickSetting(.spaceArcFan)
+        case .toggleMemoryReadout: return .toggleQuickSetting(.memoryReadout)
+        case .toggleToolbarQuickSettings: return .toggleQuickSetting(.toolbarQuickSettings)
+        case .toggleToolbarClipboard: return .toggleQuickSetting(.toolbarClipboard)
+        case .toggleToolbarPhrase: return .toggleQuickSetting(.toolbarPhrase)
+        case .toggleToolbarVoice: return .toggleQuickSetting(.toolbarVoice)
         }
     }
 }

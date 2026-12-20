@@ -27,11 +27,12 @@ final class LetterSwipeConfigView: UIView {
         case reset          // 恢复出厂（清掉这个方向的自定义绑定）
         case character(String)
         case action(IMESettings.SwipeAction)
+        case custom         // 打开输入框，让用户自己填任意字符 / 文本
 
         /// nil 表示恢复出厂（删除该方向绑定）
         var swipeAction: IMESettings.LetterSwipeAction? {
             switch self {
-            case .reset: return nil
+            case .reset, .custom: return nil
             case .character(let s): return .character(s)
             case .action(let a): return .action(a)
             }
@@ -42,6 +43,7 @@ final class LetterSwipeConfigView: UIView {
             case .reset: return "默认"
             case .character(let s): return s
             case .action(let a): return a.title
+            case .custom: return "自定义字符…"
             }
         }
     }
@@ -60,6 +62,8 @@ final class LetterSwipeConfigView: UIView {
         result.append(contentsOf: IMESettings.SwipeAction.fanOptions.map { .action($0) })
         result.append(.action(.backspace))
         result.append(.action(.newline))
+        // 自定义字符放最后：选中后顶部候选栏变成输入框，用户用当前键盘输入任意符号 / 文本
+        result.append(.custom)
         return result
     }()
 
@@ -75,6 +79,12 @@ final class LetterSwipeConfigView: UIView {
     private let listContainer = UIView()
     private let tableView = UITableView(frame: .zero, style: .plain)
     private let dimView = UIView()
+    /// 自定义字符输入条：占用顶部候选栏那一行，不额外增加键盘高度
+    private let customBar = UIView()
+    private let customInputField = UITextField()
+    private let customCancelButton = UIButton(type: .system)
+    private let customConfirmButton = UIButton(type: .system)
+    private var customInputDirection: Direction? = nil
 
     /// 当前编辑的字母（小写）
     private var letter = "q"
@@ -84,6 +94,9 @@ final class LetterSwipeConfigView: UIView {
     private var editingDirection: Direction? = nil
 
     enum Direction { case up, down }
+
+    /// 控制器据此把按键输入转给自定义输入框，而不是给中文字典
+    var isCustomInputActive: Bool { customInputDirection != nil }
 
     private static let headerHeight: CGFloat = 46
     private static let rowHeight: CGFloat = 40
@@ -140,9 +153,37 @@ final class LetterSwipeConfigView: UIView {
         finishButton.addTarget(self, action: #selector(tapFinish), for: .touchUpInside)
         headerRow.addSubview(finishButton)
 
+        customBar.isHidden = true
+        customBar.backgroundColor = KeyboardTheme.panelCardActive
+        customBar.layer.cornerRadius = 7
+        customBar.layer.cornerCurve = .continuous
+        customInputField.borderStyle = .roundedRect
+        customInputField.placeholder = "输入自定义字符 / 文本"
+        customInputField.font = .systemFont(ofSize: 13)
+        customInputField.textColor = KeyboardTheme.keyText
+        customInputField.backgroundColor = KeyboardTheme.panelCard
+        customInputField.returnKeyType = .done
+        customInputField.autocorrectionType = .no
+        customInputField.autocapitalizationType = .none
+        customInputField.delegate = self
+        customCancelButton.setTitle("取消", for: .normal)
+        customCancelButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
+        customCancelButton.tintColor = KeyboardTheme.secondaryText
+        customCancelButton.addTarget(self, action: #selector(cancelCustomInput), for: .touchUpInside)
+        customConfirmButton.setTitle("确定", for: .normal)
+        customConfirmButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
+        customConfirmButton.tintColor = KeyboardTheme.accent
+        customConfirmButton.addTarget(self, action: #selector(commitCustomInput), for: .touchUpInside)
+        customBar.addSubview(customInputField)
+        customBar.addSubview(customCancelButton)
+        customBar.addSubview(customConfirmButton)
+        headerRow.addSubview(customBar)
+
         addSubview(headerRow)
 
-        listContainer.backgroundColor = KeyboardTheme.panelCard
+        // 用不透明卡片色：之前 panelCard 在浅色主题下只有 0.56 alpha，
+        // 叠在半透明键区上后选项文字像被蒙了一层，用户反馈「太透明」。
+        listContainer.backgroundColor = KeyboardTheme.panelCardActive
         listContainer.layer.cornerRadius = 10
         listContainer.layer.cornerCurve = .continuous
         listContainer.isHidden = true
@@ -152,6 +193,7 @@ final class LetterSwipeConfigView: UIView {
         tableView.rowHeight = Self.rowHeight
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "option")
         tableView.backgroundColor = .clear
+        tableView.separatorColor = KeyboardTheme.separator
         listContainer.addSubview(tableView)
         addSubview(listContainer)
     }
@@ -160,6 +202,7 @@ final class LetterSwipeConfigView: UIView {
 
     /// 进入设置模式时用当前配置初始化工作副本
     func configure(map: [String: IMESettings.LetterSwipe], letter: String) {
+        if isCustomInputActive { endCustomInput(commit: false) }
         workingMap = map
         self.letter = letter.lowercased()
         closeList()
@@ -168,6 +211,7 @@ final class LetterSwipeConfigView: UIView {
 
     /// 用户在键盘上点了字母：切换当前编辑对象
     func selectLetter(_ letter: String) {
+        if isCustomInputActive { endCustomInput(commit: false) }
         self.letter = letter.lowercased()
         closeList()
         refreshHeader()
@@ -202,13 +246,30 @@ final class LetterSwipeConfigView: UIView {
         let hintMaxX = upButton.frame.minX - gap
         hintLabel.frame = CGRect(x: 4, y: 0, width: max(0, hintMaxX - 4), height: h)
 
+        let customW = max(0, saveButton.frame.minX - 8)
+        customBar.frame = CGRect(x: 4, y: 6, width: customW, height: h - 12)
+        let confirmW: CGFloat = 44
+        let cancelW: CGFloat = 44
+        let customGap: CGFloat = 4
+        customConfirmButton.frame = CGRect(x: customW - confirmW, y: 0, width: confirmW, height: customBar.bounds.height)
+        customCancelButton.frame = CGRect(x: customConfirmButton.frame.minX - customGap - cancelW,
+                                          y: 0, width: cancelW, height: customBar.bounds.height)
+        customInputField.frame = CGRect(x: 4, y: 0,
+                                        width: max(0, customCancelButton.frame.minX - 8),
+                                        height: customBar.bounds.height)
+
         dimView.frame = CGRect(x: 0, y: headerRow.frame.maxY, width: bounds.width,
                                height: max(0, bounds.height - headerRow.frame.maxY))
         // 列表从下拉按钮下方展开，最多占面板剩下高度减去边距
         let listTop = headerRow.frame.maxY + 2
         let listH = min(CGFloat(Self.options.count) * Self.rowHeight + 12,
                         max(0, bounds.height - listTop - 10))
-        listContainer.frame = CGRect(x: inset, y: listTop, width: bounds.width - inset * 2, height: listH)
+        // 下拉列表不再铺满键区：上滑面板左边缘对齐「上滑」按钮，右边缘对齐「下滑」按钮。
+        // 两个方向共用同一块列表，避免展开时左右跳。
+        let listLeft = upButton.frame.minX
+        let listRight = downButton.frame.maxX
+        let listW = max(0, listRight - listLeft)
+        listContainer.frame = CGRect(x: listLeft, y: listTop, width: listW, height: listH)
         tableView.frame = listContainer.bounds
     }
 
@@ -218,9 +279,14 @@ final class LetterSwipeConfigView: UIView {
         guard !isHidden, alpha > 0 else { return nil }
         // 顺序至关重要：列表必须排在遮罩前面。遮罩覆盖整块键区（含列表所在区域），
         // 若先命中遮罩，列表上的触摸全被它吃掉——表现为「列表看得到但滚不动、点不选」。
-        let interactive: [UIView] = editingDirection == nil
-            ? [upButton, downButton, saveButton, finishButton]
-            : [listContainer, upButton, downButton, saveButton, finishButton, dimView]
+        let interactive: [UIView]
+        if isCustomInputActive {
+            interactive = [customBar, finishButton]
+        } else if editingDirection == nil {
+            interactive = [upButton, downButton, saveButton, finishButton]
+        } else {
+            interactive = [listContainer, upButton, downButton, saveButton, finishButton, dimView]
+        }
         for view in interactive {
             let local = convert(point, to: view)
             if view.bounds.contains(local), let hit = view.hitTest(local, with: event) {
@@ -262,12 +328,21 @@ final class LetterSwipeConfigView: UIView {
     }
 
     @objc private func tapFinish() {
+        if isCustomInputActive { endCustomInput(commit: false) }
         closeList()
         delegate?.letterSwipeConfigDidFinish(self)
     }
 
     private func setOption(_ option: Option) {
         guard let direction = editingDirection else { return }
+        if case .custom = option {
+            beginCustomInput(direction)
+            return
+        }
+        apply(option, to: direction)
+    }
+
+    private func apply(_ option: Option, to direction: Direction) {
         var entry = workingMap[letter] ?? IMESettings.LetterSwipe()
         switch direction {
         case .up: entry.up = option.swipeAction
@@ -279,7 +354,74 @@ final class LetterSwipeConfigView: UIView {
             workingMap[letter] = entry
         }
         closeList()
+        endCustomInputVisuals()
         refreshHeader()
+    }
+
+    // MARK: - 自定义字符输入
+
+    private func beginCustomInput(_ direction: Direction) {
+        editingDirection = nil
+        listContainer.isHidden = true
+        dimView.isHidden = true
+        customInputDirection = direction
+        customBar.isHidden = false
+        hintLabel.isHidden = true
+        upButton.isHidden = true
+        downButton.isHidden = true
+        saveButton.isHidden = true
+        customInputField.text = ""
+        customInputField.becomeFirstResponder()
+    }
+
+    @objc private func cancelCustomInput() {
+        endCustomInput(commit: false)
+    }
+
+    @objc private func commitCustomInput() {
+        endCustomInput(commit: true)
+    }
+
+    /// 由控制器在自定义输入期间转发按键：字母 / 符号 / 原样字符
+    func insertCustomText(_ text: String) {
+        guard isCustomInputActive else { return }
+        customInputField.insertText(text)
+    }
+
+    func deleteCustomBackward() {
+        guard isCustomInputActive else { return }
+        customInputField.deleteBackward()
+    }
+
+    private func endCustomInput(commit: Bool) {
+        guard let direction = customInputDirection else { return }
+        let text = customInputField.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        customInputDirection = nil
+        endCustomInputVisuals()
+        customInputField.resignFirstResponder()
+        if commit, !text.isEmpty {
+            apply(.character(text), to: direction)
+        } else {
+            refreshHeader()
+        }
+    }
+
+    private func endCustomInputVisuals() {
+        customInputDirection = nil
+        customBar.isHidden = true
+        hintLabel.isHidden = false
+        upButton.isHidden = false
+        downButton.isHidden = false
+        saveButton.isHidden = false
+    }
+}
+
+// MARK: - UITextFieldDelegate
+
+extension LetterSwipeConfigView: UITextFieldDelegate {
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        endCustomInput(commit: true)
+        return true
     }
 }
 
@@ -295,9 +437,12 @@ extension LetterSwipeConfigView: UITableViewDataSource, UITableViewDelegate {
         let option = Self.options[indexPath.row]
         cell.textLabel?.text = option.title
         cell.textLabel?.font = .systemFont(ofSize: 14)
+        cell.textLabel?.textColor = KeyboardTheme.keyText
         cell.backgroundColor = .clear
         let selected: Bool
-        if let direction = editingDirection {
+        if case .custom = option {
+            selected = false
+        } else if let direction = editingDirection {
             let current = direction == .up ? workingMap[letter]?.up : workingMap[letter]?.down
             selected = current == option.swipeAction
         } else {

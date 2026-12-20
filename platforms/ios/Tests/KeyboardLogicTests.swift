@@ -228,6 +228,18 @@ final class KeyboardLogicTests: XCTestCase {
         XCTAssertEqual(CompositionModel(view: view, display: .pinyin).syllables.map(\.code), ["ua", "ni"])
     }
 
+    func testCompositionSyllableDisplayUsesRawKeysWhenAvailable() {
+        var view = IMEView()
+        // 双拼输入 ua ni；Rust 候选 span 的 codeKey 可能已经是展开后的全拼 sha。
+        view.rawInput = "uani"
+        view.syllableSpans = [
+            IMESpan(start: 0, end: 2, text: "沙", codeKey: "sha", pinyin: "sha"),
+            IMESpan(start: 2, end: 4, text: "你", codeKey: "ni", pinyin: "ni"),
+        ]
+        XCTAssertEqual(CompositionModel(view: view, display: .keys).syllables.map(\.code), ["ua", "ni"])
+        XCTAssertEqual(CompositionModel(view: view, display: .pinyin).syllables.map(\.code), ["sha", "ni"])
+    }
+
     func testEditedByteRangeHighlightsMultipleSyllablesAndCharacters() {
         var view = IMEView()
         view.visible = true

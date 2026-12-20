@@ -401,6 +401,10 @@ pub struct CandidateBlockView {
 pub struct CandidateWindowViewModel {
     pub visible: bool,
     pub preedit_text: String,
+    /// 用户真正敲进去的原始按键串（双拼下是按键，不是展开后的全拼）。
+    /// Swift 的「显示输入编码」要靠它按 span 的字节区间切片；老 fixture 可以缺省。
+    #[serde(default)]
+    pub raw_input: String,
     pub page_index: usize,
     pub page_size: usize,
     pub total_candidates: usize,
@@ -4289,6 +4293,7 @@ impl KeySession {
         CandidateWindowViewModel {
             visible: true,
             preedit_text: preedit,
+            raw_input: self.input_buffer.clone(),
             page_index: self.current_page,
             page_size: self.page_size,
             total_candidates: self.current_candidates.len(),

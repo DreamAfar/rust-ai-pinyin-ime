@@ -183,6 +183,8 @@ final class KeyboardViewController: UIInputViewController {
     private var lastStatusNotice: String?
     private var statusNoticeHideWork: DispatchWorkItem?
     private var panelNotice: String?
+    /// 滑动 / 扇形菜单里的「清空记忆」二次确认时间戳（快捷设置面板自己另有一套）
+    private var clearMemoryActionArmedAt: CFTimeInterval = 0
     /// 键盘当前是否处在显示周期内（viewDidAppear 到 viewWillDisappear 之间）
     private var isVisible = false
     private var didRegisterWithCoordinator = false
@@ -1221,9 +1223,31 @@ extension KeyboardViewController: KeyboardViewDelegate {
         // 字母滑动设置模式：键盘只作「选字母」用，其余输入动作一律屏蔽，
         // 避免配置过程中误上屏 / 误触发模型加载；面板本身的按钮由面板自己处理。
         if rootView.isLetterSwipeConfigMode {
+            let config = rootView.letterSwipeConfig
+            if config.isCustomInputActive {
+                feedback.keyDown()
+                switch action {
+                case .letter(let c):
+                    config.insertCustomText(String(c))
+                case .symbol(let s), .literal(let s):
+                    config.insertCustomText(s)
+                case .backspace:
+                    config.deleteCustomBackward()
+                case .page(let newPage):
+                    // 自定义字符允许切到数字/符号页去取符号
+                    page = newPage
+                    shift.reset()
+                    render()
+                case .returnKey:
+                    config.commitCustomInput()
+                default:
+                    break
+                }
+                return
+            }
             if case .letter(let c) = action {
                 feedback.keyDown()
-                rootView.letterSwipeConfig.selectLetter(String(c))
+                config.selectLetter(String(c))
             }
             return
         }
@@ -1297,7 +1321,227 @@ extension KeyboardViewController: KeyboardViewDelegate {
             toggleToolPanel(.phrase)
         case .clipboard:
             toggleToolPanel(.clipboard)
+        case .cycleInputScheme:
+            cycleInputScheme()
+        case .toggleKeyboardLayout:
+            let next: IMESettings.KeyboardLayoutMode = settings.keyboardLayout == .qwerty ? .nineKey : .qwerty
+            applyKeyboardLayout(next)
+        case .cycleAIMode:
+            let order: [IMESettings.AIMode] = [.apple, .local, .nova, .off]
+            let idx = order.firstIndex(of: settings.aiMode) ?? 0
+            applyAIMode(order[(idx + 1) % order.count])
+        case .cycleCandidateStyle:
+            cycleCandidateStyle()
+        case .restartModel:
+            restartNovaShortcut()
+        case .cycleNovaTreeCap:
+            cycleNovaTreeCap()
+        case .toggleSyllableDisplay:
+            toggleSyllableDisplayShortcut()
+        case .addUserWord:
+            startUserWordEditing(fromSettings: false)
+        case .manageUserWords:
+            toggleToolPanel(.userWords)
+        case .letterSwipeSettings:
+            enterLetterSwipeConfigMode()
+        case .openAppSettings:
+            openAppSettingsFromShortcut()
+        case .clearMemory:
+            clearMemoryFromShortcut()
+        case .toggleQuickSetting(let item):
+            toggleQuickSetting(item)
         }
+    }
+
+    // MARK: - 快捷设置动作的共享实现（面板与上下滑 / 扇形菜单共用）
+
+    private func applyAIMode(_ mode: IMESettings.AIMode) {
+        panelNotice = nil
+        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        switch mode {
+        case .local:
+            let downloaded = ModelCatalog.all.filter(\.isDownloaded)
+            guard !downloaded.isEmpty else {
+                panelNotice = "尚未下载本地模型，请从主屏幕打开「AI 拼音」下载"
+                render()
+                return
+            }
+            if settings.aiMode == .local,
+               downloaded.count > 1,
+               let currentIdx = downloaded.firstIndex(where: { $0.id == settings.localModelID }) {
+                let next = downloaded[(currentIdx + 1) % downloaded.count]
+                settings.localModelID = next.id
+                panelNotice = "已切换为\(next.title)"
+            } else if ModelCatalog.find(settings.localModelID)?.isDownloaded != true {
+                settings.localModelID = downloaded[0].id
+            }
+            settings.aiMode = .local
+        case .apple:
+            settings.aiMode = .apple
+            if ai.chooser.knownAvailability == false {
+                panelNotice = "当前设备或系统设置未启用 Apple 智能"
+            }
+        case .nova:
+            guard NovaModel.resolved(preferenceID: settings.novaModelID).isReady else {
+                panelNotice = "当前构建未内置可用的星语 Nova 模型"
+                render()
+                return
+            }
+            if settings.aiMode == .nova {
+                let available = NovaModel.all.filter(\.isReady)
+                if available.count > 1 {
+                    let current = NovaModel.resolved(preferenceID: settings.novaModelID)
+                    let idx = available.firstIndex(where: { $0.id == current.id }) ?? 0
+                    settings.novaModelID = available[(idx + 1) % available.count].id
+                }
+            }
+            settings.aiMode = .nova
+        case .off:
+            settings.aiMode = .off
+        }
+        settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        input.apply(settings)
+        input.ensureEngine()
+        ai.apply(settings)
+        render()
+    }
+
+    private func applyKeyboardLayout(_ layout: IMESettings.KeyboardLayoutMode) {
+        panelNotice = nil
+        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        guard settings.keyboardLayout != layout else { return }
+        settings.keyboardLayout = layout
+        settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        input.apply(settings)
+        if layout == .nineKey && !traits.startsInEnglish && !input.isChineseMode {
+            input.toggleLanguage()
+        }
+        page = .letters
+        shift.reset()
+        panelNotice = layout == .nineKey ? "已切换为九宫格拼音" : "已切换为 26 键全键盘"
+        render()
+    }
+
+    private func cycleInputScheme() {
+        panelNotice = nil
+        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        let all = IMESettings.ShuangpinScheme.pickerOrder
+        let idx = all.firstIndex(of: settings.shuangpin) ?? 0
+        let scheme = all[(idx + 1) % all.count]
+        settings.shuangpin = scheme
+        settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        input.resetComposition()
+        input.apply(settings)
+        input.ensureEngine()
+        panelNotice = "输入方案：\(scheme.title)"
+        render()
+    }
+
+    private func cycleCandidateStyle() {
+        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        settings.candidateStyle = settings.candidateStyle == .nova ? .classic : .nova
+        settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        panelNotice = "候选样式：\(settings.candidateStyle.title)"
+        render()
+    }
+
+    private func restartNovaShortcut() {
+        panelNotice = nil
+        guard ai.restartNova() else {
+            panelNotice = "只有星语 Nova 模式需要重启模型"
+            render()
+            return
+        }
+        panelNotice = "正在重启星语 Nova 模型…"
+        render()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+            guard let self, self.panelNotice == "正在重启星语 Nova 模型…" else { return }
+            self.panelNotice = nil
+            self.render()
+        }
+    }
+
+    private func cycleNovaTreeCap() {
+        panelNotice = nil
+        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        guard settings.aiMode == .nova else {
+            panelNotice = "只有星语 Nova 模式需要调树容量"
+            render()
+            return
+        }
+        let tiers = IMESettings.NovaTreeCap.allCases
+        let current = tiers.firstIndex(of: settings.novaTreeCap) ?? 0
+        let next = tiers[(current + 1) % tiers.count]
+        settings.novaTreeCap = next
+        settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        input.apply(settings)
+        input.ensureEngine()
+        ai.apply(settings)
+        panelNotice = "树容量 \(next.rawValue)，正在重载模型…"
+        render()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+            guard let self, self.panelNotice == "树容量 \(next.rawValue)，正在重载模型…" else { return }
+            self.panelNotice = nil
+            self.render()
+        }
+    }
+
+    private func toggleSyllableDisplayShortcut() {
+        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        guard settings.shuangpin != .none else {
+            panelNotice = "全拼不需要切换音节编码"
+            render()
+            return
+        }
+        settings.syllableDisplay = settings.syllableDisplay == .pinyin ? .keys : .pinyin
+        settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        panelNotice = settings.syllableDisplay == .pinyin ? "音节栏：拼音编码" : "音节栏：输入编码"
+        render()
+    }
+
+    private func openAppSettingsFromShortcut() {
+        panelNotice = nil
+        guard hasFullAccess else {
+            panelNotice = "跳转需开启「允许完全访问」，请从主屏幕打开 AI 拼音"
+            render()
+            return
+        }
+        let url = URL(string: "aipinyin://settings")!
+        if extensionContext?.open(url, completionHandler: nil) != true {
+            panelNotice = "当前宿主不允许跳转 App"
+        }
+        render()
+    }
+
+    private func clearMemoryFromShortcut() {
+        let now = CACurrentMediaTime()
+        if clearMemoryActionArmedAt == 0 || now - clearMemoryActionArmedAt > 3 {
+            clearMemoryActionArmedAt = now
+            panelNotice = "再滑一次确认清空个人记忆"
+            render()
+            return
+        }
+        clearMemoryActionArmedAt = 0
+        input.clearUserMemory()
+        panelNotice = "已清空个人记忆（系统词库不受影响）"
+        render()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self, self.panelNotice == "已清空个人记忆（系统词库不受影响）" else { return }
+            self.panelNotice = nil
+            self.render()
+        }
+    }
+
+    private func enterLetterSwipeConfigMode() {
+        panelNotice = nil
+        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        if input.isComposing { _ = input.clearComposition() }
+        setSettingsExpanded(false)
+        page = .letters
+        shift.reset()
+        rootView.isLetterSwipeConfigMode = true
+        rootView.letterSwipeConfig.configure(map: settings.letterSwipeMap, letter: "q")
+        render()
     }
 
 
@@ -1819,84 +2063,23 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didSelectAIMode mode: IMESettings.AIMode) {
         guard panelAcceptsTouches else { return }
         feedback.keyDown()
-        panelNotice = nil
-        // 先读最新的设置再改这一项：App 在前台改过的别的设置不能被键盘手里的旧副本覆盖
-        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
-        switch mode {
-        case .local:
-            let downloaded = ModelCatalog.all.filter(\.isDownloaded)
-            guard !downloaded.isEmpty else {
-                // 已开启完全访问时该卡片由原生 SwiftUI Link 直接跳转 aipinyin://ai；走到这里是未开启完全访问
-                panelNotice = "尚未下载本地模型，请从主屏幕打开「AI 拼音」下载"
-                render()
-                return
-            }
-            if settings.aiMode == .local,
-               downloaded.count > 1,
-               let currentIdx = downloaded.firstIndex(where: { $0.id == settings.localModelID }) {
-                let next = downloaded[(currentIdx + 1) % downloaded.count]
-                settings.localModelID = next.id
-                panelNotice = "已切换为\(next.title)"
-            } else if ModelCatalog.find(settings.localModelID)?.isDownloaded != true {
-                settings.localModelID = downloaded[0].id
-            }
-            settings.aiMode = .local
-
-        case .apple:
-            settings.aiMode = .apple
-            if ai.chooser.knownAvailability == false {
-                panelNotice = "当前设备或系统设置未启用 Apple 智能"
-            }
-
-        case .nova:
-            guard NovaModel.resolved(preferenceID: settings.novaModelID).isReady else {
-                panelNotice = "当前构建未内置可用的星语 Nova 模型"
-                render()
-                return
-            }
-            // 再点一次「星语 Nova」就在内置的两个模型间轮换
-            if settings.aiMode == .nova {
-                let available = NovaModel.all.filter(\.isReady)
-                if available.count > 1 {
-                    let current = NovaModel.resolved(preferenceID: settings.novaModelID)
-                    let idx = available.firstIndex(where: { $0.id == current.id }) ?? 0
-                    settings.novaModelID = available[(idx + 1) % available.count].id
-                }
-            }
-            settings.aiMode = .nova
-
-        case .off:
-            settings.aiMode = .off
-        }
-
-        settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
-        input.apply(settings)
-        input.ensureEngine()
-        ai.apply(settings)
-        render()
+        applyAIMode(mode)
     }
 
     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didSelectKeyboardLayout layout: IMESettings.KeyboardLayoutMode) {
         guard panelAcceptsTouches else { return }
         feedback.keyDown()
-        panelNotice = nil
-        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
-        guard settings.keyboardLayout != layout else { return }
-        settings.keyboardLayout = layout
-        settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
-        input.apply(settings)
-        if layout == .nineKey && !traits.startsInEnglish && !input.isChineseMode {
-            input.toggleLanguage()
-        }
-        page = .letters
-        shift.reset()
-        panelNotice = layout == .nineKey ? "已切换为九宫格拼音" : "已切换为 26 键全键盘"
-        render()
+        applyKeyboardLayout(layout)
     }
 
     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didToggle item: QuickSettingsToggle) {
         guard panelAcceptsTouches else { return }
         feedback.keyDown()
+        applyQuickSettingToggle(item)
+    }
+
+    /// 快捷设置开关的共享实现：面板点击和上下滑 / 扇形菜单走同一条路径。
+    private func applyQuickSettingToggle(_ item: QuickSettingsToggle) {
         panelNotice = nil
         settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
         switch item {
@@ -1937,9 +2120,6 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
             panelNotice = settings.syllableDisplay == .pinyin
                 ? "音节栏：拼音编码"
                 : "音节栏：输入编码"
-            if settings.shuangpin == .none {
-                panelNotice = (panelNotice ?? "") + "（全拼下两者相同）"
-            }
         case .spaceArcFan:
             settings.spaceArcFanEnabled.toggle()
         case .toolbarQuickSettings:
@@ -1962,6 +2142,11 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
         input.apply(settings)
         feedback.configure(settings: settings, hasFullAccess: hasFullAccess)
         render()
+    }
+
+    private func toggleQuickSetting(_ item: QuickSettingsToggle) {
+        feedback.keyDown()
+        applyQuickSettingToggle(item)
     }
 
     func quickSettingsPanelDidTapOpenApp(_ panel: QuickSettingsPanelView) {
@@ -1998,37 +2183,13 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
     func quickSettingsPanelDidTapScheme(_ panel: QuickSettingsPanelView) {
         guard panelAcceptsTouches else { return }
         feedback.keyDown()
-        panelNotice = nil
-        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
-        let all = IMESettings.ShuangpinScheme.pickerOrder
-        let idx = all.firstIndex(of: settings.shuangpin) ?? 0
-        let scheme = all[(idx + 1) % all.count]
-        settings.shuangpin = scheme
-        settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
-        // 方案换了，拼音串切分规则跟着变；未上屏的输入按旧规则解析会错位，直接放弃
-        input.resetComposition()
-        input.apply(settings)
-        input.ensureEngine()
-        panelNotice = "输入方案：\(scheme.title)"
-        render()
+        cycleInputScheme()
     }
 
     func quickSettingsPanelDidTapRestartModel(_ panel: QuickSettingsPanelView) {
         guard panelAcceptsTouches else { return }
         feedback.keyDown()
-        panelNotice = nil
-        guard ai.restartNova() else {
-            panelNotice = "只有星语 Nova 模式需要重启模型"
-            render()
-            return
-        }
-        panelNotice = "正在重启星语 Nova 模型…"
-        render()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
-            guard let self, self.panelNotice == "正在重启星语 Nova 模型…" else { return }
-            self.panelNotice = nil
-            self.render()
-        }
+        restartNovaShortcut()
     }
 
     // MARK: - 字母滑动设置模式
@@ -2036,18 +2197,7 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
     func quickSettingsPanelDidTapLetterSwipe(_ panel: QuickSettingsPanelView) {
         guard panelAcceptsTouches else { return }
         feedback.keyDown()
-        panelNotice = nil
-        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
-        // 组字中途不进设置：先清空未上屏编码，避免配置状态下候选栏状态错乱
-        if input.isComposing { _ = input.clearComposition() }
-        setSettingsExpanded(false)
-        // 显示主键盘（字母页）：配置的是字母键，符号页没有可配置的字母
-        page = .letters
-        shift.reset()
-        rootView.isLetterSwipeConfigMode = true
-        let configView = rootView.letterSwipeConfig
-        configView.configure(map: settings.letterSwipeMap, letter: "q")
-        render()
+        enterLetterSwipeConfigMode()
     }
 
     func letterSwipeConfigDidChangeLetter(_ letter: String) {
@@ -2077,28 +2227,7 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
     func quickSettingsPanelDidTapNovaTreeCap(_ panel: QuickSettingsPanelView) {
         guard panelAcceptsTouches else { return }
         feedback.keyDown()
-        panelNotice = nil
-        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
-        guard settings.aiMode == .nova else {
-            panelNotice = "只有星语 Nova 模式需要调树容量"
-            render()
-            return
-        }
-        let tiers = IMESettings.NovaTreeCap.allCases
-        let current = tiers.firstIndex(of: settings.novaTreeCap) ?? 0
-        let next = tiers[(current + 1) % tiers.count]
-        settings.novaTreeCap = next
-        settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
-        input.apply(settings)
-        input.ensureEngine()
-        ai.apply(settings)
-        panelNotice = "树容量 \(next.rawValue)，正在重载模型…"
-        render()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
-            guard let self, self.panelNotice == "树容量 \(next.rawValue)，正在重载模型…" else { return }
-            self.panelNotice = nil
-            self.render()
-        }
+        cycleNovaTreeCap()
     }
 
     func quickSettingsPanelDidTapClearMemory(_ panel: QuickSettingsPanelView) {
