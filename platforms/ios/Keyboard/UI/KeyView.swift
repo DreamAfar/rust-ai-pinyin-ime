@@ -63,8 +63,12 @@ final class KeyView: UIView {
         var title: String?
         /// 双语切换键（中/En、En/中）右下角的副标识
         var badgeSuffix: String? = nil
-        /// 键帽顶部的上划副符号提示
+        /// 键帽顶部的上划副符号提示（字母键会画在右上角）
         var subTitle: String? = nil
+        /// 字母键下滑动作的 2 字短名（显示在字母下方）
+        var downTitle: String? = nil
+        /// 字母键专用布局：字母居中，上滑符号右上角，下滑短名在底部
+        var letterKeyLayout = false
         var symbolName: String?
         var fontSize: CGFloat
         var subFontSize: CGFloat = 10.5
@@ -85,6 +89,7 @@ final class KeyView: UIView {
     }
 
     private let subLabel = UILabel()
+    private let downLabel = UILabel()
     private let label = UILabel()
     private let icon = UIImageView()
     private let cornerLabel = UILabel()
@@ -112,6 +117,7 @@ final class KeyView: UIView {
             guard isTrackpadDimmed != oldValue else { return }
             let alpha: CGFloat = isTrackpadDimmed ? 0 : 1
             subLabel.alpha = alpha
+            downLabel.alpha = alpha
             label.alpha = alpha
             icon.alpha = alpha
             cornerLabel.alpha = alpha
@@ -135,6 +141,12 @@ final class KeyView: UIView {
         subLabel.adjustsFontSizeToFitWidth = true
         subLabel.minimumScaleFactor = 0.65
         subLabel.baselineAdjustment = .alignCenters
+
+        downLabel.textAlignment = .center
+        downLabel.adjustsFontSizeToFitWidth = true
+        downLabel.minimumScaleFactor = 0.55
+        downLabel.baselineAdjustment = .alignCenters
+        downLabel.isHidden = true
 
         label.textAlignment = .center
         label.adjustsFontSizeToFitWidth = true
@@ -161,6 +173,7 @@ final class KeyView: UIView {
         trailingBottomLabel.isHidden = true
 
         addSubview(subLabel)
+        addSubview(downLabel)
         addSubview(label)
         addSubview(icon)
         addSubview(cornerLabel)
@@ -180,7 +193,9 @@ final class KeyView: UIView {
         self.accessibilityLabel = accessibilityLabel
         self.accessibilityHint = accessibilityHint
         guard newFace != face else { return }
-        let layoutChanged = (newFace.subTitle != nil) != (face?.subTitle != nil)
+        let layoutChanged = newFace.subTitle != face?.subTitle
+            || newFace.downTitle != face?.downTitle
+            || newFace.letterKeyLayout != face?.letterKeyLayout
             || newFace.fontSize != face?.fontSize
             || newFace.subFontSize != face?.subFontSize
             || newFace.symbolName != face?.symbolName
@@ -196,6 +211,12 @@ final class KeyView: UIView {
         subLabel.isHidden = newFace.subTitle == nil
         if newFace.subTitle != nil {
             subLabel.font = KeyTypography.font(ofSize: newFace.subFontSize, weight: .regular, for: newFace.subTitle)
+        }
+
+        downLabel.text = newFace.downTitle
+        downLabel.isHidden = newFace.downTitle == nil
+        if let down = newFace.downTitle {
+            downLabel.font = KeyTypography.font(ofSize: newFace.subFontSize, weight: .regular, for: down)
         }
 
         configureBadgeLabels(newFace)
@@ -239,7 +260,35 @@ final class KeyView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        if face?.subTitle != nil {
+        if face?.letterKeyLayout == true {
+            // 字母键：字母在键内居中；上滑符号贴右上角；下滑动作短名贴底部。
+            // 三段各自占角，字母用居中 frame，不再像旧版那样被顶部符号挤到下面。
+            label.frame = bounds.insetBy(dx: 2, dy: 0)
+            if let up = face?.subTitle {
+                let font = KeyTypography.font(
+                    ofSize: face?.subFontSize ?? 9.5, weight: .regular, for: up)
+                let size = (up as NSString).size(withAttributes: [.font: font])
+                let w = min(bounds.width * 0.5, ceil(size.width) + 1)
+                let h = min(ceil(size.height), bounds.height * 0.32)
+                subLabel.textAlignment = .right
+                subLabel.frame = CGRect(x: max(1, bounds.width - w - 2), y: 0.5, width: w, height: h)
+            } else {
+                subLabel.frame = .zero
+            }
+            if let down = face?.downTitle {
+                let font = KeyTypography.font(
+                    ofSize: face?.subFontSize ?? 9.5, weight: .regular, for: down)
+                let size = (down as NSString).size(withAttributes: [.font: font])
+                let h = min(ceil(size.height), bounds.height * 0.28)
+                downLabel.frame = CGRect(
+                    x: 2, y: max(0, bounds.height - h - 0.5),
+                    width: max(0, bounds.width - 4), height: h)
+            } else {
+                downLabel.frame = .zero
+            }
+        } else if face?.subTitle != nil {
+            subLabel.textAlignment = .center
+            downLabel.frame = .zero
             let compact = bounds.height < 36
             let subTop: CGFloat = compact ? 1.5 : 2.5
             let subHeight: CGFloat = compact ? 10 : 13
@@ -248,7 +297,9 @@ final class KeyView: UIView {
             label.frame = CGRect(x: 2, y: mainTop, width: max(0, bounds.width - 4),
                                  height: max(0, bounds.height - mainTop - 1))
         } else {
+            subLabel.textAlignment = .center
             subLabel.frame = .zero
+            downLabel.frame = .zero
             label.frame = bounds.insetBy(dx: 2, dy: 0)
         }
         icon.frame = bounds
@@ -314,6 +365,7 @@ final class KeyView: UIView {
         }
         backgroundColor = background
         subLabel.textColor = KeyboardTheme.keyHintText
+        downLabel.textColor = KeyboardTheme.keyHintText
         cornerLabel.textColor = KeyboardTheme.keyHintText
         topLeadingLabel.textColor = KeyboardTheme.keyHintText
         trailingBottomLabel.textColor = KeyboardTheme.keyHintText

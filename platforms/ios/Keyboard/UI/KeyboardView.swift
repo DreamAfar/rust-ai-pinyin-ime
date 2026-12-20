@@ -412,18 +412,93 @@ final class KeyboardView: UIView {
         }
     }
 
+    /// 字母键底部「下滑动作」的 2 字短名。字符类原样显示，功能动作统一压成短名，
+    /// 保证窄键帽上不换行、不和字母重叠。
+    private func downLabelTitle(for action: KeyAction) -> String? {
+        switch action {
+        case .letter(let c): return String(c).uppercased()
+        case .symbol(let s): return PunctuationMap.label(for: s, chineseMode: config.chineseMode)
+        case .literal("\n"): return "换行"
+        case .literal(let s): return s
+        case .backspace: return "退格"
+        case .newline: return "换行"
+        case .returnKey: return "回车"
+        case .space: return "空格"
+        case .shift: return "上档"
+        case .globe: return "切换"
+        case .toggleLanguage: return "中/英"
+        case .commitFirstCandidate: return "首选"
+        case .clearComposition: return "清空"
+        case .selectAll: return "全选"
+        case .copy: return "复制"
+        case .cut: return "剪切"
+        case .paste: return "粘贴"
+        case .voiceInput: return "语音"
+        case .phrases: return "短语"
+        case .clipboard: return "剪贴"
+        case .quickSettings: return "设置"
+        case .page(.letters): return "字母"
+        case .page(.symbols): return "符号"
+        case .page(.numbers): return "123"
+        case .cycleInputScheme: return "方案"
+        case .toggleKeyboardLayout: return "布局"
+        case .cycleAIMode: return "AI"
+        case .cycleCandidateStyle: return "候选"
+        case .restartModel: return "重启"
+        case .cycleNovaTreeCap: return "树容"
+        case .toggleSyllableDisplay: return "音节"
+        case .addUserWord: return "加词"
+        case .manageUserWords: return "词条"
+        case .letterSwipeSettings: return "滑动"
+        case .openAppSettings: return "设置"
+        case .clearMemory: return "清空"
+        case .toggleQuickSetting(let item):
+            switch item {
+            case .splitKeyboard: return "分离"
+            case .idlePrediction: return "联想"
+            case .emoji: return "表情"
+            case .typoCorrection: return "纠错"
+            case .keyClickSound: return "按键"
+            case .haptics: return "触感"
+            case .keyPreview: return "气泡"
+            case .candidateStyle: return "候选"
+            case .syllablePinyin: return "音节"
+            case .spaceArcFan: return "扇形"
+            case .memoryReadout: return "内存"
+            case .toolbarQuickSettings: return "设置"
+            case .toolbarClipboard: return "剪贴"
+            case .toolbarPhrase: return "短语"
+            case .toolbarVoice: return "语音"
+            }
+        default: return nil
+        }
+    }
+
     private func face(for spec: KeySpec) -> KeyView.Face {
         let small: CGFloat = config.landscape ? 13 : 16
         let large: CGFloat = config.landscape ? 18 : 23
         let sub: CGFloat = config.landscape ? 9 : 10.5
         let icon: CGFloat = config.landscape ? 15 : 18
-        let subTitle = spec.swipeUpAction.flatMap { subLabelTitle(for: $0) }
+        let subTitle = spec.swipeUpAction.flatMap { subLabelTitle(for: $0) ?? downLabelTitle(for: $0) }
         var face = KeyView.Face(title: nil, subTitle: subTitle, symbolName: nil,
                                 fontSize: small, subFontSize: sub, isFunction: spec.isFunctionKey)
         switch spec.action {
         case .letter(let c):
+            face.letterKeyLayout = true
             face.title = config.shift == .off ? String(c) : c.uppercased()
-            face.fontSize = subTitle != nil ? (config.landscape ? 16 : 22) : large
+            face.downTitle = spec.swipeDownAction.flatMap { downLabelTitle(for: $0) }
+            let hasUp = subTitle != nil
+            let hasDown = face.downTitle != nil
+            if hasUp || hasDown {
+                face.subFontSize = config.landscape ? 8.5 : 9.5
+            }
+            if hasUp && hasDown {
+                face.fontSize = config.landscape ? 13.5 : 17
+            } else if hasUp || hasDown {
+                face.fontSize = config.landscape ? 15 : 19
+            } else {
+                face.fontSize = large
+            }
         case .t9Key(_, let letters):
             face.title = letters
             face.fontSize = config.landscape ? 14.5 : 17.5
