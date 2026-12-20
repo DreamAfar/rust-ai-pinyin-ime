@@ -378,7 +378,8 @@ final class LetterSwipeConfigView: UIView {
         endCustomInput(commit: false)
     }
 
-    @objc private func commitCustomInput() {
+    /// 控制器在自定义输入期间转发回车键时调用：提交输入框内容
+    @objc func commitCustomInput() {
         endCustomInput(commit: true)
     }
 

@@ -1508,9 +1508,12 @@ extension KeyboardViewController: KeyboardViewDelegate {
             return
         }
         let url = URL(string: "aipinyin://settings")!
-        if extensionContext?.open(url, completionHandler: nil) != true {
+        guard let context = extensionContext else {
             panelNotice = "当前宿主不允许跳转 App"
+            render()
+            return
         }
+        context.open(url, completionHandler: nil)
         render()
     }
 
