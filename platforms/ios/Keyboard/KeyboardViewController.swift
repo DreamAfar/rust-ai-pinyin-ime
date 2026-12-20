@@ -914,6 +914,7 @@ final class KeyboardViewController: UIInputViewController {
         config.arcFanEnabled = settings.spaceArcFanEnabled
         config.arcFanActions = settings.spaceArcFanActions
         config.letterSwipeMap = settings.letterSwipeMap.isEmpty ? nil : settings.letterSwipeMap
+        config.keyPreviewEnabled = settings.keyPreview
         rootView.keyboard.apply(config)
 
         // 候选样式由快捷设置切换：经典候选栏 / 星语整句词块行，两者同框不同时可见

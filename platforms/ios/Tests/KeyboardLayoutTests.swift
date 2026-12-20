@@ -127,6 +127,44 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertFalse(KeySpec(.toggleLanguage).isFunctionKey)
     }
 
+    func testKeyPreviewDisabledSuppressesPreview() {
+        let bounds = CGRect(x: 0, y: 0, width: 402, height: 216)
+        let rows = KeyboardLayout.rows(for: .letters, chineseMode: true, showsGlobe: false)
+        var metrics = KeyboardGeometry.Metrics.portrait
+        metrics.rowGap = max(4, (bounds.height / CGFloat(rows.count) * 0.2).rounded())
+        let frames = KeyboardGeometry.layout(rows: rows, in: bounds, metrics: metrics)
+        let specs = rows.flatMap { $0 }
+        var tracker = KeyboardTouchTracker(specs: specs, frames: frames)
+        tracker.keyPreviewEnabled = false
+        let idx = specs.firstIndex { $0.action == .letter("q") }!
+        let q = CGPoint(x: frames[idx].frame.midX, y: frames[idx].frame.midY)
+
+        XCTAssertNil(tracker.begin(id: 1, at: q).preview, "关闭按键气泡后按下不应再弹气泡")
+        XCTAssertNil(tracker.move(id: 1, to: CGPoint(x: q.x, y: q.y - 24)).preview,
+                     "关闭按键气泡后上划也不应再弹气泡")
+        XCTAssertEqual(tracker.end(id: 1).triggered, [.symbol("1")], "关闭气泡不影响上划输入")
+    }
+
+    func testCustomLongSwipeTextShowsShortLabel() {
+        let view = KeyboardView(frame: CGRect(x: 0, y: 0, width: 390, height: 216))
+        var config = KeyboardView.Config()
+        config.page = .letters
+        config.chineseMode = true
+        config.letterSwipeMap = [
+            "q": IMESettings.LetterSwipe(up: .character("自定义长文本"), down: .character("哈哈")),
+            "w": IMESettings.LetterSwipe(up: .character("abc"), down: .action(.copy)),
+        ]
+        view.apply(config, force: true)
+        view.layoutIfNeeded()
+        let faces = view.subviews.compactMap { $0 as? KeyView }.compactMap(\.face)
+        let qFace = faces.first { $0.title == "q" }
+        XCTAssertEqual(qFace?.subTitle, "文本", "超过 2 字的自定义文本不原样塞进键帽")
+        XCTAssertEqual(qFace?.downTitle, "哈哈", "2 字以内的自定义文本照常显示")
+        let wFace = faces.first { $0.title == "w" }
+        XCTAssertEqual(wFace?.subTitle, "文本")
+        XCTAssertEqual(wFace?.downTitle, "复制")
+    }
+
     func testSwipeUpGesturesAndSlideDisambiguation() {
         let bounds = CGRect(x: 0, y: 0, width: 402, height: 216)
         let rows = KeyboardLayout.rows(for: .letters, chineseMode: true, showsGlobe: false)

@@ -70,6 +70,8 @@ final class KeyboardView: UIView {
         var arcFanActions: [IMESettings.SwipeAction] = []
         /// 字母键上下滑自定义映射；nil / 空表用出厂动作
         var letterSwipeMap: [String: IMESettings.LetterSwipe]? = nil
+        /// 按键放大气泡总开关（快捷设置「按键气泡」）
+        var keyPreviewEnabled = true
     }
 
     weak var delegate: KeyboardViewDelegate?
@@ -216,6 +218,9 @@ final class KeyboardView: UIView {
         // 空格弧滑：满十格动作表才允许弹菜单；判向位移随键盘高度走
         touchTracker.arcFanEnabled = newConfig.arcFanEnabled && newConfig.arcFanActions.count == 10
         touchTracker.arcFanActivationDistance = max(20, bounds.height * 0.2)
+        // 按键气泡开关：关闭时触摸状态机不再产出气泡，同时把已经显示的气泡收掉
+        touchTracker.keyPreviewEnabled = newConfig.keyPreviewEnabled
+        if !newConfig.keyPreviewEnabled { preview?.hide() }
         if structuralRowsChanged {
             cancelAllTouches()
             if newConfig.nineKey {
@@ -403,11 +408,16 @@ final class KeyboardView: UIView {
 
     // MARK: - 键面
 
+    /// 键帽空间有限：自定义长文本不原样塞进键帽，超过 2 个字统一显示「文本」。
+    private func keyLabelTitle(forLiteral s: String) -> String {
+        s.count > 2 ? "文本" : s
+    }
+
     private func subLabelTitle(for action: KeyAction) -> String? {
         switch action {
         case .letter(let c): return String(c)
         case .symbol(let s): return PunctuationMap.subLabel(for: s, chineseMode: config.chineseMode)
-        case .literal(let s): return s
+        case .literal(let s): return keyLabelTitle(forLiteral: s)
         default: return nil
         }
     }
@@ -419,7 +429,7 @@ final class KeyboardView: UIView {
         case .letter(let c): return String(c).uppercased()
         case .symbol(let s): return PunctuationMap.label(for: s, chineseMode: config.chineseMode)
         case .literal("\n"): return "换行"
-        case .literal(let s): return s
+        case .literal(let s): return keyLabelTitle(forLiteral: s)
         case .backspace: return "退格"
         case .newline: return "换行"
         case .returnKey: return "回车"
@@ -850,7 +860,8 @@ final class KeyboardView: UIView {
     }
 
     private func showPreview(for index: Int, action: KeyAction) {
-        let allowsPreview = specs[index].showsPreview || specs[index].swipeUpAction == action
+        let allowsPreview = config.keyPreviewEnabled
+            && (specs[index].showsPreview || specs[index].swipeUpAction == action)
         guard let preview, let container = preview.superview,
               allowsPreview, let title = actionTitle(for: action) else {
             preview?.hide()

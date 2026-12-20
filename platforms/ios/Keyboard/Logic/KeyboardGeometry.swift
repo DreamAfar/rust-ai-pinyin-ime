@@ -568,6 +568,8 @@ struct KeyboardTouchTracker {
     var trackpadStepWidth: CGFloat = KeyboardTouchTracker.defaultTrackpadStepWidth
     /// 空格弧滑是否启用（关闭后空格上滑交还原有手势）
     var arcFanEnabled = false
+    /// 按键放大气泡总开关；关闭时不产出任何 preview
+    var keyPreviewEnabled = true
     /// 弧滑起手判向所需位移（pt），由视图按键盘高度传入
     var arcFanActivationDistance: CGFloat = 44
     private var tracked: [AnyHashable: TrackedTouch] = [:]
@@ -625,7 +627,7 @@ struct KeyboardTouchTracker {
     }
 
     private func preview(for index: Int, swipedUp: Bool, swipedDown: Bool = false) -> Preview? {
-        guard index < specs.count else { return nil }
+        guard keyPreviewEnabled, index < specs.count else { return nil }
         let spec = specs[index]
         if swipedUp, let swipeUp = spec.swipeUpAction {
             return Preview(keyIndex: index, action: swipeUp)
