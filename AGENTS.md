@@ -63,7 +63,7 @@
 ### 3.2 Windows（`crates/ime-tsf-win`）
 - TSF COM 外壳（`tsf_com.rs`）、overlay 协议（`inproc_ui.rs`、`WM_APP_TSF_OVERLAY_*`、`UI_PROTOCOL_VERSION`）。
 - 候选窗/整句面板绘制与交互（`cand_ui.rs`、`cand_theme.rs`：`CandTheme`、`NOVA_COLOR_FIELDS`、`NOVA_STYLE_FIELDS`、GDI/GDI+ 视图模型渲染）。
-- 全局钩子服务与设置窗口（`src/bin/ime_global_service.rs`：`WH_KEYBOARD_LL`、无焦点悬浮候选框、状态栏、设置页）。
+- 全局钩子服务与设置窗口（`src/bin/ime_global_service.rs`：`WH_KEYBOARD_LL`、无焦点悬浮候选框、状态栏、设置页、剪贴板/常用语悬浮面板 `wnd_proc_clip_panel` 与常用语编辑框 `wnd_proc_phrase_editor`）。
 - 体验台（`src/bin/ime_desktop_ui.rs`）、安装器（`src/bin/ime_installer.rs`）、Windows 打包脚本（`scripts/package_release.ps1`、`scripts/build_nova_tree_shim.ps1` 等）。
 - 通过 `ime-session` / `ime-ai` / `ime-llm` 的公开 Rust API 使用共享能力；`tsf_com.rs` 与 `lib.rs` 负责 re-export 共享类型（如 `TsfKeySession = KeySession`、`CandidateMode` 等）。
 
@@ -186,7 +186,7 @@ ime-session/src/lib.rs        KeySession::set_nova_generator(Some(generator))
 
 1. **共享 crate 以较新的一支为准**（当前为 `ios-shuangpin-migration`）：`ime-core`、`ime-session`、`ime-ai`、`ime-llm`、`ime-ffi`、`ime-lexicon` 保留上游 1.3.1 的新实现；从另一支只**回灌缺失的公开符号**，不整文件覆盖。
 2. **Windows 端以 `ios-nova-inprocess` 为基线**：`crates/ime-tsf-win/**`（`cand_theme.rs`、`cand_ui.rs`、`inproc_ui.rs`、`tsf_com.rs`、`lib.rs`、`build.rs`、`bin/*`）直接取 NOVA 版本，再回灌本分支独有的 Windows 改动（WebDAV 同步页/`sync.rs`、`lib.rs` 的 `pub mod sync;`、Cargo feature 调整）。
-   - **已在本分支落地**：NOVA 的 Windows 端已并入，设置窗口为 7 项侧栏（`PAGE_INPUT/CAND/LIB/AI/DATA/SYNC/ABOUT`，同步页为 `PAGE_SYNC = 5`），同步页控件 ID 占用 `1500-1508` 区间（避开 NOVA 已用的 `1000-1422`）。后续新增 Windows 设置控件请从 `1509+` 或 `1600+` 取号。
+   - **已在本分支落地**：NOVA 的 Windows 端已并入，设置窗口为 7 项侧栏（`PAGE_INPUT/CAND/LIB/AI/DATA/SYNC/ABOUT`，同步页为 `PAGE_SYNC = 5`），同步页控件 ID 占用 `1500-1508` 区间（避开 NOVA 已用的 `1000-1422`），剪贴板/常用语编辑框控件占用 `2001-2004`。后续新增 Windows 设置控件请从 `1509+` 或 `1600+` 取号。
 3. **iOS 端以 `ios-shuangpin-migration` 为准**：不合并 NOVA 分支的旧 iOS 树（两分支 iOS 分叉很大且方向不同）。
 4. **不要用 `git merge` 整支合并**：会在 `platforms/ios/**` 产生大量无意义冲突；按「共享 crate 取新 + 客户端按目录取各自基线 + 回灌独有改动」逐目录组合。
 

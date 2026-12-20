@@ -199,6 +199,169 @@ fn save_clipboard(items: &[PcClipboardEntry]) {
 }
 
 // ---------------------------------------------------------------------------
+// 本机常用语 / 剪贴板的增删改（面板与设置共用，落盘文件与同步共用）
+// ---------------------------------------------------------------------------
+
+static NEXT_LOCAL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn new_local_id(prefix: &str) -> String {
+    let seq = NEXT_LOCAL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{prefix}-{}-{seq}", now_ms())
+}
+
+/// 清掉首尾空白后过长的剪贴板文本截到上限（按字符计，避免截断 UTF-8）
+fn cap_clipboard_text(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() > MAX_CLIPBOARD_TEXT {
+        trimmed.chars().take(MAX_CLIPBOARD_TEXT).collect()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// 超过条数上限时从最旧的未锁定项开始挤掉；全锁定时才按最旧硬挤（与 iOS ClipboardStore 一致）
+fn evict_clipboard_overflow(entries: &mut Vec<PcClipboardEntry>) {
+    let mut overflow = entries.len().saturating_sub(MAX_CLIPBOARD);
+    let mut i = entries.len();
+    while overflow > 0 && i > 0 {
+        i -= 1;
+        if !entries[i].pinned {
+            entries.remove(i);
+            overflow -= 1;
+        }
+    }
+    while entries.len() > MAX_CLIPBOARD {
+        entries.pop();
+    }
+}
+
+/// 把一条文本并进剪贴板历史：相同内容提到最前并保留锁定状态，首条相同则不动
+fn merge_clipboard_text(entries: &mut Vec<PcClipboardEntry>, text: &str, now: i64) -> bool {
+    let capped = cap_clipboard_text(text);
+    if capped.is_empty() {
+        return false;
+    }
+    if entries.first().map(|e| e.text == capped).unwrap_or(false) {
+        return false;
+    }
+    let pinned = entries
+        .iter()
+        .find(|e| e.text == capped)
+        .map(|e| e.pinned)
+        .unwrap_or(false);
+    entries.retain(|e| e.text != capped);
+    entries.insert(
+        0,
+        PcClipboardEntry {
+            id: new_local_id("clip"),
+            text: capped,
+            date: now,
+            pinned,
+        },
+    );
+    evict_clipboard_overflow(entries);
+    true
+}
+
+/// 记录一段剪贴板文本（监听 WM_CLIPBOARDUPDATE 时调用）。返回历史是否有变化
+pub fn add_clipboard_text(text: &str) -> bool {
+    let mut entries = load_clipboard();
+    if merge_clipboard_text(&mut entries, text, now_ms()) {
+        save_clipboard(&entries);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn delete_clipboard(id: &str) -> bool {
+    let mut entries = load_clipboard();
+    let before = entries.len();
+    entries.retain(|e| e.id != id);
+    if entries.len() == before {
+        return false;
+    }
+    save_clipboard(&entries);
+    true
+}
+
+/// 切换一条剪贴板记录的锁定状态；返回新的锁定状态，条目不存在返回 None
+pub fn toggle_clipboard_pin(id: &str) -> Option<bool> {
+    let mut entries = load_clipboard();
+    let entry = entries.iter_mut().find(|e| e.id == id)?;
+    entry.pinned = !entry.pinned;
+    let pinned = entry.pinned;
+    save_clipboard(&entries);
+    Some(pinned)
+}
+
+/// 清空剪贴板：只清未锁定项，锁定项保留（与 iOS「清空」语义一致）
+pub fn clear_clipboard_unpinned() -> bool {
+    let mut entries = load_clipboard();
+    let before = entries.len();
+    entries.retain(|e| e.pinned);
+    if entries.len() == before {
+        return false;
+    }
+    save_clipboard(&entries);
+    true
+}
+
+fn clean_alias(alias: Option<&str>) -> Option<String> {
+    alias
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(str::to_string)
+}
+
+/// 新增常用语；正文为空或已达上限时返回 None
+pub fn add_phrase(text: &str, alias: Option<&str>) -> Option<PcPhrase> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut items = load_phrases();
+    if items.len() >= MAX_PHRASES {
+        return None;
+    }
+    let phrase = PcPhrase {
+        id: new_local_id("phrase"),
+        text: trimmed.to_string(),
+        alias: clean_alias(alias),
+    };
+    items.push(phrase.clone());
+    save_phrases(&items);
+    Some(phrase)
+}
+
+/// 修改一条常用语；正文为空或找不到该条目时返回 false
+pub fn update_phrase(id: &str, text: &str, alias: Option<&str>) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut items = load_phrases();
+    let Some(item) = items.iter_mut().find(|p| p.id == id) else {
+        return false;
+    };
+    item.text = trimmed.to_string();
+    item.alias = clean_alias(alias);
+    save_phrases(&items);
+    true
+}
+
+pub fn delete_phrase(id: &str) -> bool {
+    let mut items = load_phrases();
+    let before = items.len();
+    items.retain(|p| p.id != id);
+    if items.len() == before {
+        return false;
+    }
+    save_phrases(&items);
+    true
+}
+
+// ---------------------------------------------------------------------------
 // 同步设置载荷
 // ---------------------------------------------------------------------------
 
@@ -1431,5 +1594,47 @@ mod tests {
         assert_eq!(base64_encode(b"user:pass"), "dXNlcjpwYXNz");
         assert_eq!(percent_encode_path("/dav/a b.json"), "/dav/a%20b.json");
         assert_eq!(percent_encode_path("/dav/中文.json"), "/dav/%E4%B8%AD%E6%96%87.json");
+    }
+
+    #[test]
+    fn clipboard_merge_dedupes_keeps_pin_and_caps_length() {
+        let mut entries: Vec<PcClipboardEntry> = Vec::new();
+        assert!(merge_clipboard_text(&mut entries, "first", 1));
+        assert!(!merge_clipboard_text(&mut entries, "first", 2));
+        assert!(merge_clipboard_text(&mut entries, "second", 3));
+        assert_eq!(entries.first().map(|e| e.text.as_str()), Some("second"));
+        // 重新复制旧内容：提到最前且不重复
+        assert!(merge_clipboard_text(&mut entries, "first", 4));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].text, "first");
+        // 锁定状态在重新复制后保留
+        entries[0].pinned = true;
+        assert!(merge_clipboard_text(&mut entries, "second", 5));
+        assert!(merge_clipboard_text(&mut entries, "first", 6));
+        assert!(entries[0].pinned);
+        // 超长截断到 4000 字符
+        let long: String = "字".repeat(MAX_CLIPBOARD_TEXT + 20);
+        assert!(merge_clipboard_text(&mut entries, &long, 7));
+        assert_eq!(entries[0].text.chars().count(), MAX_CLIPBOARD_TEXT);
+        // 空白忽略
+        assert!(!merge_clipboard_text(&mut entries, "   ", 8));
+    }
+
+    #[test]
+    fn clipboard_evicts_oldest_unpinned_only() {
+        let mut entries: Vec<PcClipboardEntry> = Vec::new();
+        for i in 0..MAX_CLIPBOARD {
+            entries.push(PcClipboardEntry {
+                id: format!("id-{i}"),
+                text: format!("text-{i}"),
+                date: i as i64,
+                pinned: i == MAX_CLIPBOARD - 1,
+            });
+        }
+        assert!(merge_clipboard_text(&mut entries, "newest", 100));
+        assert_eq!(entries.len(), MAX_CLIPBOARD);
+        // 最旧的一条被锁定，于是挤掉倒数第二条未锁定项
+        assert!(entries.iter().any(|e| e.text == "text-59" && e.pinned));
+        assert!(!entries.iter().any(|e| e.text == "text-58"));
     }
 }

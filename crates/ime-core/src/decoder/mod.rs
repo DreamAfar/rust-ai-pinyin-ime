@@ -146,6 +146,30 @@ impl SegmentSpan {
             &self.code_key
         }
     }
+
+    /// 带原始输入串的预编辑显示：`show_pinyin` 为真显示全拼 `pinyin`，否则从
+    /// `raw_input` 按 `[start, end)` 切出用户真正敲下的按键。双拼模式下本分支的
+    /// `code_key` 可能已被展开为全拼，直接用 `display_text(false)` 会和拼音编码一样，
+    /// 必须从原始输入串切片才能拿到 `xn`、`hd` 这样的按键。
+    pub fn display_text_in<'a>(&'a self, raw_input: &'a str, show_pinyin: bool) -> &'a str {
+        if show_pinyin {
+            if !self.pinyin.is_empty() {
+                return &self.pinyin;
+            }
+        } else if self.start < self.end {
+            if let Some(raw) = raw_input.get(self.start..self.end) {
+                let raw = raw.trim_matches('\'');
+                if !raw.is_empty() {
+                    return raw;
+                }
+            }
+        }
+        if !self.code_key.is_empty() {
+            &self.code_key
+        } else {
+            raw_input.get(self.start..self.end).unwrap_or("")
+        }
+    }
 }
 
 /// 解码输出的单个候选项

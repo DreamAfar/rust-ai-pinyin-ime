@@ -338,6 +338,9 @@ final class KeyboardViewController: UIInputViewController {
         rootView.onCreateSyncConfig = { [weak self] panel in
             guard let self else { return }
             panel.delegate = self
+            panel.onEditAction = { [weak self] action in
+                self?.handleSyncEditAction(action)
+            }
         }
         rootView.onCreateVoicePanel = { [weak self] panel in
             guard let self else { return }
@@ -1228,9 +1231,25 @@ final class KeyboardViewController: UIInputViewController {
 extension KeyboardViewController: KeyboardViewDelegate {
     func keyboardView(_ keyboardView: KeyboardView, didTrigger action: KeyAction) {
         ensureSettingsLoaded()
-        // 同步数据页面：按键用于输入网址 / 账号 / 密码，其余动作屏蔽
+        // 同步数据页面：按键用于输入网址 / 账号 / 密码，复制/剪切/粘贴/全选作用于同步页输入框，其余动作屏蔽
         if rootView.isSyncConfigMode {
             let panel = rootView.syncConfig
+            switch action {
+            case .selectAll:
+                handleSyncEditAction(.selectAll)
+                return
+            case .copy:
+                handleSyncEditAction(.copy)
+                return
+            case .cut:
+                handleSyncEditAction(.cut)
+                return
+            case .paste:
+                handleSyncEditAction(.paste)
+                return
+            default:
+                break
+            }
             guard panel.activeField != nil else { return }
             feedback.keyDown()
             switch action {
@@ -2738,6 +2757,62 @@ extension KeyboardViewController: SyncConfigViewDelegate {
     func syncConfigView(_ view: SyncConfigView, didRequestSync config: SyncConfig) {
         feedback.keyDown()
         runSyncNow(config)
+    }
+
+    // MARK: - 同步数据页：输入框编辑动作（长按菜单 / 键盘划动共用）
+
+    private func handleSyncEditAction(_ action: SyncConfigView.EditMenuAction) {
+        let panel = rootView.syncConfig
+        switch action {
+        case .selectAll:
+            guard panel.hasActiveField else { return }
+            if panel.selectAllText() {
+                feedback.keyDown()
+                showTransientNotice("已选中全文 \(panel.activeFieldText().count) 字，可直接输入或粘贴覆盖")
+            } else {
+                showTransientNotice("输入框里没有可全选的文字")
+            }
+        case .paste:
+            guard panel.hasActiveField else { return }
+            guard effectiveHasFullAccess else {
+                showTransientNotice("请在系统键盘设置里开启「允许完全访问」")
+                return
+            }
+            guard let text = UIPasteboard.general.string, !text.isEmpty else {
+                showTransientNotice("剪贴板里没有文字")
+                return
+            }
+            panel.pasteText(text)
+            feedback.keyDown()
+            showTransientNotice("已粘贴 \(text.count) 个字")
+        case .copy:
+            guard panel.hasActiveField else { return }
+            guard let text = panel.copyText() else {
+                showTransientNotice("输入框里没有可复制的文字")
+                return
+            }
+            guard effectiveHasFullAccess else {
+                showTransientNotice("请在系统键盘设置里开启「允许完全访问」")
+                return
+            }
+            UIPasteboard.general.string = text
+            feedback.keyDown()
+            showTransientNotice("已复制 \(text.count) 个字")
+        case .cut:
+            guard panel.hasActiveField else { return }
+            guard let text = panel.copyText() else {
+                showTransientNotice("输入框里没有可剪切的文字")
+                return
+            }
+            guard effectiveHasFullAccess else {
+                showTransientNotice("请在系统键盘设置里开启「允许完全访问」")
+                return
+            }
+            UIPasteboard.general.string = text
+            _ = panel.cutText()
+            feedback.keyDown()
+            showTransientNotice("已剪切 \(text.count) 个字")
+        }
     }
 
     private func enterSyncConfigMode() {

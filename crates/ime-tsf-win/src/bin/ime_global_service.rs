@@ -677,6 +677,63 @@ unsafe extern "system" fn low_level_mouse_proc(n_code: i32, w_param: usize, l_pa
         if matches!(msg, 0x0201 | 0x0204) {
             LAST_GLOBAL_MOUSE_CLICK_MS.store(mono_ms(), Ordering::Relaxed);
         }
+        // 剪贴板 / 常用语面板：鼠标悬停时滚轮滚动列表；点击面板外任意位置收起面板
+        let panel_hwnd = PANEL_HWND.load(Ordering::Relaxed);
+        if panel_hwnd != 0 && IsWindowVisible(panel_hwnd) != 0 && l_param != 0 {
+            let pt = cursor_pos_service_coords();
+            let inside = PANEL_STATE
+                .lock()
+                .ok()
+                .map(|st| {
+                    let (px, py) = st.pos;
+                    pt.x >= px && pt.x < px + PANEL_W && pt.y >= py && pt.y < py + PANEL_H
+                })
+                .unwrap_or(false);
+            if inside {
+                if msg == 0x020A /* WM_MOUSEWHEEL */ {
+                    let info = &*(l_param as *const MSLLHOOKSTRUCT);
+                    let delta = ((info.mouse_data >> 16) as i16) as i32;
+                    if delta != 0 {
+                        let step = if delta > 0 { -2i32 } else { 2i32 };
+                        let mut changed = false;
+                        if let Ok(mut st) = PANEL_STATE.lock() {
+                            let max_scroll = panel_max_scroll_rows(&st) as i32;
+                            let next = (st.scroll_rows as i32 + step).clamp(0, max_scroll);
+                            if next as usize != st.scroll_rows {
+                                st.scroll_rows = next as usize;
+                                st.hover = PanelHit::None;
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            InvalidateRect(panel_hwnd, null(), 0);
+                        }
+                    }
+                    return 1;
+                }
+            } else if matches!(msg, 0x0201 | 0x0204) {
+                // 点在状态栏上交给状态栏自己切换（否则会先收起又被点开）
+                let over_status = GLOBAL_STATE
+                    .try_lock()
+                    .ok()
+                    .and_then(|g| {
+                        g.as_ref().map(|st| {
+                            let (sw, sh) = current_status_size();
+                            let h = st.hwnd_status;
+                            h != 0
+                                && IsWindowVisible(h) != 0
+                                && pt.x >= st.status_pos.0
+                                && pt.x < st.status_pos.0 + sw
+                                && pt.y >= st.status_pos.1
+                                && pt.y < st.status_pos.1 + sh
+                        })
+                    })
+                    .unwrap_or(false);
+                if !over_status {
+                    PostMessageW(panel_hwnd, WM_APP_HIDE_PANEL, 0, 0);
+                }
+            }
+        }
         if matches!(msg, 0x0201 | 0x0204 | 0x0207 | 0x020A | 0x020B | 0x020E)
             && SHIFT_DOWN_AT_MS.load(Ordering::Relaxed) != 0
         {
@@ -1024,6 +1081,8 @@ extern "system" {
         n_size: usize,
         lp_number_of_bytes_read: *mut usize,
     ) -> i32;
+    fn GlobalLock(h_mem: isize) -> *mut std::ffi::c_void;
+    fn GlobalUnlock(h_mem: isize) -> i32;
 }
 
 #[link(name = "advapi32")]
@@ -1109,6 +1168,7 @@ extern "system" {
         lp_bits: *const u8,
     ) -> isize;
     fn GdiFlush() -> i32;
+    fn GetStockObject(i: i32) -> isize;
 }
 
 const WH_KEYBOARD_LL: i32 = 13;
@@ -1141,6 +1201,9 @@ const WS_VISIBLE: u32 = 0x10000000;
 const WS_CAPTION: u32 = 0x00C00000;
 const WS_SYSMENU: u32 = 0x00080000;
 const WS_TABSTOP: u32 = 0x00010000;
+const WS_BORDER: u32 = 0x00800000;
+const BS_PUSHBUTTON: u32 = 0x0000;
+const BS_DEFPUSHBUTTON: u32 = 0x0001;
 const WS_EX_TOPMOST: u32 = 0x00000008;
 const WS_EX_TOOLWINDOW: u32 = 0x00000080;
 const WS_EX_NOACTIVATE: u32 = 0x08000000;
@@ -1154,6 +1217,7 @@ const SW_SHOW: i32 = 5;
 const SW_SHOWNOACTIVATE: i32 = 4;
 const HWND_TOPMOST: isize = -1;
 const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const SM_CXSCREEN: i32 = 0;
 const SM_CYSCREEN: i32 = 1;
@@ -1170,8 +1234,8 @@ const SRCCOPY: u32 = 0x00CC0020;
 const CAND_H: i32 = 104;
 /// 候选框的最小 / 默认宽度（实际宽度由 [`compute_cand_layout`] 根据内容计算）
 const CAND_W: i32 = 420;
-const STATUS_W_TSF: i32 = 160;
-const STATUS_W_HOOK: i32 = 192;
+const STATUS_W_TSF: i32 = 196;
+const STATUS_W_HOOK: i32 = 228;
 const STATUS_H: i32 = 34;
 const STATUS_ORB_SIZE: i32 = 34;
 /// 状态栏贴边后延时自动收缩的定时器
@@ -1518,7 +1582,7 @@ fn overlay_preedit_spans(
         .enumerate()
         .map(|(i, s)| {
             (
-                s.display_text(show_pinyin).to_string(),
+                s.display_text_in(&vm.raw_input, show_pinyin).to_string(),
                 vm.active_syllable_index == Some(i),
             )
         })
@@ -2206,6 +2270,7 @@ enum StatusHitZone {
     ToggleLangBtn,
     TogglePunctBtn,
     OpenSettingsBtn,
+    ClipboardBtn,
     ExitBtn,
 }
 
@@ -3385,7 +3450,7 @@ fn build_cand_view(
         let caret_chars = overlay_preedit_caret_chars(vm);
         let pinned = overlay_preedit_pinned(st, vm);
         for (idx, syl) in vm.syllable_spans.iter().enumerate() {
-            let syl_text = syl.display_text(show_pinyin);
+            let syl_text = syl.display_text_in(&vm.raw_input, show_pinyin);
             syllables.push(CandSyllable {
                 text: syl_text.to_string(),
                 active: vm.active_syllable_index == Some(idx),
@@ -3542,12 +3607,13 @@ fn hit_test_cand(x: i32, y: i32) -> (CandHitZone, Option<RECT>) {
     }
 }
 
-// 状态栏布局（展开态，高 34）：[⋮⋮ 拖动] [中] [，。] [⚙ 设置] [✕ 退出(仅钩子模式)]
+// 状态栏布局（展开态，高 34）：[⋮⋮ 拖动] [中] [，。] [⚙ 设置] [📋 剪贴板/常用语] [✕ 退出(仅钩子模式)]
 const S_GRIP_R: i32 = 20;
 const S_LANG: (i32, i32) = (20, 56);
 const S_PUNCT: (i32, i32) = (56, 92);
 const S_SET: (i32, i32) = (92, 156);
-const S_EXIT: (i32, i32) = (156, 188);
+const S_CLIP: (i32, i32) = (156, 192);
+const S_EXIT: (i32, i32) = (192, 224);
 
 fn hit_test_status(x: i32, y: i32) -> StatusHitZone {
     if STATUS_COLLAPSED.load(Ordering::Relaxed) {
@@ -3569,6 +3635,8 @@ fn hit_test_status(x: i32, y: i32) -> StatusHitZone {
         StatusHitZone::TogglePunctBtn
     } else if inside(S_SET) {
         StatusHitZone::OpenSettingsBtn
+    } else if inside(S_CLIP) {
+        StatusHitZone::ClipboardBtn
     } else if !tsf_on && inside(S_EXIT) {
         StatusHitZone::ExitBtn
     } else {
@@ -4417,6 +4485,32 @@ unsafe extern "system" fn low_level_keyboard_proc(
             }
         }
     }
+    // 剪贴板 / 常用语面板：Ctrl+Alt+V 切换，Esc 收起（放在 TSF / 全屏早退之前，保证任何场景都能调出）
+    {
+        let m = w_param as u32;
+        let panel_hwnd = PANEL_HWND.load(Ordering::Relaxed);
+        if panel_hwnd != 0 {
+            let visible = IsWindowVisible(panel_hwnd) != 0;
+            if m == WM_KEYDOWN {
+                if visible && kb.vk_code == 0x1B {
+                    PostMessageW(panel_hwnd, WM_APP_HIDE_PANEL, 0, 0);
+                    return 1;
+                }
+                if kb.vk_code == 0x56 {
+                    let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0;
+                    let alt = (GetAsyncKeyState(0x12) as u16 & 0x8000) != 0;
+                    if ctrl && alt && !PANEL_HOTKEY_HELD.swap(true, Ordering::Relaxed) {
+                        toggle_clip_panel(false);
+                        return 1;
+                    }
+                }
+            } else if m == WM_KEYUP && kb.vk_code == 0x56 {
+                if PANEL_HOTKEY_HELD.swap(false, Ordering::Relaxed) {
+                    return 1;
+                }
+            }
+        }
+    }
     // 全屏游戏或全屏独占应用下，全局低级键盘钩子不接管常规字母键（交由 TSF 进程内接口在聊天框打开时处理）
     if fullscreen {
         return CallNextHookEx(0, n_code, w_param, l_param);
@@ -4435,6 +4529,10 @@ unsafe extern "system" fn low_level_keyboard_proc(
         }
         if hide_wins.1 != 0 && IsWindowVisible(hide_wins.1) != 0 {
             ShowWindow(hide_wins.1, SW_HIDE);
+        }
+        let panel_hwnd = PANEL_HWND.load(Ordering::Relaxed);
+        if panel_hwnd != 0 && IsWindowVisible(panel_hwnd) != 0 {
+            ShowWindow(panel_hwnd, SW_HIDE);
         }
         // 宿主进程内候选窗也要收到 visible=false，并借此解锁旧锚点。
         sync_ui_windows();
@@ -5573,6 +5671,1007 @@ unsafe fn draw_fallback_border(hdc: isize, w: i32, h: i32) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 剪贴板 / 常用语面板（悬浮工具栏按钮、Ctrl+Alt+V 调出；无焦点点击直接上屏）
+// ---------------------------------------------------------------------------
+
+const WM_CLIPBOARDUPDATE: u32 = 0x031D;
+const WM_APP_PANEL_REFRESH: u32 = 0x8000 + 50;
+const WM_APP_HIDE_PANEL: u32 = 0x8000 + 51;
+const PANEL_CLEAR_TIMER_ID: usize = 0x5EF0;
+
+const PANEL_W: i32 = 420;
+const PANEL_H: i32 = 448;
+const PANEL_HEADER_H: i32 = 44;
+const PANEL_FOOTER_H: i32 = 40;
+const PANEL_ROW_H: i32 = 52;
+const PANEL_VISIBLE_ROWS: usize = 7;
+const PANEL_TAB_CLIP: (i32, i32) = (12, 96);
+const PANEL_TAB_PHRASE: (i32, i32) = (102, 186);
+/// 底部左侧主按钮（剪贴板页「清空」/ 常用语页「＋ 新增」）
+const PANEL_FOOTER_LEFT: (i32, i32) = (12, 98);
+const PANEL_FOOTER_CLOSE: (i32, i32) = (PANEL_W - 64, PANEL_W - 12);
+
+const ID_PHRASE_EDT_TEXT: isize = 2001;
+const ID_PHRASE_EDT_ALIAS: isize = 2002;
+const ID_PHRASE_BTN_SAVE: isize = 2003;
+const ID_PHRASE_BTN_CANCEL: isize = 2004;
+
+static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
+static PANEL_HOTKEY_HELD: AtomicBool = AtomicBool::new(false);
+static PHRASE_EDITOR_HWND: AtomicIsize = AtomicIsize::new(0);
+static PHRASE_EDITOR_ID: Mutex<Option<String>> = Mutex::new(None);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PanelHit {
+    None,
+    Tab(usize),
+    Clear,
+    AddPhrase,
+    Close,
+    Row(usize),
+    RowAction(usize, u8),
+}
+
+struct PanelState {
+    tab: usize,
+    scroll_rows: usize,
+    hover: PanelHit,
+    clipboard: Vec<ime_tsf_win::sync::PcClipboardEntry>,
+    phrases: Vec<ime_tsf_win::sync::PcPhrase>,
+    pos: (i32, i32),
+    clear_armed_at: u64,
+}
+
+static PANEL_STATE: Mutex<PanelState> = Mutex::new(PanelState {
+    tab: 0,
+    scroll_rows: 0,
+    hover: PanelHit::None,
+    clipboard: Vec::new(),
+    phrases: Vec::new(),
+    pos: (0, 0),
+    clear_armed_at: 0,
+});
+
+#[repr(C)]
+struct MSLLHOOKSTRUCT {
+    pt: POINT,
+    mouse_data: u32,
+    flags: u32,
+    time: u32,
+    dw_extra_info: usize,
+}
+
+fn panel_row_count(st: &PanelState) -> usize {
+    if st.tab == 0 {
+        st.clipboard.len()
+    } else {
+        st.phrases.len()
+    }
+}
+
+fn panel_max_scroll_rows(st: &PanelState) -> usize {
+    panel_row_count(st).saturating_sub(PANEL_VISIBLE_ROWS)
+}
+
+fn panel_phrase_title(p: &ime_tsf_win::sync::PcPhrase) -> &str {
+    p.alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .unwrap_or(&p.text)
+}
+
+fn panel_hit_at(st: &PanelState, x: i32, y: i32) -> PanelHit {
+    if (8..36).contains(&y) {
+        if x >= PANEL_TAB_CLIP.0 && x < PANEL_TAB_CLIP.1 {
+            return PanelHit::Tab(0);
+        }
+        if x >= PANEL_TAB_PHRASE.0 && x < PANEL_TAB_PHRASE.1 {
+            return PanelHit::Tab(1);
+        }
+    }
+    let footer_y = PANEL_H - PANEL_FOOTER_H;
+    if y >= footer_y + 6 && y < footer_y + 34 {
+        if x >= PANEL_FOOTER_LEFT.0 && x < PANEL_FOOTER_LEFT.1 {
+            return if st.tab == 0 {
+                PanelHit::Clear
+            } else {
+                PanelHit::AddPhrase
+            };
+        }
+        if x >= PANEL_FOOTER_CLOSE.0 && x < PANEL_FOOTER_CLOSE.1 {
+            return PanelHit::Close;
+        }
+    }
+    let list_top = PANEL_HEADER_H;
+    let list_bottom = PANEL_H - PANEL_FOOTER_H;
+    if y >= list_top && y < list_bottom {
+        let rel = ((y - list_top) / PANEL_ROW_H) as usize;
+        let row = st.scroll_rows + rel;
+        if row < panel_row_count(st) {
+            let row_y = list_top + rel as i32 * PANEL_ROW_H;
+            if y >= row_y + 10 && y < row_y + PANEL_ROW_H - 10 {
+                if x >= PANEL_W - 90 && x < PANEL_W - 52 {
+                    return PanelHit::RowAction(row, 1);
+                }
+                if x >= PANEL_W - 48 && x < PANEL_W - 14 {
+                    return PanelHit::RowAction(row, 2);
+                }
+            }
+            if x >= 8 && x < PANEL_W - 8 {
+                return PanelHit::Row(row);
+            }
+        }
+    }
+    PanelHit::None
+}
+
+unsafe fn panel_reload_data() {
+    let clipboard = ime_tsf_win::sync::load_clipboard();
+    let phrases = ime_tsf_win::sync::load_phrases();
+    if let Ok(mut st) = PANEL_STATE.lock() {
+        st.clipboard = clipboard;
+        st.phrases = phrases;
+        let max_scroll = panel_max_scroll_rows(&st);
+        if st.scroll_rows > max_scroll {
+            st.scroll_rows = max_scroll;
+        }
+    }
+}
+
+/// 读取系统剪贴板的纯文本（调用方负责在后台线程执行，避免剪贴板被占用时卡住 UI）
+unsafe fn read_clipboard_text() -> Option<String> {
+    if OpenClipboard(0) == 0 {
+        return None;
+    }
+    let handle = GetClipboardData(13 /* CF_UNICODETEXT */);
+    if handle == 0 {
+        CloseClipboard();
+        return None;
+    }
+    let ptr = GlobalLock(handle) as *const u16;
+    if ptr.is_null() {
+        CloseClipboard();
+        return None;
+    }
+    let mut len = 0usize;
+    while len < 200_000 && *ptr.add(len) != 0 {
+        len += 1;
+    }
+    let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+    GlobalUnlock(handle);
+    CloseClipboard();
+    Some(text)
+}
+
+/// 把当前剪贴板内容记进历史（后台线程读剪贴板，有变化时通知面板刷新）
+unsafe fn spawn_clipboard_ingest() {
+    let hwnd_panel = PANEL_HWND.load(Ordering::Relaxed);
+    std::thread::spawn(move || {
+        let Some(text) = (unsafe { read_clipboard_text() }) else {
+            return;
+        };
+        if ime_tsf_win::sync::add_clipboard_text(&text) && hwnd_panel != 0 {
+            unsafe {
+                PostMessageW(hwnd_panel, WM_APP_PANEL_REFRESH, 0, 0);
+            }
+        }
+    });
+}
+
+unsafe fn clip_panel_visible() -> bool {
+    let h = PANEL_HWND.load(Ordering::Relaxed);
+    h != 0 && IsWindowVisible(h) != 0
+}
+
+unsafe fn hide_clip_panel() {
+    let h = PANEL_HWND.load(Ordering::Relaxed);
+    if h != 0 {
+        ShowWindow(h, SW_HIDE);
+    }
+}
+
+unsafe fn show_clip_panel(near_status: bool) {
+    let hwnd = PANEL_HWND.load(Ordering::Relaxed);
+    if hwnd == 0 {
+        return;
+    }
+    panel_reload_data();
+    spawn_clipboard_ingest();
+    let (raw_x, raw_y) = if near_status {
+        let mut status = (0i32, 0i32);
+        if let Ok(guard) = GLOBAL_STATE.lock() {
+            if let Some(st) = guard.as_ref() {
+                status = st.status_pos;
+            }
+        }
+        let sw = current_status_width();
+        let wa = get_work_area_for_point(status.0 + sw / 2, status.1 + STATUS_H / 2);
+        let above_y = status.1 - PANEL_H - 8;
+        let py = if above_y >= wa.top + 4 {
+            above_y
+        } else {
+            status.1 + STATUS_H + 8
+        };
+        (status.0 + sw - PANEL_W, py)
+    } else {
+        let pt = cursor_pos_service_coords();
+        (pt.x + 12, pt.y + 16)
+    };
+    let (cx, cy) = clamp_to_work_area(raw_x, raw_y, PANEL_W, PANEL_H);
+    if let Ok(mut st) = PANEL_STATE.lock() {
+        st.pos = (cx, cy);
+        st.hover = PanelHit::None;
+        st.clear_armed_at = 0;
+    }
+    let prev = set_thread_dpi_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        sc_settings(cx),
+        sc_settings(cy),
+        sc_settings(PANEL_W),
+        sc_settings(PANEL_H),
+        SWP_NOACTIVATE,
+    );
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    if prev != 0 {
+        set_thread_dpi_context(prev);
+    }
+    InvalidateRect(hwnd, null(), 0);
+}
+
+unsafe fn toggle_clip_panel(near_status: bool) {
+    if clip_panel_visible() {
+        hide_clip_panel();
+    } else {
+        show_clip_panel(near_status);
+    }
+}
+
+unsafe fn paint_clip_panel(hwnd: isize) {
+    let prev_scale = ui_scale();
+    set_ui_scale(settings_scale());
+    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+    let hdc_screen = BeginPaint(hwnd, &mut ps);
+    let hdc = CreateCompatibleDC(hdc_screen);
+    let hbm = CreateCompatibleBitmap(hdc_screen, sc_settings(PANEL_W), sc_settings(PANEL_H));
+    let old_bm = SelectObject(hdc, hbm);
+    SetBkMode(hdc, TRANSPARENT);
+    let f = ui_fonts();
+    let res = sres();
+
+    fill_rect_color(hdc, 0, 0, PANEL_W, PANEL_H, C_CARD);
+    draw_fallback_border(hdc, PANEL_W, PANEL_H);
+
+    let (tab, scroll, hover, clear_armed, clipboard, phrases) = {
+        let guard = PANEL_STATE.lock();
+        match guard.as_ref() {
+            Ok(st) => (
+                st.tab,
+                st.scroll_rows,
+                st.hover,
+                st.clear_armed_at != 0,
+                st.clipboard.clone(),
+                st.phrases.clone(),
+            ),
+            Err(_) => (0, 0, PanelHit::None, false, Vec::new(), Vec::new()),
+        }
+    };
+    let _ = f;
+
+    // 顶部页签
+    for (i, (title, (l, r))) in [("剪贴板", PANEL_TAB_CLIP), ("常用语", PANEL_TAB_PHRASE)]
+        .iter()
+        .enumerate()
+    {
+        let selected = tab == i;
+        s_round(
+            hdc,
+            *l,
+            8,
+            *r,
+            36,
+            8,
+            if selected { C_ACCENT_SOFT } else { C_BG },
+            if selected { C_ACCENT } else { C_BORDER },
+        );
+        s_text(
+            hdc,
+            if selected { res.f_body_bold } else { res.f_body },
+            if selected { C_ACCENT } else { C_TEXT2 },
+            *l,
+            8,
+            *r,
+            36,
+            title,
+            T_CENTER,
+        );
+    }
+    s_text(
+        hdc,
+        res.f_small,
+        C_MUTED,
+        PANEL_W - 132,
+        8,
+        PANEL_W - 12,
+        36,
+        "Ctrl+Alt+V",
+        T_CENTER,
+    );
+    fill_rect_color(hdc, 0, PANEL_HEADER_H - 1, PANEL_W, PANEL_HEADER_H, C_BORDER);
+
+    // 列表
+    let list_top = PANEL_HEADER_H;
+    let list_bottom = PANEL_H - PANEL_FOOTER_H;
+    let count = if tab == 0 { clipboard.len() } else { phrases.len() };
+    if count == 0 {
+        let hint = if tab == 0 {
+            "还没有剪贴板记录\n复制文字后会自动记录到这里"
+        } else {
+            "还没有常用语\n点左下角「＋ 新增」添加一条"
+        };
+        s_text(
+            hdc,
+            res.f_body,
+            C_MUTED,
+            16,
+            list_top + 100,
+            PANEL_W - 16,
+            list_bottom - 60,
+            hint,
+            DT_CENTER | DT_WORDBREAK,
+        );
+    } else {
+        for rel in 0..PANEL_VISIBLE_ROWS {
+            let idx = scroll + rel;
+            if idx >= count {
+                break;
+            }
+            let y = list_top + rel as i32 * PANEL_ROW_H;
+            let row_hover = hover == PanelHit::Row(idx)
+                || matches!(hover, PanelHit::RowAction(i, _) if i == idx);
+            s_round(
+                hdc,
+                8,
+                y + 3,
+                PANEL_W - 8,
+                y + PANEL_ROW_H - 3,
+                8,
+                if row_hover { C_ACCENT_SOFT } else { C_CARD },
+                C_BORDER,
+            );
+            if tab == 0 {
+                let e = &clipboard[idx];
+                s_text(
+                    hdc,
+                    res.f_body,
+                    if e.pinned { C_ACCENT } else { C_TEXT },
+                    18,
+                    y + 4,
+                    PANEL_W - 96,
+                    y + PANEL_ROW_H - 4,
+                    &e.text,
+                    DT_WORDBREAK | DT_END_ELLIPSIS,
+                );
+                let pin_hover = hover == PanelHit::RowAction(idx, 1);
+                s_round(
+                    hdc,
+                    PANEL_W - 90,
+                    y + 12,
+                    PANEL_W - 52,
+                    y + 40,
+                    6,
+                    if pin_hover { C_HOVER } else { C_BG },
+                    C_BORDER,
+                );
+                s_text(
+                    hdc,
+                    res.f_small,
+                    if pin_hover { C_ACCENT } else { C_TEXT2 },
+                    PANEL_W - 90,
+                    y + 12,
+                    PANEL_W - 52,
+                    y + 40,
+                    if e.pinned { "解锁" } else { "锁定" },
+                    T_CENTER,
+                );
+                let del_hover = hover == PanelHit::RowAction(idx, 2);
+                s_round(
+                    hdc,
+                    PANEL_W - 48,
+                    y + 12,
+                    PANEL_W - 14,
+                    y + 40,
+                    6,
+                    if del_hover { rgb(253, 231, 233) } else { C_BG },
+                    C_BORDER,
+                );
+                s_text(
+                    hdc,
+                    res.f_small,
+                    if del_hover { rgb(196, 43, 28) } else { C_TEXT2 },
+                    PANEL_W - 48,
+                    y + 12,
+                    PANEL_W - 14,
+                    y + 40,
+                    "删除",
+                    T_CENTER,
+                );
+            } else {
+                let p = &phrases[idx];
+                s_text(
+                    hdc,
+                    res.f_body,
+                    C_TEXT,
+                    18,
+                    y + 4,
+                    PANEL_W - 96,
+                    y + PANEL_ROW_H - 4,
+                    panel_phrase_title(p),
+                    T_LINE,
+                );
+                let edit_hover = hover == PanelHit::RowAction(idx, 1);
+                s_round(
+                    hdc,
+                    PANEL_W - 90,
+                    y + 12,
+                    PANEL_W - 52,
+                    y + 40,
+                    6,
+                    if edit_hover { C_HOVER } else { C_BG },
+                    C_BORDER,
+                );
+                s_text(
+                    hdc,
+                    res.f_small,
+                    if edit_hover { C_ACCENT } else { C_TEXT2 },
+                    PANEL_W - 90,
+                    y + 12,
+                    PANEL_W - 52,
+                    y + 40,
+                    "修改",
+                    T_CENTER,
+                );
+                let del_hover = hover == PanelHit::RowAction(idx, 2);
+                s_round(
+                    hdc,
+                    PANEL_W - 48,
+                    y + 12,
+                    PANEL_W - 14,
+                    y + 40,
+                    6,
+                    if del_hover { rgb(253, 231, 233) } else { C_BG },
+                    C_BORDER,
+                );
+                s_text(
+                    hdc,
+                    res.f_small,
+                    if del_hover { rgb(196, 43, 28) } else { C_TEXT2 },
+                    PANEL_W - 48,
+                    y + 12,
+                    PANEL_W - 14,
+                    y + 40,
+                    "删除",
+                    T_CENTER,
+                );
+            }
+        }
+        // 滚动条（内容超过一屏时）
+        if count > PANEL_VISIBLE_ROWS {
+            let track_top = list_top + 8;
+            let track_bottom = list_bottom - 8;
+            let track_h = track_bottom - track_top;
+            let thumb_h = (track_h as usize * PANEL_VISIBLE_ROWS / count).max(24) as i32;
+            let max_scroll = panel_max_scroll_rows_from_count(count);
+            let thumb_y = track_top
+                + ((track_h - thumb_h) * scroll as i32 / max_scroll.max(1) as i32);
+            s_round(hdc, PANEL_W - 6, track_top, PANEL_W - 3, track_bottom, 2, C_BG, C_BG);
+            s_round(hdc, PANEL_W - 6, thumb_y, PANEL_W - 3, thumb_y + thumb_h, 2, C_INPUT_BORDER, C_INPUT_BORDER);
+        }
+    }
+
+    // 底栏
+    let footer_y = PANEL_H - PANEL_FOOTER_H;
+    fill_rect_color(hdc, 0, footer_y, PANEL_W, footer_y + 1, C_BORDER);
+    let left_disabled = tab == 0 && clipboard.is_empty();
+    let left_hover = (tab == 0 && hover == PanelHit::Clear)
+        || (tab == 1 && hover == PanelHit::AddPhrase);
+    let left_title = if tab == 0 {
+        if clear_armed {
+            "确认清空"
+        } else {
+            "清空"
+        }
+    } else {
+        "＋ 新增"
+    };
+    s_round(
+        hdc,
+        PANEL_FOOTER_LEFT.0,
+        footer_y + 7,
+        PANEL_FOOTER_LEFT.1,
+        footer_y + 33,
+        6,
+        if left_hover && !left_disabled {
+            C_ACCENT_SOFT
+        } else {
+            C_BG
+        },
+        C_BORDER,
+    );
+    s_text(
+        hdc,
+        res.f_small,
+        if left_disabled {
+            C_DISABLED
+        } else if clear_armed {
+            rgb(196, 43, 28)
+        } else if left_hover {
+            C_ACCENT
+        } else {
+            C_TEXT
+        },
+        PANEL_FOOTER_LEFT.0,
+        footer_y + 7,
+        PANEL_FOOTER_LEFT.1,
+        footer_y + 33,
+        left_title,
+        T_CENTER,
+    );
+    let close_hover = hover == PanelHit::Close;
+    s_round(
+        hdc,
+        PANEL_FOOTER_CLOSE.0,
+        footer_y + 7,
+        PANEL_FOOTER_CLOSE.1,
+        footer_y + 33,
+        6,
+        if close_hover { C_HOVER } else { C_BG },
+        C_BORDER,
+    );
+    s_text(
+        hdc,
+        res.f_small,
+        if close_hover { C_ACCENT } else { C_TEXT2 },
+        PANEL_FOOTER_CLOSE.0,
+        footer_y + 7,
+        PANEL_FOOTER_CLOSE.1,
+        footer_y + 33,
+        "关闭",
+        T_CENTER,
+    );
+    let count_text = if tab == 0 {
+        let pinned = clipboard.iter().filter(|e| e.pinned).count();
+        if pinned > 0 {
+            format!("共 {} 条 · {} 条锁定", clipboard.len(), pinned)
+        } else {
+            format!("共 {} 条", clipboard.len())
+        }
+    } else {
+        format!("共 {} 条", phrases.len())
+    };
+    s_text(
+        hdc,
+        res.f_small,
+        C_MUTED,
+        106,
+        footer_y,
+        PANEL_W - 70,
+        footer_y + PANEL_FOOTER_H,
+        &count_text,
+        T_LINE,
+    );
+
+    BitBlt(
+        hdc_screen,
+        0,
+        0,
+        sc_settings(PANEL_W),
+        sc_settings(PANEL_H),
+        hdc,
+        0,
+        0,
+        SRCCOPY,
+    );
+    SelectObject(hdc, old_bm);
+    DeleteObject(hbm);
+    DeleteDC(hdc);
+    EndPaint(hwnd, &ps);
+    set_ui_scale(prev_scale);
+}
+
+fn panel_max_scroll_rows_from_count(count: usize) -> usize {
+    count.saturating_sub(PANEL_VISIBLE_ROWS)
+}
+
+/// 打开常用语新增 / 修改对话框（标准 EDIT/BUTTON 控件，需要键盘焦点）
+unsafe fn open_phrase_editor(editing: Option<ime_tsf_win::sync::PcPhrase>) {
+    let existing = PHRASE_EDITOR_HWND.load(Ordering::Relaxed);
+    if existing != 0 && IsWindow(existing) != 0 {
+        if let Some(p) = editing {
+            if let Ok(mut g) = PHRASE_EDITOR_ID.lock() {
+                *g = Some(p.id.clone());
+            }
+            set_ctrl_text(GetDlgItem(existing, ID_PHRASE_EDT_TEXT as i32), &p.text);
+            set_ctrl_text(
+                GetDlgItem(existing, ID_PHRASE_EDT_ALIAS as i32),
+                p.alias.as_deref().unwrap_or(""),
+            );
+        } else {
+            if let Ok(mut g) = PHRASE_EDITOR_ID.lock() {
+                *g = None;
+            }
+            set_ctrl_text(GetDlgItem(existing, ID_PHRASE_EDT_TEXT as i32), "");
+            set_ctrl_text(GetDlgItem(existing, ID_PHRASE_EDT_ALIAS as i32), "");
+        }
+        ShowWindow(existing, SW_SHOW);
+        SetForegroundWindow(existing);
+        SetFocus(GetDlgItem(existing, ID_PHRASE_EDT_TEXT as i32));
+        return;
+    }
+    let h_inst = GetModuleHandleW(null());
+    let class = to_wide("RustAiGlobalImePhraseEditorV1");
+    let title = to_wide("常用语");
+    let hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        class.as_ptr(),
+        title.as_ptr(),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        200,
+        160,
+        440,
+        210,
+        0,
+        0,
+        h_inst,
+        null(),
+    );
+    if hwnd == 0 {
+        return;
+    }
+    let font = GetStockObject(17 /* DEFAULT_GUI_FONT */);
+    let mk = |cls: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: isize| -> isize {
+        let c_w = to_wide(cls);
+        let t_w = to_wide(text);
+        let hc = CreateWindowExW(
+            0,
+            c_w.as_ptr(),
+            t_w.as_ptr(),
+            WS_CHILD | WS_VISIBLE | style,
+            x,
+            y,
+            w,
+            h,
+            hwnd,
+            id,
+            h_inst,
+            null(),
+        );
+        SendMessageW(hc, WM_SETFONT, font as usize, 0);
+        hc
+    };
+    mk("STATIC", "正文", 0, 16, 16, 72, 20, 0);
+    mk(
+        "EDIT",
+        "",
+        WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP,
+        96,
+        13,
+        320,
+        24,
+        ID_PHRASE_EDT_TEXT,
+    );
+    mk("STATIC", "别名", 0, 16, 56, 72, 20, 0);
+    mk(
+        "EDIT",
+        "",
+        WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP,
+        96,
+        53,
+        320,
+        24,
+        ID_PHRASE_EDT_ALIAS,
+    );
+    mk(
+        "STATIC",
+        "别名可选：设置后列表中只显示别名，不显示正文",
+        0,
+        96,
+        82,
+        320,
+        18,
+        0,
+    );
+    mk(
+        "BUTTON",
+        "取消",
+        WS_TABSTOP | BS_PUSHBUTTON,
+        240,
+        122,
+        80,
+        28,
+        ID_PHRASE_BTN_CANCEL,
+    );
+    mk(
+        "BUTTON",
+        "保存",
+        WS_TABSTOP | BS_DEFPUSHBUTTON,
+        328,
+        122,
+        80,
+        28,
+        ID_PHRASE_BTN_SAVE,
+    );
+    if let Some(p) = editing {
+        if let Ok(mut g) = PHRASE_EDITOR_ID.lock() {
+            *g = Some(p.id.clone());
+        }
+        set_ctrl_text(GetDlgItem(hwnd, ID_PHRASE_EDT_TEXT as i32), &p.text);
+        set_ctrl_text(
+            GetDlgItem(hwnd, ID_PHRASE_EDT_ALIAS as i32),
+            p.alias.as_deref().unwrap_or(""),
+        );
+    } else if let Ok(mut g) = PHRASE_EDITOR_ID.lock() {
+        *g = None;
+    }
+    PHRASE_EDITOR_HWND.store(hwnd, Ordering::Relaxed);
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
+    SetFocus(GetDlgItem(hwnd, ID_PHRASE_EDT_TEXT as i32));
+}
+
+unsafe extern "system" fn wnd_proc_phrase_editor(
+    hwnd: isize,
+    msg: u32,
+    w_param: usize,
+    l_param: isize,
+) -> isize {
+    match msg {
+        WM_COMMAND => {
+            let id = (w_param & 0xFFFF) as isize;
+            let code = (w_param >> 16) & 0xFFFF;
+            if code == 0 && (id == ID_PHRASE_BTN_SAVE || id == ID_PHRASE_BTN_CANCEL) {
+                if id == ID_PHRASE_BTN_CANCEL {
+                    DestroyWindow(hwnd);
+                    return 0;
+                }
+                let text = get_ctrl_text(GetDlgItem(hwnd, ID_PHRASE_EDT_TEXT as i32));
+                let alias_raw = get_ctrl_text(GetDlgItem(hwnd, ID_PHRASE_EDT_ALIAS as i32));
+                let alias = if alias_raw.trim().is_empty() {
+                    None
+                } else {
+                    Some(alias_raw.as_str())
+                };
+                if text.trim().is_empty() {
+                    let msg_w = to_wide("正文不能为空");
+                    let cap_w = to_wide("常用语");
+                    MessageBoxW(hwnd, msg_w.as_ptr(), cap_w.as_ptr(), 0x30);
+                    return 0;
+                }
+                let editing_id = PHRASE_EDITOR_ID
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
+                let ok = if let Some(edit_id) = editing_id {
+                    ime_tsf_win::sync::update_phrase(&edit_id, &text, alias)
+                } else {
+                    ime_tsf_win::sync::add_phrase(&text, alias).is_some()
+                };
+                if !ok {
+                    let msg_w = to_wide("保存失败：正文为空或常用语已达 200 条上限");
+                    let cap_w = to_wide("常用语");
+                    MessageBoxW(hwnd, msg_w.as_ptr(), cap_w.as_ptr(), 0x30);
+                    return 0;
+                }
+                panel_reload_data();
+                let panel = PANEL_HWND.load(Ordering::Relaxed);
+                if panel != 0 {
+                    InvalidateRect(panel, null(), 0);
+                }
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        0x0010 /* WM_CLOSE */ => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            PHRASE_EDITOR_HWND.store(0, Ordering::Relaxed);
+            if let Ok(mut g) = PHRASE_EDITOR_ID.lock() {
+                *g = None;
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+    }
+}
+
+unsafe extern "system" fn wnd_proc_clip_panel(
+    hwnd: isize,
+    msg: u32,
+    w_param: usize,
+    l_param: isize,
+) -> isize {
+    match msg {
+        WM_MOUSEACTIVATE => MA_NOACTIVATE,
+        WM_ERASEBKGND => 1,
+        WM_APP_PANEL_REFRESH => {
+            panel_reload_data();
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
+        WM_APP_HIDE_PANEL => {
+            hide_clip_panel();
+            0
+        }
+        0x0113 /* WM_TIMER */ if w_param == PANEL_CLEAR_TIMER_ID => {
+            KillTimer(hwnd, PANEL_CLEAR_TIMER_ID);
+            if let Ok(mut st) = PANEL_STATE.lock() {
+                st.clear_armed_at = 0;
+            }
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
+        WM_MOUSEMOVE => {
+            let x = to_logical((l_param & 0xFFFF) as i16 as i32);
+            let y = to_logical(((l_param >> 16) & 0xFFFF) as i16 as i32);
+            let hit = PANEL_STATE
+                .lock()
+                .ok()
+                .map(|st| panel_hit_at(&st, x, y))
+                .unwrap_or(PanelHit::None);
+            track_mouse_leave(hwnd);
+            let changed = if let Ok(mut st) = PANEL_STATE.lock() {
+                if st.hover != hit {
+                    st.hover = hit;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if changed {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            let cursor_id = if hit == PanelHit::None { 32512 } else { 32649 };
+            SetCursor(LoadCursorW(0, cursor_id as *const u16));
+            0
+        }
+        WM_MOUSELEAVE => {
+            let changed = if let Ok(mut st) = PANEL_STATE.lock() {
+                if st.hover != PanelHit::None {
+                    st.hover = PanelHit::None;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if changed {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            LAST_OWN_UI_CLICK_MS.store(mono_ms(), Ordering::Relaxed);
+            let x = to_logical((l_param & 0xFFFF) as i16 as i32);
+            let y = to_logical(((l_param >> 16) & 0xFFFF) as i16 as i32);
+            let (hit, tab) = {
+                let guard = PANEL_STATE.lock();
+                match guard.as_ref() {
+                    Ok(st) => (panel_hit_at(st, x, y), st.tab),
+                    Err(_) => (PanelHit::None, 0),
+                }
+            };
+            match hit {
+                PanelHit::Tab(i) => {
+                    if let Ok(mut st) = PANEL_STATE.lock() {
+                        st.tab = i.min(1);
+                        st.scroll_rows = 0;
+                        st.hover = PanelHit::None;
+                        st.clear_armed_at = 0;
+                    }
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                PanelHit::Close => hide_clip_panel(),
+                PanelHit::Clear => {
+                    let (empty, armed) = PANEL_STATE
+                        .lock()
+                        .ok()
+                        .map(|st| (st.clipboard.is_empty(), st.clear_armed_at != 0))
+                        .unwrap_or((true, false));
+                    if empty {
+                        return 0;
+                    }
+                    if armed {
+                        ime_tsf_win::sync::clear_clipboard_unpinned();
+                        panel_reload_data();
+                        if let Ok(mut st) = PANEL_STATE.lock() {
+                            st.clear_armed_at = 0;
+                        }
+                        KillTimer(hwnd, PANEL_CLEAR_TIMER_ID);
+                    } else if let Ok(mut st) = PANEL_STATE.lock() {
+                        st.clear_armed_at = 1;
+                    }
+                    if !armed {
+                        SetTimer(hwnd, PANEL_CLEAR_TIMER_ID, 3000, null());
+                    }
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                PanelHit::AddPhrase => open_phrase_editor(None),
+                PanelHit::Row(idx) => {
+                    let text = PANEL_STATE.lock().ok().and_then(|st| {
+                        if st.tab == 0 {
+                            st.clipboard.get(idx).map(|e| e.text.clone())
+                        } else {
+                            st.phrases.get(idx).map(|p| p.text.clone())
+                        }
+                    });
+                    if let Some(text) = text {
+                        hide_clip_panel();
+                        send_unicode_text(&text);
+                    }
+                }
+                PanelHit::RowAction(idx, action) => {
+                    if action == 1 {
+                        if tab == 0 {
+                            let id = PANEL_STATE
+                                .lock()
+                                .ok()
+                                .and_then(|st| st.clipboard.get(idx).map(|e| e.id.clone()));
+                            if let Some(id) = id {
+                                let _ = ime_tsf_win::sync::toggle_clipboard_pin(&id);
+                                panel_reload_data();
+                            }
+                        } else {
+                            let phrase = PANEL_STATE
+                                .lock()
+                                .ok()
+                                .and_then(|st| st.phrases.get(idx).cloned());
+                            if let Some(phrase) = phrase {
+                                open_phrase_editor(Some(phrase));
+                            }
+                        }
+                    } else if action == 2 {
+                        if tab == 0 {
+                            let id = PANEL_STATE
+                                .lock()
+                                .ok()
+                                .and_then(|st| st.clipboard.get(idx).map(|e| e.id.clone()));
+                            if let Some(id) = id {
+                                ime_tsf_win::sync::delete_clipboard(&id);
+                                panel_reload_data();
+                            }
+                        } else {
+                            let id = PANEL_STATE
+                                .lock()
+                                .ok()
+                                .and_then(|st| st.phrases.get(idx).map(|p| p.id.clone()));
+                            if let Some(id) = id {
+                                ime_tsf_win::sync::delete_phrase(&id);
+                                panel_reload_data();
+                            }
+                        }
+                    }
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                PanelHit::None => {}
+            }
+            0
+        }
+        WM_PAINT => {
+            paint_clip_panel(hwnd);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+    }
+}
+
 /// 右下角常驻悬浮状态栏窗口过程（支持工作区边界防越界、防下沉任务栏、贴边自动收缩悬浮球）
 unsafe extern "system" fn wnd_proc_status(
     hwnd: isize,
@@ -5647,6 +6746,10 @@ unsafe extern "system" fn wnd_proc_status(
         WM_APP_TSF_SHIFT_ARMED => {
             TSF_SHIFT_ARMED_PID.store(l_param as u32, Ordering::Relaxed);
             TSF_SHIFT_ARMED_AT_MS.store(mono_ms(), Ordering::Relaxed);
+            0
+        }
+        WM_CLIPBOARDUPDATE => {
+            spawn_clipboard_ingest();
             0
         }
         0x0113 /* WM_TIMER */ if w_param == STATUS_AUTOHIDE_TIMER_ID => {
@@ -5840,6 +6943,7 @@ unsafe extern "system" fn wnd_proc_status(
             let zone = hit_test_status(x, y);
             let mut should_quit = false;
             let mut should_open_settings = false;
+            let mut should_toggle_panel = false;
             let mut start_drag = false;
 
             if let Ok(mut guard) = GLOBAL_STATE.lock() {
@@ -5867,6 +6971,9 @@ unsafe extern "system" fn wnd_proc_status(
                         StatusHitZone::OpenSettingsBtn => {
                             should_open_settings = true;
                         }
+                        StatusHitZone::ClipboardBtn => {
+                            should_toggle_panel = true;
+                        }
                         StatusHitZone::ExitBtn => {
                             should_quit = true;
                         }
@@ -5881,6 +6988,9 @@ unsafe extern "system" fn wnd_proc_status(
             }
             if should_open_settings {
                 show_settings_window();
+            }
+            if should_toggle_panel {
+                toggle_clip_panel(true);
             }
             if should_quit {
                 PostQuitMessage(0);
@@ -5961,6 +7071,16 @@ unsafe extern "system" fn wnd_proc_status(
                             s_ellipse(hdc, gx + 12, mid - 9, gx + 17, mid - 4, rgb(16, 163, 74));
                         }
                         s_text(hdc, f.num, UI_TEXT, gx + 20, 0, S_SET.1 - 4, sh, "设置", T_LINE);
+
+                        if hover == StatusHitZone::ClipboardBtn {
+                            hover_bg(S_CLIP, UI_HOVER);
+                        }
+                        let panel_open = clip_panel_visible();
+                        let clip_col = if panel_open { UI_ACCENT } else { UI_TEXT2 };
+                        s_text(hdc, f.icon, clip_col, S_CLIP.0, 0, S_CLIP.1, sh, "\u{E8C8}", T_CENTER);
+                        if panel_open {
+                            s_ellipse(hdc, S_CLIP.1 - 11, mid - 10, S_CLIP.1 - 5, mid - 4, UI_ACCENT);
+                        }
 
                         if !tsf_on {
                             if hover == StatusHitZone::ExitBtn {
@@ -6060,6 +7180,11 @@ extern "system" {
     fn TrackMouseEvent(lp_event_track: *mut TRACKMOUSEEVENT) -> i32;
     fn ScreenToClient(h_wnd: isize, lp_point: *mut POINT) -> i32;
     fn IsDialogMessageW(h_dlg: isize, lp_msg: *mut MSG) -> i32;
+    fn OpenClipboard(h_wnd_new_owner: isize) -> i32;
+    fn CloseClipboard() -> i32;
+    fn GetClipboardData(u_format: u32) -> isize;
+    fn AddClipboardFormatListener(h_wnd: isize) -> i32;
+    fn SetFocus(h_wnd: isize) -> isize;
 }
 
 #[repr(C)]
@@ -6256,7 +7381,7 @@ const SYNC_ROWS: [(isize, i32, &str); 3] = [
     (ID_EDT_SYNC_USER, 160, "账号"),
     (ID_EDT_SYNC_PASS, 200, "密码"),
 ];
-const SHORTCUT_ROWS: [(&str, &str); 9] = [
+const SHORTCUT_ROWS: [(&str, &str); 10] = [
     ("Shift（单击）", "切换中文 / 英文"),
     ("Ctrl + Space", "切换中文 / 英文"),
     ("空格  /  1 – 9", "上屏高亮候选  /  选择对应候选"),
@@ -6266,6 +7391,7 @@ const SHORTCUT_ROWS: [(&str, &str); 9] = [
     ("Enter", "直接上屏原始字母"),
     ("Esc", "取消当前输入"),
     ("，。？！；：", "整句上屏并输入中文标点"),
+    ("Ctrl + Alt + V", "打开 / 收起剪贴板与常用语面板"),
 ];
 
 #[derive(Clone, Copy)]
@@ -6377,9 +7503,52 @@ unsafe fn invalidate_model_tiles() {
     }
 }
 
+/// 「内置本地模型」卡片按当前模式分组显示：
+/// - Qwen 模式（含关闭态）：只显示 Qwen 0.5B / 1.5B 两张卡片；
+/// - 星语模式：只显示 Nova 内置 / Lite / Large / Ultra 四张卡片。
+/// 可见卡片重新平分整行宽度，避免 6 张挤在一起文字被截断。
+unsafe fn layout_model_tiles(mode: LocalModelMode) {
+    const TILE_Y: i32 = 218;
+    const TILE_H: i32 = 46;
+    const TILE_GAP: i32 = 10;
+    let show_qwen = mode != LocalModelMode::NovaGpt2;
+    let (first_slot, count) = if show_qwen { (0usize, 2usize) } else { (2usize, 4usize) };
+    let tile_w = (IN_R - IN_L - TILE_GAP * (count as i32 - 1)) / count as i32;
+    // 设置窗是 PER_MONITOR_AWARE_V2 窗口，而主线程默认未感知 DPI：直接 SetWindowPos 会把
+    // sc_settings 算好的物理坐标再按系统缩放乘一遍（200% 下整组卡片跑到下方并错位）。
+    // 与创建子控件时一致，临时切到 PER_MONITOR_AWARE_V2 上下文再摆位。
+    let prev_dpi_ctx = set_thread_dpi_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    for (slot, atom) in MODEL_TILE_HWNDS.iter().enumerate() {
+        let h = atom.load(Ordering::Relaxed);
+        if h == 0 {
+            continue;
+        }
+        if slot >= first_slot && slot < first_slot + count {
+            let idx = (slot - first_slot) as i32;
+            let x = IN_L + idx * (tile_w + TILE_GAP);
+            SetWindowPos(
+                h,
+                0,
+                sc_settings(x),
+                sc_settings(TILE_Y),
+                sc_settings(tile_w),
+                sc_settings(TILE_H),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            ShowWindow(h, SW_SHOW);
+        } else {
+            ShowWindow(h, SW_HIDE);
+        }
+    }
+    if prev_dpi_ctx != 0 {
+        set_thread_dpi_context(prev_dpi_ctx);
+    }
+}
+
 /// 根据当前配置刷新「内置本地模型」卡片的选中态
 unsafe fn refresh_builtin_tier_state(cfg: &ImePersistentConfig) {
     ACTIVE_LOCAL_MODE.store(local_mode_slot(cfg.local_model_mode), Ordering::Relaxed);
+    layout_model_tiles(cfg.local_model_mode);
     let ai = &cfg.ai_config;
     let qwen_active = cfg.local_model_mode == LocalModelMode::QwenRerank;
     let slot = if qwen_active && ai.provider == AiProvider::LocalQwen && ai.api_base.contains("18434") {
@@ -6404,6 +7573,10 @@ unsafe fn apply_local_mode_ui(ctrls: &SettingsControls, mode: LocalModelMode) {
     set_toggle(ctrls.btn_local_off, mode == LocalModelMode::Off);
     set_toggle(ctrls.btn_local_qwen, mode == LocalModelMode::QwenRerank);
     set_toggle(ctrls.btn_local_gpt2, mode == LocalModelMode::NovaGpt2);
+    // 模式切换后立即切换内置模型卡片组（Qwen 两张 / 星语四张）
+    ACTIVE_LOCAL_MODE.store(local_mode_slot(mode), Ordering::Relaxed);
+    layout_model_tiles(mode);
+    invalidate_model_tiles();
 }
 
 /// 构造 Nova 生成器：GPT-2 charmap 路线优先安装进程内前缀树打分器。
@@ -6981,20 +8154,28 @@ unsafe fn paint_page_ai(hdc: isize, r: &SettingsRes) {
     s_text(hdc, r.f_heading, C_TEXT, IN_L, 90, IN_L + 122, 118, "本地模型模式", T_LINE);
 
     // 卡片 2：内置本地模型（一键下载并运行于 127.0.0.1:18434）
-    s_card(hdc, 146, 270);
+    s_card(hdc, 146, 272);
     s_text(hdc, r.f_heading, C_TEXT, IN_L, 158, IN_L + 110, 180, "内置本地模型", T_LINE);
     s_pill(hdc, IN_L + 104, 159, IN_L + 204, 179, "免安装 Ollama", C_GREEN_SOFT, C_GREEN, false);
     s_pill(hdc, IN_L + 212, 159, IN_L + 300, 179, "纯本地离线", C_ACCENT_SOFT, C_ACCENT, false);
+    // 说明文字按当前模式分组：Qwen 模式只介绍 Qwen 两张卡片，星语模式介绍 Nova 四档
+    let nova_mode =
+        ACTIVE_LOCAL_MODE.load(Ordering::Relaxed) == local_mode_slot(LocalModelMode::NovaGpt2);
+    let model_hint = if nova_mode {
+        "星语 Nova 内置 / Lite / Large / Ultra 走整句重选；同一时刻只运行一个模型，共用 127.0.0.1:18434"
+    } else {
+        "Qwen 走候选重排（0.5B / 1.5B）；同一时刻只运行一个模型，共用 127.0.0.1:18434"
+    };
     s_text(
         hdc,
         r.f_small,
         C_MUTED,
         IN_L,
-        184,
+        182,
         IN_R,
-        202,
-        "Qwen 走候选重排；星语 Nova 内置/Lite/Large/Ultra 走整句重选。同一时刻只运行一个模型，共用 127.0.0.1:18434",
-        T_LINE,
+        214,
+        model_hint,
+        DT_WORDBREAK,
     );
 
     // 卡片 3：本机推理服务配置（仅允许回环地址，支持内置 / Ollama / llama.cpp / LM Studio）
@@ -7174,7 +8355,7 @@ unsafe fn paint_page_cand(hdc: isize, r: &SettingsRes, reg: bool) {
             );
         }
         CAND_TAB_NOVA => {
-            s_card(hdc, 126, 486);
+            s_card(hdc, 126, 558);
             s_text(hdc, r.f_heading, C_TEXT, IN_L, 134, IN_R, 154, "整句面板样式", T_LINE);
             s_text(
                 hdc,
@@ -7188,7 +8369,7 @@ unsafe fn paint_page_cand(hdc: isize, r: &SettingsRes, reg: bool) {
                 DT_WORDBREAK,
             );
             // 预览底板：星语主题编辑器的预览卡用深色底（0.18 灰）
-            s_round(hdc, IN_L, 206, IN_R, 474, 12, 0x002E2E2E, C_BORDER);
+            s_round(hdc, IN_L, 206, IN_R, 456, 12, 0x002E2E2E, C_BORDER);
             let theme = cand_theme();
             let app = cand_app();
             let scale_pct = (settings_scale() * 100.0).round().max(100.0) as i32;
@@ -7485,7 +8666,7 @@ unsafe fn paint_page_about(hdc: isize, r: &SettingsRes) {
         T_LINE,
     );
 
-    s_card(hdc, 218, 528);
+    s_card(hdc, 218, 556);
     s_text(hdc, r.f_heading, C_TEXT, IN_L, 230, IN_R, 254, "快捷键", T_LINE);
     for (i, (key, action)) in SHORTCUT_ROWS.iter().enumerate() {
         let y = 264 + i as i32 * 28;
@@ -7783,7 +8964,8 @@ unsafe fn settings_draw_item_inner(dis: &DRAWITEMSTRUCT, rc: &RECT) {
                 T_CENTER,
             );
         } else {
-            s_text(hdc, r.f_body, fg, rc.left + 12, rc.top + 3, text_r, rc.top + 23, title, T_LINE);
+            // 两行卡片：标题与说明各占一行，避免 20px 行高下两段文字相互压边
+            s_text(hdc, r.f_body, fg, rc.left + 12, rc.top + 2, text_r, rc.top + 20, title, T_LINE);
             s_text(hdc, r.f_small, C_MUTED, rc.left + 12, rc.top + 21, text_r, rc.bottom - 2, desc, T_LINE);
         }
         if on {
@@ -8477,6 +9659,15 @@ unsafe fn set_settings_page(hwnd: isize, page: usize) {
         if h == ctrls.btn_unreg_tsf {
             visible &= reg;
         }
+        // 内置模型卡片按当前本地模型模式分组显示：Qwen 组前 2 张、星语组后 4 张
+        if let Some(slot) = MODEL_TILE_HWNDS
+            .iter()
+            .position(|a| a.load(Ordering::Relaxed) == h)
+        {
+            let show_qwen = ACTIVE_LOCAL_MODE.load(Ordering::Relaxed)
+                != local_mode_slot(LocalModelMode::NovaGpt2);
+            visible &= if show_qwen { slot < 2 } else { slot >= 2 };
+        }
         ShowWindow(h, if visible { SW_SHOW } else { SW_HIDE });
     }
     // 输入与纠错页：全拼时「双拼方案」整栏置灰
@@ -8774,12 +9965,12 @@ unsafe extern "system" fn wnd_proc_settings(
                 PAGE_CAND,
             );
             tag_tab(btn_mode_sent, CAND_TAB_LAYOUT as u8);
-            let mut layout_h = btn("横向", IN_L, 250, (IN_R - IN_L - 8) / 2, 36, ID_BTN_LAYOUT_H, PAGE_CAND);
+            let mut layout_h = btn("横向", IN_L, 258, (IN_R - IN_L - 8) / 2, 36, ID_BTN_LAYOUT_H, PAGE_CAND);
             tag_tab(layout_h, CAND_TAB_LAYOUT as u8);
             let mut layout_v = btn(
                 "纵向",
                 IN_L + (IN_R - IN_L - 8) / 2 + 8,
-                250,
+                258,
                 (IN_R - IN_L - 8) / 2,
                 36,
                 ID_BTN_LAYOUT_V,
@@ -8881,11 +10072,11 @@ unsafe extern "system" fn wnd_proc_settings(
             );
             tag_tab(preedit_pinyin, CAND_TAB_PREEDIT as u8);
 
-            // 页签 4：整句样式
+            // 页签 4：整句样式（预览底板 206..456，开关与按钮排在预览下方，互不遮挡）
             let chk_nova_show_share = btn(
                 "显示概率\n关闭后词块和备选格都不显示百分比",
                 IN_L,
-                452,
+                462,
                 IN_R - IN_L,
                 44,
                 ID_CHK_NOVA_SHOW_SHARE,
@@ -8895,7 +10086,7 @@ unsafe extern "system" fn wnd_proc_settings(
             let open_nova = btn(
                 "编辑整句面板样式…",
                 IN_L,
-                502,
+                514,
                 176,
                 34,
                 ID_BTN_OPEN_NOVA_EDITOR,
@@ -8905,7 +10096,7 @@ unsafe extern "system" fn wnd_proc_settings(
             let reset_nova = btn(
                 "恢复默认整句样式",
                 IN_L + 188,
-                502,
+                514,
                 152,
                 34,
                 ID_BTN_RESET_NOVA_THEME,
@@ -8975,21 +10166,21 @@ unsafe extern "system" fn wnd_proc_settings(
                 ID_BTN_LOCAL_GPT2,
                 PAGE_AI,
             );
-            let tile_gap = 5;
-            let tile_w = (IN_R - IN_L - tile_gap * 5) / 6;
-            let tile_x = |i: i32| IN_L + (tile_w + tile_gap) * i;
-            let tile_05 = btn("Qwen 0.5B", tile_x(0), 210, tile_w, 46, ID_BTN_PRESET_QWEN05B, PAGE_AI);
-            let tile_15 = btn("Qwen 1.5B", tile_x(1), 210, tile_w, 46, ID_BTN_PRESET_QWEN15B, PAGE_AI);
-            let tile_nova_v1 = btn("Nova 内置", tile_x(2), 210, tile_w, 46, ID_BTN_PRESET_NOVA_V1, PAGE_AI);
-            let tile_nova_lite = btn("Nova Lite", tile_x(3), 210, tile_w, 46, ID_BTN_PRESET_NOVA_GPT2, PAGE_AI);
-            let tile_nova_large = btn("Nova Large", tile_x(4), 210, tile_w, 46, ID_BTN_PRESET_NOVA_LARGE, PAGE_AI);
-            let tile_nova_ultra = btn("Nova Ultra", tile_x(5), 210, tile_w, 46, ID_BTN_PRESET_NOVA_ULTRA, PAGE_AI);
+            // 6 张模型卡片全部创建，按当前本地模型模式分组显示（见 `layout_model_tiles`）：
+            // Qwen 组 2 张、星语组 4 张；这里先按 Qwen 组摆位，打开设置窗后会按配置刷新。
+            let tile_05 = btn("Qwen 0.5B", IN_L, 218, 265, 46, ID_BTN_PRESET_QWEN05B, PAGE_AI);
+            let tile_15 = btn("Qwen 1.5B", IN_L + 275, 218, 265, 46, ID_BTN_PRESET_QWEN15B, PAGE_AI);
+            let tile_nova_v1 = btn("Nova 内置", IN_L, 218, 127, 46, ID_BTN_PRESET_NOVA_V1, PAGE_AI);
+            let tile_nova_lite = btn("Nova Lite", IN_L + 137, 218, 127, 46, ID_BTN_PRESET_NOVA_GPT2, PAGE_AI);
+            let tile_nova_large = btn("Nova Large", IN_L + 274, 218, 127, 46, ID_BTN_PRESET_NOVA_LARGE, PAGE_AI);
+            let tile_nova_ultra = btn("Nova Ultra", IN_L + 411, 218, 127, 46, ID_BTN_PRESET_NOVA_ULTRA, PAGE_AI);
             MODEL_TILE_HWNDS[0].store(tile_05, Ordering::Relaxed);
             MODEL_TILE_HWNDS[1].store(tile_15, Ordering::Relaxed);
             MODEL_TILE_HWNDS[2].store(tile_nova_v1, Ordering::Relaxed);
             MODEL_TILE_HWNDS[3].store(tile_nova_lite, Ordering::Relaxed);
             MODEL_TILE_HWNDS[4].store(tile_nova_large, Ordering::Relaxed);
             MODEL_TILE_HWNDS[5].store(tile_nova_ultra, Ordering::Relaxed);
+            layout_model_tiles(LocalModelMode::QwenRerank);
             btn(
                 "本地导入…",
                 IN_R - 112,
@@ -9454,7 +10645,10 @@ unsafe extern "system" fn wnd_proc_settings(
                         },
                     );
                 }
-                ID_BTN_LOCAL_OFF => apply_local_mode_ui(&ctrls, LocalModelMode::Off),
+                ID_BTN_LOCAL_OFF => {
+                    apply_local_mode_ui(&ctrls, LocalModelMode::Off);
+                    InvalidateRect(hwnd, null(), 0);
+                }
                 ID_BTN_LOCAL_QWEN => {
                     apply_local_mode_ui(&ctrls, LocalModelMode::QwenRerank);
                     let model = GLOBAL_STATE
@@ -9465,6 +10659,7 @@ unsafe extern "system" fn wnd_proc_settings(
                     if !model.trim().is_empty() {
                         set_ctrl_text(ctrls.edt_model, &model);
                     }
+                    InvalidateRect(hwnd, null(), 0);
                 }
                 ID_BTN_LOCAL_GPT2 => {
                     apply_local_mode_ui(&ctrls, LocalModelMode::NovaGpt2);
@@ -9478,6 +10673,7 @@ unsafe extern "system" fn wnd_proc_settings(
                         .unwrap_or(NovaModelTier::Gpt2V1);
                     set_ctrl_text(ctrls.edt_api_base, MANAGED_LLM_BASE_URL);
                     set_ctrl_text(ctrls.edt_model, tier.model_id());
+                    InvalidateRect(hwnd, null(), 0);
                 }
                 ID_BTN_PRESET_NOVA_V1
                 | ID_BTN_PRESET_NOVA_GPT2
@@ -9801,6 +10997,10 @@ unsafe extern "system" fn wnd_proc_settings(
                                 set_ctrl_text(ctrls.lbl_status, &outcome.summary);
                                 PostMessageW(hwnd_settings, WM_APP_SETTINGS_REFRESH, 0, 0);
                                 sync_ui_windows();
+                                let panel = PANEL_HWND.load(Ordering::Relaxed);
+                                if panel != 0 {
+                                    PostMessageW(panel, WM_APP_PANEL_REFRESH, 0, 0);
+                                }
                             }
                             Err(e) => {
                                 let mut final_cfg = ime_tsf_win::sync::SyncConfig::load();
@@ -10774,6 +11974,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         RegisterClassExW(&wc_editor);
 
+        let panel_class = to_wide("RustAiGlobalImeClipPanelV1");
+        let wc_panel = WNDCLASSEXW {
+            cb_size: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 3,
+            lpfn_wnd_proc: wnd_proc_clip_panel,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance,
+            h_icon: h_icon_big,
+            h_cursor,
+            hbr_background: CreateSolidBrush(C_BG),
+            lpsz_menu_name: null(),
+            lpsz_class_name: panel_class.as_ptr(),
+            h_icon_sm,
+        };
+        RegisterClassExW(&wc_panel);
+
+        let phrase_editor_class = to_wide("RustAiGlobalImePhraseEditorV1");
+        let wc_phrase_editor = WNDCLASSEXW {
+            cb_size: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 3,
+            lpfn_wnd_proc: wnd_proc_phrase_editor,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance,
+            h_icon: h_icon_big,
+            h_cursor,
+            hbr_background: CreateSolidBrush(C_BG),
+            lpsz_menu_name: null(),
+            lpsz_class_name: phrase_editor_class.as_ptr(),
+            h_icon_sm,
+        };
+        RegisterClassExW(&wc_phrase_editor);
+
         // 候选窗按物理像素渲染：先把线程切到 PER_MONITOR_AWARE_V2 再创建窗口，窗口的
         // DPI 感知在创建那一刻定下来；建完立刻切回未感知上下文，状态栏与设置窗逻辑不变。
         // 否则 200% 缩放下整句面板的 1x 分层位图会被系统最近邻放大 2 倍，文字发虚带锯齿。
@@ -10816,6 +12050,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             null(),
         );
         enable_win11_round_corners(hwnd_status);
+        let _ = AddClipboardFormatListener(hwnd_status);
         let _ = ChangeWindowMessageFilterEx(
             hwnd_status,
             WM_APP_TSF_TIP_STATE,
@@ -10896,6 +12131,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             SendMessageW(hwnd_settings, WM_SETICON, 0, h_icon_sm);
         }
 
+        // 剪贴板 / 常用语面板：按物理像素渲染（与设置窗同一套 DPI 缩放）
+        let prev_panel_ctx = set_thread_dpi_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let hwnd_clip_panel = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            panel_class.as_ptr(),
+            to_wide("剪贴板与常用语").as_ptr(),
+            WS_POPUP,
+            sc_settings(120),
+            sc_settings(120),
+            sc_settings(PANEL_W),
+            sc_settings(PANEL_H),
+            0,
+            0,
+            h_instance,
+            null(),
+        );
+        if prev_panel_ctx != 0 {
+            set_thread_dpi_context(prev_panel_ctx);
+        }
+        enable_win11_round_corners(hwnd_clip_panel);
+        PANEL_HWND.store(hwnd_clip_panel, Ordering::Relaxed);
+
         if let Ok(mut guard) = GLOBAL_STATE.lock() {
             if let Some(st) = guard.as_mut() {
                 st.hwnd_cand = hwnd_cand;
@@ -10936,6 +12193,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             // 让设置窗口支持 Tab 切换焦点、Esc 关闭等标准对话框键盘行为
             if hwnd_settings != 0 && IsDialogMessageW(hwnd_settings, &mut msg) != 0 {
+                continue;
+            }
+            // 常用语新增 / 修改对话框同样支持 Tab 与 Esc
+            let phrase_editor_hwnd = PHRASE_EDITOR_HWND.load(Ordering::Relaxed);
+            if phrase_editor_hwnd != 0
+                && IsWindowVisible(phrase_editor_hwnd) != 0
+                && IsDialogMessageW(phrase_editor_hwnd, &mut msg) != 0
+            {
                 continue;
             }
             TranslateMessage(&msg);

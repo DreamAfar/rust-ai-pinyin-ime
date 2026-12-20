@@ -3403,7 +3403,7 @@ pub unsafe fn paint_nova_theme_preview(
         }
     }
     // 自然码：wo mf | mk tm | qu | gs yr | sj bu（与星语 NovaThemeSample.tree 同款内容）
-    let inputs = vec![
+    let mut inputs = vec![
         chip("我们", 0.46, false, false, false, false, 0, 4, &[]),
         chip("明天", 0.27, false, true, false, false, 4, 8, &[]),
         chip("去", 0.11, false, false, true, false, 8, 10, &[]),
@@ -3420,6 +3420,12 @@ pub unsafe fn paint_nova_theme_preview(
             &[("散布", 0.20), ("三步", 0.10)],
         ),
     ];
+    // 「显示概率」关闭时词块与备选格都不画百分比（预览与真实面板保持一致）。
+    if !theme.show_share {
+        for chip in &mut inputs {
+            chip.has_share = false;
+        }
+    }
     let letters = "womfmktmqugsyrsjbu";
     let panel = build_nova_panel(letters, letters.len(), &inputs, &[2; 9]);
     let mut appearance = OverlayAppearance {

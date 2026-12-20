@@ -5184,6 +5184,22 @@ mod tests {
         );
     }
 
+    /// 预编辑显示模式：双拼下「原始按键」必须按 span 的字节区间从 `raw_input` 切出真实按键，
+    /// 「拼音编码」显示展开后的全拼；不能都用 `code_key`（本分支双拼 span 的 `code_key` 已是全拼）。
+    #[test]
+    fn test_shuangpin_preedit_display_raw_keys_vs_pinyin() {
+        let mut session = new_test_session();
+        session.set_shuangpin(ime_core::ShuangpinScheme::Xiaohe);
+        type_str(&mut session, "xmui");
+        let vm = session.build_view_model();
+        assert_eq!(vm.syllable_spans.len(), 2);
+        assert_eq!(vm.raw_input, "xmui");
+        assert_eq!(vm.syllable_spans[0].display_text_in(&vm.raw_input, false), "xm");
+        assert_eq!(vm.syllable_spans[1].display_text_in(&vm.raw_input, false), "ui");
+        assert_eq!(vm.syllable_spans[0].display_text_in(&vm.raw_input, true), "xian");
+        assert_eq!(vm.syllable_spans[1].display_text_in(&vm.raw_input, true), "shi");
+    }
+
     /// 只覆盖前几个音节的单字：必须收成连续的一块（不夹在词组中间），且第一页能选到组词入口
     #[test]
     fn test_partial_single_chars_form_one_block() {

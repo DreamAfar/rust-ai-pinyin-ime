@@ -19,7 +19,14 @@ final class SyncConfigView: UIView {
         case url, username, password
     }
 
+    /// 长按输入框弹出的快捷菜单动作（控制器统一走与键盘划动相同的处理逻辑）
+    enum EditMenuAction {
+        case paste, selectAll, copy, cut
+    }
+
     weak var delegate: SyncConfigViewDelegate?
+    /// 长按输入框菜单动作（由控制器处理剪贴板读写、完全访问校验与提示）
+    var onEditAction: ((EditMenuAction) -> Void)?
 
     var horizontalInset: CGFloat = 0 {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
@@ -36,6 +43,15 @@ final class SyncConfigView: UIView {
     private var fields: [UITextField] = []
     private var fieldButtons: [UIButton] = []
     private var chipButtons: [UIButton] = []
+    /// 每个输入框的选中高亮（「全选」后整段选中，输入 / 粘贴会覆盖整段）
+    private var selectionViews: [UIView] = []
+    /// 每个输入框当前是否处于整段选中态
+    private var allSelected: [Bool] = [false, false, false]
+    /// 长按输入框弹出的快捷菜单（粘贴 / 全选 / 复制 / 剪切）
+    private let editMenu = UIView()
+    private var editMenuButtons: [UIButton] = []
+    /// 快捷菜单当前锚定的输入框下标（nil 表示菜单隐藏）
+    private var editMenuField: Int?
 
     private var config = SyncConfig()
     private var selectedChips: [Bool] = [true, true, true, true]
@@ -43,9 +59,12 @@ final class SyncConfigView: UIView {
     private var busy = false
     private(set) var activeField: Field?
 
+    var hasActiveField: Bool { activeField != nil }
+
     private static let chipTitles = ["设置", "常用语", "剪贴板", "用户词"]
     private static let fieldTitles = ["网址", "账号", "密码"]
     private static let placeholders = ["https://dav.jianguoyun.com/dav/", "网盘账号 / 邮箱", "应用密码"]
+    private static let editMenuTitles = ["粘贴", "全选", "复制", "剪切"]
 
     /// 同步页面高度（长在键盘上方，不改变按键区高度）
     static func height(landscape: Bool) -> CGFloat {
@@ -100,6 +119,14 @@ final class SyncConfigView: UIView {
             row.addSubview(label)
             fieldLabels.append(label)
 
+            let selection = UIView()
+            selection.backgroundColor = KeyboardTheme.accent.withAlphaComponent(0.22)
+            selection.layer.cornerRadius = 3
+            selection.isUserInteractionEnabled = false
+            selection.isHidden = true
+            row.addSubview(selection)
+            selectionViews.append(selection)
+
             let field = UITextField()
             field.font = .systemFont(ofSize: 13)
             field.textColor = KeyboardTheme.keyText
@@ -120,6 +147,9 @@ final class SyncConfigView: UIView {
             button.backgroundColor = .clear
             button.tag = index
             button.addTarget(self, action: #selector(tapField(_:)), for: .touchUpInside)
+            let longPress = UILongPressGestureRecognizer(target: self, action: #selector(longPressField(_:)))
+            longPress.minimumPressDuration = 0.4
+            button.addGestureRecognizer(longPress)
             row.addSubview(button)
             fieldButtons.append(button)
         }
@@ -143,8 +173,28 @@ final class SyncConfigView: UIView {
         statusLabel.minimumScaleFactor = 0.8
         addSubview(statusLabel)
 
+        editMenu.backgroundColor = KeyboardTheme.panelCard
+        editMenu.layer.cornerRadius = 8
+        editMenu.layer.cornerCurve = .continuous
+        editMenu.layer.borderWidth = 1
+        editMenu.layer.borderColor = KeyboardTheme.separator.resolvedColor(with: traitCollection).cgColor
+        editMenu.clipsToBounds = true
+        editMenu.isHidden = true
+        addSubview(editMenu)
+        for (index, title) in Self.editMenuTitles.enumerated() {
+            let button = UIButton(type: .system)
+            button.setTitle(title, for: .normal)
+            button.titleLabel?.font = .systemFont(ofSize: 12, weight: .medium)
+            button.setTitleColor(KeyboardTheme.accent, for: .normal)
+            button.tag = index
+            button.addTarget(self, action: #selector(tapEditMenu(_:)), for: .touchUpInside)
+            editMenu.addSubview(button)
+            editMenuButtons.append(button)
+        }
+
         refreshChips()
         refreshFieldStyles()
+        refreshSelection()
         refreshButtons()
     }
 
@@ -170,8 +220,11 @@ final class SyncConfigView: UIView {
         } else {
             activeField = nil
         }
+        for index in allSelected.indices { allSelected[index] = false }
+        hideEditMenu()
         refreshChips()
         refreshFieldStyles()
+        refreshSelection()
         refreshButtons()
         setNeedsLayout()
     }
@@ -199,15 +252,85 @@ final class SyncConfigView: UIView {
     func insertText(_ text: String) {
         guard let field = activeField else { return }
         let target = fields[field.rawValue]
-        target.text = (target.text ?? "") + text
+        hideEditMenu()
+        if allSelected[field.rawValue] {
+            // 整段选中时直接覆盖
+            target.text = text
+            allSelected[field.rawValue] = false
+        } else {
+            target.text = (target.text ?? "") + text
+        }
+        refreshSelection()
     }
 
     func deleteBackward() {
         guard let field = activeField else { return }
         let target = fields[field.rawValue]
-        var value = target.text ?? ""
-        if !value.isEmpty { value.removeLast() }
-        target.text = value
+        hideEditMenu()
+        if allSelected[field.rawValue] {
+            target.text = ""
+            allSelected[field.rawValue] = false
+        } else {
+            var value = target.text ?? ""
+            if !value.isEmpty { value.removeLast() }
+            target.text = value
+        }
+        refreshSelection()
+    }
+
+    /// 当前激活输入框的全文（无激活框时为空串）
+    func activeFieldText() -> String {
+        guard let field = activeField else { return "" }
+        return fields[field.rawValue].text ?? ""
+    }
+
+    /// 全选当前输入框；内容为空时返回 false
+    @discardableResult
+    func selectAllText() -> Bool {
+        guard let field = activeField else { return false }
+        let text = fields[field.rawValue].text ?? ""
+        guard !text.isEmpty else {
+            allSelected[field.rawValue] = false
+            refreshSelection()
+            return false
+        }
+        allSelected[field.rawValue] = true
+        hideEditMenu()
+        refreshSelection()
+        return true
+    }
+
+    /// 可复制的文本：当前激活输入框的全文（未选中也按整段复制，同步页没有局部选区）
+    func copyText() -> String? {
+        let text = activeFieldText()
+        return text.isEmpty ? nil : text
+    }
+
+    /// 剪切当前输入框全文并清空；内容为空时返回 nil
+    func cutText() -> String? {
+        guard let field = activeField else { return nil }
+        let target = fields[field.rawValue]
+        let text = target.text ?? ""
+        guard !text.isEmpty else { return nil }
+        target.text = ""
+        allSelected[field.rawValue] = false
+        hideEditMenu()
+        refreshSelection()
+        return text
+    }
+
+    /// 粘贴文本：整段选中时覆盖整段，否则追加到末尾
+    func pasteText(_ text: String) {
+        guard let field = activeField else { return }
+        let target = fields[field.rawValue]
+        hideEditMenu()
+        if allSelected[field.rawValue] {
+            target.text = text
+            allSelected[field.rawValue] = false
+        } else {
+            target.text = (target.text ?? "") + text
+        }
+        refreshSelection()
     }
 
     /// 回车键：依次跳到下一个输入框，密码框回车结束输入
@@ -219,7 +342,10 @@ final class SyncConfigView: UIView {
             selectField(.password)
         case .password?:
             activeField = nil
+            for index in allSelected.indices { allSelected[index] = false }
+            hideEditMenu()
             refreshFieldStyles()
+            refreshSelection()
         case nil:
             selectField(.url)
         }
@@ -229,7 +355,10 @@ final class SyncConfigView: UIView {
 
     private func selectField(_ field: Field) {
         activeField = field
+        for index in allSelected.indices { allSelected[index] = false }
+        hideEditMenu()
         refreshFieldStyles()
+        refreshSelection()
     }
 
     @objc private func tapField(_ sender: UIButton) {
@@ -257,8 +386,86 @@ final class SyncConfigView: UIView {
     @objc private func tapFinish() {
         guard !busy else { return }
         activeField = nil
+        for index in allSelected.indices { allSelected[index] = false }
+        hideEditMenu()
         refreshFieldStyles()
+        refreshSelection()
         delegate?.syncConfigViewDidTapFinish(self, config: currentConfig())
+    }
+
+    // MARK: - 长按编辑菜单（粘贴 / 全选 / 复制 / 剪切）
+
+    @objc private func longPressField(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began,
+              let button = gesture.view as? UIButton,
+              let field = Field(rawValue: button.tag) else { return }
+        selectField(field)
+        editMenuField = field.rawValue
+        setNeedsLayout()
+        layoutIfNeeded()
+    }
+
+    @objc private func tapEditMenu(_ sender: UIButton) {
+        let actions: [EditMenuAction] = [.paste, .selectAll, .copy, .cut]
+        guard actions.indices.contains(sender.tag) else { return }
+        let action = actions[sender.tag]
+        hideEditMenu()
+        onEditAction?(action)
+    }
+
+    private func hideEditMenu() {
+        editMenuField = nil
+        editMenu.isHidden = true
+    }
+
+    /// 刷新每个输入框的整段选中高亮
+    private func refreshSelection() {
+        for (index, view) in selectionViews.enumerated() {
+            let selected = allSelected.indices.contains(index) && allSelected[index]
+            view.isHidden = !selected
+            guard selected, fields.indices.contains(index) else { continue }
+            let field = fields[index]
+            let font = field.font ?? .systemFont(ofSize: 13)
+            let text = field.text ?? ""
+            let measure: String
+            if field.isSecureTextEntry {
+                measure = String(repeating: "•", count: max(1, text.count))
+            } else {
+                measure = text
+            }
+            let textW = (measure as NSString).size(withAttributes: [.font: font]).width
+            let width = min(max(8, field.frame.width), textW + 6)
+            view.frame = CGRect(
+                x: max(0, field.frame.minX - 2),
+                y: 2,
+                width: width,
+                height: max(0, field.frame.height - 4)
+            )
+        }
+    }
+
+    /// 快捷菜单位于当前输入框下方（放不下时放到上方）
+    private func layoutEditMenu() {
+        guard let index = editMenuField, fieldRows.indices.contains(index) else {
+            editMenu.isHidden = true
+            return
+        }
+        let row = fieldRows[index]
+        let inset = 8 + horizontalInset
+        let contentW = max(0, bounds.width - inset * 2)
+        let menuH: CGFloat = 32
+        let count = max(1, editMenuButtons.count)
+        let menuW = min(contentW, CGFloat(count) * 62)
+        let belowY = row.frame.maxY + 4
+        let y = (belowY + menuH <= bounds.height - 2) ? belowY : max(2, row.frame.minY - menuH - 4)
+        let x = min(max(inset, row.frame.midX - menuW / 2), max(inset, bounds.width - inset - menuW))
+        editMenu.frame = CGRect(x: x, y: y, width: menuW, height: menuH)
+        let buttonW = menuW / CGFloat(count)
+        for (i, button) in editMenuButtons.enumerated() {
+            button.frame = CGRect(x: CGFloat(i) * buttonW, y: 0, width: buttonW, height: menuH)
+        }
+        editMenu.isHidden = false
+        bringSubviewToFront(editMenu)
     }
 
     private func refreshChips() {
@@ -330,6 +537,7 @@ final class SyncConfigView: UIView {
             fieldButtons[index].frame = row.bounds
             y += rowH + rowGap
         }
+        refreshSelection()
 
         let chipGap: CGFloat = 6
         let chipW = max(0, (contentW - chipGap * 3) / 4)
@@ -340,5 +548,6 @@ final class SyncConfigView: UIView {
         }
         y += chipH + (compact ? 2 : 3)
         statusLabel.frame = CGRect(x: inset + 4, y: y, width: max(0, contentW - 8), height: max(0, bounds.height - y - 2))
+        layoutEditMenu()
     }
 }

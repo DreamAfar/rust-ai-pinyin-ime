@@ -487,6 +487,8 @@ final class KeyboardView: UIView {
     private func face(for spec: KeySpec) -> KeyView.Face {
         let small: CGFloat = config.landscape ? 13 : 16
         let large: CGFloat = config.landscape ? 18 : 23
+        // 字母键字号对齐系统键盘（竖屏 26pt、横屏 24pt）；不再因为角标提示而缩小字母
+        let letterFont: CGFloat = config.landscape ? 24 : 26
         let sub: CGFloat = config.landscape ? 9 : 10.5
         let icon: CGFloat = config.landscape ? 15 : 18
         let subTitle = spec.swipeUpAction.flatMap { subLabelTitle(for: $0) ?? downLabelTitle(for: $0) }
@@ -502,13 +504,7 @@ final class KeyboardView: UIView {
             if hasUp || hasDown {
                 face.subFontSize = config.landscape ? 8.5 : 9.5
             }
-            if hasUp && hasDown {
-                face.fontSize = config.landscape ? 13.5 : 17
-            } else if hasUp || hasDown {
-                face.fontSize = config.landscape ? 15 : 19
-            } else {
-                face.fontSize = large
-            }
+            face.fontSize = letterFont
         case .t9Key(_, let letters):
             face.title = letters
             face.fontSize = config.landscape ? 14.5 : 17.5
