@@ -195,6 +195,13 @@ final class ClipboardStore {
         return true
     }
 
+    /// 同步后整表替换（传入顺序即显示顺序，超出上限按规则挤出）并落盘
+    func replaceEntries(_ newEntries: [ClipboardEntry]) {
+        entries = newEntries.filter { !$0.text.isEmpty }
+        evictOverflow()
+        persist()
+    }
+
     /// 这次「清空」会留下几条锁定项。面板拿它决定按钮文案
     var pinnedCount: Int { entries.filter(\.pinned).count }
 

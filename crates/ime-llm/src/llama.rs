@@ -247,7 +247,328 @@ mod sys {
     }
 }
 
-#[cfg(feature = "llama-dlopen")]
+/// Windows 专用垫片加载：运行时用 `LoadLibraryA` 加载安装包自带的 `ime_llm_shim.dll`
+/// （由 `scripts/build_windows_nova_shim.ps1` 编译，内部再动态加载 llama.dll / ggml.dll）。
+///
+/// 与 Apple 的 dlopen 路径共用同一套 `ShimApi` 接口；唯一差异是 Windows 垫片只服务打分
+/// 路径（Nova / Qwen 选词），不实现 ABI v3 的 `ime_llm_generate`（LoRA 文本生成），
+/// 所以 `generate_fn` 是可选符号，缺失时 `generate()` 返回参数错误而不是加载失败。
+#[cfg(all(feature = "llama-dlopen", windows))]
+mod sys {
+    use super::{c_char, c_void, AbortFn, CStr, CString, RawHandle, GEN_ERR_ARGS};
+    use std::sync::OnceLock;
+
+    extern "system" {
+        fn GetModuleFileNameA(module: *mut c_void, out: *mut c_char, cap: u32) -> u32;
+        fn GetEnvironmentVariableA(name: *const c_char, out: *mut c_char, cap: u32) -> u32;
+        fn LoadLibraryA(path: *const c_char) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+
+    type GenerateFn = unsafe extern "C" fn(
+        *mut RawHandle,
+        *const c_char,
+        i32,
+        i32,
+        i32,
+        *const c_char,
+        *const c_char,
+        f32,
+        *mut c_char,
+        i32,
+        *mut c_char,
+        i32,
+    ) -> i32;
+
+    pub(super) struct ShimApi {
+        abi_version_fn: unsafe extern "C" fn() -> i32,
+        load_fn: unsafe extern "C" fn(
+            *const c_char,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            u32,
+            *mut c_char,
+            i32,
+        ) -> *mut RawHandle,
+        free_fn: unsafe extern "C" fn(*mut RawHandle),
+        release_context_fn: unsafe extern "C" fn(*mut RawHandle),
+        restore_context_fn: unsafe extern "C" fn(*mut RawHandle, *mut c_char, i32) -> i32,
+        n_ctx_fn: unsafe extern "C" fn(*const RawHandle) -> i32,
+        n_batch_fn: unsafe extern "C" fn(*const RawHandle) -> i32,
+        n_seq_max_fn: unsafe extern "C" fn(*const RawHandle) -> i32,
+        n_outputs_max_fn: unsafe extern "C" fn(*const RawHandle) -> i32,
+        set_abort_callback_fn: unsafe extern "C" fn(*mut RawHandle, Option<AbortFn>, *mut c_void),
+        tokenize_fn: unsafe extern "C" fn(*const RawHandle, *const c_char, i32, *mut i32, i32) -> i32,
+        kv_clear_fn: unsafe extern "C" fn(*mut RawHandle),
+        kv_seq_rm_fn: unsafe extern "C" fn(*mut RawHandle, i32, i32, i32) -> i32,
+        kv_seq_cp_fn: unsafe extern "C" fn(*mut RawHandle, i32, i32, i32, i32),
+        decode_fn: unsafe extern "C" fn(*mut RawHandle, *const i32, *const i32, *const i32, *const u8, i32) -> i32,
+        logprobs_fn: unsafe extern "C" fn(*mut RawHandle, i32, *const i32, i32, *mut f64) -> i32,
+        /// 可选：ABI v3 的 LoRA 文本生成，Windows 打分垫片不提供。
+        generate_fn: Option<GenerateFn>,
+    }
+
+    unsafe impl Send for ShimApi {}
+    unsafe impl Sync for ShimApi {}
+
+    static LOADED: OnceLock<Result<ShimApi, String>> = OnceLock::new();
+
+    unsafe fn lookup<T>(lib: *mut c_void, name: &[u8]) -> Result<T, String> {
+        let ptr = unsafe { GetProcAddress(lib, name.as_ptr() as *const c_char) };
+        if ptr.is_null() {
+            return Err(format!("缺少符号 {}", String::from_utf8_lossy(name)));
+        }
+        debug_assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<*mut c_void>());
+        Ok(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&ptr) })
+    }
+
+    unsafe fn lookup_optional<T>(lib: *mut c_void, name: &[u8]) -> Option<T> {
+        let ptr = unsafe { GetProcAddress(lib, name.as_ptr() as *const c_char) };
+        if ptr.is_null() {
+            return None;
+        }
+        debug_assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<*mut c_void>());
+        Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&ptr) })
+    }
+
+    fn tail_after_separator(path: &str) -> &str {
+        path.rsplit(['\\', '/']).next().unwrap_or(path)
+    }
+
+    fn parent_dir(path: &str) -> Option<String> {
+        let idx = path.rfind(['\\', '/'])?;
+        Some(path[..idx].to_string())
+    }
+
+    fn candidate_paths() -> Vec<String> {
+        let mut paths = vec!["ime_llm_shim.dll".to_string()];
+
+        let mut exe = vec![0 as c_char; 260];
+        let n = unsafe { GetModuleFileNameA(std::ptr::null_mut(), exe.as_mut_ptr(), exe.len() as u32) };
+        if n > 0 && (n as usize) < exe.len() {
+            let text = unsafe { CStr::from_ptr(exe.as_ptr()) }.to_string_lossy().into_owned();
+            if let Some(dir) = parent_dir(&text) {
+                paths.push(format!("{dir}\\ime_llm_shim.dll"));
+            }
+        }
+
+        let mut local = vec![0 as c_char; 260];
+        let n = unsafe {
+            GetEnvironmentVariableA(
+                b"LOCALAPPDATA\0".as_ptr() as *const c_char,
+                local.as_mut_ptr(),
+                local.len() as u32,
+            )
+        };
+        if n > 0 && (n as usize) < local.len() {
+            let root = unsafe { CStr::from_ptr(local.as_ptr()) }.to_string_lossy().into_owned();
+            paths.push(format!("{root}\\RustAiPinyinIME\\local_llm\\ime_llm_shim.dll"));
+            paths.push(format!("{root}\\RustAiPinyinIME\\ime_llm_shim.dll"));
+        }
+        paths
+    }
+
+    fn open_shim() -> Result<ShimApi, String> {
+        let mut last_error = String::new();
+        let mut lib = std::ptr::null_mut();
+        for path in candidate_paths() {
+            let c_path = CString::new(path.clone()).map_err(|e| e.to_string())?;
+            lib = unsafe { LoadLibraryA(c_path.as_ptr()) };
+            if !lib.is_null() {
+                break;
+            }
+            last_error = format!("无法加载 {}", tail_after_separator(&path));
+        }
+        if lib.is_null() {
+            return Err(format!(
+                "无法加载 ime_llm_shim.dll（{last_error}）。请重新安装最新版本。"
+            ));
+        }
+
+        unsafe {
+            Ok(ShimApi {
+                abi_version_fn: lookup(lib, b"ime_llm_abi_version\0")?,
+                load_fn: lookup(lib, b"ime_llm_load\0")?,
+                free_fn: lookup(lib, b"ime_llm_free\0")?,
+                release_context_fn: lookup(lib, b"ime_llm_release_context\0")?,
+                restore_context_fn: lookup(lib, b"ime_llm_restore_context\0")?,
+                n_ctx_fn: lookup(lib, b"ime_llm_n_ctx\0")?,
+                n_batch_fn: lookup(lib, b"ime_llm_n_batch\0")?,
+                n_seq_max_fn: lookup(lib, b"ime_llm_n_seq_max\0")?,
+                n_outputs_max_fn: lookup(lib, b"ime_llm_n_outputs_max\0")?,
+                set_abort_callback_fn: lookup(lib, b"ime_llm_set_abort_callback\0")?,
+                tokenize_fn: lookup(lib, b"ime_llm_tokenize\0")?,
+                kv_clear_fn: lookup(lib, b"ime_llm_kv_clear\0")?,
+                kv_seq_rm_fn: lookup(lib, b"ime_llm_kv_seq_rm\0")?,
+                kv_seq_cp_fn: lookup(lib, b"ime_llm_kv_seq_cp\0")?,
+                decode_fn: lookup(lib, b"ime_llm_decode\0")?,
+                logprobs_fn: lookup(lib, b"ime_llm_logprobs\0")?,
+                generate_fn: lookup_optional(lib, b"ime_llm_generate\0"),
+            })
+        }
+    }
+
+    impl ShimApi {
+        pub(super) fn get() -> Result<&'static Self, String> {
+            LOADED.get_or_init(open_shim).as_ref().map_err(Clone::clone)
+        }
+
+        pub(super) unsafe fn abi_version(&self) -> i32 {
+            unsafe { (self.abi_version_fn)() }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(super) unsafe fn load(
+            &self,
+            model_path: *const c_char,
+            n_ctx: i32,
+            n_threads: i32,
+            n_gpu_layers: i32,
+            n_seq_max: i32,
+            n_outputs_max: i32,
+            flags: u32,
+            err: *mut c_char,
+            err_cap: i32,
+        ) -> *mut RawHandle {
+            unsafe {
+                (self.load_fn)(
+                    model_path,
+                    n_ctx,
+                    n_threads,
+                    n_gpu_layers,
+                    n_seq_max,
+                    n_outputs_max,
+                    flags,
+                    err,
+                    err_cap,
+                )
+            }
+        }
+
+        pub(super) unsafe fn free(&self, h: *mut RawHandle) {
+            unsafe { (self.free_fn)(h) }
+        }
+
+        pub(super) unsafe fn release_context(&self, h: *mut RawHandle) {
+            unsafe { (self.release_context_fn)(h) }
+        }
+
+        pub(super) unsafe fn restore_context(&self, h: *mut RawHandle, err: *mut c_char, err_cap: i32) -> i32 {
+            unsafe { (self.restore_context_fn)(h, err, err_cap) }
+        }
+
+        pub(super) unsafe fn n_ctx(&self, h: *const RawHandle) -> i32 {
+            unsafe { (self.n_ctx_fn)(h) }
+        }
+
+        pub(super) unsafe fn n_batch(&self, h: *const RawHandle) -> i32 {
+            unsafe { (self.n_batch_fn)(h) }
+        }
+
+        pub(super) unsafe fn n_seq_max(&self, h: *const RawHandle) -> i32 {
+            unsafe { (self.n_seq_max_fn)(h) }
+        }
+
+        pub(super) unsafe fn n_outputs_max(&self, h: *const RawHandle) -> i32 {
+            unsafe { (self.n_outputs_max_fn)(h) }
+        }
+
+        pub(super) unsafe fn set_abort_callback(&self, h: *mut RawHandle, cb: Option<AbortFn>, user: *mut c_void) {
+            unsafe { (self.set_abort_callback_fn)(h, cb, user) }
+        }
+
+        pub(super) unsafe fn tokenize(
+            &self,
+            h: *const RawHandle,
+            text: *const c_char,
+            text_len: i32,
+            out: *mut i32,
+            cap: i32,
+        ) -> i32 {
+            unsafe { (self.tokenize_fn)(h, text, text_len, out, cap) }
+        }
+
+        pub(super) unsafe fn kv_clear(&self, h: *mut RawHandle) {
+            unsafe { (self.kv_clear_fn)(h) }
+        }
+
+        pub(super) unsafe fn kv_seq_rm(&self, h: *mut RawHandle, seq: i32, p0: i32, p1: i32) -> i32 {
+            unsafe { (self.kv_seq_rm_fn)(h, seq, p0, p1) }
+        }
+
+        pub(super) unsafe fn kv_seq_cp(&self, h: *mut RawHandle, src: i32, dst: i32, p0: i32, p1: i32) {
+            unsafe { (self.kv_seq_cp_fn)(h, src, dst, p0, p1) }
+        }
+
+        pub(super) unsafe fn decode(
+            &self,
+            h: *mut RawHandle,
+            tokens: *const i32,
+            pos: *const i32,
+            seq: *const i32,
+            want: *const u8,
+            n: i32,
+        ) -> i32 {
+            unsafe { (self.decode_fn)(h, tokens, pos, seq, want, n) }
+        }
+
+        pub(super) unsafe fn logprobs(
+            &self,
+            h: *mut RawHandle,
+            batch_index: i32,
+            targets: *const i32,
+            n_targets: i32,
+            out: *mut f64,
+        ) -> i32 {
+            unsafe { (self.logprobs_fn)(h, batch_index, targets, n_targets, out) }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(super) unsafe fn generate(
+            &self,
+            h: *mut RawHandle,
+            prompt: *const c_char,
+            prompt_len: i32,
+            n_ctx: i32,
+            max_tokens: i32,
+            stop_str: *const c_char,
+            lora_path: *const c_char,
+            lora_scale: f32,
+            out_utf8: *mut c_char,
+            out_cap: i32,
+            err: *mut c_char,
+            err_cap: i32,
+        ) -> i32 {
+            let Some(f) = self.generate_fn else {
+                // 旧版 v2 垫片或仅打分用途的 Windows 垫片没有这个符号：写入错误说明并返回参数错误。
+                if !err.is_null() && err_cap > 0 {
+                    let msg = "Windows 垫片未实现 ime_llm_generate（仅支持打分）".as_bytes();
+                    let n = (msg.len() + 1).min(err_cap as usize);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(msg.as_ptr(), err as *mut u8, n - 1);
+                        *(err as *mut u8).add(n - 1) = 0;
+                    }
+                }
+                return GEN_ERR_ARGS;
+            };
+            unsafe {
+                f(
+                    h, prompt, prompt_len, n_ctx, max_tokens, stop_str, lora_path, lora_scale, out_utf8, out_cap, err,
+                    err_cap,
+                )
+            }
+        }
+    }
+
+    pub(super) fn phys_footprint_bytes() -> Option<u64> {
+        None
+    }
+}
+
+#[cfg(all(feature = "llama-dlopen", not(windows)))]
 mod sys {
     use super::{c_char, c_void, AbortFn, CStr, RawHandle};
     use std::sync::OnceLock;
@@ -591,7 +912,10 @@ impl LlamaBackend {
         let shim = sys::ShimApi::get().map_err(LlmError::Load)?;
         // SAFETY: 无参数的版本查询
         let abi = unsafe { shim.abi_version() };
-        if abi != SHIM_ABI_VERSION {
+        // Windows 的 `ime_llm_shim.dll` 只实现打分路径，不导出 ABI v3 新增的 `ime_llm_generate`；
+        // 旧版 NOVA 构建的 v2 DLL 也按同一接口加载（v2→v3 的差异只有 LoRA 文本生成）。
+        let abi_ok = abi == SHIM_ABI_VERSION || (cfg!(windows) && abi == 2);
+        if !abi_ok {
             return Err(LlmError::Load(format!("垫片 ABI 版本不匹配：期望 {SHIM_ABI_VERSION}，实际 {abi}")));
         }
         let c_path = CString::new(path_str).map_err(|_| LlmError::Load("模型路径包含 NUL 字符".to_string()))?;

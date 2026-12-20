@@ -84,6 +84,9 @@ final class KeyboardViewController: UIInputViewController {
     private var memoryTicker: Timer?
     /// 剪贴板历史存在键盘自己的容器里
     private let clipboardStore = ClipboardStore()
+    /// WebDAV 同步配置与运行状态（只在同步页面打开时使用）
+    private var syncConfig = SyncConfig()
+    private var syncBusy = false
     private lazy var voicePolisher: VoicePolishing = FallbackVoicePolisher(
         apple: AppleVoicePolisher(),
         local: LocalLLMVoicePolisher(preferredModelID: { [weak self] in
@@ -329,6 +332,10 @@ final class KeyboardViewController: UIInputViewController {
             panel.installLinkHosts(in: self)
         }
         rootView.onCreateLetterSwipeConfig = { [weak self] panel in
+            guard let self else { return }
+            panel.delegate = self
+        }
+        rootView.onCreateSyncConfig = { [weak self] panel in
             guard let self else { return }
             panel.delegate = self
         }
@@ -1221,6 +1228,36 @@ final class KeyboardViewController: UIInputViewController {
 extension KeyboardViewController: KeyboardViewDelegate {
     func keyboardView(_ keyboardView: KeyboardView, didTrigger action: KeyAction) {
         ensureSettingsLoaded()
+        // 同步数据页面：按键用于输入网址 / 账号 / 密码，其余动作屏蔽
+        if rootView.isSyncConfigMode {
+            let panel = rootView.syncConfig
+            guard panel.activeField != nil else { return }
+            feedback.keyDown()
+            switch action {
+            case .letter(let c):
+                let letter = shift.isUppercase ? String(c).uppercased() : String(c)
+                shift.didTypeLetter()
+                panel.insertText(letter)
+            case .symbol(let s), .literal(let s):
+                panel.insertText(s)
+            case .space:
+                panel.insertText(" ")
+            case .backspace:
+                panel.deleteBackward()
+            case .shift:
+                shift.tap(at: CACurrentMediaTime())
+                render()
+            case .page(let newPage):
+                page = newPage
+                shift.reset()
+                render()
+            case .returnKey:
+                panel.commitField()
+            default:
+                break
+            }
+            return
+        }
         // 字母滑动设置模式：键盘只作「选字母」用，其余输入动作一律屏蔽，
         // 避免配置过程中误上屏 / 误触发模型加载；面板本身的按钮由面板自己处理。
         if rootView.isLetterSwipeConfigMode {
@@ -2246,6 +2283,12 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
             self.render()
         }
     }
+
+    func quickSettingsPanelDidTapSync(_ panel: QuickSettingsPanelView) {
+        guard panelAcceptsTouches else { return }
+        feedback.keyDown()
+        enterSyncConfigMode()
+    }
 }
 
 // MARK: - 分类符号面板
@@ -2675,5 +2718,194 @@ extension KeyboardViewController {
         let engine = input.ensureEngine()
         guard engine.removeUserWord(code: word.code, text: word.text) else { return }
         refreshUserWordPanel()
+    }
+}
+
+// MARK: - WebDAV 同步（设置 / 常用语 / 剪贴板 / 用户词）
+
+extension KeyboardViewController: SyncConfigViewDelegate {
+    func syncConfigViewDidTapFinish(_ view: SyncConfigView, config: SyncConfig) {
+        feedback.keyDown()
+        saveSyncConfig(config)
+        exitSyncConfigMode()
+    }
+
+    func syncConfigView(_ view: SyncConfigView, didRequestTest config: SyncConfig) {
+        feedback.keyDown()
+        runSyncTest(config)
+    }
+
+    func syncConfigView(_ view: SyncConfigView, didRequestSync config: SyncConfig) {
+        feedback.keyDown()
+        runSyncNow(config)
+    }
+
+    private func enterSyncConfigMode() {
+        panelNotice = nil
+        ensureSettingsLoaded()
+        if input.isComposing { _ = input.clearComposition() }
+        setSettingsExpanded(false)
+        endPhraseEditing()
+        endUserWordEditing()
+        rootView.toolPanel = nil
+        page = .letters
+        shift.reset()
+        syncConfig = SyncConfig.load()
+        syncBusy = false
+        rootView.isSyncConfigMode = true
+        rootView.syncConfig.configure(
+            config: syncConfig,
+            hasFullAccess: effectiveHasFullAccess,
+            busy: false,
+            status: syncStatusText(for: syncConfig)
+        )
+        rootView.updateHeight(landscape: rootView.landscape, unfolded: rootView.unfolded, width: view.bounds.width)
+        render()
+    }
+
+    private func exitSyncConfigMode() {
+        rootView.isSyncConfigMode = false
+        rootView.updateHeight(landscape: rootView.landscape, unfolded: rootView.unfolded, width: view.bounds.width)
+        render()
+    }
+
+    private func syncStatusText(for config: SyncConfig) -> String {
+        if config.lastResult.isEmpty {
+            return effectiveHasFullAccess
+                ? "填写 WebDAV 地址、账号与应用密码，勾选要同步的数据后点「同步」"
+                : "同步需开启「允许完全访问」；当前可先填写并保存配置"
+        }
+        if config.lastSyncAt > 0 {
+            let formatter = DateFormatter()
+            formatter.dateFormat = "MM-dd HH:mm"
+            let date = Date(timeIntervalSince1970: config.lastSyncAt)
+            return "上次同步 \(formatter.string(from: date)) · \(config.lastResult)"
+        }
+        return config.lastResult
+    }
+
+    private func saveSyncConfig(_ config: SyncConfig) {
+        var value = config
+        if value.lastSyncAt == 0 { value.lastSyncAt = syncConfig.lastSyncAt }
+        if value.lastResult.isEmpty { value.lastResult = syncConfig.lastResult }
+        value.save()
+        syncConfig = value
+    }
+
+    private func updateSyncPanel(status: String, busy: Bool) {
+        rootView.syncConfigIfLoaded?.setStatus(status, busy: busy)
+    }
+
+    private func runSyncTest(_ config: SyncConfig) {
+        let value = config
+        guard value.isValid else {
+            updateSyncPanel(status: "请先填写正确的 WebDAV 地址和账号", busy: false)
+            return
+        }
+        guard effectiveHasFullAccess else {
+            updateSyncPanel(status: "同步需开启「允许完全访问」", busy: false)
+            return
+        }
+        guard !syncBusy else { return }
+        saveSyncConfig(value)
+        syncBusy = true
+        updateSyncPanel(status: "正在测试连接…", busy: true)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = SyncEngine.testConnection(value)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.syncBusy = false
+                switch result {
+                case .success:
+                    self.updateSyncPanel(status: "连接成功，可以开始同步", busy: false)
+                case .failure(let error):
+                    self.updateSyncPanel(status: error.message, busy: false)
+                }
+            }
+        }
+    }
+
+    private func runSyncNow(_ config: SyncConfig) {
+        let value = config
+        guard value.isValid else {
+            updateSyncPanel(status: "请先填写正确的 WebDAV 地址和账号", busy: false)
+            return
+        }
+        guard effectiveHasFullAccess else {
+            updateSyncPanel(status: "同步需开启「允许完全访问」", busy: false)
+            return
+        }
+        guard value.hasAnyCategorySelected else {
+            updateSyncPanel(status: "请至少勾选一项要同步的数据", busy: false)
+            return
+        }
+        guard !syncBusy else { return }
+        saveSyncConfig(value)
+        ensureSettingsLoaded()
+        if input.isComposing { _ = input.clearComposition() }
+        let engine = input.ensureEngine()
+        let snapshot = SyncLocalSnapshot(
+            settings: settings,
+            phrases: PhraseStore.loadForKeyboard(overrideURL: EngineFactory.phrasesOverrideURL),
+            clipboard: clipboardStore.entries,
+            userWords: engine.listUserWords()
+        )
+        let state = SyncState.load()
+        syncBusy = true
+        updateSyncPanel(status: "正在同步…", busy: true)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = SyncEngine.sync(config: value, snapshot: snapshot, state: state)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.syncBusy = false
+                switch result {
+                case .success(let outcome):
+                    self.applySyncOutcome(outcome)
+                    outcome.state.save()
+                    var updated = value
+                    updated.lastSyncAt = Date().timeIntervalSince1970
+                    updated.lastResult = outcome.summary
+                    updated.save()
+                    self.syncConfig = updated
+                    self.updateSyncPanel(status: outcome.summary, busy: false)
+                    self.render()
+                case .failure(let error):
+                    var updated = value
+                    updated.lastResult = "同步失败：\(error.message)"
+                    updated.save()
+                    self.syncConfig = updated
+                    self.updateSyncPanel(status: error.message, busy: false)
+                }
+            }
+        }
+    }
+
+    private func applySyncOutcome(_ outcome: SyncOutcome) {
+        if let newSettings = outcome.settings {
+            settings = newSettings
+            settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+            input.apply(settings)
+            input.ensureEngine()
+            ai.apply(settings)
+            feedback.configure(settings: settings, hasFullAccess: hasFullAccess)
+        }
+        if let phrases = outcome.phrases {
+            _ = PhraseStore.saveFromKeyboard(phrases, overrideURL: EngineFactory.phrasesOverrideURL)
+            if rootView.toolPanel == .phrase { refreshPhrasePanel() }
+        }
+        if let clipboard = outcome.clipboard {
+            clipboardStore.replaceEntries(clipboard)
+            if rootView.toolPanel == .clipboard { refreshClipboardPanel() }
+        }
+        if !outcome.userWordsToAdd.isEmpty || !outcome.userWordsToRemove.isEmpty {
+            let engine = input.ensureEngine()
+            for word in outcome.userWordsToRemove {
+                _ = engine.removeUserWord(code: word.code, text: word.text)
+            }
+            for word in outcome.userWordsToAdd {
+                _ = engine.addUserWord(code: word.code, text: word.text)
+            }
+            if rootView.toolPanel == .userWords { refreshUserWordPanel() }
+        }
     }
 }

@@ -9,7 +9,7 @@
 //!    - 光标 `|` 停留在哪个拼音音节上，下方候选词列表 `1~5` 就自动展示从该音节出发的候选词/单字/英文词；
 //!    - 按数字键 `1~5` 或鼠标点击候选词，即可替换该音节对应的词并自动将光标移回句尾。
 
-use ime_ai::DualModeAiOrchestrator;
+use ime_ai::{AiPolicy, DualModeAiOrchestrator};
 use ime_core::{AppScene, ImeCoreEngine, SegmentSpan};
 use ime_lexicon::CompiledLexicon;
 use ime_tsf_win::{TsfKeySession, VirtualKey};
@@ -1085,7 +1085,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut core = ImeCoreEngine::new(lexicon);
     let persistent_cfg = ime_tsf_win::ImePersistentConfig::load_or_default();
     core.fuzzy_config = persistent_cfg.fuzzy_config.clone();
-    let ai = DualModeAiOrchestrator::new(persistent_cfg.ai_config.clone());
+    core.set_shuangpin(persistent_cfg.shuangpin);
+    let ai = DualModeAiOrchestrator::new(persistent_cfg.ai_config.clone(), AiPolicy::desktop());
     if !args.iter().any(|a| a == "--self-test") {
         core.enable_persistence(ime_core::UserDict::default_storage_path());
     }

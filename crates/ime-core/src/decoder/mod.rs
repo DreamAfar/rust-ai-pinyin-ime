@@ -136,6 +136,16 @@ impl SegmentSpan {
     ) -> Self {
         Self { start, end, text: text.into(), code_key: code_key.into(), pinyin: pinyin.into() }
     }
+
+    /// 预编辑栏该显示哪种串：`show_pinyin` 为真时显示全拼，否则显示原始按键。
+    /// Windows 候选窗与 iOS 预编辑栏共用，避免两端各自判断。
+    pub fn display_text(&self, show_pinyin: bool) -> &str {
+        if show_pinyin && !self.pinyin.is_empty() {
+            &self.pinyin
+        } else {
+            &self.code_key
+        }
+    }
 }
 
 /// 解码输出的单个候选项

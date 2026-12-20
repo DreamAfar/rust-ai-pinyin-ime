@@ -434,7 +434,7 @@ impl ImeEngine {
         // iOS 键盘扩展：允许云端 API（端侧模型由 Swift 侧经 HostChooser 注入），
         // 但绝不托管本地大模型 —— 系统内存上限，进程内加载不了任何权重。
         let ai =
-            DualModeAiOrchestrator::new(OpenAiCompatibleConfig::default());
+            DualModeAiOrchestrator::new(OpenAiCompatibleConfig::default(), ime_ai::AiPolicy::mobile());
         let callbacks = Arc::new(Callbacks::default());
         let for_ai = Arc::clone(&callbacks);
         ai.set_async_notify_callback(Arc::new(move || for_ai.fire_notify()));

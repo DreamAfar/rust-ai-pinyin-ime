@@ -109,6 +109,7 @@ dependencies = [
  "ime-ai",
  "ime-core",
  "ime-lexicon",
+ "ime-llm",
  "ime-session",
  "serde",
  "serde_json",

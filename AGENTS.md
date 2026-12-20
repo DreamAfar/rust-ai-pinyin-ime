@@ -1,0 +1,239 @@
+# AGENTS.md — 架构、引擎与 tree_lm 共享边界
+
+本文档面向在本仓库工作的开发者与 AI 代理，规定**输入法整体架构**、**共享引擎（含 tree_lm / Nova）的实现归属**，以及**各客户端（iOS / Windows / macOS）可以各自实现、禁止越界的部分**。
+
+目标：同一条能力只在一个地方实现，避免各端重复修改、互相覆盖、合流冲突。
+
+---
+
+## 1. 分层与依赖方向
+
+```
+                    ┌──────────────────────────────────────────┐
+   客户端层          │ platforms/ios (Swift)   platforms/macos  │
+   （各自实现）      │ crates/ime-tsf-win (Windows TSF/服务/UI) │
+                    └───────────────┬──────────────────────────┘
+                                    │ 只能通过 ime-ffi（iOS/macOS）或 ime-session/ime-ai/ime-llm 公开 API（Windows）
+                    ┌───────────────▼──────────────────────────┐
+   会话 / 编排层      │ ime-session（状态机、配置、视图模型）      │
+                    │ ime-ai（AI 编排、Nova 生成、策略）         │
+                    └───────┬───────────────────┬──────────────┘
+                            │                   │
+   核心引擎层          ┌────▼─────┐        ┌────▼─────┐
+   （共享）            │ ime-core │        │ ime-llm  │  ← ime-llm 依赖 ime-ai（方向不可反转）
+                    │ 解码/词图 │        │ llama /  │
+                    │ 拼音/双拼 │        │ tree_lm  │
+                    └────┬─────┘        └──────────┘
+                         │
+                    ┌────▼────────┐
+                    │ ime-lexicon │（二进制词库格式与构建）
+                    └─────────────┘
+```
+
+- **依赖方向**：`ime-lexicon` → `ime-core` → `ime-session` → 客户端；`ime-ai` → `ime-session` / `ime-llm`（`ime-llm` 依赖 `ime-ai` 的 `NovaScorer`/`CandidateScorer` trait 与 `lm_text`，**不能**反向让 `ime-ai` 依赖 `ime-llm` 的 C++/llama 符号）。
+- **C ABI**：`ime-ffi` 暴露 `ime_engine_*`，iOS 键盘扩展与 macOS 客户端只通过它访问 Rust；Windows 直接链接 Rust crate（`ime-tsf-win`）。
+
+---
+
+## 2. 共享 crate（必须共享，禁止客户端复制）
+
+| crate | 职责 | 关键符号 |
+|---|---|---|
+| `crates/ime-lexicon` | 词库二进制格式、构建与校验 | `CompiledLexicon` |
+| `crates/ime-core` | 平台无关核心：解码器、词图、拼音/模糊音、双拼、T9、纠错、个人词库、语音、补全 | `ImeCoreEngine`、`decoder::*`、`BilingualLattice`、`FuzzyPinyinConfig`、`ShuangpinScheme`、`UserDict`、`SegmentSpan`、`Candidate` |
+| `crates/ime-session` | 输入法状态机、配置结构、候选视图模型、标点/智能标点、Emoji | `KeySession`、`ImePersistentConfig`、`CandidateWindowViewModel`、`LocalModelMode`、`CandidateLayout`/`CandidateMode`/`CandidateAppearance`/`PreeditMode`、`set_nova_generator`、`apply_persistent_config`、`smart_chinese_punctuation`、`win32_vk_to_ascii` |
+| `crates/ime-ai` | AI 层：端侧微模型、LLM 编排、策略、进程内打分器/宿主选词器、Nova 整句生成、模型档位管理 | `DualModeAiOrchestrator`、`AiPolicy`、`inprocess::{CandidateScorer, HostChooser, NovaScorer, ...}`、`nova::{NovaGenerator, NovaScheduler, NovaConfig, NovaEngine}`、`managed_llm::{ManagedLocalLlm, NovaModelTier, BuiltinModelTier}`、`OpenAiCompatibleClient` |
+| `crates/ime-llm` | 进程内大模型后端：llama.cpp shim 与 tree_lm 前缀树后端 | `LlmScorer`、`NovaLlmScorer`、`NovaTreeScorer`（feature `nova-tree`）、`shim/nova_tree_shim.*`、`shim/vendor/tree_lm.h`、`shim/ime_llm_shim.*` |
+| `crates/ime-ffi` | iOS/macOS 用 C ABI | `ime_engine_*`、`ime_engine_load_nova`、`ime_engine_unload_nova`、`ime_engine_reset_nova_tree`、`ime_engine_pick_nova_choice` |
+| `crates/ime-playground` | 引擎调试/评测 CLI | — |
+
+**规则**：
+- 拼音规则、双拼映射、模糊音、T9、纠错、词图/解码排序、用户词记忆、标点与智能标点、配置字段、候选视图模型、AI 编排与策略、Nova 生成与打分、tree_lm/llama 后端 —— 全部属于共享层。客户端只做展示与交互，**不得**在 Swift/Win32 代码里复制一份核心逻辑或常量表。
+- 需要新的核心能力时：先在对应共享 crate 增加公开 API，再由客户端调用。
+
+---
+
+## 3. 客户端实现边界（各自实现）
+
+### 3.1 iOS（`platforms/ios`）
+- Swift 键盘扩展、按键布局/手势/候选栏/预编辑栏/快捷设置/滑动与扇形菜单/同步页面、主 App 设置页、语音辅助（`Auxiliary/`）。
+- 通过 `ime-ffi` 的 C ABI 访问引擎（`Keyboard/Engine/RustEngine.swift`、`EngineFactory.swift`）。
+- 资源与沙盒约束：**自签名安装的键盘扩展没有 App Group 共享目录权限**，键盘运行所需的模型（gguf）、charmap、词库、动态框架必须内置在 `AIPinyinKeyboard.appex` 自己的 bundle 中；只有主 App 设置页可以依赖主 App 沙盒。
+
+### 3.2 Windows（`crates/ime-tsf-win`）
+- TSF COM 外壳（`tsf_com.rs`）、overlay 协议（`inproc_ui.rs`、`WM_APP_TSF_OVERLAY_*`、`UI_PROTOCOL_VERSION`）。
+- 候选窗/整句面板绘制与交互（`cand_ui.rs`、`cand_theme.rs`：`CandTheme`、`NOVA_COLOR_FIELDS`、`NOVA_STYLE_FIELDS`、GDI/GDI+ 视图模型渲染）。
+- 全局钩子服务与设置窗口（`src/bin/ime_global_service.rs`：`WH_KEYBOARD_LL`、无焦点悬浮候选框、状态栏、设置页）。
+- 体验台（`src/bin/ime_desktop_ui.rs`）、安装器（`src/bin/ime_installer.rs`）、Windows 打包脚本（`scripts/package_release.ps1`、`scripts/build_nova_tree_shim.ps1` 等）。
+- 通过 `ime-session` / `ime-ai` / `ime-llm` 的公开 Rust API 使用共享能力；`tsf_com.rs` 与 `lib.rs` 负责 re-export 共享类型（如 `TsfKeySession = KeySession`、`CandidateMode` 等）。
+
+### 3.3 macOS（`platforms/macos`）
+- InputMethodKit 客户端外壳、菜单与设置界面；引擎通过 `ime-ffi` 调用。
+
+### 3.4 边界速查
+
+| 能力 | 归属 | 说明 |
+|---|---|---|
+| 拼音/双拼/模糊音/纠错/T9/解码/词图 | `ime-core` | 两端共用同一份 |
+| 状态机、配置、候选视图模型、标点/智能标点 | `ime-session` | 配置字段两端完全一致 |
+| AI 编排、策略、打分器、Nova 生成、模型档位 | `ime-ai` | 平台差异只走 `AiPolicy` 与 feature |
+| tree_lm / llama 后端与 C++ shim | `ime-llm` | `NovaTreeScorer` 唯一实现 |
+| C ABI | `ime-ffi` | iOS/macOS 唯一入口 |
+| 键盘 UI / 候选窗 / 设置页 / 安装器 | 各客户端 | 不要求两端代码一致 |
+| WebDAV 同步 | 两端各自实现，**协议共享** | 见 §7 |
+
+---
+
+## 4. tree_lm / Nova 共享链路
+
+### 4.1 组件与数据流
+
+```
+ime-ai/src/nova.rs            NovaGenerator::new(config, lexicon)
+   │                            ├─ 词库整句候选
+   │                            └─ charmap 约束逐字 beam（Gpt2Charmap）
+   │  set_scorer(Arc<dyn NovaScorer>)
+   ▼
+ime-ai/src/inprocess.rs       trait NovaScorer（model_id / short_tag / cancel / reset /
+   │                          supports_persistent_nodes / node_epoch / 前缀树会话接口）
+   │
+   ├── ime-llm/src/nova_tree_scorer.rs   NovaTreeScorer（feature = "nova-tree"）
+   │       └─ libloading dlopen: nova_tree_shim.dll / libnova_tree_shim.dylib
+   │             └─ shim/nova_tree_shim.cpp + shim/vendor/tree_lm.h
+   │                （GGUF 直读，支持 156 张量含 ent/seg 辅助头）
+   │
+   └── ime-llm/src/nova_scorer.rs        NovaLlmScorer（llama.cpp C ABI 垫片）
+           └─ shim/ime_llm_shim.cpp（iOS dlopen 动态框架）
+              shim/ime_llm_shim_win.cpp + ime_llm_shim.def（Windows dlopen ime_llm_shim.dll，
+              内部再 LoadLibraryA 加载 llama.dll / ggml.dll）
+
+ime-ai/src/managed_llm.rs     ManagedLocalLlm / NovaModelTier（Gpt2V1 / Gpt2Lite /
+   │                          Qwen3Large / Qwen3Ultra）、nova_tier_for_config、
+   │                          apply_nova_tier_config、nova_model_path
+   │                          （feature = "managed-llm"，仅桌面端编译）
+   ▼
+ime-session/src/lib.rs        KeySession::set_nova_generator(Some(generator))
+                              ImePersistentConfig.nova_config / local_model_mode
+                              apply_persistent_config 按 LocalModelMode 切换
+   ▼
+各端入口（只负责「谁加载 / 路径从哪来 / 是否启用」）
+   ├─ iOS:     RustEngine.swift → ime_engine_load_nova(modelPath, charmapPath, beamWidth, treeCap)
+   │           → ime-ffi::load_nova_backend（优先 NovaTreeScorer::load，回退 NovaLlmScorer）
+   └─ Windows: ime_global_service.rs::build_nova_generator
+               → NovaTreeScorer::load(&model_path, 0, 4096)（失败回退 HTTP）
+               → sync_nova_generator(st) → st.session.set_nova_generator(...)
+```
+
+### 4.2 硬性约定（tree_lm 相关）
+
+1. **单一实现**：`NovaScorer` trait、`NovaGenerator`/`NovaScheduler`、`NovaTreeScorer`、`NovaLlmScorer`、`nova_tree_shim.*`、`tree_lm.h`、`ManagedLocalLlm::nova_*` 只在共享 crate 中维护。Windows / iOS 不得各写一份 scorer、logprob 缓存或 beam 逻辑。
+2. **Gpt2Charmap 主路径是 charmap 约束逐字 beam**，词库整句候选只是补充；把 beam 降级为「词库覆盖不到时的兜底」会显著掉准确率（历史评测 v1 从 66.83% → 77.77%、Lite 从 65.51% → 74.63%）。
+3. **前缀树状态复用**：`NovaTreeScorer` 支持跨击键复用 beam 节点（`supports_persistent_nodes()`、`node_epoch()`、`reset()`）；上屏/取消后由会话调用 `reset`（iOS 侧 `ime_engine_reset_nova_tree`）。修改缓存或树状态时必须同时维护 `node_epoch` 失效语义。
+4. **ABI 对齐**：`nova_tree_shim.h/.def` 与 Rust 侧 `libloading` 符号表一一对应；`ime_llm_shim.h` 的 `IME_LLM_ABI_VERSION`（当前 v3）与 `llama.rs` 的 `SHIM_ABI_VERSION` 必须一致。改 ABI 必须同步改两端打包脚本与 DLL 文件名。
+   - Windows 的 `ime_llm_shim_win.cpp` 只实现打分路径，不导出 ABI v3 新增的 `ime_llm_generate`（LoRA 文本生成）；`llama.rs` 的 Windows `sys` 模块把 `generate_fn` 作为可选符号（缺失时 `generate()` 返回参数错误），并在 Windows 上兼容旧版 v2 DLL（v2→v3 差异只有 LoRA 生成）。打分（Nova / Qwen 选词）所需符号两端完全一致。
+5. **平台差异只在入口**：iOS 用 `cfg(feature = "nova-tree")` + 运行时 dlopen 动态框架（键盘扩展冷启动不映射 C++）；Windows 开 `nova-tree` + `llama-dlopen`（运行时 dlopen `nova_tree_shim.dll` / `ime_llm_shim.dll`，由 `scripts/build_nova_tree_shim.ps1`、`scripts/build_windows_nova_shim.ps1` 构建），模型路径由 `ManagedLocalLlm::nova_model_path` 与 `%LOCALAPPDATA%\RustAiPinyinIME` 决定。
+
+---
+
+## 5. 平台差异的唯一落点
+
+新增平台差异时，按以下顺序选择落点，**不允许**把差异散落进业务代码：
+
+1. **编译期**：Cargo feature
+   - `ime-ai/managed-llm`：内置 GGUF 下载与 `llama-server` 托管，仅桌面端开启（iOS 不开启，模块不参与编译）。
+   - `ime-llm/nova-tree`：tree_lm 前缀树后端（Windows 与 iOS 都开）。
+   - `ime-llm/llama` / `llama-dlopen`：llama.cpp 静态链接 / 运行时 dlopen（iOS 用 dlopen；Windows 当前未开，见 §8）。
+   - `cfg(target_os = "windows")` / `cfg(target_vendor = "apple")` 只允许出现在共享 crate 的底层实现（如 `llama.rs` 的动态库加载、线程 QoS）。
+2. **运行期**：`ime_ai::AiPolicy`
+   - `AiPolicy::desktop()`：`allow_remote = false`（只允许回环地址）、`allow_managed_local = true`（可托管本地模型）。
+   - `AiPolicy::mobile()`：`allow_remote = true`（允许云端 API）、`allow_managed_local = false`（绝不托管本地大模型）。
+   - 宿主构造 `DualModeAiOrchestrator::new(config, policy)` 时显式传入；`policy.sanitize(&mut cfg)` 是配置裁剪的统一入口（等价于 `sanitize_local_only` 或仅做下限修正）。
+3. 其余一切（评分、调度、缓存、配置字段、标点、双拼……）都不应有平台分支。
+
+---
+
+## 6. 配置与状态共享
+
+`ime_session::ImePersistentConfig` 是两端共用的持久化配置，字段（`local_model_mode`、`ai_config`、`nova_config`、`fuzzy_config`、`shuangpin`、`candidate_layout`、`candidate_mode`、`candidate_appearance`、`status_bar_pos`）**必须保持两端一致**：
+
+- 新增/修改字段：先改 `ime-session`，再让各端读写（iOS 侧对应 `platforms/ios/Shared/IMESettings.swift` 的同名字段）。
+- 兼容旧配置的迁移逻辑（如 `local_model_mode` 缺失时按旧开关推断、`min_syllables` 迁移）写在 `ime-session` 的 `load_from` 中，不在客户端重复。
+- `KeySession::apply_persistent_config` 是配置生效的唯一入口（内部含 `sanitize_local_only` 与 Nova 卸载逻辑）；Windows 保存设置、iOS 设置变更、同步回写都应走它。
+
+---
+
+## 7. 跨端协议（WebDAV 同步）
+
+- 协议常量：远端目录 `<WebDAV>/aipinyin-sync/`；文件 `common.json`、`settings-pc.json`、`settings-ios.json`、`phrases.json`、`clipboard.json`、`userwords.json`；本机 `sync_config.json`、`sync_state.json`。
+- 合并语义：字段级/条目级三方合并（本机基线 + 本机当前 + 远端），删除用墓碑（`deleted` + `updatedAt`）；`common.json` 为双拼方案与模糊音等跨平台公共字段。
+- 实现位置（**两端各自实现，但必须协议一致**）：
+  - iOS：`platforms/ios/Keyboard/Sync/SyncEngine.swift`（及 `SyncConfigView.swift`）
+  - Windows：`crates/ime-tsf-win/src/sync.rs`（设置窗口「同步数据」页）
+- 修改协议字段或合并规则时，**必须同时修改两端并补各自单测**（Windows：`cargo test -p ime-tsf-win --lib sync::`；iOS：`platforms/ios/Tests` 对应测试）。
+
+---
+
+## 8. 分支与合流约定
+
+本仓库当前存在两条主要开发线（共同基点为 `e74784c`）：
+
+| 分支 | 归属内容 |
+|---|---|
+| `ios-shuangpin-migration` | 上游 `upstream/ios-port` 1.3.1 之后的新核心（T9、模块化解码器、Bayesian 多音字先验、云端 provider、`LlmCache`、`GenerateOptions` 等）、iOS 双拼/快捷设置/滑动设置、iOS 侧 Nova、WebDAV 同步（两端） |
+| `ios-nova-inprocess` | Windows/PC 端大量改动：`crates/ime-tsf-win` 的整句面板与候选栏（`cand_ui.rs`、`cand_theme.rs`、`inproc_ui.rs`）、TSF overlay 协议 v3、`tsf_com.rs` 扩展、6 页设置窗口（`ime_global_service.rs`）、安装器、`AiPolicy`、Windows 侧 Nova/tree_lm 接入 |
+
+### 8.1 合流原则（已验证可行）
+
+1. **共享 crate 以较新的一支为准**（当前为 `ios-shuangpin-migration`）：`ime-core`、`ime-session`、`ime-ai`、`ime-llm`、`ime-ffi`、`ime-lexicon` 保留上游 1.3.1 的新实现；从另一支只**回灌缺失的公开符号**，不整文件覆盖。
+2. **Windows 端以 `ios-nova-inprocess` 为基线**：`crates/ime-tsf-win/**`（`cand_theme.rs`、`cand_ui.rs`、`inproc_ui.rs`、`tsf_com.rs`、`lib.rs`、`build.rs`、`bin/*`）直接取 NOVA 版本，再回灌本分支独有的 Windows 改动（WebDAV 同步页/`sync.rs`、`lib.rs` 的 `pub mod sync;`、Cargo feature 调整）。
+   - **已在本分支落地**：NOVA 的 Windows 端已并入，设置窗口为 7 项侧栏（`PAGE_INPUT/CAND/LIB/AI/DATA/SYNC/ABOUT`，同步页为 `PAGE_SYNC = 5`），同步页控件 ID 占用 `1500-1508` 区间（避开 NOVA 已用的 `1000-1422`）。后续新增 Windows 设置控件请从 `1509+` 或 `1600+` 取号。
+3. **iOS 端以 `ios-shuangpin-migration` 为准**：不合并 NOVA 分支的旧 iOS 树（两分支 iOS 分叉很大且方向不同）。
+4. **不要用 `git merge` 整支合并**：会在 `platforms/ios/**` 产生大量无意义冲突；按「共享 crate 取新 + 客户端按目录取各自基线 + 回灌独有改动」逐目录组合。
+
+### 8.2 本轮已落地的兼容补丁（让 NOVA Windows 代码直接编译在较新共享 crate 上）
+
+NOVA 的 `crates/ime-tsf-win` 对共享 crate 只有以下 4 处缺口，已在本分支补齐：
+
+| 位置 | 补丁 | 说明 |
+|---|---|---|
+| `crates/ime-core/src/decoder/mod.rs` | `SegmentSpan::display_text(&self, show_pinyin: bool) -> &str` | 预编辑栏显示原始按键 / 全拼切换，两端共用 |
+| `crates/ime-core/src/lib.rs` | `ImeCoreEngine::set_shuangpin(&mut self, ShuangpinScheme)` | 设置页切换双拼方案 |
+| `crates/ime-ai/src/lib.rs` | 新增 `AiPolicy`（`desktop()` / `mobile()` / `sanitize()`） | AI 层唯一平台差异落点 |
+| `crates/ime-ai/src/lib.rs` | `DualModeAiOrchestrator::new(config, policy)` | 构造时按策略裁剪配置；iOS/FFI 传 `AiPolicy::mobile()`，Windows 传 `AiPolicy::desktop()` |
+
+其余差异（`ime-ai/src/inprocess.rs`、`ime-ai/src/openai_client.rs`、`ime-ai/src/lm_text.rs`、`ime-ai/src/local_engine.rs`、`ime-llm/src/lib.rs` 等）均为本分支更新，无需从 NOVA 回灌。
+
+### 8.3 Windows 进程内垫片与打包脚本（已补齐）
+
+- **`llama-dlopen` 兜底已启用**：`crates/ime-tsf-win` 的 `ime-llm` 依赖开 `features = ["llama-dlopen", "nova-tree"]`；`crates/ime-llm/shim/ime_llm_shim_win.cpp`（运行时 `LoadLibraryA` 加载 llama.dll / ggml.dll）、`ime_llm_shim.def`、`scripts/build_windows_nova_shim.ps1` 与 `llama.rs` 的 Windows `sys` 模块均已并入。加载顺序：`NovaTreeScorer`（tree_lm）优先 → `NovaLlmScorer`（llama.cpp 垫片）兜底 → HTTP。
+- **打包脚本**：`scripts/build_installer.ps1` / `build_installer.bat` / `installer.iss` 已并入（一键编译 x64 + x86 TSF、构建两个垫片、组装目录、zip、Inno Setup setup.exe）；`package_release.ps1` 同步打包 `ime_llm_shim.dll` 与 `nova_tree_shim.dll`（主目录 + `local_llm/`）。
+- **全局版 exe 命名**：统一为 `RustAI拼音输入法.exe`（`package_release.ps1`、`installer.iss` 的 `MyAppExeName`；`ime_installer.rs` 同时兼容旧名 `_全局版.exe` 以便升级覆盖）。
+- **仍未合并**：NOVA 分支的调试小工具（`scripts/dev_reload.ps1`、`click_settings.py`、`shot_win.py`、`type_keys.py`、`bmp_*.py`）与 32 位 `i686-pc-windows-msvc` 之外的旧 MinGW 路径细节，需要时再从 `ios-nova-inprocess` 取。
+
+---
+
+## 9. 修改与验证规则
+
+- **改共享 crate 后必须两端都过一遍编译**（至少）：
+  ```bash
+  cargo check -p ime-core -p ime-ai -p ime-session -p ime-llm -p ime-tsf-win --all-targets
+  cargo check -p ime-ffi
+  cargo build -p ime-tsf-win --bins          # 验证 llama-dlopen 在 Windows 下能正常链接
+  cargo test -p ime-ai --test inprocess_backends
+  cargo test -p ime-tsf-win --lib sync::
+  ```
+- **不要**在客户端复制核心算法、常量表（双拼映射、模糊音规则、tree_lm ABI、Nova 配置结构、标点表）；也不要为了某端方便去改共享结构的字段语义而不改另一端。
+- **不要**在共享 crate 里 `use ime_tsf_win` 或依赖客户端 UI；客户端只通过公开 API 反向使用共享能力。
+- **不要自行 `git push`**：改完保留本地改动（可本地提交），等用户明确要求推送时再推。
+- 涉及候选/解码/排序/Nova 准确率的行为改动，先跑相关单测与评测（`ime-ffi/examples/nova_eval_tree.rs`、`ime-llm/examples/gen_bench.rs`、`ime-ai/tests/inprocess_backends.rs`），并在提交信息中写明前后指标。
+
+---
+
+## 10. 关键文件索引
+
+- 核心解码：`crates/ime-core/src/decoder/{mod,pool,span,coherence,syntax,lex_classes}.rs`、`lattice.rs`、`pinyin.rs`、`shuangpin.rs`、`t9.rs`
+- 会话与配置：`crates/ime-session/src/lib.rs`、`punctuation.rs`
+- AI 编排：`crates/ime-ai/src/lib.rs`、`inprocess.rs`、`local_engine.rs`、`openai_client.rs`、`lm_text.rs`、`pinyin_mask.rs`
+- Nova / tree_lm：`crates/ime-ai/src/nova.rs`、`managed_llm.rs`、`crates/ime-llm/src/nova_tree_scorer.rs`、`nova_scorer.rs`、`llama.rs`、`crates/ime-llm/shim/nova_tree_shim.*`、`shim/vendor/tree_lm.h`
+- iOS 入口：`platforms/ios/Keyboard/Engine/{RustEngine,EngineFactory}.swift`、`Keyboard/AI/AIController.swift`、`Shared/IMESettings.swift`、`Keyboard/Sync/SyncEngine.swift`
+- Windows 入口：`crates/ime-tsf-win/src/lib.rs`、`tsf_com.rs`、`cand_ui.rs`、`cand_theme.rs`、`inproc_ui.rs`、`sync.rs`、`src/bin/ime_global_service.rs`

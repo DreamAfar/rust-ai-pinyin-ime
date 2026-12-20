@@ -47,6 +47,8 @@ protocol QuickSettingsPanelDelegate: AnyObject {
     func quickSettingsPanelDidTapManageUserWords(_ panel: QuickSettingsPanelView)
     /// 进入字母键上下滑设置模式（键盘侧配置，写入键盘容器持久化）
     func quickSettingsPanelDidTapLetterSwipe(_ panel: QuickSettingsPanelView)
+    /// 进入「同步数据」页面（WebDAV 同步设置 / 常用语 / 剪贴板 / 用户词）
+    func quickSettingsPanelDidTapSync(_ panel: QuickSettingsPanelView)
 }
 
 extension QuickSettingsPanelDelegate {
@@ -55,6 +57,7 @@ extension QuickSettingsPanelDelegate {
     func quickSettingsPanelDidTapAddUserWord(_ panel: QuickSettingsPanelView) {}
     func quickSettingsPanelDidTapManageUserWords(_ panel: QuickSettingsPanelView) {}
     func quickSettingsPanelDidTapLetterSwipe(_ panel: QuickSettingsPanelView) {}
+    func quickSettingsPanelDidTapSync(_ panel: QuickSettingsPanelView) {}
 }
 
 /// 点击工具栏齿轮后，在按键区原位展开的快捷配置面板（不改变键盘高度、不跳出宿主应用）。
@@ -89,6 +92,7 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         case letterSwipe
         case addUserWord
         case manageUserWords
+        case syncData
         case clearMemory
         case openApp
     }
@@ -388,6 +392,10 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         configure(.manageUserWords, icon: "list.bullet.rectangle", title: "词条管理",
                   isOn: false, dimmed: false, compact: compact)
 
+        // WebDAV 同步：设置 / 常用语 / 剪贴板 / 用户词
+        configure(.syncData, icon: "icloud.and.arrow.up", title: "同步数据",
+                  isOn: false, dimmed: false, compact: compact)
+
         // 没开完全访问时这颗跳不过去，压暗表示「现在按不了」
         configure(.openApp, icon: "arrow.up.forward.app", title: "打开 App",
                   isOn: false, dimmed: !newState.hasFullAccess, compact: compact)
@@ -420,6 +428,7 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         case .letterSwipe: return "letterSwipe"
         case .addUserWord: return "addUserWord"
         case .manageUserWords: return "manageUserWords"
+        case .syncData: return "syncData"
         case .clearMemory: return "clearMemory"
         case .openApp: return "openApp"
         }
@@ -474,6 +483,8 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
             delegate?.quickSettingsPanelDidTapAddUserWord(self)
         case .manageUserWords:
             delegate?.quickSettingsPanelDidTapManageUserWords(self)
+        case .syncData:
+            delegate?.quickSettingsPanelDidTapSync(self)
         case .openApp:
             delegate?.quickSettingsPanelDidTapOpenApp(self)
         case .clearMemory:
@@ -538,7 +549,7 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
             .toggle(.memoryReadout),
             .toggle(.toolbarQuickSettings), .toggle(.toolbarClipboard),
             .toggle(.toolbarPhrase), .toggle(.toolbarVoice),
-            .addUserWord, .manageUserWords,
+            .addUserWord, .manageUserWords, .syncData,
             .clearMemory, .openApp,
         ])
         return items

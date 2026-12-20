@@ -74,6 +74,58 @@ enum AsyncJob {
     Choose(Option<InProcessJob>),
 }
 
+/// 平台能力与约束声明：AI 层唯一应该分叉的地方。
+///
+/// 两端共用一个编排器，但能做什么不同：
+///
+/// - **Windows 桌面**：可以下载 GGUF 并托管 `llama-server`（`ManagedLocalLlm`），
+///   但产品上只允许连本机回环地址 —— 用户的击键上文不能悄悄发到云端。
+/// - **iOS 键盘扩展**：受系统严格内存上限约束，进程内不可能加载任何模型权重。
+///   端侧能力只能通过宿主选词器（[`HostChooser`]）参与，因此它允许云端 API，
+///   但绝不允许托管本地大模型。
+///
+/// 差异只收敛成两个布尔量，由宿主在构造编排器时显式声明；评分/调度逻辑完全共用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AiPolicy {
+    /// 是否允许 `api_base` 指向非回环地址（云端 API）。
+    /// 为假时配置会被 [`OpenAiCompatibleConfig::sanitize_local_only`] 拦回本机。
+    pub allow_remote: bool,
+    /// 是否允许由本进程下载并托管 `llama-server`（`ManagedLocalLlm`）。
+    /// 为假时该能力整体不可用 —— 在 iOS 上 `managed_llm` 模块根本不参与编译（见 `managed-llm` feature）。
+    pub allow_managed_local: bool,
+}
+
+impl AiPolicy {
+    /// Windows 桌面：只走本机，但可以托管 `llama-server`。
+    pub const fn desktop() -> Self {
+        Self { allow_remote: false, allow_managed_local: true }
+    }
+
+    /// iOS 键盘扩展：允许云端 API，绝不托管本地大模型（系统内存上限）。
+    pub const fn mobile() -> Self {
+        Self { allow_remote: true, allow_managed_local: false }
+    }
+
+    /// 按策略裁剪一份配置。不允许远程时等同于 [`OpenAiCompatibleConfig::sanitize_local_only`]；
+    /// 允许远程时只做与平台无关的下限修正（超时、空模型名），不碰用户的地址与 Key。
+    pub fn sanitize(&self, cfg: &mut OpenAiCompatibleConfig) {
+        if !self.allow_remote {
+            cfg.sanitize_local_only();
+            return;
+        }
+        if cfg.model.trim().is_empty() {
+            cfg.model = cfg.provider.default_model().to_string();
+        }
+        cfg.timeout_ms = cfg.timeout_ms.clamp(200, 5000);
+    }
+}
+
+impl Default for AiPolicy {
+    fn default() -> Self {
+        Self::desktop()
+    }
+}
+
 /// 带版本号防抖、后台异步推理与结果缓存的双模 AI 选词调度器
 ///
 /// 关键设计：
@@ -83,6 +135,8 @@ enum AsyncJob {
 pub struct DualModeAiOrchestrator {
     pub local_engine: OnDeviceAiEngine,
     pub cloud_client: OpenAiCompatibleClient,
+    /// 本实例的平台策略（构造时声明，之后只读）。见 [`AiPolicy`]
+    pub policy: AiPolicy,
     generation_counter: Arc<AtomicU64>,
     /// 缓存键 → [`CachedLlmPick`]（同时供进程内打分器 / 宿主选词器 / HTTP 路径共用）
     llm_cache: LlmCache,
@@ -185,12 +239,15 @@ pub const CONTESTED_MEMORY_MIN: f32 = 1.0;
 
 impl Default for DualModeAiOrchestrator {
     fn default() -> Self {
-        Self::new(OpenAiCompatibleConfig::default())
+        Self::new(OpenAiCompatibleConfig::default(), AiPolicy::desktop())
     }
 }
 
 impl DualModeAiOrchestrator {
-    pub fn new(cloud_config: OpenAiCompatibleConfig) -> Self {
+    /// 按平台策略构造。`policy` 只影响「能不能连云端」与「能不能托管本地大模型」，
+    /// 不参与任何评分/调度逻辑 —— 见 [`AiPolicy`]。
+    pub fn new(mut cloud_config: OpenAiCompatibleConfig, policy: AiPolicy) -> Self {
+        policy.sanitize(&mut cloud_config);
         let generation_counter = Arc::new(AtomicU64::new(0));
         let llm_cache: LlmCache = Arc::new(Mutex::new(HashMap::new()));
         let notify_cb: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> =
@@ -271,6 +328,7 @@ impl DualModeAiOrchestrator {
         Self {
             local_engine: OnDeviceAiEngine::new(),
             cloud_client: OpenAiCompatibleClient::new(cloud_config),
+            policy,
             generation_counter,
             llm_cache,
             async_tx,

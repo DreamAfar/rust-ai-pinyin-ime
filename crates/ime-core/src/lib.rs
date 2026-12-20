@@ -167,6 +167,11 @@ impl ImeCoreEngine {
         }
     }
 
+    /// 切换双拼方案（Windows 设置页与 iOS 设置共用；改动会让晶格缓存指纹失效）。
+    pub fn set_shuangpin(&mut self, scheme: ShuangpinScheme) {
+        self.shuangpin = scheme;
+    }
+
     fn config_fingerprint(&self) -> u32 {
         let f = &self.fuzzy_config;
         let mut bits = 0u32;

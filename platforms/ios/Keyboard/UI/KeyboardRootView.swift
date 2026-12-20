@@ -40,6 +40,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     private(set) var userWordPanelIfLoaded: UserWordPanelView?
     /// 字母滑动设置面板：设置模式下盖在候选栏位置，header 之下透明穿透让键区字母可点
     private(set) var letterSwipeConfigIfLoaded: LetterSwipeConfigView?
+    /// 同步数据页面：长在键盘上方（键盘整体长高一截），下方按键用于输入网址 / 账号 / 密码
+    private(set) var syncConfigIfLoaded: SyncConfigView?
     /// 常用语编辑器：编辑时长在工具栏**上方**（键盘整体长高一截，按键区不缩）
     private(set) var phraseEditorIfLoaded: PhraseEditorBar?
     /// 添加词条录入栏：同样长在工具栏上方，键盘整体长高一截，按键区不缩
@@ -58,6 +60,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     var onCreateUserWordPanel: ((UserWordPanelView) -> Void)?
     var onCreateUserWordEditor: ((UserWordEditorBar) -> Void)?
     var onCreateLetterSwipeConfig: ((LetterSwipeConfigView) -> Void)?
+    var onCreateSyncConfig: ((SyncConfigView) -> Void)?
 
     var strip: CompositionStripView {
         if let existing = stripIfLoaded { return existing }
@@ -224,6 +227,17 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         return created
     }
 
+    var syncConfig: SyncConfigView {
+        if let existing = syncConfigIfLoaded { return existing }
+        let created = SyncConfigView()
+        created.isHidden = true
+        syncConfigIfLoaded = created
+        insertSubview(created, belowSubview: preview)
+        onCreateSyncConfig?(created)
+        setNeedsLayout()
+        return created
+    }
+
     /// 撑出键盘高度的隐形视图
     private let heightSpacer = UIView()
     private let heightConstraint: NSLayoutConstraint
@@ -315,6 +329,19 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         }
     }
 
+    /// 同步数据页面：面板长在键盘上方，键盘整体长高一截，按键区保持原样供输入
+    var isSyncConfigMode = false {
+        didSet {
+            guard isSyncConfigMode != oldValue else { return }
+            if isSyncConfigMode { _ = syncConfig }
+            updateVisibility()
+            updateHeightIfNeeded()
+            setNeedsLayout()
+        }
+    }
+
+    private var showsSyncConfig: Bool { isSyncConfigMode }
+
     var landscape = false {
         didSet { if landscape != oldValue { setNeedsLayout() } }
     }
@@ -357,6 +384,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
 
     /// 当前长在工具栏上方的编辑栏高度（常用语编辑栏 / 添加词条录入栏）
     private var activeEditorHeight: CGFloat {
+        if showsSyncConfig { return 0 }
         if showsUserWordEditor { return UserWordEditorBar.height(landscape: landscape) }
         return showsPhraseEditor ? PhraseEditorBar.height(landscape: landscape) : 0
     }
@@ -407,8 +435,15 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
 
     /// 按横竖屏、折叠展开态和键盘宽度更新想要的高度（控制器在 viewWillLayoutSubviews 里调用）
     func updateHeight(landscape: Bool, unfolded: Bool = false, width: CGFloat) {
-        let height = Self.preferredHeight(landscape: landscape, unfolded: unfolded, width: width,
-                                         editorHeight: activeEditorHeight)
+        let height: CGFloat
+        if showsSyncConfig {
+            // 同步页面长在键盘上方：同步面板高度 + 四行按键（不占顶部工具栏高度）
+            height = SyncConfigView.height(landscape: landscape)
+                + 4 * Self.rowPitch(landscape: landscape, unfolded: unfolded, width: width)
+        } else {
+            height = Self.preferredHeight(landscape: landscape, unfolded: unfolded, width: width,
+                                          editorHeight: activeEditorHeight)
+        }
         if heightConstraint.constant != height { heightConstraint.constant = height }
     }
 
@@ -423,12 +458,16 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         super.layoutSubviews()
         let barInset = (landscape || unfolded) ? max(safeAreaInsets.left, safeAreaInsets.right) : 0
         // 编辑栏长在工具栏上方：顶部条整体下移让位，按键区高度不变（键盘高度已跟着长高）
+        let syncHeight = showsSyncConfig ? SyncConfigView.height(landscape: landscape) : 0
         let editorHeight = activeEditorHeight
-        let top = editorHeight + Self.topHeight(landscape: landscape)
+        let top = syncHeight > 0 ? syncHeight : editorHeight + Self.topHeight(landscape: landscape)
         let stripHeight = Self.stripHeight(landscape: landscape)
         let width = bounds.width
 
-        if editorHeight > 0 {
+        if syncHeight > 0 {
+            phraseEditorIfLoaded?.frame = .zero
+            userWordEditorIfLoaded?.frame = .zero
+        } else if editorHeight > 0 {
             let editorFrame = CGRect(x: 0, y: 0, width: width, height: editorHeight)
             phraseEditorIfLoaded?.frame = showsPhraseEditor ? editorFrame : .zero
             userWordEditorIfLoaded?.frame = showsUserWordEditor ? editorFrame : .zero
@@ -437,7 +476,11 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             userWordEditorIfLoaded?.frame = .zero
         }
 
-        toolbar.frame = CGRect(x: 0, y: editorHeight, width: width, height: Self.topHeight(landscape: landscape))
+        if syncHeight > 0 {
+            toolbar.frame = .zero
+        } else {
+            toolbar.frame = CGRect(x: 0, y: editorHeight, width: width, height: Self.topHeight(landscape: landscape))
+        }
         if unfoldedNineKey {
             // 展开态双区九宫格下左侧常驻多行候选网格，顶栏专注展示宽敞的拼音音节条 + 实时整句预览
             stripIfLoaded?.frame = CGRect(x: 0, y: editorHeight, width: width, height: top - editorHeight)
@@ -480,6 +523,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         // 语音输入以整块毛玻璃悬浮层覆盖整个键盘区（含顶栏与键区），底层实时键盘透出柔和虚化背景
         voicePanelIfLoaded?.frame = bounds
         letterSwipeConfigIfLoaded?.frame = bounds
+        syncConfigIfLoaded?.frame = CGRect(x: 0, y: 0, width: width, height: syncHeight)
         toolbar.horizontalInset = barInset
         stripIfLoaded?.horizontalInset = barInset
         barIfLoaded?.horizontalInset = barInset
@@ -493,6 +537,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         userWordPanelIfLoaded?.horizontalInset = barInset
         userWordEditorIfLoaded?.horizontalInset = barInset
         voicePanelIfLoaded?.horizontalInset = barInset
+        syncConfigIfLoaded?.horizontalInset = barInset
         if unfoldedNineKey {
             keyboard.horizontalInset = 0
             keyboard.leftSafeInset = 0
@@ -547,6 +592,31 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     }
 
     private func updateVisibility() {
+        // 同步数据页面：面板长在键盘上方，按键区照常显示供输入网址 / 账号 / 密码
+        if showsSyncConfig {
+            toolbar.isHidden = true
+            stripIfLoaded?.isHidden = true
+            barIfLoaded?.isHidden = true
+            novaBarIfLoaded?.isHidden = true
+            novaOverlayIfLoaded?.close()
+            gridIfLoaded?.isHidden = true
+            symbolPanelIfLoaded?.isHidden = true
+            settingsPanelIfLoaded?.isHidden = true
+            clipboardPanelIfLoaded?.isHidden = true
+            phrasePanelIfLoaded?.isHidden = true
+            userWordPanelIfLoaded?.isHidden = true
+            voicePanelIfLoaded?.isHidden = true
+            phraseEditorIfLoaded?.isHidden = true
+            userWordEditorIfLoaded?.isHidden = true
+            letterSwipeConfigIfLoaded?.isHidden = true
+            t9CandidatePanelIfLoaded?.isHidden = true
+            syncConfigIfLoaded?.isHidden = false
+            keyboard.isHidden = false
+            keyboard.isUserInteractionEnabled = true
+            setArcFanStatus(nil)
+            return
+        }
+        syncConfigIfLoaded?.isHidden = true
         // 字母滑动设置模式：主键盘保持可见可点，只在候选栏位置盖配置 header；
         // 其余占键区/顶栏的面板全部让位，避免和配置面板互相盖住。
         if isLetterSwipeConfigMode {
@@ -674,6 +744,10 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         if let existing = userWordEditorIfLoaded, existing.isHidden {
             existing.removeFromSuperview()
             userWordEditorIfLoaded = nil
+        }
+        if let existing = syncConfigIfLoaded, existing.isHidden {
+            existing.removeFromSuperview()
+            syncConfigIfLoaded = nil
         }
     }
 }
