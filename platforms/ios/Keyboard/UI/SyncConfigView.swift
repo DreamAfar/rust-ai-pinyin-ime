@@ -43,6 +43,10 @@ final class SyncConfigView: UIView {
     private var fieldRows: [UIView] = []
     private var fields: [UITextField] = []
     private var fieldButtons: [UIButton] = []
+    /// 密码 / 加密口令行的「显示 / 隐藏」切换按钮（下标 = Field.rawValue）
+    private var visibilityButtons: [Int: UIButton] = [:]
+    /// 当前处于明文显示态的密码字段下标
+    private var visibleSecretFields: Set<Int> = []
     private var chipButtons: [UIButton] = []
     /// 每个输入框的选中高亮（「全选」后整段选中，输入 / 粘贴会覆盖整段）
     private var selectionViews: [UIView] = []
@@ -159,6 +163,18 @@ final class SyncConfigView: UIView {
             button.addGestureRecognizer(longPress)
             row.addSubview(button)
             fieldButtons.append(button)
+
+            // 密码 / 加密口令：行右端加「显示 / 隐藏」切换
+            if index == Field.password.rawValue || index == Field.passphrase.rawValue {
+                let vis = UIButton(type: .system)
+                vis.setTitle("显示", for: .normal)
+                vis.titleLabel?.font = .systemFont(ofSize: 11, weight: .medium)
+                vis.tintColor = KeyboardTheme.secondaryText
+                vis.tag = index
+                vis.addTarget(self, action: #selector(toggleFieldVisibility(_:)), for: .touchUpInside)
+                row.addSubview(vis)
+                visibilityButtons[index] = vis
+            }
         }
 
         for index in 0..<Self.chipTitles.count {
@@ -220,6 +236,14 @@ final class SyncConfigView: UIView {
         fields[1].text = config.username
         fields[2].text = config.password
         fields[3].text = config.encryptionPassphrase
+        // 每次配置刷新都回到隐藏态，避免状态与掩码不一致
+        visibleSecretFields.removeAll()
+        for (index, field) in fields.enumerated() {
+            if index == Field.password.rawValue || index == Field.passphrase.rawValue {
+                field.isSecureTextEntry = true
+                visibilityButtons[index]?.setTitle("显示", for: .normal)
+            }
+        }
         selectedChips = [config.syncSettings, config.syncPhrases, config.syncClipboard, config.syncUserWords]
         statusLabel.text = status
         if config.normalizedURL.isEmpty {
@@ -380,6 +404,19 @@ final class SyncConfigView: UIView {
     @objc private func tapField(_ sender: UIButton) {
         guard let field = Field(rawValue: sender.tag) else { return }
         selectField(field)
+    }
+
+    /// 切换密码 / 加密口令的明文显示。field 本身不可交互，切换不会丢光标。
+    @objc private func toggleFieldVisibility(_ sender: UIButton) {
+        let index = sender.tag
+        let nowVisible = !visibleSecretFields.contains(index)
+        if nowVisible {
+            visibleSecretFields.insert(index)
+        } else {
+            visibleSecretFields.remove(index)
+        }
+        fields[index].isSecureTextEntry = !nowVisible
+        sender.setTitle(nowVisible ? "隐藏" : "显示", for: .normal)
     }
 
     @objc private func tapChip(_ sender: UIButton) {
@@ -565,12 +602,19 @@ final class SyncConfigView: UIView {
         var y = headerH + (compact ? 2 : 4)
         let labelW: CGFloat = 38
         let contentW = max(0, width - inset * 2)
+        let visibilityW: CGFloat = 36
         for index in 0..<fieldRows.count {
             let row = fieldRows[index]
             row.frame = CGRect(x: inset, y: y, width: contentW, height: rowH)
             fieldLabels[index].frame = CGRect(x: 4, y: 0, width: labelW, height: rowH)
-            fields[index].frame = CGRect(x: 6 + labelW, y: 0, width: max(0, contentW - labelW - 14), height: rowH)
-            fieldButtons[index].frame = row.bounds
+            let hasVisibility = visibilityButtons[index] != nil
+            let fieldW = max(0, contentW - labelW - 14 - (hasVisibility ? visibilityW : 0))
+            fields[index].frame = CGRect(x: 6 + labelW, y: 0, width: fieldW, height: rowH)
+            // 透明点击层不盖住右侧的「显示 / 隐藏」按钮
+            fieldButtons[index].frame = CGRect(x: 0, y: 0, width: contentW - (hasVisibility ? visibilityW : 0), height: rowH)
+            if let vis = visibilityButtons[index] {
+                vis.frame = CGRect(x: contentW - visibilityW, y: 0, width: visibilityW, height: rowH)
+            }
             y += rowH + rowGap
         }
         refreshSelection()

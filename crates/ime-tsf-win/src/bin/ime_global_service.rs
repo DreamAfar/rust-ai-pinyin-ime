@@ -2170,6 +2170,9 @@ const ID_CHK_SYNC_USER_WORDS: isize = 1506;
 const ID_BTN_SYNC_TEST: isize = 1507;
 const ID_BTN_SYNC_NOW: isize = 1508;
 const ID_CHK_SYNC_AUTO: isize = 1509;
+/// WebDAV 密码 / 加密口令的「显示 / 隐藏」切换按钮
+const ID_BTN_SYNC_SHOW_PASS: isize = 1511;
+const ID_BTN_SYNC_SHOW_ENC: isize = 1512;
 
 // ---- 整句面板样式编辑器（独立窗口）控件 ID ----
 /// 形状/字号参数 `idx` 的步进器：减 = 1300+idx*3，加 = +1，数值文本 = +2
@@ -7484,6 +7487,9 @@ static TSF_REGISTERED: AtomicBool = AtomicBool::new(false);
 static TSF_OP_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static TEST_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static SYNC_OP_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+/// WebDAV 密码 / 加密口令当前是否处于「明文显示」态（默认隐藏）
+static SYNC_PASS_VISIBLE: AtomicBool = AtomicBool::new(false);
+static SYNC_ENC_VISIBLE: AtomicBool = AtomicBool::new(false);
 /// 自动同步：每 5 秒检查一次；本地数据变化后延迟 5 秒同步，另外每 5 分钟检查一次远端
 const AUTO_SYNC_TIMER_ID: usize = 0x5EF0;
 const AUTO_SYNC_TICK_MS: u32 = 5_000;
@@ -7583,6 +7589,9 @@ unsafe fn layout_model_tiles(mode: LocalModelMode) {
     let show_qwen = mode != LocalModelMode::NovaGpt2;
     let (first_slot, count) = if show_qwen { (0usize, 2usize) } else { (2usize, 4usize) };
     let tile_w = (IN_R - IN_L - TILE_GAP * (count as i32 - 1)) / count as i32;
+    // 这些卡片是独立子窗口，保存设置时 refresh_builtin_tier_state 会调用本函数重排。
+    // 若当前不在「智能选词」页，必须隐藏：否则 SW_SHOW 会把卡片叠在同步数据/数据隐私页上。
+    let on_ai_page = SETTINGS_PAGE.load(Ordering::Relaxed) == PAGE_AI as usize;
     // 设置窗是 PER_MONITOR_AWARE_V2 窗口，而主线程默认未感知 DPI：直接 SetWindowPos 会把
     // sc_settings 算好的物理坐标再按系统缩放乘一遍（200% 下整组卡片跑到下方并错位）。
     // 与创建子控件时一致，临时切到 PER_MONITOR_AWARE_V2 上下文再摆位。
@@ -7592,7 +7601,7 @@ unsafe fn layout_model_tiles(mode: LocalModelMode) {
         if h == 0 {
             continue;
         }
-        if slot >= first_slot && slot < first_slot + count {
+        if on_ai_page && slot >= first_slot && slot < first_slot + count {
             let idx = (slot - first_slot) as i32;
             let x = IN_L + idx * (tile_w + TILE_GAP);
             SetWindowPos(
@@ -10425,12 +10434,33 @@ unsafe extern "system" fn wnd_proc_settings(
             };
             let edt_sync_url = sync_edit(SYNC_ROWS[0].1, ID_EDT_SYNC_URL, 0);
             let edt_sync_user = sync_edit(SYNC_ROWS[1].1, ID_EDT_SYNC_USER, 0);
-            let edt_sync_pass = sync_edit(SYNC_ROWS[2].1, ID_EDT_SYNC_PASS, ES_PASSWORD);
-            let edt_sync_encryption_passphrase = sync_edit(
+            // 密码 / 加密口令输入框右侧留一个「显示」按钮，输入框相应缩短
+            let show_btn_w: i32 = 44;
+            let secret_edit = |y: i32, id: isize| -> isize {
+                mk(
+                    "EDIT",
+                    "",
+                    ES_AUTOHSCROLL | WS_TABSTOP | ES_PASSWORD,
+                    FIELD_L + 10,
+                    y + 6,
+                    IN_R - FIELD_L - 20 - show_btn_w,
+                    20,
+                    id,
+                    PAGE_SYNC,
+                    r.f_body,
+                )
+            };
+            let edt_sync_pass = secret_edit(SYNC_ROWS[2].1, ID_EDT_SYNC_PASS);
+            let edt_sync_encryption_passphrase = secret_edit(
                 SYNC_ROWS[3].1,
                 ID_EDT_SYNC_ENCRYPTION_PASSPHRASE,
-                ES_PASSWORD,
             );
+            // 切换按钮盖在输入框右端内侧，与输入框同高
+            let show_btn_x = IN_R - 10 - show_btn_w;
+            btn("显示", show_btn_x, SYNC_ROWS[2].1 + 4, show_btn_w, 24,
+                ID_BTN_SYNC_SHOW_PASS, PAGE_SYNC);
+            btn("显示", show_btn_x, SYNC_ROWS[3].1 + 4, show_btn_w, 24,
+                ID_BTN_SYNC_SHOW_ENC, PAGE_SYNC);
             let chk_sync_settings = btn(
                 "同步设置\n双拼方案、模糊音、候选排列与外观等输入设置（不含 API Key）",
                 IN_L,
@@ -10655,6 +10685,31 @@ unsafe extern "system" fn wnd_proc_settings(
                 } else if notify_code == EN_KILLFOCUS {
                     let _ = FOCUSED_EDIT.compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed);
                     InvalidateRect(hwnd, null(), 0);
+                }
+                return 0;
+            }
+
+            // WebDAV 密码 / 加密口令「显示 / 隐藏」：切换 EDIT 的密码掩码字符并改按钮文字
+            if id == ID_BTN_SYNC_SHOW_PASS || id == ID_BTN_SYNC_SHOW_ENC {
+                if notify_code == BN_CLICKED || notify_code == BN_DOUBLECLICKED {
+                    const EM_SETPASSWORDCHAR: u32 = 0x00CC;
+                    let (edit_id, flag) = if id == ID_BTN_SYNC_SHOW_PASS {
+                        (ID_EDT_SYNC_PASS, &SYNC_PASS_VISIBLE)
+                    } else {
+                        (ID_EDT_SYNC_ENCRYPTION_PASSPHRASE, &SYNC_ENC_VISIBLE)
+                    };
+                    let now_visible = !flag.load(Ordering::Relaxed);
+                    flag.store(now_visible, Ordering::Relaxed);
+                    let he = GetDlgItem(hwnd, edit_id as i32);
+                    if he != 0 {
+                        // 明文时掩码字符设为 0，隐藏时设为 '*'
+                        SendMessageW(he, EM_SETPASSWORDCHAR, if now_visible { 0 } else { '*' as usize }, 0);
+                        InvalidateRect(he, null(), 1);
+                    }
+                    let label = if now_visible { "隐藏" } else { "显示" };
+                    let t = to_wide(label);
+                    SetWindowTextW(l_param, t.as_ptr());
+                    InvalidateRect(l_param, null(), 1);
                 }
                 return 0;
             }

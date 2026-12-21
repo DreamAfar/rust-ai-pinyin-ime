@@ -472,6 +472,7 @@ final class KeyboardView: UIView {
             case .haptics: return "触感"
             case .keyPreview: return "气泡"
             case .candidateStyle: return "候选"
+            case .inlineAlternatives: return "备选"
             case .syllablePinyin: return "音节"
             case .spaceArcFan: return "扇形"
             case .memoryReadout: return "内存"

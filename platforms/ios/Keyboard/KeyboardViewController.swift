@@ -2001,9 +2001,9 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
     private func inlineAlternatives(for candidateIndex: Int) -> [IMECandidateAlternative] {
         // 快捷设置关掉后完全走原候选栏；候选只有 2-3 个时一屏放得下，才常显备选
         guard settings.inlineAlternatives,
-              (2...3).contains(pager.candidates.count),
-              pager.candidates.indices.contains(candidateIndex) else { return [] }
-        let candidate = pager.candidates[candidateIndex]
+              (2...3).contains(input.pager.candidates.count),
+              input.pager.candidates.indices.contains(candidateIndex) else { return [] }
+        let candidate = input.pager.candidates[candidateIndex]
         let blocks = input.view.candidateBlocks
         let byIndex = blocks.indices.contains(candidateIndex) ? blocks[candidateIndex].first : nil
         let byText = blocks.first(where: { $0.first?.text == candidate.text })?.first
@@ -2018,14 +2018,14 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
 
     func candidateBar(_ bar: CandidateBarView, didPickAlternative alternativeIndex: Int,
                       forCandidate candidateIndex: Int) {
-        guard pager.candidates.indices.contains(candidateIndex),
-              let engineIndex = pager.engineIndex(at: candidateIndex) else { return }
+        guard input.pager.candidates.indices.contains(candidateIndex),
+              let engineIndex = input.pager.engineIndex(at: candidateIndex) else { return }
         let alts = inlineAlternatives(for: candidateIndex)
         guard alts.indices.contains(alternativeIndex) else { return }
         let alt = alts[alternativeIndex]
         let blocks = input.view.candidateBlocks
         let block = (blocks.indices.contains(candidateIndex) ? blocks[candidateIndex].first : nil)
-            ?? blocks.first(where: { $0.first?.text == pager.candidates[candidateIndex].text })?.first
+            ?? blocks.first(where: { $0.first?.text == input.pager.candidates[candidateIndex].text })?.first
         guard let block else { return }
         feedback.keyDown()
         input.pickNovaChoiceAndCommit(
