@@ -66,6 +66,12 @@
   - 复用 `Keyboard/UI/SwipeRevealHelper.swift` 与 `RevealAction`，不要各面板各写一套；VoiceOver 自定义动作仍可直接执行（读屏本身已是两步）。
 - **短词常显备选**：候选为 1–4 字、且候选数/备选数为 2–3 时，候选栏一屏放得下，直接常显备选并用分隔符 `｜` 隔开；点备选一次上屏（`InputController.pickNovaChoiceAndCommit`）。首选文字用 `keyText`，分隔符号用 `secondaryText`，备选文字用 `keyText` 配浅色卡片底，和电脑端「正文主色、编号/背景灰」一致。快捷设置「短词备选」磁贴（`IMESettings.inlineAlternatives`，默认开）可整体关闭，关闭后回到原候选栏。
 - **星语词块宽度**：词块与备选按钮统一走 `NovaChipMetrics.width`，宽度由文字/百分比的实际宽度 + 左右各 5pt 决定，最小宽只用于防空文本塌缩。不要给单字再套一个大的最小宽度，否则单字会比两字词组显出明显更宽的左右留白。
+- **星语整句候选的短词备选**：候选样式为「星语整句」时，短词备选也走内联常显，但样式与经典候选栏不同，按 `NovaChipMetrics.showsInlineAlternatives(block:blockCount:)` 判定（整句只有一个词块、1–4 字、备选 2–3 个）：
+  - 首选词块保留语义色（普通蓝底白字），内联时**隐藏百分比**（`shareVisible = false`），宽度只按文字算；
+  - 首选与备选之间是 3pt 宽的**灰色竖条**（`novaShareText`，非全角字符）；
+  - 备选是**灰底白字圆角块**（`novaAltFill` + `novaChipText`，cornerRadius 6），与首选同高、字号一致；点一下走 `novaPanel(_:didPickInlineAlternative:)` → `pickNovaChoiceAndCommit` 一次上屏；
+  - 内联态退出音节栅格对齐（`alignedMode = false`），备选不参与编码行宽度回写；
+  - **不要自动弹备选浮层**：旧实现短词自动 `openNovaAlternatives` 会盖住编码行、导致无法接着打字，已删除。浮层只在用户**手动点词块**时展开；收起/扇形菜单打断后要恢复内联备选（各处 `show(...)` 都要传 `inlineAlts`）。
 
 ### 3.2 Windows（`crates/ime-tsf-win`）
 - TSF COM 外壳（`tsf_com.rs`）、overlay 协议（`inproc_ui.rs`、`WM_APP_TSF_OVERLAY_*`、`UI_PROTOCOL_VERSION`）。
@@ -139,6 +145,11 @@ ime-session/src/lib.rs        KeySession::set_nova_generator(Some(generator))
 4. **ABI 对齐**：`nova_tree_shim.h/.def` 与 Rust 侧 `libloading` 符号表一一对应；`ime_llm_shim.h` 的 `IME_LLM_ABI_VERSION`（当前 v3）与 `llama.rs` 的 `SHIM_ABI_VERSION` 必须一致。改 ABI 必须同步改两端打包脚本与 DLL 文件名。
    - Windows 的 `ime_llm_shim_win.cpp` 只实现打分路径，不导出 ABI v3 新增的 `ime_llm_generate`（LoRA 文本生成）；`llama.rs` 的 Windows `sys` 模块把 `generate_fn` 作为可选符号（缺失时 `generate()` 返回参数错误），并在 Windows 上兼容旧版 v2 DLL（v2→v3 差异只有 LoRA 生成）。打分（Nova / Qwen 选词）所需符号两端完全一致。
 5. **平台差异只在入口**：iOS 用 `cfg(feature = "nova-tree")` + 运行时 dlopen 动态框架（键盘扩展冷启动不映射 C++）；Windows 开 `nova-tree` + `llama-dlopen`（运行时 dlopen `nova_tree_shim.dll` / `ime_llm_shim.dll`，由 `scripts/build_nova_tree_shim.ps1`、`scripts/build_windows_nova_shim.ps1` 构建），模型路径由 `ManagedLocalLlm::nova_model_path` 与 `%LOCALAPPDATA%\RustAiPinyinIME` 决定。
+6. **短词无上文不让模型抢首选**（对齐星语原版 `nova-lm.cc` 的 `can_repick` / `repick_min_syllables = 3`）：少于 3 个音节、且没有左侧上文（`host_context` / 已上屏历史为空）时，正确写法由「词库 + 用户词频」决定，模型整句只作为补充候选提供词块/备选，**不提权为首选**（`nova_can_repick()` 判定，`ime-session` 候选合并处同时控制 `insert_at` / `nova_takes_priority` / `nova_promoted`）。原因：短输入无上下文时模型并不可靠，星语实测单字 68.0%→73.6%（跳过 repick 更好）；否则表现为「先显示词库首选『是』，模型回来又被改成别的」的跳变。3 音节及以上、或有上文时照常让模型 repick。改动此处必须保持 `nova_can_repick_matches_xingyu_short_input_rule` 测试通过。
+7. **星语备选池统一在 `ime-session` 构建**（两端共享，客户端只展示 `candidate_blocks[].alternatives` 与 `nova_alt_page/nova_alt_pages`）：
+   - 焦点态（光标在音节上）：模型 `focus_block.alternatives` 优先保留（含置信度），再用词库同长/更短/更长词补缺，`whole` 时补块首单字；句尾总览态（无焦点）：单块短词取该块，多块取第一个未固定且不确定/被纠错带备选的块，单字用同音字补到 `NOVA_ALT_POOL_MAX=24`，多字词无模型备选时用词库同长同音词兜底（2–3 个，便于 iOS 内联常显）。
+   - 池只归属首选整句候选（`nova_alt_target_text`），同页其它候选不得套用；每页 `NOVA_ALT_PAGE_SIZE=6` 由 `build_view_model` 切片，PageUp/PageDown 在整句模式一律翻备选页（不再翻经典候选页），PC 浮窗箭头按 `nova_alt_pages` 判定。
+   - 页码重置用锚点 `(input_buffer, Option<focus_syl>)`：只有输入或焦点变化才回到第 1 页，AI 结果到达后的重算不打断用户正在看的页。
 
 ---
 
@@ -176,8 +187,9 @@ ime-session/src/lib.rs        KeySession::set_nova_generator(Some(generator))
 - 端到端加密：远端文件正文是 `AIPINYIN-SYNC-ENC1:` + base64url(`salt[16] || nonce[12] || AES-256-GCM 密文`)；密钥 = PBKDF2-HMAC-SHA256(同步加密口令, salt, 120000) 的 32 字节输出；AAD = `aipinyin-sync-v1:<文件名>`。同步加密口令只保存在两端本机（`sync_config.json` 的 `encryption_passphrase` / `encryptionPassphrase`），不上传 WebDAV；旧明文文件可读，下次同步强制重写为密文。
 - 合并语义：字段级/条目级三方合并（本机基线 + 本机当前 + 远端），删除用墓碑（`deleted` + `updatedAt`）；`common.json` 为双拼方案与模糊音等跨平台公共字段。
 - 实现位置（**两端各自实现，但必须协议一致**）：
-  - iOS：`platforms/ios/Keyboard/Sync/SyncEngine.swift`（及 `SyncConfigView.swift`）
+  - iOS：`platforms/ios/Keyboard/Sync/SyncEngine.swift`、`SyncEnvelope.swift`（及 `SyncConfigView.swift`）
   - Windows：`crates/ime-tsf-win/src/sync.rs`（设置窗口「同步数据」页）
+  - **nonce 只出现一次**：信封是 `salt[16] || nonce[12] || ciphertext || tag[16]`。Windows 用 `Aes256Gcm::encrypt`（输出纯 `ciphertext||tag`）；iOS 必须用 `AES.GCM.seal` 的 `ciphertext + tag`，**不要用 `sealed.combined`**——CryptoKit 的 `combined` 自带 nonce（`nonce||ciphertext||tag`），会让 nonce 重复，Windows 端按协议解析就解密失败。iOS open 用 `SealedBox(nonce:ciphertext:tag:)` 拆末尾 16 字节 tag，并保留 `SealedBox(combined:)` 作旧格式兼容。`SyncEnvelopeTests.testOpensWindowsGeneratedEnvelope` 是两端互通的回归测试（硬编码 Windows 真实密文向量），改动加密协议时它必须继续通过。
 - 修改协议字段或合并规则时，**必须同时修改两端并补各自单测**（Windows：`cargo test -p ime-tsf-win --lib sync::`；iOS：`platforms/ios/Tests` 对应测试）。
 
 ---

@@ -976,16 +976,13 @@ final class KeyboardViewController: UIInputViewController {
                     } else {
                         novaOpenedBlock = nil
                         novaLocalCandidateIndices = []
+                        // 短词单块、备选 2-3 个：备选内联显示在首选后面，点一下直接上屏。
+                        // 不再自动弹浮层——浮层会盖住编码行，导致无法接着打字。
+                        let inlineAlts = novaInlineAlternatives(for: blocks)
                         panel.show(blocks, landscape: landscape, openedBlock: nil,
-                                   alignment: alignment, syllableWidths: widths)
+                                   alignment: alignment, syllableWidths: widths,
+                                   inlineAlts: inlineAlts)
                         panel.highlightBlock(forSyllable: nil)
-                        // 短词且备选只有 2-3 个：直接展开备选，用户一点即上屏（和经典候选栏一致）
-                        if settings.inlineAlternatives, novaOpenedBlock == nil,
-                           let first = blocks.first,
-                           (1...4).contains(first.text.count),
-                           (2...3).contains(first.alternatives.count) {
-                            openNovaAlternatives(for: 0, feedbackEnabled: false)
-                        }
                     }
                 } else {
                     let inlineAlts = pager.candidates.indices.map { inlineAlternatives(for: $0) }
@@ -1899,9 +1896,11 @@ extension KeyboardViewController: KeyboardViewDelegate {
             rootView.novaOverlayIfLoaded?.close()
             rootView.strip.highlightSyllables(nil)
             let (alignment, widths) = novaAlignmentAndWidths()
-            rootView.novaBarIfLoaded?.show(novaBlocks(),
+            let blocks = novaBlocks()
+            rootView.novaBarIfLoaded?.show(blocks,
                                            landscape: rootView.landscape, openedBlock: nil,
-                                           alignment: alignment, syllableWidths: widths)
+                                           alignment: alignment, syllableWidths: widths,
+                                           inlineAlts: novaInlineAlternatives(for: blocks))
         }
         feedback.keyDown()
     }
@@ -2095,6 +2094,16 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
                                   uncertain: false, alternatives: [])]
     }
 
+    /// 星语整句模式下短词的内联备选：整句只有一个词块、1-4 字、备选 2-3 个才内联，
+    /// 与经典候选栏同一口径。多词块整句仍需点词块展开，避免把整句挤成一屏。
+    private func novaInlineAlternatives(for blocks: [IMECandidateBlock]) -> [IMECandidateAlternative] {
+        guard settings.inlineAlternatives, let first = blocks.first,
+              NovaChipMetrics.showsInlineAlternatives(block: first, blockCount: blocks.count) else {
+            return []
+        }
+        return first.alternatives
+    }
+
     /// 音节 ↔ 词块对齐数据：音节 chip 的实际宽度 + 词块覆盖关系
     private func novaAlignmentAndWidths() -> (NovaBlockAlignment, [CGFloat]) {
         let blocks = novaBlocks()
@@ -2127,7 +2136,22 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         openNovaAlternatives(for: index, feedbackEnabled: true)
     }
 
-    /// 展开某个词块的备选。`feedbackEnabled = false` 用于短词场景的自动常显，不额外震动。
+    /// 点短词内联备选：直接上屏该备选（和经典候选栏 didPickAlternative 同一路径）。
+    /// 内联只在单块短词时出现，候选下标即首选整句下标 0。
+    func novaPanel(_ panel: NovaCandidatePanelView, didPickInlineAlternative index: Int) {
+        let blocks = novaBlocks()
+        guard blocks.count == 1, let block = blocks.first,
+              block.alternatives.indices.contains(index) else { return }
+        let alt = block.alternatives[index]
+        guard let engineIndex = input.pager.engineIndex(at: 0) else { return }
+        feedback.keyDown()
+        input.pickNovaChoiceAndCommit(
+            visibleIndex: engineIndex, start: block.start, end: block.end,
+            from: alt.from ?? block.start, text: alt.text)
+        render()
+    }
+
+    /// 展开某个词块的备选（点词块手动触发）。短词备选已改为内联常显，不再自动弹浮层。
     private func openNovaAlternatives(for index: Int, feedbackEnabled: Bool) {
         guard settings.candidateStyle == .nova else { return }
         let blocks = novaBlocks()
@@ -2164,9 +2188,12 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         overlay.close()
         rootView.strip.highlightSyllables(nil)
         let (alignment, widths) = novaAlignmentAndWidths()
-        rootView.novaBarIfLoaded?.show(novaBlocks(), landscape: rootView.landscape,
+        let blocks = novaBlocks()
+        // 短词单块收起浮层后恢复内联备选，回到"首选 + 备选常显"的常态
+        rootView.novaBarIfLoaded?.show(blocks, landscape: rootView.landscape,
                                        openedBlock: nil, alignment: alignment,
-                                       syllableWidths: widths)
+                                       syllableWidths: widths,
+                                       inlineAlts: novaInlineAlternatives(for: blocks))
     }
 
     func novaChoiceOverlay(_ overlay: NovaChoiceOverlayView, didPick alternativeIndex: Int,

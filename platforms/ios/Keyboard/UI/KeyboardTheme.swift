@@ -80,4 +80,6 @@ enum KeyboardTheme {
     static let novaOverlayFill = dynamic(light: rgb(248, 248, 252), dark: rgb(42, 42, 46))
     static let novaChoiceFill = dynamic(light: .white, dark: rgb(70, 70, 74))
     static let novaShareText = dynamic(light: rgb(120, 120, 128), dark: rgb(158, 158, 166))
+    /// 短词内联备选的小圆角块底色：中性灰 + 白字，对齐电脑端 dim 备选与截图效果。
+    static let novaAltFill = dynamic(light: rgb(0x9a, 0x9a, 0xa0), dark: rgb(0x5f, 0x5f, 0x66))
 }

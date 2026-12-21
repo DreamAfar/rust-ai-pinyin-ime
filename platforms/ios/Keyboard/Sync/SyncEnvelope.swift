@@ -32,13 +32,14 @@ enum SyncEnvelope {
             nonce: nonce,
             authenticating: aad(file: file)
         )
-        guard let combined = sealed.combined else {
-            throw SyncError.message("同步数据加密失败")
-        }
         var raw = Data()
         raw.append(salt)
         raw.append(nonceData)
-        raw.append(combined)
+        // 协议是 salt[16] || nonce[12] || ciphertext || tag，nonce 只出现一次。
+        // CryptoKit 的 sealed.combined 自带 nonce（nonce||ciphertext||tag），
+        // 这里若用 combined 会让 nonce 重复，Windows 端按协议解析就解不开。
+        raw.append(sealed.ciphertext)
+        raw.append(sealed.tag)
         return Data((prefix + base64URLEncode(raw)).utf8)
     }
 
@@ -59,10 +60,20 @@ enum SyncEnvelope {
         let token = raw.subdata(in: (saltLength + nonceLength)..<raw.count)
         let key = try deriveKey(passphrase: passphrase, salt: salt)
         let nonce = try AES.GCM.Nonce(data: nonceData)
-        let box = try AES.GCM.SealedBox(combined: token)
+        let auth = aad(file: file)
         do {
-            return try AES.GCM.open(box, using: key, authenticating: aad(file: file))
+            // 新协议（与 Windows 一致）：token = ciphertext || tag（末尾 16 字节是 tag）
+            let ciphertext = token.subdata(in: 0..<(token.count - 16))
+            let tag = token.subdata(in: (token.count - 16)..<token.count)
+            let box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: ciphertext, tag: tag)
+            return try AES.GCM.open(box, using: key, authenticating: auth)
         } catch {
+            // 兼容旧版 iOS 自己 seal 的密文：token = nonce(12) || ciphertext || tag
+            // （旧 seal 误用了 combined，导致 nonce 重复）。老数据仍可读，下次同步会重写为新格式。
+            if let legacy = try? AES.GCM.SealedBox(combined: token),
+               let plain = try? AES.GCM.open(legacy, using: key, authenticating: auth) {
+                return plain
+            }
             throw SyncError.message("\(file) 解密失败，请确认两端使用了相同的同步加密口令")
         }
     }

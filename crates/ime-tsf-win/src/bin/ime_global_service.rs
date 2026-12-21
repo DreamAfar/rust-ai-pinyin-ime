@@ -1564,6 +1564,10 @@ fn overlay_candidate_blocks(vm: &CandidateWindowViewModel) -> Vec<Vec<TsfNovaBlo
 
 /// 当前页是否还有上一页 / 下一页。
 fn overlay_page_flags(vm: &CandidateWindowViewModel) -> (bool, bool) {
+    // 整句模式：面板翻页翻的是备选列（nova_alt_page / nova_alt_pages），不是经典候选页。
+    if vm.nova_alt_pages > 0 {
+        return (vm.nova_alt_page > 0, vm.nova_alt_page + 1 < vm.nova_alt_pages);
+    }
     let has_prev = vm.page_index > 0;
     let has_next = (vm.page_index + 1) * vm.page_size.max(1) < vm.total_candidates;
     (has_prev, has_next)
@@ -12483,7 +12487,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_sentinel_caret_point;
+    use super::{is_sentinel_caret_point, overlay_page_flags, CandidateWindowViewModel};
+
+    /// 回归：整句模式下 PC 面板翻页箭头应跟随备选页（nova_alt_page/nova_alt_pages），
+    /// 否则总览/焦点备选有多页时箭头永远显示「无下一页」，用户翻不到第 2 页。
+    #[test]
+    fn overlay_page_flags_follow_nova_alt_pages_in_sentence_mode() {
+        let vm = CandidateWindowViewModel {
+            nova_alt_pages: 3,
+            nova_alt_page: 0,
+            page_index: 0,
+            page_size: 5,
+            total_candidates: 100,
+            ..Default::default()
+        };
+        assert_eq!(overlay_page_flags(&vm), (false, true));
+        let vm = CandidateWindowViewModel { nova_alt_page: 1, ..vm };
+        assert_eq!(overlay_page_flags(&vm), (true, true));
+        let vm = CandidateWindowViewModel { nova_alt_page: 2, ..vm };
+        assert_eq!(overlay_page_flags(&vm), (true, false));
+
+        // 经典候选（无备选页）仍按候选总页数判断
+        let classic = CandidateWindowViewModel {
+            page_index: 1,
+            page_size: 5,
+            total_candidates: 12,
+            ..Default::default()
+        };
+        assert_eq!(overlay_page_flags(&classic), (true, true));
+    }
 
     /// 回归：12:48 日志里 Chrome 地址栏上报 `(500,64)`，旧哨兵 `x == 500`
     /// 把它判为无效，re-resolve 到 `(457,54)`，候选栏横向漂移 43px。

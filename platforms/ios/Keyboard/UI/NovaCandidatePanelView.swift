@@ -5,10 +5,13 @@ protocol NovaCandidatePanelDelegate: AnyObject {
     func novaPanel(_ panel: NovaCandidatePanelView, didTapBlock index: Int, anchorX: CGFloat)
     /// 点音节局部候选（此时面板画的是候选表，不是整句词块）：下标即 pager 里的候选下标
     func novaPanel(_ panel: NovaCandidatePanelView, didSelectLocalCandidate index: Int)
+    /// 点短词的内联备选：直接上屏该备选，不弹浮层
+    func novaPanel(_ panel: NovaCandidatePanelView, didPickInlineAlternative index: Int)
 }
 
 extension NovaCandidatePanelDelegate {
     func novaPanel(_ panel: NovaCandidatePanelView, didSelectLocalCandidate index: Int) {}
+    func novaPanel(_ panel: NovaCandidatePanelView, didPickInlineAlternative index: Int) {}
 }
 
 /// 备选浮层：盖住音节行 + 候选行，键盘高度不变。点空白处收起，点格子选备选。
@@ -33,6 +36,13 @@ enum NovaChipMetrics {
         let textWidth = (text as NSString).size(withAttributes: [.font: font]).width
         let shareWidth = (share as NSString).size(withAttributes: [.font: shareFont]).width
         return max(minimum, ceil(max(textWidth, shareWidth)) + horizontalPadding)
+    }
+
+    /// 星语整句模式下短词内联备选的显示条件，与经典候选栏 CandidateCell 同一口径：
+    /// 1-4 字、备选 2-3 个。整句只有一个词块时才内联（多词块整句仍需点词块展开）。
+    static func showsInlineAlternatives(block: IMECandidateBlock, blockCount: Int) -> Bool {
+        guard blockCount == 1 else { return false }
+        return (1...4).contains(block.text.count) && (2...3).contains(block.alternatives.count)
     }
 }
 
@@ -150,6 +160,11 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
 
     private let scroll = TouchCancellingScrollView()
     private var chips: [NovaChip] = []
+    /// 短词内联备选按钮：紧跟词块行，点一下直接上屏，不弹浮层
+    private var inlineAltButtons: [UIButton] = []
+    /// 首选与内联备选之间的灰色竖条（不是全角字符，避免字体差异）
+    private let inlineSeparator = UIView()
+    private var inlineAlternatives: [IMECandidateAlternative] = []
     private var blocks: [IMECandidateBlock] = []
     /// 点音节改字时面板改画候选文字表（不是首选整句的词块）
     private var localCandidateTexts: [String]?
@@ -197,6 +212,11 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
         scroll.delegate = self
         scroll.hideEdgeEffects()
         addSubview(scroll)
+        // 首选与内联备选之间的灰色竖条：固定 3pt 宽、圆角，视觉上贴住首选块右侧
+        inlineSeparator.backgroundColor = KeyboardTheme.novaShareText
+        inlineSeparator.layer.cornerRadius = 1.5
+        inlineSeparator.isHidden = true
+        scroll.addSubview(inlineSeparator)
         isMultipleTouchEnabled = true
     }
 
@@ -209,12 +229,15 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
     }
 
     /// `openedBlock` 是正在展开备选的词块下标；同一次 render 里保留它，避免点开后立刻被重绘关掉
+    /// `inlineAlts` 是首个词块要内联显示的短词备选：只在单块短词、2-3 个备选时由控制器传入。
     func show(_ newBlocks: [IMECandidateBlock], landscape newLandscape: Bool, openedBlock: Int?,
               alignment newAlignment: NovaBlockAlignment? = nil,
-              syllableWidths newWidths: [CGFloat] = []) {
+              syllableWidths newWidths: [CGFloat] = [],
+              inlineAlts: [IMECandidateAlternative] = []) {
         let changed = localCandidateTexts != nil || blocks != newBlocks || landscape != newLandscape
             || openedBlock != self.openedBlock
             || syllableWidths != newWidths
+            || inlineAlternatives != inlineAlts
             || (previewBlock != nil && previewBlock != openedBlock)
         localCandidateTexts = nil
         blocks = newBlocks
@@ -222,6 +245,7 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
         self.openedBlock = openedBlock
         alignment = newAlignment ?? NovaBlockAlignment(blocks: newBlocks, syllableCount: 0)
         syllableWidths = newWidths
+        inlineAlternatives = inlineAlts
         if previewBlock != nil && previewBlock != openedBlock {
             previewBlock = nil
             previewText = nil
@@ -241,6 +265,7 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
         openedBlock = nil
         previewBlock = nil
         previewText = nil
+        inlineAlternatives = []
         if changed { setNeedsLayout() }
     }
 
@@ -293,15 +318,25 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
             scroll.addSubview(chip)
             chips.append(chip)
         }
+        // 内联备选按钮：按需创建，点一下直接上屏（不弹浮层）
+        let inlineActive = localCandidateTexts == nil && openedBlock == nil && !inlineAlternatives.isEmpty
+        while inlineAltButtons.count < inlineAlternatives.count {
+            let button = UIButton(type: .system)
+            button.addTarget(self, action: #selector(inlineAltTapped(_:)), for: .touchUpInside)
+            scroll.addSubview(button)
+            inlineAltButtons.append(button)
+        }
         let rowHeight = max(1, bounds.height - 4)
         let fontSize: CGFloat = landscape ? 15 : 17
         let font = UIFont.systemFont(ofSize: fontSize * fontScale, weight: .medium)
         let shareFont = UIFont.monospacedDigitSystemFont(ofSize: landscape ? 9 : 10, weight: .regular)
-        let shareVisible = localCandidateTexts == nil
+        // 短词内联备选时隐藏百分比（截图里首选"测试"只有文字），并走紧凑布局：
+        // 备选按钮不对应任何音节，不能参与栅格对齐，否则编码行会被撑乱；短词一屏放得下。
+        let shareVisible = localCandidateTexts == nil && !inlineActive
+        let alignedMode = shareVisible && !syllableWidths.isEmpty
         // 有音节宽度数据时整行按音节栅格对齐。关键：候选词宽度以「能显示下文字 + 百分比」为准，
         // 音节栅格反向补足到同样宽度——不能反过来把词块压成编码字母宽（双拼单音节仅约 25pt，
         // 汉字加百分比放不下，会被截成 ced... / …）。全拼字母多、双拼字母少，都由这个下限兜住。
-        let alignedMode = shareVisible && !syllableWidths.isEmpty
         let gap: CGFloat = alignedMode ? 1 : 3
 
         // 第一遍：算出每块的内容最小宽，并按覆盖关系把宽度需求摊回到音节栅格。
@@ -355,8 +390,45 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
                 ? 0.55 : 1
             x += width + gap
         }
+
+        // 短词内联备选（对齐截图）：首选词块后跟一条灰色竖条 + 若干灰底白字圆角备选块，
+        // 与首选同高；点一下直接上屏，不弹浮层、不挡编码行。
+        if inlineActive {
+            inlineSeparator.isHidden = false
+            let sepHeight = min(24, max(1, rowHeight - 8))
+            inlineSeparator.frame = CGRect(x: x + 3, y: 2 + (rowHeight - sepHeight) / 2,
+                                           width: 3, height: sepHeight)
+            x = inlineSeparator.frame.maxX + 5
+            for (i, button) in inlineAltButtons.enumerated() {
+                guard i < inlineAlternatives.count else {
+                    button.isHidden = true
+                    continue
+                }
+                button.isHidden = false
+                let alt = inlineAlternatives[i]
+                button.tag = i
+                button.setTitle(alt.text, for: .normal)
+                button.titleLabel?.font = font
+                button.tintColor = KeyboardTheme.novaChipText
+                button.backgroundColor = KeyboardTheme.novaAltFill
+                button.layer.cornerRadius = 6
+                button.layer.cornerCurve = .continuous
+                button.accessibilityLabel = "备选 \(i + 1)：\(alt.text)"
+                let w = max(40, ceil((alt.text as NSString).size(withAttributes: [.font: font]).width) + 20)
+                button.frame = CGRect(x: x, y: 2, width: w, height: rowHeight)
+                x += w + 3
+            }
+        } else {
+            inlineSeparator.isHidden = true
+            for button in inlineAltButtons { button.isHidden = true }
+        }
         scroll.contentSize = CGSize(width: max(scroll.bounds.width, x + 5),
                                     height: scroll.bounds.height)
+    }
+
+    @objc private func inlineAltTapped(_ button: UIButton) {
+        guard inlineAlternatives.indices.contains(button.tag) else { return }
+        delegate?.novaPanel(self, didPickInlineAlternative: button.tag)
     }
 
     /// 当前下标要显示的块（考虑局部候选表与扇形预览），布局两遍共用，避免重复构造。

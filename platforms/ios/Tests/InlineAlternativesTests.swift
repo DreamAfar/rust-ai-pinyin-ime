@@ -16,7 +16,7 @@ final class InlineAlternativesTests: XCTestCase {
         XCTAssertTrue(CandidateCell.showsInlineAlternatives(
             candidate: candidate("你好"), alternatives: alternatives(["您号", "泥好", "你号"])))
         XCTAssertTrue(CandidateCell.showsInlineAlternatives(
-            candidate: candidate("感觉应该"), alternatives: alternatives(["感觉因该"])))
+            candidate: candidate("感觉应该"), alternatives: alternatives(["感觉因该", "感觉印该"])))
     }
 
     func testLongOrSparseOrDenseAlternativesStayClassic() {
@@ -59,5 +59,31 @@ final class InlineAlternativesTests: XCTestCase {
         let withShare = NovaChipMetrics.width(text: "斗", share: "100%", font: font, shareFont: shareFont)
         let withoutShare = NovaChipMetrics.width(text: "斗", share: "", font: font, shareFont: shareFont)
         XCTAssertLessThan(withoutShare, withShare)
+    }
+
+    // MARK: 星语整句模式短词内联备选
+
+    private func block(_ text: String, altCount: Int) -> IMECandidateBlock {
+        let alts = (0..<altCount).map { IMECandidateAlternative(text: "备\($0)", confidence: 0, from: nil) }
+        return IMECandidateBlock(text: text, start: 0, end: text.count, confidence: 0,
+                                 pinned: false, focused: false, corrected: false,
+                                 uncertain: false, alternatives: alts)
+    }
+
+    func testNovaShortBlockWithTwoOrThreeAlternativesShowsInline() {
+        // 单字 / 2 / 3 / 4 字词，备选 2-3 个，且整句只有一个词块 → 内联常显
+        XCTAssertTrue(NovaChipMetrics.showsInlineAlternatives(block: block("的", altCount: 2), blockCount: 1))
+        XCTAssertTrue(NovaChipMetrics.showsInlineAlternatives(block: block("你好", altCount: 3), blockCount: 1))
+        XCTAssertTrue(NovaChipMetrics.showsInlineAlternatives(block: block("房地产", altCount: 2), blockCount: 1))
+        XCTAssertTrue(NovaChipMetrics.showsInlineAlternatives(block: block("春暖花开", altCount: 3), blockCount: 1))
+    }
+
+    func testNovaInlineRejectsMultiBlockLongAndSparseDense() {
+        // 多词块整句不内联（点词块展开浮层）
+        XCTAssertFalse(NovaChipMetrics.showsInlineAlternatives(block: block("的", altCount: 2), blockCount: 2))
+        // 5 字以上、备选 1 个或 4 个都不内联
+        XCTAssertFalse(NovaChipMetrics.showsInlineAlternatives(block: block("五个字的词组", altCount: 2), blockCount: 1))
+        XCTAssertFalse(NovaChipMetrics.showsInlineAlternatives(block: block("的", altCount: 1), blockCount: 1))
+        XCTAssertFalse(NovaChipMetrics.showsInlineAlternatives(block: block("的", altCount: 4), blockCount: 1))
     }
 }

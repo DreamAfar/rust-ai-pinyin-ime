@@ -112,7 +112,7 @@ pub(super) fn split_edge_into_syllables(
                 .unwrap_or(edge.code_key.as_str())
                 .trim_matches('\'')
         };
-        return vec![SegmentSpan {
+        let mut single = vec![SegmentSpan {
             start: edge.start,
             end: edge.end,
             text: edge.text.clone(),
@@ -121,9 +121,11 @@ pub(super) fn split_edge_into_syllables(
             } else {
                 raw_code.to_string()
             },
-    ..Default::default()
-
+            ..Default::default()
         }];
+        // 单音节/整词边同样要回填全拼，否则 Nova 整句会因 `pinyin` 为空跳过生成（如全拼单字 `shi`）。
+        fill_pinyin(&mut single);
+        return single;
     }
 
     let syls: Vec<&str> = edge
@@ -151,11 +153,11 @@ pub(super) fn split_edge_into_syllables(
                     end: e,
                     text: ch_text,
                     code_key: syls[idx].to_string(),
-    ..Default::default()
-
+                    ..Default::default()
                 });
             }
             if !aligned_out.is_empty() {
+                fill_pinyin(&mut aligned_out);
                 return aligned_out;
             }
         }
@@ -195,11 +197,11 @@ pub(super) fn split_edge_into_syllables(
                     } else {
                         actual_code
                     },
-    ..Default::default()
-
+                    ..Default::default()
                 });
             }
             if !aligned_out.is_empty() {
+                fill_pinyin(&mut aligned_out);
                 return aligned_out;
             }
         }
@@ -400,14 +402,15 @@ pub(super) fn align_edge_syllables(
 /// `start..end` 指向用户敲的双拼按键区间。
 fn split_shuangpin_edge_into_syllables(input: &str, edge: &LatticeEdge) -> Vec<SegmentSpan> {
     if edge.text.is_ascii() || edge.code_key.is_empty() {
-        return vec![SegmentSpan {
+        let mut single = vec![SegmentSpan {
             start: edge.start,
             end: edge.end,
             text: edge.text.clone(),
             code_key: edge.code_key.clone(),
-    ..Default::default()
-
+            ..Default::default()
         }];
+        fill_pinyin(&mut single);
+        return single;
     }
     let syls: Vec<&str> = edge
         .code_key
@@ -446,14 +449,15 @@ fn split_shuangpin_edge_into_syllables(input: &str, edge: &LatticeEdge) -> Vec<S
         idx += 1;
     }
     if out.is_empty() {
-        vec![SegmentSpan {
+        let mut single = vec![SegmentSpan {
             start: edge.start,
             end: edge.end,
             text: edge.text.clone(),
             code_key: edge.code_key.clone(),
-    ..Default::default()
-
-        }]
+            ..Default::default()
+        }];
+        fill_pinyin(&mut single);
+        single
     } else {
         fill_pinyin(&mut out);
         out
