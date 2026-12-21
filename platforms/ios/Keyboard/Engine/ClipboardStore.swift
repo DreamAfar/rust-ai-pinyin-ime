@@ -11,12 +11,16 @@ struct ClipboardEntry: Codable, Equatable, Identifiable {
     var date: Date
     /// 锁定：不被「清空」清掉。默认 false
     var pinned: Bool
+    /// 来自哪台设备（Windows / iOS）；本机新增为空，面板不显示本机标识
+    var source: String?
 
-    init(id: UUID = UUID(), text: String, date: Date = Date(), pinned: Bool = false) {
+    init(id: UUID = UUID(), text: String, date: Date = Date(), pinned: Bool = false,
+         source: String? = nil) {
         self.id = id
         self.text = text
         self.date = date
         self.pinned = pinned
+        self.source = source
     }
 
     /// 旧版本存的 JSON 没有 `pinned` 字段：缺了就是没锁定，不能让整份历史解码失败
@@ -26,10 +30,11 @@ struct ClipboardEntry: Codable, Equatable, Identifiable {
         text = try c.decode(String.self, forKey: .text)
         date = try c.decode(Date.self, forKey: .date)
         pinned = try c.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+        source = try c.decodeIfPresent(String.self, forKey: .source)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, text, date, pinned
+        case id, text, date, pinned, source
     }
 }
 

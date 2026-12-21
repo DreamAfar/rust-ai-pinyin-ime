@@ -261,8 +261,9 @@ final class KeyView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         if face?.letterKeyLayout == true {
-            // 字母键：字母在键内居中；上滑符号贴右上角；下滑动作短名贴底部。
-            // 字母放大到系统键盘字号后，有下滑短名时把字母区上移让出底部一行，避免 g/j/p/q/y 的下伸笔画压住提示。
+            // 字母键：字母始终在键内垂直居中；上滑符号贴右上角；下滑动作短名贴底部。
+            // 角标与下滑文字只占角落，不影响字母的居中位置。
+            label.frame = bounds.insetBy(dx: 2, dy: 0)
             if let up = face?.subTitle {
                 let font = KeyTypography.font(
                     ofSize: face?.subFontSize ?? 9.5, weight: .regular, for: up)
@@ -282,12 +283,8 @@ final class KeyView: UIView {
                 downLabel.frame = CGRect(
                     x: 2, y: max(0, bounds.height - h - 0.5),
                     width: max(0, bounds.width - 4), height: h)
-                label.frame = CGRect(
-                    x: 2, y: 0, width: max(0, bounds.width - 4),
-                    height: max(0, downLabel.frame.minY - 1.5))
             } else {
                 downLabel.frame = .zero
-                label.frame = bounds.insetBy(dx: 2, dy: 0)
             }
         } else if face?.subTitle != nil {
             subLabel.textAlignment = .center

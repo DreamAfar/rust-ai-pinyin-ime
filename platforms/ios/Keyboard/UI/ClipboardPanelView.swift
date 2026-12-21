@@ -439,12 +439,15 @@ final class ClipboardCell: UITableViewCell {
     private let timeLabel = UILabel()
     private let confirmLabel = UILabel()
     private let lockIcon = UIImageView()
+    private let sourceLabel = UILabel()
 
     private var onTap: (() -> Void)?
     private var onTogglePin: (() -> Void)?
     private var onDelete: (() -> Void)?
     private var pinned = false
     private var isConfirming = false
+    /// 来自其他设备的条目显示来源（PC / iOS），本机条目不显示
+    private var sourceBadge: String?
 
     /// 列表左右边距（含分屏 / 横屏安全区），由面板在布局时同步
     var sideInset: CGFloat = 0 {
@@ -476,6 +479,16 @@ final class ClipboardCell: UITableViewCell {
         timeLabel.textAlignment = .right
         card.addSubview(timeLabel)
 
+        sourceLabel.font = .systemFont(ofSize: 9.5, weight: .medium)
+        sourceLabel.textColor = KeyboardTheme.accent
+        sourceLabel.backgroundColor = KeyboardTheme.panelAccentFill
+        sourceLabel.layer.cornerRadius = 4
+        sourceLabel.layer.cornerCurve = .continuous
+        sourceLabel.textAlignment = .center
+        sourceLabel.clipsToBounds = true
+        sourceLabel.isHidden = true
+        card.addSubview(sourceLabel)
+
         confirmLabel.text = "再左滑确认删除"
         confirmLabel.font = .systemFont(ofSize: 10.5, weight: .medium)
         confirmLabel.textColor = .systemRed
@@ -496,6 +509,8 @@ final class ClipboardCell: UITableViewCell {
         onTap = nil
         onTogglePin = nil
         onDelete = nil
+        sourceBadge = nil
+        sourceLabel.text = nil
     }
 
     func configure(
@@ -516,11 +531,16 @@ final class ClipboardCell: UITableViewCell {
         entryLabel.text = entry.text
         entryLabel.font = .systemFont(ofSize: landscape ? 12.5 : 13.5)
         timeLabel.text = Self.timeText(entry.date)
+        sourceBadge = entry.source == "Windows" ? "PC" : nil
+        sourceLabel.text = sourceBadge
         lockIcon.isHidden = !entry.pinned
         accessibilityLabel = entry.text
         accessibilityHint = entry.pinned
             ? "已锁定，「清空」不会删掉它。左滑可以解锁或删除"
             : "左滑可以锁定或删除"
+        if let sourceBadge {
+            accessibilityHint = "来自 \(sourceBadge)。" + (accessibilityHint ?? "")
+        }
         // 按钮在系统的左滑操作里，读屏摸不到 —— 用自定义动作把它们暴露出来。
         // 这里直接删，不再走「点两次」：VoiceOver 的自定义动作本身就要先上下选、
         // 再双击执行，已经是两步了，再加一层只会让人删不掉
@@ -556,6 +576,7 @@ final class ClipboardCell: UITableViewCell {
         }
         timeLabel.isHidden = isConfirming
         confirmLabel.isHidden = !isConfirming
+        sourceLabel.isHidden = isConfirming || sourceBadge == nil
     }
 
     override func layoutSubviews() {
@@ -572,11 +593,18 @@ final class ClipboardCell: UITableViewCell {
         let padX: CGFloat = 10
         let timeWidth: CGFloat = 36
         let confirmWidth: CGFloat = isConfirming ? 84 : 0
-        let trailingWidth = isConfirming ? confirmWidth : timeWidth
+        let badgeWidth: CGFloat = (!isConfirming && sourceBadge != nil) ? 28 : 0
+        let badgeGap: CGFloat = badgeWidth > 0 ? 4 : 0
+        let trailingWidth = isConfirming ? confirmWidth : timeWidth + badgeWidth + badgeGap
         let lockWidth: CGFloat = lockIcon.isHidden ? 0 : 16
         lockIcon.frame = CGRect(x: padX, y: 0, width: lockWidth, height: height)
         timeLabel.frame = CGRect(
             x: width - padX - timeWidth, y: 0, width: timeWidth, height: height)
+        if badgeWidth > 0 {
+            sourceLabel.frame = CGRect(
+                x: width - padX - timeWidth - badgeGap - badgeWidth,
+                y: max(0, (height - 16) / 2), width: badgeWidth, height: 16)
+        }
         confirmLabel.frame = CGRect(
             x: width - padX - confirmWidth, y: 0, width: confirmWidth, height: height)
         let textX = padX + lockWidth + (lockIcon.isHidden ? 0 : 2)

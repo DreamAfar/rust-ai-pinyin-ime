@@ -11,7 +11,7 @@ enum SyncError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .invalidConfig:
-            return "请填写正确的 WebDAV 地址（http:// 或 https://）和账号"
+            return "请填写 https WebDAV 地址、账号和同步加密口令"
         case .unauthorized:
             return "网盘拒绝了这个账号或应用密码"
         case .network(let detail):
@@ -44,7 +44,7 @@ final class WebDAVClient {
     init(config: SyncConfig) throws {
         let base = config.normalizedURL
         guard !base.isEmpty, let parsed = URL(string: base),
-              let scheme = parsed.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let scheme = parsed.scheme?.lowercased(), scheme == "https",
               parsed.host != nil else {
             throw SyncError.invalidConfig
         }

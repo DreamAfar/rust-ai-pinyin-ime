@@ -9,10 +9,14 @@ struct SyncConfig: Codable, Equatable {
     var url: String = ""
     var username: String = ""
     var password: String = ""
+    /// 同步加密口令：只在两端本机保存，不上传 WebDAV；两端必须一致才能解密。
+    var encryptionPassphrase: String = ""
     var syncSettings: Bool = true
     var syncPhrases: Bool = true
     var syncClipboard: Bool = true
     var syncUserWords: Bool = true
+    /// 自动同步：键盘显示期间后台静默同步（数据变化后延迟触发，并按间隔检查远端）
+    var autoSync: Bool = true
     /// 上次成功同步的时间（Unix 秒）
     var lastSyncAt: Double = 0
     /// 上次同步结果 / 失败原因
@@ -27,10 +31,12 @@ struct SyncConfig: Codable, Equatable {
         url = (try? c.decode(String.self, forKey: .url)) ?? d.url
         username = (try? c.decode(String.self, forKey: .username)) ?? d.username
         password = (try? c.decode(String.self, forKey: .password)) ?? d.password
+        encryptionPassphrase = (try? c.decode(String.self, forKey: .encryptionPassphrase)) ?? d.encryptionPassphrase
         syncSettings = (try? c.decode(Bool.self, forKey: .syncSettings)) ?? d.syncSettings
         syncPhrases = (try? c.decode(Bool.self, forKey: .syncPhrases)) ?? d.syncPhrases
         syncClipboard = (try? c.decode(Bool.self, forKey: .syncClipboard)) ?? d.syncClipboard
         syncUserWords = (try? c.decode(Bool.self, forKey: .syncUserWords)) ?? d.syncUserWords
+        autoSync = (try? c.decode(Bool.self, forKey: .autoSync)) ?? d.autoSync
         lastSyncAt = (try? c.decode(Double.self, forKey: .lastSyncAt)) ?? d.lastSyncAt
         lastResult = (try? c.decode(String.self, forKey: .lastResult)) ?? d.lastResult
     }
@@ -42,12 +48,14 @@ struct SyncConfig: Codable, Equatable {
         return value
     }
 
-    /// 地址与账号填了就能尝试连接（密码可以为空，由网盘决定是否接受）
+    /// 必须是 https（避免 Basic 账号密码明文传输），且已设置同步加密口令。
+    /// WebDAV 密码可以为空，由网盘决定是否接受。
     var isValid: Bool {
         let base = normalizedURL
         guard !base.isEmpty, !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !encryptionPassphrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let parsed = URL(string: base), let scheme = parsed.scheme?.lowercased(),
-              scheme == "http" || scheme == "https", parsed.host != nil else { return false }
+              scheme == "https", parsed.host != nil else { return false }
         return true
     }
 

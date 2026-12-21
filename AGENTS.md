@@ -165,6 +165,8 @@ ime-session/src/lib.rs        KeySession::set_nova_generator(Some(generator))
 ## 7. 跨端协议（WebDAV 同步）
 
 - 协议常量：远端目录 `<WebDAV>/aipinyin-sync/`；文件 `common.json`、`settings-pc.json`、`settings-ios.json`、`phrases.json`、`clipboard.json`、`userwords.json`；本机 `sync_config.json`、`sync_state.json`。
+- 传输安全：仅支持 `https://`；WebDAV Basic 账号密码只用于链路认证，不用于内容加密。
+- 端到端加密：远端文件正文是 `AIPINYIN-SYNC-ENC1:` + base64url(`salt[16] || nonce[12] || AES-256-GCM 密文`)；密钥 = PBKDF2-HMAC-SHA256(同步加密口令, salt, 120000) 的 32 字节输出；AAD = `aipinyin-sync-v1:<文件名>`。同步加密口令只保存在两端本机（`sync_config.json` 的 `encryption_passphrase` / `encryptionPassphrase`），不上传 WebDAV；旧明文文件可读，下次同步强制重写为密文。
 - 合并语义：字段级/条目级三方合并（本机基线 + 本机当前 + 远端），删除用墓碑（`deleted` + `updatedAt`）；`common.json` 为双拼方案与模糊音等跨平台公共字段。
 - 实现位置（**两端各自实现，但必须协议一致**）：
   - iOS：`platforms/ios/Keyboard/Sync/SyncEngine.swift`（及 `SyncConfigView.swift`）
@@ -186,7 +188,7 @@ ime-session/src/lib.rs        KeySession::set_nova_generator(Some(generator))
 
 1. **共享 crate 以较新的一支为准**（当前为 `ios-shuangpin-migration`）：`ime-core`、`ime-session`、`ime-ai`、`ime-llm`、`ime-ffi`、`ime-lexicon` 保留上游 1.3.1 的新实现；从另一支只**回灌缺失的公开符号**，不整文件覆盖。
 2. **Windows 端以 `ios-nova-inprocess` 为基线**：`crates/ime-tsf-win/**`（`cand_theme.rs`、`cand_ui.rs`、`inproc_ui.rs`、`tsf_com.rs`、`lib.rs`、`build.rs`、`bin/*`）直接取 NOVA 版本，再回灌本分支独有的 Windows 改动（WebDAV 同步页/`sync.rs`、`lib.rs` 的 `pub mod sync;`、Cargo feature 调整）。
-   - **已在本分支落地**：NOVA 的 Windows 端已并入，设置窗口为 7 项侧栏（`PAGE_INPUT/CAND/LIB/AI/DATA/SYNC/ABOUT`，同步页为 `PAGE_SYNC = 5`），同步页控件 ID 占用 `1500-1508` 区间（避开 NOVA 已用的 `1000-1422`），剪贴板/常用语编辑框控件占用 `2001-2004`。后续新增 Windows 设置控件请从 `1509+` 或 `1600+` 取号。
+   - **已在本分支落地**：NOVA 的 Windows 端已并入，设置窗口为 7 项侧栏（`PAGE_INPUT/CAND/LIB/AI/DATA/SYNC/ABOUT`，同步页为 `PAGE_SYNC = 5`），同步页控件 ID 占用 `1500-1510` 区间（避开 NOVA 已用的 `1000-1422`），剪贴板/常用语编辑框控件占用 `2001-2004`。后续新增 Windows 设置控件请从 `1511+` 或 `1600+` 取号。
 3. **iOS 端以 `ios-shuangpin-migration` 为准**：不合并 NOVA 分支的旧 iOS 树（两分支 iOS 分叉很大且方向不同）。
 4. **不要用 `git merge` 整支合并**：会在 `platforms/ios/**` 产生大量无意义冲突；按「共享 crate 取新 + 客户端按目录取各自基线 + 回灌独有改动」逐目录组合。
 

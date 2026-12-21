@@ -15,9 +15,12 @@ struct SyncItem: Codable, Equatable {
     var pinned: Bool? = nil
     /// 用户词编码
     var code: String? = nil
+    /// 来源设备（Windows / iOS）：只标记剪贴板条目的出处，不参与内容比较
+    var source: String? = nil
 
     init(key: String, updatedAt: Int64, deleted: Bool = false, text: String? = nil,
-         alias: String? = nil, date: Int64? = nil, pinned: Bool? = nil, code: String? = nil) {
+         alias: String? = nil, date: Int64? = nil, pinned: Bool? = nil, code: String? = nil,
+         source: String? = nil) {
         self.key = key
         self.updatedAt = updatedAt
         self.deleted = deleted
@@ -26,6 +29,7 @@ struct SyncItem: Codable, Equatable {
         self.date = date
         self.pinned = pinned
         self.code = code
+        self.source = source
     }
 
     /// 只比较内容字段（忽略时间戳与删除标记）
@@ -40,7 +44,9 @@ struct SyncItem: Codable, Equatable {
 
     static func clipboard(_ entry: ClipboardEntry) -> SyncItem {
         let ms = Int64((entry.date.timeIntervalSince1970 * 1000).rounded())
-        return SyncItem(key: entry.id.uuidString, updatedAt: 0, text: entry.text, date: ms, pinned: entry.pinned)
+        return SyncItem(key: entry.id.uuidString, updatedAt: 0, text: entry.text,
+                        date: ms, pinned: entry.pinned,
+                        source: entry.source ?? deviceName)
     }
 
     static func userWord(_ word: IMEUserWord) -> SyncItem {
@@ -314,10 +320,11 @@ enum SyncEngine {
 
     /// 测试连接：保证同步目录存在并读一次公共设置文件（404 也算连接成功）
     static func testConnection(_ config: SyncConfig) -> Result<Void, SyncError> {
+        guard config.isValid else { return .failure(.invalidConfig) }
         do {
             let client = try WebDAVClient(config: config)
             try client.ensureFolder().get()
-            _ = try client.get(commonFile).get()
+            _ = try loadSettingsPayload(client: client, file: commonFile, config: config)
             return .success(())
         } catch let error as SyncError {
             return .failure(error)
@@ -327,6 +334,7 @@ enum SyncEngine {
     }
 
     static func sync(config: SyncConfig, snapshot: SyncLocalSnapshot, state: SyncState) -> Result<SyncOutcome, SyncError> {
+        guard config.isValid else { return .failure(.invalidConfig) }
         do {
             return .success(try performSync(config: config, snapshot: snapshot, state: state))
         } catch let error as SyncError {
@@ -357,13 +365,13 @@ enum SyncEngine {
             let localCommon = SyncCommon.common(from: snapshot.settings, base: baseCommon)
             let baseCommonObject = try encodeObject(baseCommon)
             let localCommonObject = try encodeObject(localCommon)
-            let remoteCommonPayload = try loadSettingsPayload(client: client, file: commonFile)
+            let (remoteCommonPayload, remoteCommonLegacy) = try loadSettingsPayload(client: client, file: commonFile, config: config)
             let mergedCommonObject = SyncJSON.merge(base: baseCommonObject, local: localCommonObject,
                                                     remote: remoteCommonPayload ?? baseCommonObject)
             let mergedCommon: CommonSettings = try decodeObject(CommonSettings.self, from: mergedCommonObject)
             let commonUpToDate = remoteCommonPayload.map { SyncJSON.equal(mergedCommonObject, $0) } ?? false
-            if !commonUpToDate {
-                try putSettingsPayload(client: client, file: commonFile, payload: mergedCommonObject, now: now)
+            if !commonUpToDate || remoteCommonLegacy {
+                try putSettingsPayload(client: client, file: commonFile, payload: mergedCommonObject, now: now, config: config)
             }
             newState.common = try JSONEncoder().encode(mergedCommon)
 
@@ -374,7 +382,7 @@ enum SyncEngine {
             localSettings["fuzzy"] = try encodeObject(mergedCommon.fuzzy)
 
             let baseSettingsObject = state.settingsIOS.flatMap { SyncJSON.object(from: $0) } ?? defaultSettingsObject
-            let remoteSettingsPayload = try loadSettingsPayload(client: client, file: settingsIOSFile)
+            let (remoteSettingsPayload, remoteSettingsLegacy) = try loadSettingsPayload(client: client, file: settingsIOSFile, config: config)
             let mergedSettingsObject: [String: Any]
             if let remoteSettingsPayload {
                 mergedSettingsObject = SyncJSON.merge(base: baseSettingsObject, local: localSettings, remote: remoteSettingsPayload)
@@ -382,8 +390,8 @@ enum SyncEngine {
                 mergedSettingsObject = localSettings
             }
             let settingsUpToDate = remoteSettingsPayload.map { SyncJSON.equal(mergedSettingsObject, $0) } ?? false
-            if !settingsUpToDate {
-                try putSettingsPayload(client: client, file: settingsIOSFile, payload: mergedSettingsObject, now: now)
+            if !settingsUpToDate || remoteSettingsLegacy {
+                try putSettingsPayload(client: client, file: settingsIOSFile, payload: mergedSettingsObject, now: now, config: config)
             }
             newState.settingsIOS = SyncJSON.data(from: mergedSettingsObject)
             if !SyncJSON.equal(mergedSettingsObject, localSettingsObject) {
@@ -394,11 +402,11 @@ enum SyncEngine {
 
         if config.syncPhrases {
             let localItems = snapshot.phrases.map { SyncItem.phrase($0) }
-            let remoteDoc = try loadCollection(client: client, file: phrasesFile)
+            let (remoteDoc, remoteDocLegacy) = try loadCollection(client: client, file: phrasesFile, config: config)
             let merge = SyncJSON.mergeCollection(base: state.phrases, local: localItems, remote: remoteDoc?.items ?? [],
                                                  now: now, maxItems: PhraseStore.maxCount, remoteMissing: remoteDoc == nil)
-            if merge.remoteChanged {
-                try putCollection(client: client, file: phrasesFile, items: merge.items, now: now)
+            if merge.remoteChanged || remoteDocLegacy {
+                try putCollection(client: client, file: phrasesFile, items: merge.items, now: now, config: config)
             }
             newState.phrases = merge.items
             if merge.localChanged {
@@ -409,11 +417,19 @@ enum SyncEngine {
 
         if config.syncClipboard {
             let localItems = snapshot.clipboard.map { SyncItem.clipboard($0) }
-            let remoteDoc = try loadCollection(client: client, file: clipboardFile)
-            let merge = SyncJSON.mergeCollection(base: state.clipboard, local: localItems, remote: remoteDoc?.items ?? [],
+            let (remoteDoc, remoteDocLegacy) = try loadCollection(client: client, file: clipboardFile, config: config)
+            // 旧版远端条目没有逐条来源时，用文档级 device 补上（PC 上传的就是 Windows）
+            let remoteItems = remoteDoc?.items.map { item -> SyncItem in
+                var item = item
+                if item.source == nil, let device = remoteDoc?.device, !device.isEmpty {
+                    item.source = device
+                }
+                return item
+            } ?? []
+            let merge = SyncJSON.mergeCollection(base: state.clipboard, local: localItems, remote: remoteItems,
                                                  now: now, maxItems: ClipboardStore.maxEntries, remoteMissing: remoteDoc == nil)
-            if merge.remoteChanged {
-                try putCollection(client: client, file: clipboardFile, items: merge.items, now: now)
+            if merge.remoteChanged || remoteDocLegacy {
+                try putCollection(client: client, file: clipboardFile, items: merge.items, now: now, config: config)
             }
             newState.clipboard = merge.items
             if merge.localChanged {
@@ -424,11 +440,11 @@ enum SyncEngine {
 
         if config.syncUserWords {
             let localItems = snapshot.userWords.map { SyncItem.userWord($0) }
-            let remoteDoc = try loadCollection(client: client, file: userWordsFile)
+            let (remoteDoc, remoteDocLegacy) = try loadCollection(client: client, file: userWordsFile, config: config)
             let merge = SyncJSON.mergeCollection(base: state.userWords, local: localItems, remote: remoteDoc?.items ?? [],
                                                  now: now, maxItems: nil, remoteMissing: remoteDoc == nil)
-            if merge.remoteChanged {
-                try putCollection(client: client, file: userWordsFile, items: merge.items, now: now)
+            if merge.remoteChanged || remoteDocLegacy {
+                try putCollection(client: client, file: userWordsFile, items: merge.items, now: now, config: config)
             }
             newState.userWords = merge.items
             let live = merge.items.filter { !$0.deleted }
@@ -466,32 +482,39 @@ enum SyncEngine {
         }
     }
 
-    private static func loadSettingsPayload(client: WebDAVClient, file: String) throws -> [String: Any]? {
-        guard let data = try client.get(file).get(), !data.isEmpty else { return nil }
-        guard let doc = SyncJSON.object(from: data) else {
+    /// 返回 (内容, 是否为旧版明文)。旧明文仍可读，但调用方会强制重写为密文。
+    private static func loadSettingsPayload(client: WebDAVClient, file: String, config: SyncConfig) throws -> ([String: Any]?, Bool) {
+        guard let data = try client.get(file).get(), !data.isEmpty else { return (nil, false) }
+        let legacy = !SyncEnvelope.isEnvelope(data)
+        let plain = legacy ? data : try SyncEnvelope.open(data, file: file, passphrase: config.encryptionPassphrase)
+        guard let doc = SyncJSON.object(from: plain) else {
             throw SyncError.message("网盘上的 \(file) 格式无法识别")
         }
-        return doc["payload"] as? [String: Any]
+        return (doc["payload"] as? [String: Any], legacy)
     }
 
-    private static func putSettingsPayload(client: WebDAVClient, file: String, payload: [String: Any], now: Int64) throws {
+    private static func putSettingsPayload(client: WebDAVClient, file: String, payload: [String: Any], now: Int64, config: SyncConfig) throws {
         let doc: [String: Any] = ["version": 1, "updatedAt": now, "device": deviceName, "payload": payload]
         guard let data = SyncJSON.data(from: doc) else { throw SyncError.message("同步数据编码失败") }
-        try client.put(file, data: data).get()
+        let sealed = try SyncEnvelope.seal(data, file: file, passphrase: config.encryptionPassphrase)
+        try client.put(file, data: sealed).get()
     }
 
-    private static func loadCollection(client: WebDAVClient, file: String) throws -> SyncCollectionDoc? {
-        guard let data = try client.get(file).get(), !data.isEmpty else { return nil }
-        guard let doc = try? JSONDecoder().decode(SyncCollectionDoc.self, from: data) else {
+    private static func loadCollection(client: WebDAVClient, file: String, config: SyncConfig) throws -> (SyncCollectionDoc?, Bool) {
+        guard let data = try client.get(file).get(), !data.isEmpty else { return (nil, false) }
+        let legacy = !SyncEnvelope.isEnvelope(data)
+        let plain = legacy ? data : try SyncEnvelope.open(data, file: file, passphrase: config.encryptionPassphrase)
+        guard let doc = try? JSONDecoder().decode(SyncCollectionDoc.self, from: plain) else {
             throw SyncError.message("网盘上的 \(file) 格式无法识别")
         }
-        return doc
+        return (doc, legacy)
     }
 
-    private static func putCollection(client: WebDAVClient, file: String, items: [SyncItem], now: Int64) throws {
+    private static func putCollection(client: WebDAVClient, file: String, items: [SyncItem], now: Int64, config: SyncConfig) throws {
         let doc = SyncCollectionDoc(version: 1, updatedAt: now, device: deviceName, items: items)
         let data = try JSONEncoder().encode(doc)
-        try client.put(file, data: data).get()
+        let sealed = try SyncEnvelope.seal(data, file: file, passphrase: config.encryptionPassphrase)
+        try client.put(file, data: sealed).get()
     }
 
     // MARK: - 本机数据重建
@@ -536,7 +559,8 @@ enum SyncEngine {
                 id: id,
                 text: String(text.prefix(ClipboardStore.maxTextLength)),
                 date: date,
-                pinned: item.pinned ?? false
+                pinned: item.pinned ?? false,
+                source: item.source
             ))
             if result.count >= ClipboardStore.maxEntries { break }
         }

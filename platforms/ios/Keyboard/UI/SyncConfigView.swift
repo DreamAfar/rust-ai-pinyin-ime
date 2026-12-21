@@ -16,7 +16,7 @@ protocol SyncConfigViewDelegate: AnyObject {
 /// 内存警告时随其他隐藏面板一起释放，不增加键盘常驻内存。
 final class SyncConfigView: UIView {
     enum Field: Int, CaseIterable {
-        case url, username, password
+        case url, username, password, passphrase
     }
 
     /// 长按输入框弹出的快捷菜单动作（控制器统一走与键盘划动相同的处理逻辑）
@@ -36,6 +36,7 @@ final class SyncConfigView: UIView {
     private let testButton = UIButton(type: .system)
     private let syncButton = UIButton(type: .system)
     private let finishButton = UIButton(type: .system)
+    private let autoSyncButton = UIButton(type: .system)
     private let statusLabel = UILabel()
 
     private var fieldLabels: [UILabel] = []
@@ -46,7 +47,7 @@ final class SyncConfigView: UIView {
     /// 每个输入框的选中高亮（「全选」后整段选中，输入 / 粘贴会覆盖整段）
     private var selectionViews: [UIView] = []
     /// 每个输入框当前是否处于整段选中态
-    private var allSelected: [Bool] = [false, false, false]
+    private var allSelected: [Bool] = [false, false, false, false]
     /// 长按输入框弹出的快捷菜单（粘贴 / 全选 / 复制 / 剪切）
     private let editMenu = UIView()
     private var editMenuButtons: [UIButton] = []
@@ -62,13 +63,13 @@ final class SyncConfigView: UIView {
     var hasActiveField: Bool { activeField != nil }
 
     private static let chipTitles = ["设置", "常用语", "剪贴板", "用户词"]
-    private static let fieldTitles = ["网址", "账号", "密码"]
-    private static let placeholders = ["https://dav.jianguoyun.com/dav/", "网盘账号 / 邮箱", "应用密码"]
+    private static let fieldTitles = ["网址", "账号", "密码", "加密口令"]
+    private static let placeholders = ["https://dav.jianguoyun.com/dav/", "网盘账号 / 邮箱", "应用密码", "两端一致的同步加密口令"]
     private static let editMenuTitles = ["粘贴", "全选", "复制", "剪切"]
 
     /// 同步页面高度（长在键盘上方，不改变按键区高度）
     static func height(landscape: Bool) -> CGFloat {
-        landscape ? 148 : 182
+        landscape ? 196 : 222
     }
 
     override init(frame: CGRect) {
@@ -104,6 +105,12 @@ final class SyncConfigView: UIView {
         finishButton.addTarget(self, action: #selector(tapFinish), for: .touchUpInside)
         addSubview(finishButton)
 
+        autoSyncButton.titleLabel?.font = .systemFont(ofSize: 11.5, weight: .medium)
+        autoSyncButton.layer.cornerRadius = 6
+        autoSyncButton.layer.cornerCurve = .continuous
+        autoSyncButton.addTarget(self, action: #selector(tapAutoSync), for: .touchUpInside)
+        addSubview(autoSyncButton)
+
         for index in 0..<Field.allCases.count {
             let row = UIView()
             row.layer.cornerRadius = 7
@@ -138,7 +145,7 @@ final class SyncConfigView: UIView {
             field.spellCheckingType = .no
             field.smartQuotesType = .no
             field.smartDashesType = .no
-            field.isSecureTextEntry = index == Field.password.rawValue
+            field.isSecureTextEntry = index == Field.password.rawValue || index == Field.passphrase.rawValue
             field.isUserInteractionEnabled = false
             row.addSubview(field)
             fields.append(field)
@@ -193,6 +200,7 @@ final class SyncConfigView: UIView {
         }
 
         refreshChips()
+        refreshAutoSync()
         refreshFieldStyles()
         refreshSelection()
         refreshButtons()
@@ -211,18 +219,22 @@ final class SyncConfigView: UIView {
         fields[0].text = config.url
         fields[1].text = config.username
         fields[2].text = config.password
+        fields[3].text = config.encryptionPassphrase
         selectedChips = [config.syncSettings, config.syncPhrases, config.syncClipboard, config.syncUserWords]
         statusLabel.text = status
         if config.normalizedURL.isEmpty {
             activeField = .url
         } else if config.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             activeField = .username
+        } else if config.encryptionPassphrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            activeField = .passphrase
         } else {
             activeField = nil
         }
         for index in allSelected.indices { allSelected[index] = false }
         hideEditMenu()
         refreshChips()
+        refreshAutoSync()
         refreshFieldStyles()
         refreshSelection()
         refreshButtons()
@@ -240,10 +252,12 @@ final class SyncConfigView: UIView {
         value.url = fields[0].text ?? ""
         value.username = fields[1].text ?? ""
         value.password = fields[2].text ?? ""
+        value.encryptionPassphrase = fields[3].text ?? ""
         value.syncSettings = selectedChips[0]
         value.syncPhrases = selectedChips[1]
         value.syncClipboard = selectedChips[2]
         value.syncUserWords = selectedChips[3]
+        value.autoSync = config.autoSync
         return value
     }
 
@@ -341,6 +355,8 @@ final class SyncConfigView: UIView {
         case .username?:
             selectField(.password)
         case .password?:
+            selectField(.passphrase)
+        case .passphrase?:
             activeField = nil
             for index in allSelected.indices { allSelected[index] = false }
             hideEditMenu()
@@ -371,6 +387,12 @@ final class SyncConfigView: UIView {
         guard selectedChips.indices.contains(index) else { return }
         selectedChips[index].toggle()
         refreshChips()
+    }
+
+    @objc private func tapAutoSync() {
+        guard !busy else { return }
+        config.autoSync.toggle()
+        refreshAutoSync()
     }
 
     @objc private func tapTest() {
@@ -483,6 +505,20 @@ final class SyncConfigView: UIView {
         }
     }
 
+    private func refreshAutoSync() {
+        let on = config.autoSync
+        autoSyncButton.setTitle("自动同步：\(on ? "开" : "关")", for: .normal)
+        autoSyncButton.backgroundColor = on ? KeyboardTheme.panelAccentFill : KeyboardTheme.panelCard
+        autoSyncButton.setTitleColor(on ? KeyboardTheme.pinnedText : KeyboardTheme.keyText, for: .normal)
+        autoSyncButton.layer.borderWidth = on ? 1 : 0
+        autoSyncButton.layer.borderColor = on
+            ? KeyboardTheme.panelAccentBorder.resolvedColor(with: traitCollection).cgColor
+            : nil
+        autoSyncButton.accessibilityLabel = "自动同步"
+        autoSyncButton.accessibilityValue = on ? "已开启" : "已关闭"
+        autoSyncButton.accessibilityTraits = on ? [.button, .selected] : [.button]
+    }
+
     private func refreshFieldStyles() {
         for (index, row) in fieldRows.enumerated() {
             guard let field = Field(rawValue: index) else { continue }
@@ -510,7 +546,7 @@ final class SyncConfigView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let compact = bounds.height < 165
+        let compact = bounds.height < 210
         let inset = 8 + horizontalInset
         let width = bounds.width
         let headerH: CGFloat = compact ? 26 : 30
@@ -547,7 +583,12 @@ final class SyncConfigView: UIView {
             chipButtons[index].frame = CGRect(x: inset + CGFloat(index) * (chipW + chipGap), y: y, width: chipW, height: chipH)
         }
         y += chipH + (compact ? 2 : 3)
-        statusLabel.frame = CGRect(x: inset + 4, y: y, width: max(0, contentW - 8), height: max(0, bounds.height - y - 2))
+        let autoH: CGFloat = compact ? 22 : 24
+        let autoW: CGFloat = 96
+        autoSyncButton.frame = CGRect(x: inset, y: y, width: autoW, height: autoH)
+        let statusX = inset + autoW + 6
+        statusLabel.frame = CGRect(
+            x: statusX, y: y, width: max(0, width - statusX - inset), height: autoH)
         layoutEditMenu()
     }
 }

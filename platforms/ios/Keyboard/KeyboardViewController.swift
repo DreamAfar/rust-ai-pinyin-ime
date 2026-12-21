@@ -87,6 +87,14 @@ final class KeyboardViewController: UIInputViewController {
     /// WebDAV 同步配置与运行状态（只在同步页面打开时使用）
     private var syncConfig = SyncConfig()
     private var syncBusy = false
+    /// 自动同步：键盘显示期间每 5 秒检查一次，数据变化防抖 5 秒，或每 5 分钟定期同步
+    private var autoSyncTimer: Timer?
+    private var autoSyncDirtyAt: Date?
+    private var autoSyncNextAllowedAt: Date?
+    private var autoSyncFailureCount = 0
+    private var autoSyncInFlight = false
+    /// 正在应用同步结果时不要把自己刚写回的数据又标记成待同步
+    private var isApplyingSyncOutcome = false
     private lazy var voicePolisher: VoicePolishing = FallbackVoicePolisher(
         apple: AppleVoicePolisher(),
         local: LocalLLMVoicePolisher(preferredModelID: { [weak self] in
@@ -259,6 +267,8 @@ final class KeyboardViewController: UIInputViewController {
 
     deinit {
         KeyboardTrace.event("controller.deinit")
+        autoSyncTimer?.invalidate()
+        autoSyncTimer = nil
         if didRegisterWithCoordinator {
             LocalModelCoordinator.shared.controllerDidDisappear(ObjectIdentifier(self))
         }
@@ -592,6 +602,7 @@ final class KeyboardViewController: UIInputViewController {
         super.viewDidAppear(animated)
         isVisible = true
         syncMemoryTicker()
+        startAutoSyncTimer()
         didRegisterWithCoordinator = true
         KeyboardTrace.event("appear.did",
                             "+\(KeyboardTrace.ms(since: appearStartedAt))ms sinceSpawn=\(KeyboardTrace.sinceProcessSpawnMs)ms")
@@ -664,6 +675,7 @@ final class KeyboardViewController: UIInputViewController {
         lastStatusNotice = nil
         memoryTicker?.invalidate()
         memoryTicker = nil
+        stopAutoSyncTimer()
         voiceStorage?.cancel()
         rootView.keyboard.cancelActiveTouches()
         saveCurrentComposition()
@@ -1626,7 +1638,9 @@ extension KeyboardViewController: KeyboardViewDelegate {
     /// 打开面板时读一次系统剪贴板（iOS 不允许键盘后台监听，读一次弹一次「允许粘贴」）
     private func refreshClipboardPanel() {
         var hint: String?
-        if clipboardStore.ingestPasteboard() == .empty {
+        let ingest = clipboardStore.ingestPasteboard()
+        if ingest == .read { markAutoSyncDirty() }
+        if ingest == .empty {
             hint = "剪贴板里没有文字\n若刚才点了「不允许粘贴」，重新打开面板再允许一次"
         }
         rootView.clipboardPanel.apply(.init(
@@ -2199,6 +2213,7 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
             return
         }
         settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        markAutoSyncDirty()
         input.apply(settings)
         feedback.configure(settings: settings, hasFullAccess: hasFullAccess)
         render()
@@ -2270,6 +2285,7 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
         settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
         settings.letterSwipeMap = map
         settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        markAutoSyncDirty()
         // render 会把新的 letterSwipeMap 传给键盘，字母键上滑/下滑即时生效
         render()
     }
@@ -2357,16 +2373,19 @@ extension KeyboardViewController: ClipboardPanelDelegate {
 
     func clipboardPanel(_ panel: ClipboardPanelView, didDelete id: UUID) {
         guard clipboardStore.remove(id: id) else { return }
+        markAutoSyncDirty()
         refreshClipboardPanel()
     }
 
     func clipboardPanel(_ panel: ClipboardPanelView, didTogglePin id: UUID) {
         clipboardStore.togglePin(id: id)
+        markAutoSyncDirty()
         refreshClipboardPanel()
     }
 
     func clipboardPanelDidTapClear(_ panel: ClipboardPanelView) {
         guard clipboardStore.removeAll() else { return }
+        markAutoSyncDirty()
         refreshClipboardPanel()
     }
 
@@ -2394,6 +2413,7 @@ extension KeyboardViewController: PhrasePanelDelegate {
         let phrases = PhraseStore.loadForKeyboard(overrideURL: EngineFactory.phrasesOverrideURL)
         let remaining = phrases.filter { $0.id != phrase.id }
         _ = PhraseStore.saveFromKeyboard(remaining, overrideURL: EngineFactory.phrasesOverrideURL)
+        markAutoSyncDirty()
         refreshPhrasePanel()
     }
 
@@ -2518,6 +2538,7 @@ extension KeyboardViewController {
             phrases.insert(entry, at: 0)
         }
         PhraseStore.saveFromKeyboard(phrases, overrideURL: EngineFactory.phrasesOverrideURL)
+        markAutoSyncDirty()
         endPhraseEditing()
         refreshPhrasePanel()
         render()
@@ -2688,6 +2709,7 @@ extension KeyboardViewController {
             refreshUserWordEditor()
             return
         }
+        markAutoSyncDirty()
         let fromSettings = wordEditingFromSettings
         endUserWordEditing()
         if rootView.toolPanel == .userWords {
@@ -2736,6 +2758,7 @@ extension KeyboardViewController {
     private func deleteUserWord(_ word: IMEUserWord) {
         let engine = input.ensureEngine()
         guard engine.removeUserWord(code: word.code, text: word.text) else { return }
+        markAutoSyncDirty()
         refreshUserWordPanel()
     }
 }
@@ -2746,6 +2769,9 @@ extension KeyboardViewController: SyncConfigViewDelegate {
     func syncConfigViewDidTapFinish(_ view: SyncConfigView, config: SyncConfig) {
         feedback.keyDown()
         saveSyncConfig(config)
+        autoSyncFailureCount = 0
+        autoSyncNextAllowedAt = nil
+        autoSyncDirtyAt = config.autoSync ? Date() : nil
         exitSyncConfigMode()
     }
 
@@ -2847,7 +2873,7 @@ extension KeyboardViewController: SyncConfigViewDelegate {
     private func syncStatusText(for config: SyncConfig) -> String {
         if config.lastResult.isEmpty {
             return effectiveHasFullAccess
-                ? "填写 WebDAV 地址、账号与应用密码，勾选要同步的数据后点「同步」"
+                ? "填写 https 地址、账号与同步加密口令，勾选数据后点「同步」"
                 : "同步需开启「允许完全访问」；当前可先填写并保存配置"
         }
         if config.lastSyncAt > 0 {
@@ -2871,17 +2897,118 @@ extension KeyboardViewController: SyncConfigViewDelegate {
         rootView.syncConfigIfLoaded?.setStatus(status, busy: busy)
     }
 
+    // MARK: - 自动同步
+
+    private func startAutoSyncTimer() {
+        autoSyncTimer?.invalidate()
+        autoSyncTimer = nil
+        let timer = Timer(timeInterval: 5.0, repeats: true) { [weak self] _ in
+            self?.autoSyncTick()
+        }
+        timer.tolerance = 1.0
+        RunLoop.main.add(timer, forMode: .common)
+        autoSyncTimer = timer
+        // 呼出键盘后稍等首帧与设置加载完成，再检查一次是否需要同步
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            self?.autoSyncTick()
+        }
+    }
+
+    private func stopAutoSyncTimer() {
+        autoSyncTimer?.invalidate()
+        autoSyncTimer = nil
+    }
+
+    /// 本地常用语 / 剪贴板 / 用户词 / 设置发生变化：自动同步会在 5 秒防抖后静默执行
+    private func markAutoSyncDirty() {
+        guard !isApplyingSyncOutcome else { return }
+        autoSyncDirtyAt = Date()
+    }
+
+    /// 定时检查：仅键盘可见、未在同步页、未组字、已开启完全访问且配置有效时执行。
+    /// 触发条件：本地数据变化满 5 秒，或距上次成功同步满 5 分钟。
+    private func autoSyncTick() {
+        guard isVisible, !appearSetupPending, !syncBusy, !autoSyncInFlight else { return }
+        guard !rootView.isSyncConfigMode, !input.isComposing else { return }
+        guard effectiveHasFullAccess else { return }
+        let config = SyncConfig.load()
+        syncConfig = config
+        guard config.autoSync, config.isValid, config.hasAnyCategorySelected else { return }
+        let now = Date()
+        if let next = autoSyncNextAllowedAt, now < next { return }
+        let periodicDue: Bool
+        if config.lastSyncAt <= 0 {
+            periodicDue = true
+        } else {
+            periodicDue = now.timeIntervalSince(Date(timeIntervalSince1970: config.lastSyncAt)) >= 300
+        }
+        let dirtyDue: Bool
+        if let dirtyAt = autoSyncDirtyAt {
+            dirtyDue = now.timeIntervalSince(dirtyAt) >= 5
+        } else {
+            dirtyDue = false
+        }
+        guard periodicDue || dirtyDue else { return }
+        startAutoSync(config)
+    }
+
+    private func startAutoSync(_ config: SyncConfig) {
+        guard !syncBusy, !autoSyncInFlight, !input.isComposing else { return }
+        ensureSettingsLoaded()
+        let engine = input.ensureEngine()
+        let snapshot = SyncLocalSnapshot(
+            settings: settings,
+            phrases: PhraseStore.loadForKeyboard(overrideURL: EngineFactory.phrasesOverrideURL),
+            clipboard: clipboardStore.entries,
+            userWords: engine.listUserWords()
+        )
+        let state = SyncState.load()
+        autoSyncInFlight = true
+        autoSyncDirtyAt = nil
+        DispatchQueue.global(qos: .utility).async {
+            let result = SyncEngine.sync(config: config, snapshot: snapshot, state: state)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.autoSyncInFlight = false
+                switch result {
+                case .success(let outcome):
+                    self.applySyncOutcome(outcome)
+                    outcome.state.save()
+                    var updated = SyncConfig.load()
+                    updated.lastSyncAt = Date().timeIntervalSince1970
+                    updated.lastResult = outcome.summary
+                    updated.save()
+                    self.syncConfig = updated
+                    self.autoSyncFailureCount = 0
+                    self.autoSyncNextAllowedAt = nil
+                    self.rootView.syncConfigIfLoaded?.setStatus(outcome.summary, busy: false)
+                    self.render()
+                case .failure(let error):
+                    var updated = SyncConfig.load()
+                    updated.lastResult = "同步失败：\(error.message)"
+                    updated.save()
+                    self.syncConfig = updated
+                    self.autoSyncFailureCount += 1
+                    let delays: [TimeInterval] = [60, 120, 300, 600]
+                    let delay = delays[min(self.autoSyncFailureCount, delays.count) - 1]
+                    self.autoSyncNextAllowedAt = Date().addingTimeInterval(delay)
+                    self.rootView.syncConfigIfLoaded?.setStatus(error.message, busy: false)
+                }
+            }
+        }
+    }
+
     private func runSyncTest(_ config: SyncConfig) {
         let value = config
         guard value.isValid else {
-            updateSyncPanel(status: "请先填写正确的 WebDAV 地址和账号", busy: false)
+            updateSyncPanel(status: "请填写 https WebDAV 地址、账号和同步加密口令", busy: false)
             return
         }
         guard effectiveHasFullAccess else {
             updateSyncPanel(status: "同步需开启「允许完全访问」", busy: false)
             return
         }
-        guard !syncBusy else { return }
+        guard !syncBusy, !autoSyncInFlight else { return }
         saveSyncConfig(value)
         syncBusy = true
         updateSyncPanel(status: "正在测试连接…", busy: true)
@@ -2903,7 +3030,7 @@ extension KeyboardViewController: SyncConfigViewDelegate {
     private func runSyncNow(_ config: SyncConfig) {
         let value = config
         guard value.isValid else {
-            updateSyncPanel(status: "请先填写正确的 WebDAV 地址和账号", busy: false)
+            updateSyncPanel(status: "请填写 https WebDAV 地址、账号和同步加密口令", busy: false)
             return
         }
         guard effectiveHasFullAccess else {
@@ -2914,7 +3041,7 @@ extension KeyboardViewController: SyncConfigViewDelegate {
             updateSyncPanel(status: "请至少勾选一项要同步的数据", busy: false)
             return
         }
-        guard !syncBusy else { return }
+        guard !syncBusy, !autoSyncInFlight else { return }
         saveSyncConfig(value)
         ensureSettingsLoaded()
         if input.isComposing { _ = input.clearComposition() }
@@ -2942,6 +3069,9 @@ extension KeyboardViewController: SyncConfigViewDelegate {
                     updated.lastResult = outcome.summary
                     updated.save()
                     self.syncConfig = updated
+                    self.autoSyncDirtyAt = nil
+                    self.autoSyncFailureCount = 0
+                    self.autoSyncNextAllowedAt = nil
                     self.updateSyncPanel(status: outcome.summary, busy: false)
                     self.render()
                 case .failure(let error):
@@ -2949,6 +3079,10 @@ extension KeyboardViewController: SyncConfigViewDelegate {
                     updated.lastResult = "同步失败：\(error.message)"
                     updated.save()
                     self.syncConfig = updated
+                    self.autoSyncFailureCount += 1
+                    let delays: [TimeInterval] = [60, 120, 300, 600]
+                    let delay = delays[min(self.autoSyncFailureCount, delays.count) - 1]
+                    self.autoSyncNextAllowedAt = Date().addingTimeInterval(delay)
                     self.updateSyncPanel(status: error.message, busy: false)
                 }
             }
@@ -2956,6 +3090,8 @@ extension KeyboardViewController: SyncConfigViewDelegate {
     }
 
     private func applySyncOutcome(_ outcome: SyncOutcome) {
+        isApplyingSyncOutcome = true
+        defer { isApplyingSyncOutcome = false }
         if let newSettings = outcome.settings {
             settings = newSettings
             settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)

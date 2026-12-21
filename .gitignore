@@ -46,3 +46,7 @@ __pycache__/
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# 本地工作助手数据与截图（含本机内存日志、调试截图，不进版本库）
+/.workbuddy/
+/.workbuddy-ai/

@@ -630,6 +630,13 @@ fn mono_ms() -> u64 {
     BASE.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
 }
 
+fn now_wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 /// 由低级键盘钩子在每个物理按键事件上调用，更新 Shift 单击判定状态
 unsafe fn track_shift_tap(vk: u32, is_down: bool) {
     let is_shift = matches!(vk, 0x10 | 0xA0 | 0xA1);
@@ -2155,12 +2162,14 @@ const ID_CHK_NOVA_SHOW_SHARE: isize = 1065;
 const ID_EDT_SYNC_URL: isize = 1500;
 const ID_EDT_SYNC_USER: isize = 1501;
 const ID_EDT_SYNC_PASS: isize = 1502;
+const ID_EDT_SYNC_ENCRYPTION_PASSPHRASE: isize = 1510;
 const ID_CHK_SYNC_SETTINGS: isize = 1503;
 const ID_CHK_SYNC_PHRASES: isize = 1504;
 const ID_CHK_SYNC_CLIPBOARD: isize = 1505;
 const ID_CHK_SYNC_USER_WORDS: isize = 1506;
 const ID_BTN_SYNC_TEST: isize = 1507;
 const ID_BTN_SYNC_NOW: isize = 1508;
+const ID_CHK_SYNC_AUTO: isize = 1509;
 
 // ---- 整句面板样式编辑器（独立窗口）控件 ID ----
 /// 形状/字号参数 `idx` 的步进器：减 = 1300+idx*3，加 = +1，数值文本 = +2
@@ -2232,10 +2241,12 @@ struct SettingsControls {
     edt_sync_url: isize,
     edt_sync_user: isize,
     edt_sync_pass: isize,
+    edt_sync_encryption_passphrase: isize,
     chk_sync_settings: isize,
     chk_sync_phrases: isize,
     chk_sync_clipboard: isize,
     chk_sync_user_words: isize,
+    chk_sync_auto: isize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5852,9 +5863,12 @@ unsafe fn spawn_clipboard_ingest() {
         let Some(text) = (unsafe { read_clipboard_text() }) else {
             return;
         };
-        if ime_tsf_win::sync::add_clipboard_text(&text) && hwnd_panel != 0 {
-            unsafe {
-                PostMessageW(hwnd_panel, WM_APP_PANEL_REFRESH, 0, 0);
+        if ime_tsf_win::sync::add_clipboard_text(&text) {
+            mark_auto_sync_dirty();
+            if hwnd_panel != 0 {
+                unsafe {
+                    PostMessageW(hwnd_panel, WM_APP_PANEL_REFRESH, 0, 0);
+                }
             }
         }
     });
@@ -6044,17 +6058,50 @@ unsafe fn paint_clip_panel(hwnd: isize) {
             );
             if tab == 0 {
                 let e = &clipboard[idx];
+                // 从其他设备同步过来的条目显示来源标识（本机新增的不显示）
+                let badge = e
+                    .source
+                    .as_deref()
+                    .filter(|s| !s.is_empty() && *s != "Windows");
+                let text_right = if badge.is_some() {
+                    PANEL_W - 150
+                } else {
+                    PANEL_W - 96
+                };
                 s_text(
                     hdc,
                     res.f_body,
                     if e.pinned { C_ACCENT } else { C_TEXT },
                     18,
                     y + 4,
-                    PANEL_W - 96,
+                    text_right,
                     y + PANEL_ROW_H - 4,
                     &e.text,
                     DT_WORDBREAK | DT_END_ELLIPSIS,
                 );
+                if let Some(badge) = badge {
+                    s_round(
+                        hdc,
+                        PANEL_W - 146,
+                        y + 7,
+                        PANEL_W - 100,
+                        y + 25,
+                        6,
+                        C_ACCENT_SOFT,
+                        C_ACCENT,
+                    );
+                    s_text(
+                        hdc,
+                        res.f_small,
+                        C_ACCENT,
+                        PANEL_W - 146,
+                        y + 7,
+                        PANEL_W - 100,
+                        y + 25,
+                        badge,
+                        T_CENTER,
+                    );
+                }
                 let pin_hover = hover == PanelHit::RowAction(idx, 1);
                 s_round(
                     hdc,
@@ -6466,6 +6513,7 @@ unsafe extern "system" fn wnd_proc_phrase_editor(
                     return 0;
                 }
                 panel_reload_data();
+                mark_auto_sync_dirty();
                 let panel = PANEL_HWND.load(Ordering::Relaxed);
                 if panel != 0 {
                     InvalidateRect(panel, null(), 0);
@@ -6590,6 +6638,7 @@ unsafe extern "system" fn wnd_proc_clip_panel(
                     }
                     if armed {
                         ime_tsf_win::sync::clear_clipboard_unpinned();
+                        mark_auto_sync_dirty();
                         panel_reload_data();
                         if let Ok(mut st) = PANEL_STATE.lock() {
                             st.clear_armed_at = 0;
@@ -6626,6 +6675,7 @@ unsafe extern "system" fn wnd_proc_clip_panel(
                                 .and_then(|st| st.clipboard.get(idx).map(|e| e.id.clone()));
                             if let Some(id) = id {
                                 let _ = ime_tsf_win::sync::toggle_clipboard_pin(&id);
+                                mark_auto_sync_dirty();
                                 panel_reload_data();
                             }
                         } else {
@@ -6645,6 +6695,7 @@ unsafe extern "system" fn wnd_proc_clip_panel(
                                 .and_then(|st| st.clipboard.get(idx).map(|e| e.id.clone()));
                             if let Some(id) = id {
                                 ime_tsf_win::sync::delete_clipboard(&id);
+                                mark_auto_sync_dirty();
                                 panel_reload_data();
                             }
                         } else {
@@ -6654,6 +6705,7 @@ unsafe extern "system" fn wnd_proc_clip_panel(
                                 .and_then(|st| st.phrases.get(idx).map(|p| p.id.clone()));
                             if let Some(id) = id {
                                 ime_tsf_win::sync::delete_phrase(&id);
+                                mark_auto_sync_dirty();
                                 panel_reload_data();
                             }
                         }
@@ -6684,6 +6736,10 @@ unsafe extern "system" fn wnd_proc_status(
         WM_ERASEBKGND => 1,
         0x0113 /* WM_TIMER */ if w_param == STATUS_VIS_TIMER_ID => {
             update_status_bar_visibility(hwnd);
+            0
+        }
+        0x0113 /* WM_TIMER */ if w_param == AUTO_SYNC_TIMER_ID => {
+            auto_sync_tick();
             0
         }
         WM_APP_AI_READY => {
@@ -7372,14 +7428,15 @@ const PAGE_HEADERS: [(&str, &str); 7] = [
     ("词库", "查看系统词库规模，管理只保存在本机的个人输入记忆。"),
     ("智能选词", "纯本地离线语义重排，绝不联网上传任何打字内容；关闭时仍由端侧轻量模型辅助选词。"),
     ("数据与隐私", "配置文件与数据目录说明；所有打字内容仅保存在本机。"),
-    ("同步数据", "通过 WebDAV 在 Windows 与 iOS 键盘之间同步设置、常用语、剪贴板与用户词。"),
+    ("同步数据", "通过 WebDAV 在 Windows 与 iOS 键盘之间端到端加密同步设置、常用语、剪贴板与用户词。"),
     ("关于", "版本信息、快捷键速查与开源许可。"),
 ];
-/// 同步页三行输入框：(控件 ID, 顶部 y, 标签)
-const SYNC_ROWS: [(isize, i32, &str); 3] = [
+/// 同步页四行输入框：(控件 ID, 顶部 y, 标签)
+const SYNC_ROWS: [(isize, i32, &str); 4] = [
     (ID_EDT_SYNC_URL, 120, "网址"),
     (ID_EDT_SYNC_USER, 160, "账号"),
     (ID_EDT_SYNC_PASS, 200, "密码"),
+    (ID_EDT_SYNC_ENCRYPTION_PASSPHRASE, 240, "加密口令"),
 ];
 const SHORTCUT_ROWS: [(&str, &str); 10] = [
     ("Shift（单击）", "切换中文 / 英文"),
@@ -7425,6 +7482,16 @@ static TSF_REGISTERED: AtomicBool = AtomicBool::new(false);
 static TSF_OP_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static TEST_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static SYNC_OP_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+/// 自动同步：每 5 秒检查一次；本地数据变化后延迟 5 秒同步，另外每 5 分钟检查一次远端
+const AUTO_SYNC_TIMER_ID: usize = 0x5EF0;
+const AUTO_SYNC_TICK_MS: u32 = 5_000;
+const AUTO_SYNC_INTERVAL_MS: i64 = 5 * 60 * 1000;
+const AUTO_SYNC_DEBOUNCE_MS: u64 = 5_000;
+/// 最近一次本地数据变化的时间（单调时钟毫秒，0 = 无待同步变化）
+static AUTO_SYNC_DIRTY_AT_MS: AtomicU64 = AtomicU64::new(0);
+/// 最近一次自动同步失败的时间与连续失败次数（用于 1/2/5/10 分钟退避）
+static AUTO_SYNC_LAST_FAIL_MS: AtomicU64 = AtomicU64::new(0);
+static AUTO_SYNC_FAIL_COUNT: AtomicU64 = AtomicU64::new(0);
 static LEXICON_ENTRY_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// (控件句柄, 所属页, 所属子页签)。子页签 `TAB_ANY` 表示该控件在本页所有子页签下都显示
 static SETTINGS_PAGE_CTRLS: Mutex<Vec<(isize, u8, u8)>> = Mutex::new(Vec::new());
@@ -8594,7 +8661,7 @@ unsafe fn paint_page_sync(hdc: isize, r: &SettingsRes) {
     }
 
     // 卡片 2：同步内容
-    s_card(hdc, 254, 476);
+    s_card(hdc, 254, 498);
     s_text(hdc, r.f_heading, C_TEXT, IN_L, 264, IN_L + 90, 286, "同步内容", T_LINE);
     s_text(
         hdc,
@@ -8609,16 +8676,16 @@ unsafe fn paint_page_sync(hdc: isize, r: &SettingsRes) {
     );
 
     // 卡片 3：操作
-    s_card(hdc, 486, 530);
+    s_card(hdc, 506, 550);
     s_text(
         hdc,
         r.f_small,
         C_MUTED,
         IN_L,
-        494,
+        514,
         IN_R - 240,
-        524,
-        "只在点击按钮时联网；账号与密码仅保存在本机",
+        544,
+        "账号、密码与加密口令仅保存在本机；云端只保存密文，两端口令必须一致",
         T_LINE,
     );
 }
@@ -8695,6 +8762,7 @@ fn is_toggle_id(id: isize) -> bool {
             | ID_CHK_SYNC_PHRASES
             | ID_CHK_SYNC_CLIPBOARD
             | ID_CHK_SYNC_USER_WORDS
+            | ID_CHK_SYNC_AUTO
     )
 }
 
@@ -9176,10 +9244,12 @@ unsafe fn populate_settings_controls(ctrls: &SettingsControls, cfg: &ImePersiste
     set_ctrl_text(ctrls.edt_sync_url, &sc.url);
     set_ctrl_text(ctrls.edt_sync_user, &sc.username);
     set_ctrl_text(ctrls.edt_sync_pass, &sc.password);
+    set_ctrl_text(ctrls.edt_sync_encryption_passphrase, &sc.encryption_passphrase);
     set_toggle(ctrls.chk_sync_settings, sc.sync_settings);
     set_toggle(ctrls.chk_sync_phrases, sc.sync_phrases);
     set_toggle(ctrls.chk_sync_clipboard, sc.sync_clipboard);
     set_toggle(ctrls.chk_sync_user_words, sc.sync_user_words);
+    set_toggle(ctrls.chk_sync_auto, sc.auto_sync);
 }
 
 /// 读取同步页输入框与勾选项，保留 base 中已有的上次同步信息
@@ -9191,10 +9261,12 @@ unsafe fn collect_sync_config(
     cfg.url = get_ctrl_text(ctrls.edt_sync_url).trim().to_string();
     cfg.username = get_ctrl_text(ctrls.edt_sync_user).trim().to_string();
     cfg.password = get_ctrl_text(ctrls.edt_sync_pass);
+    cfg.encryption_passphrase = get_ctrl_text(ctrls.edt_sync_encryption_passphrase);
     cfg.sync_settings = get_toggle(ctrls.chk_sync_settings);
     cfg.sync_phrases = get_toggle(ctrls.chk_sync_phrases);
     cfg.sync_clipboard = get_toggle(ctrls.chk_sync_clipboard);
     cfg.sync_user_words = get_toggle(ctrls.chk_sync_user_words);
+    cfg.auto_sync = get_toggle(ctrls.chk_sync_auto);
     cfg
 }
 
@@ -9208,10 +9280,145 @@ fn sync_status_line() -> String {
             format!("上次同步：{}", cfg.last_result)
         }
     } else if cfg.is_valid() {
-        "点击「测试连接」检查账号，或直接点击「立即同步」。".to_string()
+        if cfg.auto_sync {
+            "自动同步已开启（数据变化或每 5 分钟）；也可点「立即同步」。".to_string()
+        } else {
+            "点击「测试连接」检查账号，或直接点击「立即同步」。".to_string()
+        }
     } else {
         "填写 WebDAV 网址、账号和密码，勾选要同步的数据后点击「立即同步」。".to_string()
     }
+}
+
+/// 标记本地数据有变化：自动同步会在 5 秒防抖后静默执行
+fn mark_auto_sync_dirty() {
+    AUTO_SYNC_DIRTY_AT_MS.store(mono_ms().max(1), Ordering::Relaxed);
+}
+
+/// 把同步结果里的设置与用户词应用到全局状态，返回用于刷新设置页控件的快照
+unsafe fn apply_sync_outcome_global(
+    outcome: &ime_tsf_win::sync::SyncOutcome,
+) -> Option<(SettingsControls, ImePersistentConfig)> {
+    let mut updated: Option<(SettingsControls, ImePersistentConfig)> = None;
+    if let Ok(mut guard) = GLOBAL_STATE.lock() {
+        if let Some(st) = guard.as_mut() {
+            if let Some(settings) = outcome.settings.as_ref() {
+                settings.apply_to(&mut st.persistent_cfg);
+                st.session.apply_persistent_config(&st.persistent_cfg);
+                if let Err(e) = sync_nova_generator(st) {
+                    eprintln!("[nova] 同步后重建 Nova 调度器失败：{e}");
+                }
+                refresh_builtin_tier_state(&st.persistent_cfg);
+                let _ = st.persistent_cfg.save();
+            }
+            if !outcome.user_words_remove.is_empty() || !outcome.user_words_add.is_empty() {
+                for (code, text) in &outcome.user_words_remove {
+                    let _ = st.session.core.forget_user_word(code, text);
+                }
+                for (code, text) in &outcome.user_words_add {
+                    let _ = st.session.core.add_user_word(code, text);
+                }
+                st.session.core.flush_user_dict();
+            }
+            updated = Some((st.settings_ctrls, st.persistent_cfg.clone()));
+        }
+    }
+    updated
+}
+
+/// 自动同步定时检查：配置有效且开启自动同步时，按「数据变化防抖 / 5 分钟周期 / 失败退避」触发后台同步
+unsafe fn auto_sync_tick() {
+    if SYNC_OP_IN_PROGRESS.load(Ordering::SeqCst) {
+        return;
+    }
+    let cfg = ime_tsf_win::sync::SyncConfig::load();
+    if !cfg.auto_sync || !cfg.is_valid() || !cfg.has_any_category() {
+        return;
+    }
+    let now_mono = mono_ms();
+    let dirty_at = AUTO_SYNC_DIRTY_AT_MS.load(Ordering::Relaxed);
+    let dirty_due = dirty_at != 0 && now_mono.saturating_sub(dirty_at) >= AUTO_SYNC_DEBOUNCE_MS;
+    let now_wall = now_wall_ms();
+    let periodic_due =
+        cfg.last_sync_at <= 0 || now_wall.saturating_sub(cfg.last_sync_at) >= AUTO_SYNC_INTERVAL_MS;
+    if !dirty_due && !periodic_due {
+        return;
+    }
+    let fails = AUTO_SYNC_FAIL_COUNT.load(Ordering::Relaxed);
+    if fails > 0 {
+        let backoff = match fails {
+            1 => 60_000,
+            2 => 120_000,
+            3 => 300_000,
+            _ => 600_000,
+        };
+        if now_mono.saturating_sub(AUTO_SYNC_LAST_FAIL_MS.load(Ordering::Relaxed)) < backoff {
+            return;
+        }
+    }
+    if SYNC_OP_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    AUTO_SYNC_DIRTY_AT_MS.store(0, Ordering::Relaxed);
+    let (persistent, words, hwnd_settings) = match GLOBAL_STATE.lock() {
+        Ok(g) => match g.as_ref() {
+            Some(st) => (
+                st.persistent_cfg.clone(),
+                st.session
+                    .core
+                    .list_user_words()
+                    .into_iter()
+                    .map(|(c, t, _)| (c, t))
+                    .collect::<Vec<_>>(),
+                st.hwnd_settings,
+            ),
+            None => (ImePersistentConfig::default(), Vec::new(), 0),
+        },
+        Err(_) => (ImePersistentConfig::default(), Vec::new(), 0),
+    };
+    std::thread::spawn(move || unsafe {
+        let res = ime_tsf_win::sync::sync(&cfg, &persistent, &words);
+        SYNC_OP_IN_PROGRESS.store(false, Ordering::SeqCst);
+        match res {
+            Ok(outcome) => {
+                AUTO_SYNC_FAIL_COUNT.store(0, Ordering::Relaxed);
+                AUTO_SYNC_LAST_FAIL_MS.store(0, Ordering::Relaxed);
+                let _ = apply_sync_outcome_global(&outcome);
+                let mut final_cfg = ime_tsf_win::sync::SyncConfig::load();
+                final_cfg.last_sync_at = now_wall_ms();
+                final_cfg.last_result = outcome.summary.clone();
+                let _ = final_cfg.save();
+                if hwnd_settings != 0 {
+                    if IsWindowVisible(hwnd_settings) != 0
+                        && SETTINGS_PAGE.load(Ordering::Relaxed) == PAGE_SYNC as usize
+                    {
+                        let ctrls = settings_ctrls_snapshot();
+                        set_ctrl_text(ctrls.lbl_status, &format!("自动{}", outcome.summary));
+                    }
+                    PostMessageW(hwnd_settings, WM_APP_SETTINGS_REFRESH, 0, 0);
+                }
+                sync_ui_windows();
+                let panel = PANEL_HWND.load(Ordering::Relaxed);
+                if panel != 0 {
+                    PostMessageW(panel, WM_APP_PANEL_REFRESH, 0, 0);
+                }
+            }
+            Err(e) => {
+                AUTO_SYNC_FAIL_COUNT.fetch_add(1, Ordering::Relaxed);
+                AUTO_SYNC_LAST_FAIL_MS.store(mono_ms().max(1), Ordering::Relaxed);
+                let mut final_cfg = ime_tsf_win::sync::SyncConfig::load();
+                final_cfg.last_result = format!("同步失败：{e}");
+                let _ = final_cfg.save();
+                if hwnd_settings != 0
+                    && IsWindowVisible(hwnd_settings) != 0
+                    && SETTINGS_PAGE.load(Ordering::Relaxed) == PAGE_SYNC as usize
+                {
+                    let ctrls = settings_ctrls_snapshot();
+                    set_ctrl_text(ctrls.lbl_status, &format!("自动同步失败：{e}"));
+                }
+            }
+        }
+    });
 }
 
 unsafe fn read_settings_controls_into_cfg(ctrls: &SettingsControls, cfg: &mut ImePersistentConfig) {
@@ -10217,44 +10424,58 @@ unsafe extern "system" fn wnd_proc_settings(
             let edt_sync_url = sync_edit(SYNC_ROWS[0].1, ID_EDT_SYNC_URL, 0);
             let edt_sync_user = sync_edit(SYNC_ROWS[1].1, ID_EDT_SYNC_USER, 0);
             let edt_sync_pass = sync_edit(SYNC_ROWS[2].1, ID_EDT_SYNC_PASS, ES_PASSWORD);
+            let edt_sync_encryption_passphrase = sync_edit(
+                SYNC_ROWS[3].1,
+                ID_EDT_SYNC_ENCRYPTION_PASSPHRASE,
+                ES_PASSWORD,
+            );
             let chk_sync_settings = btn(
                 "同步设置\n双拼方案、模糊音、候选排列与外观等输入设置（不含 API Key）",
                 IN_L,
-                294,
+                292,
                 IN_R - IN_L,
-                44,
+                38,
                 ID_CHK_SYNC_SETTINGS,
                 PAGE_SYNC,
             );
             let chk_sync_phrases = btn(
                 "同步常用语\n与 iOS 键盘共享常用语，最多 200 条",
                 IN_L,
-                338,
+                332,
                 IN_R - IN_L,
-                44,
+                38,
                 ID_CHK_SYNC_PHRASES,
                 PAGE_SYNC,
             );
             let chk_sync_clipboard = btn(
                 "同步剪贴板\n与 iOS 键盘共享剪贴板记录，最多 60 条",
                 IN_L,
-                382,
+                372,
                 IN_R - IN_L,
-                44,
+                38,
                 ID_CHK_SYNC_CLIPBOARD,
                 PAGE_SYNC,
             );
             let chk_sync_user_words = btn(
                 "同步用户词\n手动添加的个人词条，在 Windows 与 iOS 间保持一致",
                 IN_L,
-                426,
+                412,
                 IN_R - IN_L,
-                44,
+                38,
                 ID_CHK_SYNC_USER_WORDS,
                 PAGE_SYNC,
             );
-            btn("测试连接", IN_R - 232, 493, 112, 32, ID_BTN_SYNC_TEST, PAGE_SYNC);
-            btn("立即同步", IN_R - 112, 493, 112, 32, ID_BTN_SYNC_NOW, PAGE_SYNC);
+            let chk_sync_auto = btn(
+                "自动同步\n数据变化后自动同步，并每 5 分钟检查一次（后台静默执行）",
+                IN_L,
+                452,
+                IN_R - IN_L,
+                40,
+                ID_CHK_SYNC_AUTO,
+                PAGE_SYNC,
+            );
+            btn("测试连接", IN_R - 232, 512, 112, 32, ID_BTN_SYNC_TEST, PAGE_SYNC);
+            btn("立即同步", IN_R - 112, 512, 112, 32, ID_BTN_SYNC_NOW, PAGE_SYNC);
 
             // ---- 底栏（所有页面共享） ----
             let lbl_status = mk(
@@ -10296,10 +10517,12 @@ unsafe extern "system" fn wnd_proc_settings(
                 edt_sync_url,
                 edt_sync_user,
                 edt_sync_pass,
+                edt_sync_encryption_passphrase,
                 chk_sync_settings,
                 chk_sync_phrases,
                 chk_sync_clipboard,
                 chk_sync_user_words,
+                chk_sync_auto,
             };
 
             let mut init_cfg = ImePersistentConfig::default();
@@ -10422,6 +10645,7 @@ unsafe extern "system" fn wnd_proc_settings(
                     | ID_EDT_SYNC_URL
                     | ID_EDT_SYNC_USER
                     | ID_EDT_SYNC_PASS
+                    | ID_EDT_SYNC_ENCRYPTION_PASSPHRASE
             ) {
                 if notify_code == EN_SETFOCUS {
                     FOCUSED_EDIT.store(id, Ordering::Relaxed);
@@ -10894,7 +11118,7 @@ unsafe extern "system" fn wnd_proc_settings(
                         SYNC_OP_IN_PROGRESS.store(false, Ordering::SeqCst);
                         set_ctrl_text(
                             ctrls.lbl_status,
-                            "请先填写正确的 WebDAV 网址（以 http:// 或 https:// 开头）和账号。",
+                            "请填写 https WebDAV 网址、账号和同步加密口令。",
                         );
                         return 0;
                     }
@@ -10905,7 +11129,7 @@ unsafe extern "system" fn wnd_proc_settings(
                         match res {
                             Ok(()) => set_ctrl_text(
                                 ctrls.lbl_status,
-                                "连接成功，WebDAV 账号可用，可以点击「立即同步」。",
+                                "连接成功，账号可用且同步加密口令已验证，可以点击「立即同步」。",
                             ),
                             Err(e) => set_ctrl_text(ctrls.lbl_status, &format!("连接失败：{e}")),
                         }
@@ -10927,7 +11151,7 @@ unsafe extern "system" fn wnd_proc_settings(
                         SYNC_OP_IN_PROGRESS.store(false, Ordering::SeqCst);
                         set_ctrl_text(
                             ctrls.lbl_status,
-                            "请先填写正确的 WebDAV 网址（以 http:// 或 https:// 开头）和账号。",
+                            "请填写 https WebDAV 网址、账号和同步加密口令。",
                         );
                         return 0;
                     }
@@ -10958,37 +11182,12 @@ unsafe extern "system" fn wnd_proc_settings(
                         SYNC_OP_IN_PROGRESS.store(false, Ordering::SeqCst);
                         match res {
                             Ok(outcome) => {
-                                let mut updated: Option<(SettingsControls, ImePersistentConfig)> = None;
-                                if let Ok(mut guard) = GLOBAL_STATE.lock() {
-                                    if let Some(st) = guard.as_mut() {
-                                        if let Some(settings) = outcome.settings.as_ref() {
-                                            settings.apply_to(&mut st.persistent_cfg);
-                                            st.session.apply_persistent_config(&st.persistent_cfg);
-                                            if let Err(e) = sync_nova_generator(st) {
-                                                eprintln!("[nova] 同步后重建 Nova 调度器失败：{e}");
-                                            }
-                                            refresh_builtin_tier_state(&st.persistent_cfg);
-                                            let _ = st.persistent_cfg.save();
-                                        }
-                                        if !outcome.user_words_remove.is_empty()
-                                            || !outcome.user_words_add.is_empty()
-                                        {
-                                            for (code, text) in &outcome.user_words_remove {
-                                                let _ = st.session.core.forget_user_word(code, text);
-                                            }
-                                            for (code, text) in &outcome.user_words_add {
-                                                let _ = st.session.core.add_user_word(code, text);
-                                            }
-                                            st.session.core.flush_user_dict();
-                                        }
-                                        updated = Some((st.settings_ctrls, st.persistent_cfg.clone()));
-                                    }
-                                }
+                                AUTO_SYNC_DIRTY_AT_MS.store(0, Ordering::Relaxed);
+                                AUTO_SYNC_FAIL_COUNT.store(0, Ordering::Relaxed);
+                                AUTO_SYNC_LAST_FAIL_MS.store(0, Ordering::Relaxed);
+                                let updated = apply_sync_outcome_global(&outcome);
                                 let mut final_cfg = ime_tsf_win::sync::SyncConfig::load();
-                                final_cfg.last_sync_at = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_millis() as i64)
-                                    .unwrap_or(0);
+                                final_cfg.last_sync_at = now_wall_ms();
                                 final_cfg.last_result = outcome.summary.clone();
                                 let _ = final_cfg.save();
                                 if let Some((ctrls_after, cfg_after)) = updated {
@@ -11003,6 +11202,8 @@ unsafe extern "system" fn wnd_proc_settings(
                                 }
                             }
                             Err(e) => {
+                                AUTO_SYNC_FAIL_COUNT.fetch_add(1, Ordering::Relaxed);
+                                AUTO_SYNC_LAST_FAIL_MS.store(mono_ms().max(1), Ordering::Relaxed);
                                 let mut final_cfg = ime_tsf_win::sync::SyncConfig::load();
                                 final_cfg.last_result = format!("同步失败：{e}");
                                 let _ = final_cfg.save();
@@ -11178,6 +11379,8 @@ unsafe extern "system" fn wnd_proc_settings(
                     let sync_cfg = collect_sync_config(&ctrls, &sync_base);
                     if let Err(e) = sync_cfg.save() {
                         set_ctrl_text(ctrls.lbl_status, &format!("同步配置保存失败：{e}"));
+                    } else {
+                        mark_auto_sync_dirty();
                     }
                     sync_ui_windows();
                 }
@@ -12172,6 +12375,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         update_status_bar_visibility(hwnd_status);
         arm_status_autohide(hwnd_status, init_status_pos);
         SetTimer(hwnd_status, STATUS_VIS_TIMER_ID, 250, null());
+        SetTimer(hwnd_status, AUTO_SYNC_TIMER_ID, AUTO_SYNC_TICK_MS, null());
         spawn_tsf_ipc_server(hwnd_cand);
         if args.iter().any(|a| a == "--open-settings") {
             show_settings_window();
