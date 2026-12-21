@@ -2,6 +2,9 @@ import UIKit
 
 protocol CandidateBarDelegate: AnyObject {
     func candidateBar(_ bar: CandidateBarView, didSelect index: Int)
+    /// 点常显备选：一次上屏，candidateIndex 是该候选在候选栏里的下标
+    func candidateBar(_ bar: CandidateBarView, didPickAlternative alternativeIndex: Int,
+                      forCandidate candidateIndex: Int)
     /// 长按候选：控制器震动一下并判断该词能否删（只有个人记忆可删）。
     /// 返回 true 才在候选项下方弹「删除」按钮让用户确认；系统词库词返回 false，只震动不弹。
     func candidateBar(_ bar: CandidateBarView, didLongPress index: Int) -> Bool
@@ -25,6 +28,7 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
     private let summaryLabel = UILabel()
     private var cells: [CandidateCell] = []
     private var candidates: [IMECandidate] = []
+    private var alternatives: [[IMECandidateAlternative]] = []
     private var hasMore = false
     private var landscape = false
     private var requestedMore = false
@@ -93,13 +97,17 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
     }
 
     /// 显示候选。列表没变就什么都不做；第一项变了（新输入）就滚回开头
-    func show(_ newCandidates: [IMECandidate], hasMore newHasMore: Bool, landscape newLandscape: Bool) {
+    func show(_ newCandidates: [IMECandidate],
+              alternatives newAlternatives: [[IMECandidateAlternative]] = [],
+              hasMore newHasMore: Bool, landscape newLandscape: Bool) {
         hasMore = newHasMore
         requestedMore = false
-        guard newCandidates != candidates || newLandscape != landscape else { return }
+        guard newCandidates != candidates || newAlternatives != alternatives
+                || newLandscape != landscape else { return }
         hideDeleteButton()
         let restart = newCandidates.first != candidates.first || newCandidates.count < candidates.count
         candidates = newCandidates
+        alternatives = newAlternatives
         landscape = newLandscape
         expandButton.isHidden = newCandidates.isEmpty
         expandSeparator.isHidden = newCandidates.isEmpty
@@ -143,9 +151,18 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
                 continue
             }
             let isFirst = i == 0
-            let width = CandidateCell.width(for: candidates[i], isFirst: isFirst, landscape: landscape)
+            let alts = alternatives.indices.contains(i) ? alternatives[i] : []
+            let width = CandidateCell.width(
+                for: candidates[i], isFirst: isFirst, landscape: landscape, alternatives: alts)
             cell.isHidden = false
-            cell.configure(candidates[i], index: i, isFirst: isFirst, landscape: landscape)
+            cell.configure(
+                candidates[i], index: i, isFirst: isFirst, landscape: landscape,
+                alternatives: alts,
+                onAlternative: { [weak self] altIndex in
+                    guard let self else { return }
+                    self.delegate?.candidateBar(
+                        self, didPickAlternative: altIndex, forCandidate: i)
+                })
             cell.frame = CGRect(x: x, y: 0, width: width, height: height)
             x += width
         }

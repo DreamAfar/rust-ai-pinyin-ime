@@ -12,6 +12,8 @@ enum QuickSettingsToggle: CaseIterable {
     case keyPreview
     /// 候选样式：经典候选栏 / 星语整句词块，点一下循环切换
     case candidateStyle
+    /// 短词备选常显：关掉后恢复原来的候选栏，点候选再按空格
+    case inlineAlternatives
     /// 音节栏显示拼音编码（关掉是显示输入编码）。只在双拼下显示，全拼下两者相同
     case syllablePinyin
     /// 空格弧形上滑扇形菜单
@@ -359,6 +361,8 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
                   icon: s.candidateStyle.icon,
                   title: s.candidateStyle.title,
                   isOn: s.candidateStyle == .nova, dimmed: false, compact: compact)
+        configure(.toggle(.inlineAlternatives), icon: "list.bullet", title: "短词备选",
+                  isOn: s.inlineAlternatives, dimmed: false, compact: compact)
         // 音节栏显示：标题直接写当前显示的是「输入编码」还是「拼音编码」。
         // 全拼下两者内容一样，这一格由 currentItems() 直接不显示；
         // 双拼下才会看到 `li ua xb qu` ↔ `li sha xin qu` 的区别。
@@ -537,7 +541,9 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
             items.append(contentsOf: [.restartModel, .novaTreeCap])
         }
         // 候选样式紧跟方案：打字时最常想切的就是它，别埋到第二页去
-        items.append(contentsOf: [.scheme, .letterSwipe, .keyboardLayout, .toggle(.candidateStyle), .toggle(.splitKeyboard)])
+        items.append(contentsOf: [.scheme, .letterSwipe, .keyboardLayout,
+                                  .toggle(.candidateStyle), .toggle(.inlineAlternatives),
+                                  .toggle(.splitKeyboard)])
         // 「输入编码 / 拼音编码」只在双拼下有区别：全拼本来敲的就是完整拼音，放这格只会误导。
         if state.settings.shuangpin != .none {
             items.append(.toggle(.syllablePinyin))

@@ -3,20 +3,23 @@ import UIKit
 protocol UserWordPanelDelegate: AnyObject {
     /// 点了一条词条：把词上屏
     func userWordPanel(_ panel: UserWordPanelView, didSelect word: IMEUserWord)
-    /// 左滑里的删除（面板已经做过「再点一次」确认）
+    /// 左滑露出的删除按钮（按钮已做过「再点一次」确认）
     func userWordPanel(_ panel: UserWordPanelView, didDelete word: IMEUserWord)
     /// 点了页脚的新增
     func userWordPanelDidTapAdd(_ panel: UserWordPanelView)
     /// 点了页脚的「完成」：收起面板回键盘
     func userWordPanelDidTapClose(_ panel: UserWordPanelView)
+    /// 在底部页脚上滑：收起面板（和剪贴板、常用语一致）
+    func userWordPanelDidRequestDismiss(_ panel: UserWordPanelView)
     func userWordPanelDidTouchDown(_ panel: UserWordPanelView)
 }
 
 /// 个人词条面板：只占按键区（工具栏留在上面），列出**手动添加**的词条，上下滚动浏览。
 ///
-/// 和常用语面板同一套交互：行上不放常驻按钮，删除收进系统左滑操作、点两次才真删
-/// （键盘里弹不出确认框，误删没法撤销）。落盘由引擎的 `remove_user_word` 负责，面板不碰文件。
-final class UserWordPanelView: UIView, UITableViewDataSource, UITableViewDelegate {
+/// 和常用语面板同一套交互：行上不放常驻按钮，左滑一次露出删除；
+/// 点一次变「确认删除」、再点才真删（键盘里弹不出确认框，误删没法撤销）。
+/// 落盘由引擎的 `remove_user_word` 负责，面板不碰文件。
+final class UserWordPanelView: UIView, UITableViewDataSource, UITableViewDelegate, UIGestureRecognizerDelegate {
     struct State: Equatable {
         var words: [IMEUserWord] = []
         var landscape = false
@@ -36,15 +39,13 @@ final class UserWordPanelView: UIView, UITableViewDataSource, UITableViewDelegat
 
     private let footer = UIView()
     private let footerTopLine = UIView()
+    /// 页脚中间的小横条（视觉提示：这里可以上滑收起）。本身不吃触摸，上滑由 footer 上的 pan 统一处理。
+    private let dismissGrabber = UIView()
     private let closeButton = UIButton(type: .system)
     private let countLabel = UILabel()
     private let addButton = UIButton(type: .system)
 
     private var state = State()
-
-    /// 点了第一次「删除」的词条（`code\ttext`）：3 秒内再点一次「确认删除」才真删
-    private var pendingDeleteKey: String?
-    private var pendingDeleteWork: DispatchWorkItem?
 
     private static let portraitRowHeight: CGFloat = 48
     private static let landscapeRowHeight: CGFloat = 42
@@ -85,6 +86,18 @@ final class UserWordPanelView: UIView, UITableViewDataSource, UITableViewDelegat
         footerTopLine.backgroundColor = KeyboardTheme.separator
         footer.addSubview(footerTopLine)
 
+        // 页脚上滑收起：整条页脚都能起手，和「完成 / 新增」按钮的 tap 不冲突（方向不同）
+        let dismissPan = UIPanGestureRecognizer(
+            target: self, action: #selector(handleFooterPan(_:)))
+        dismissPan.delegate = self
+        // 不吞掉「完成 / 新增」按钮的 tap
+        dismissPan.cancelsTouchesInView = false
+        footer.addGestureRecognizer(dismissPan)
+
+        dismissGrabber.backgroundColor = KeyboardTheme.separator
+        dismissGrabber.isUserInteractionEnabled = false
+        footer.addSubview(dismissGrabber)
+
         countLabel.font = .systemFont(ofSize: 12)
         countLabel.textColor = KeyboardTheme.secondaryText
         footer.addSubview(countLabel)
@@ -96,7 +109,6 @@ final class UserWordPanelView: UIView, UITableViewDataSource, UITableViewDelegat
         closeButton.accessibilityLabel = "收起词条管理"
         closeButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
-            self.clearPendingDelete(refresh: true)
             self.delegate?.userWordPanelDidTouchDown(self)
             self.delegate?.userWordPanelDidTapClose(self)
         }, for: .touchUpInside)
@@ -110,7 +122,6 @@ final class UserWordPanelView: UIView, UITableViewDataSource, UITableViewDelegat
         addButton.accessibilityLabel = "新增词条"
         addButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
-            self.clearPendingDelete(refresh: true)
             self.delegate?.userWordPanelDidTouchDown(self)
             self.delegate?.userWordPanelDidTapAdd(self)
         }, for: .touchUpInside)
@@ -121,24 +132,13 @@ final class UserWordPanelView: UIView, UITableViewDataSource, UITableViewDelegat
         fatalError("init(coder:) has not been implemented")
     }
 
-    deinit { pendingDeleteWork?.cancel() }
-
     // MARK: - 内容
 
     func apply(_ newState: State) {
         guard newState != state else { return }
         state = newState
-        if let pending = pendingDeleteKey,
-            !newState.words.contains(where: { Self.key(for: $0) == pending })
-        {
-            clearPendingDelete(refresh: false)
-        }
         setNeedsLayout()
         tableView.reloadData()
-    }
-
-    private static func key(for word: IMEUserWord) -> String {
-        "\(word.code)\t\(word.text)"
     }
 
     private var rowHeight: CGFloat {
@@ -178,44 +178,37 @@ final class UserWordPanelView: UIView, UITableViewDataSource, UITableViewDelegat
         addButton.frame = CGRect(
             x: bounds.width - side - 64, y: 0, width: 64, height: footerHeight)
         countLabel.text = "共 \(state.words.count) 条"
+
+        // 小横条放在页脚正中（「完成」和「新增」之间），和上滑热点同一块区域
+        let grabberWidth: CGFloat = 44
+        let grabberHeight = max(3, 1 / max(1, traitCollection.displayScale) * 3)
+        dismissGrabber.frame = CGRect(
+            x: (bounds.width - grabberWidth) / 2,
+            y: (footerHeight - grabberHeight) / 2,
+            width: grabberWidth, height: grabberHeight)
+        dismissGrabber.layer.cornerRadius = grabberHeight / 2
     }
 
-    // MARK: - 删除二次确认
+    // MARK: - 页脚上滑收起
 
-    private func confirmDelete(_ key: String) -> Bool {
-        if pendingDeleteKey == key {
-            clearPendingDelete(refresh: true)
-            return true
-        }
-        pendingDeleteKey = key
-        pendingDeleteWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.pendingDeleteKey = nil
-            self.pendingDeleteWork = nil
-            self.refreshConfirmationUI()
-        }
-        pendingDeleteWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
-        refreshConfirmationUI()
-        return false
+    /// 上滑超过阈值就收起面板；点「完成 / 新增」和横滑都不会触发。
+    @objc private func handleFooterPan(_ gesture: UIPanGestureRecognizer) {
+        guard gesture.state == .ended || gesture.state == .changed else { return }
+        let translation = gesture.translation(in: footer)
+        guard translation.y <= -Self.dismissPanThreshold else { return }
+        guard !dismissPanFired else { return }
+        dismissPanFired = true
+        delegate?.userWordPanelDidTouchDown(self)
+        delegate?.userWordPanelDidRequestDismiss(self)
     }
 
-    private func clearPendingDelete(refresh: Bool) {
-        pendingDeleteWork?.cancel()
-        pendingDeleteWork = nil
-        let hadPending = pendingDeleteKey != nil
-        pendingDeleteKey = nil
-        if refresh, hadPending { refreshConfirmationUI() }
-    }
+    private var dismissPanFired = false
+    private static let dismissPanThreshold: CGFloat = 18
 
-    private func refreshConfirmationUI() {
-        for indexPath in tableView.indexPathsForVisibleRows ?? [] {
-            guard let cell = tableView.cellForRow(at: indexPath) as? UserWordCell,
-                state.words.indices.contains(indexPath.row) else { continue }
-            let word = state.words[indexPath.row]
-            cell.setConfirmingDelete(pendingDeleteKey == Self.key(for: word))
-        }
+    /// 新手势开始时重置触发标记；方向由位移判断（慢速上滑也要能触发）
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        dismissPanFired = false
+        return true
     }
 
     // MARK: - UITableViewDataSource
@@ -234,16 +227,13 @@ final class UserWordPanelView: UIView, UITableViewDataSource, UITableViewDelegat
             word,
             landscape: state.landscape,
             sideInset: sideInset,
-            confirmingDelete: pendingDeleteKey == Self.key(for: word),
             onTap: { [weak self] in
                 guard let self else { return }
-                self.clearPendingDelete(refresh: true)
                 self.delegate?.userWordPanelDidTouchDown(self)
                 self.delegate?.userWordPanel(self, didSelect: word)
             },
             onDelete: { [weak self] in
                 guard let self else { return }
-                self.clearPendingDelete(refresh: true)
                 self.delegate?.userWordPanelDidTouchDown(self)
                 self.delegate?.userWordPanel(self, didDelete: word)
             })
@@ -256,36 +246,6 @@ final class UserWordPanelView: UIView, UITableViewDataSource, UITableViewDelegat
         rowHeight
     }
 
-    func tableView(
-        _ tableView: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath
-    ) -> UISwipeActionsConfiguration? {
-        guard state.words.indices.contains(indexPath.row) else { return nil }
-        let word = state.words[indexPath.row]
-        let key = Self.key(for: word)
-
-        let deleteAction = UIContextualAction(
-            style: .destructive, title: pendingDeleteKey == key ? "确认删除" : "删除"
-        ) { [weak self] _, _, completion in
-            guard let self else {
-                completion(false)
-                return
-            }
-            self.delegate?.userWordPanelDidTouchDown(self)
-            if self.confirmDelete(key) {
-                self.delegate?.userWordPanel(self, didDelete: word)
-                completion(true)
-            } else {
-                // 第一次点只进入待确认状态：收回去，3 秒内再左滑点「确认删除」才真删
-                completion(false)
-            }
-        }
-        deleteAction.image = KeyboardSymbolCache.image(named: "trash", pointSize: 17, weight: .medium)
-        deleteAction.backgroundColor = .systemRed
-
-        let configuration = UISwipeActionsConfiguration(actions: [deleteAction])
-        configuration.performsFirstActionWithFullSwipe = false
-        return configuration
-    }
 }
 
 /// 一行词条：主行是词本身（保留大小写），副行是编码。
@@ -295,11 +255,9 @@ final class UserWordCell: UITableViewCell {
     private let card = SwipeCardView()
     private let titleLabel = UILabel()
     private let subtitleLabel = UILabel()
-    private let confirmLabel = UILabel()
+    private let reveal = SwipeRevealHelper()
 
-    private var onTap: (() -> Void)?
     private var onDelete: (() -> Void)?
-    private var isConfirming = false
 
     var sideInset: CGFloat = 0 {
         didSet { if sideInset != oldValue { setNeedsLayout() } }
@@ -311,7 +269,9 @@ final class UserWordCell: UITableViewCell {
         backgroundColor = .clear
         contentView.backgroundColor = .clear
 
-        card.onTap = { [weak self] in self?.onTap?() }
+        reveal.install(contentView: contentView, card: card)
+        reveal.onStateChanged = { [weak self] in self?.setNeedsLayout() }
+        card.onTap = { [weak self] in self?.reveal.handleCardTap() }
         contentView.addSubview(card)
 
         titleLabel.numberOfLines = 1
@@ -324,13 +284,6 @@ final class UserWordCell: UITableViewCell {
         subtitleLabel.textColor = KeyboardTheme.secondaryText
         card.addSubview(subtitleLabel)
 
-        confirmLabel.text = "再左滑确认删除"
-        confirmLabel.font = .systemFont(ofSize: 10.5, weight: .medium)
-        confirmLabel.textColor = .systemRed
-        confirmLabel.textAlignment = .right
-        confirmLabel.isHidden = true
-        card.addSubview(confirmLabel)
-
         isAccessibilityElement = true
         accessibilityTraits = .button
     }
@@ -341,7 +294,9 @@ final class UserWordCell: UITableViewCell {
 
     override func prepareForReuse() {
         super.prepareForReuse()
-        onTap = nil
+        reveal.close()
+        reveal.apply(actions: [])
+        reveal.onCardTap = nil
         onDelete = nil
     }
 
@@ -349,60 +304,46 @@ final class UserWordCell: UITableViewCell {
         _ word: IMEUserWord,
         landscape: Bool,
         sideInset: CGFloat,
-        confirmingDelete: Bool,
         onTap: @escaping () -> Void,
         onDelete: @escaping () -> Void
     ) {
         self.sideInset = sideInset
-        self.onTap = onTap
         self.onDelete = onDelete
+        reveal.onCardTap = onTap
+        reveal.apply(actions: [
+            RevealAction(title: "删除", confirmedTitle: "确认删除", isDestructive: true, width: 76) {
+                onDelete()
+            },
+        ])
 
         titleLabel.text = word.text
         titleLabel.font = .systemFont(ofSize: landscape ? 13 : 14, weight: .medium)
         subtitleLabel.text = "编码 \(word.code)"
         subtitleLabel.font = .systemFont(ofSize: landscape ? 10.5 : 11)
         accessibilityLabel = "\(word.text)，编码 \(word.code)"
-        accessibilityHint = "点按插入。左滑可以删除"
+        accessibilityHint = "点按插入。左滑露出删除按钮"
         accessibilityCustomActions = [
             UIAccessibilityCustomAction(name: "删除") { [weak self] _ in
                 self?.onDelete?()
                 return true
             }
         ]
-        isConfirming = confirmingDelete
-        applyColors()
         setNeedsLayout()
-    }
-
-    /// 删除待确认态：卡片换浅红底、右侧换成红字提示
-    func setConfirmingDelete(_ confirming: Bool) {
-        guard isConfirming != confirming else { return }
-        isConfirming = confirming
-        applyColors()
-        setNeedsLayout()
-    }
-
-    private func applyColors() {
-        card.normalColor = isConfirming ? KeyboardTheme.destructiveSoft : KeyboardTheme.panelCard
-        confirmLabel.isHidden = !isConfirming
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         let side = sideInset
         let box = contentView.bounds
-        card.frame = CGRect(
+        let baseFrame = CGRect(
             x: side, y: 0,
             width: max(0, box.width - side * 2), height: max(0, box.height - 6))
+        card.frame = reveal.layout(cardFrame: baseFrame, contentWidth: box.width, sideInset: side)
 
         let width = card.bounds.width
         let height = card.bounds.height
         let padX: CGFloat = 12
-        let confirmWidth: CGFloat = isConfirming ? 84 : 0
-        confirmLabel.frame = CGRect(
-            x: width - padX - confirmWidth, y: 0, width: confirmWidth, height: height)
-        let trailingGap: CGFloat = isConfirming ? 6 : 0
-        let textWidth = max(0, width - padX * 2 - trailingGap - confirmWidth)
+        let textWidth = max(0, width - padX * 2)
         let titleHeight = ceil(titleLabel.font.lineHeight)
         let subtitleHeight = ceil(subtitleLabel.font.lineHeight)
         let total = titleHeight + subtitleHeight

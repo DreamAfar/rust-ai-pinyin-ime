@@ -59,6 +59,13 @@
 - Swift 键盘扩展、按键布局/手势/候选栏/预编辑栏/快捷设置/滑动与扇形菜单/同步页面、主 App 设置页、语音辅助（`Auxiliary/`）。
 - 通过 `ime-ffi` 的 C ABI 访问引擎（`Keyboard/Engine/RustEngine.swift`、`EngineFactory.swift`）。
 - 资源与沙盒约束：**自签名安装的键盘扩展没有 App Group 共享目录权限**，键盘运行所需的模型（gguf）、charmap、词库、动态框架必须内置在 `AIPinyinKeyboard.appex` 自己的 bundle 中；只有主 App 设置页可以依赖主 App 沙盒。
+- **破坏性操作的统一交互约定**（剪贴板 / 常用语 / 词条管理，后续类似操作照此实现）：
+  - 左滑**一次**露出按钮，按钮常驻，不再要求二次左滑；
+  - 点「删除」后按钮原地变「确认删除」，**再点一次**才真正执行；
+  - 点卡片、右滑或别处左滑会收起按钮并作废待确认态；
+  - 复用 `Keyboard/UI/SwipeRevealHelper.swift` 与 `RevealAction`，不要各面板各写一套；VoiceOver 自定义动作仍可直接执行（读屏本身已是两步）。
+- **短词常显备选**：候选为 1–4 字、且候选数/备选数为 2–3 时，候选栏一屏放得下，直接常显备选并用分隔符 `｜` 隔开；点备选一次上屏（`InputController.pickNovaChoiceAndCommit`）。首选文字用 `keyText`，分隔符号用 `secondaryText`，备选文字用 `keyText` 配浅色卡片底，和电脑端「正文主色、编号/背景灰」一致。快捷设置「短词备选」磁贴（`IMESettings.inlineAlternatives`，默认开）可整体关闭，关闭后回到原候选栏。
+- **星语词块宽度**：词块与备选按钮统一走 `NovaChipMetrics.width`，宽度由文字/百分比的实际宽度 + 左右各 5pt 决定，最小宽只用于防空文本塌缩。不要给单字再套一个大的最小宽度，否则单字会比两字词组显出明显更宽的左右留白。
 
 ### 3.2 Windows（`crates/ime-tsf-win`）
 - TSF COM 外壳（`tsf_com.rs`）、overlay 协议（`inproc_ui.rs`、`WM_APP_TSF_OVERLAY_*`、`UI_PROTOCOL_VERSION`）。
@@ -237,5 +244,5 @@ NOVA 的 `crates/ime-tsf-win` 对共享 crate 只有以下 4 处缺口，已在�
 - 会话与配置：`crates/ime-session/src/lib.rs`、`punctuation.rs`
 - AI 编排：`crates/ime-ai/src/lib.rs`、`inprocess.rs`、`local_engine.rs`、`openai_client.rs`、`lm_text.rs`、`pinyin_mask.rs`
 - Nova / tree_lm：`crates/ime-ai/src/nova.rs`、`managed_llm.rs`、`crates/ime-llm/src/nova_tree_scorer.rs`、`nova_scorer.rs`、`llama.rs`、`crates/ime-llm/shim/nova_tree_shim.*`、`shim/vendor/tree_lm.h`
-- iOS 入口：`platforms/ios/Keyboard/Engine/{RustEngine,EngineFactory}.swift`、`Keyboard/AI/AIController.swift`、`Shared/IMESettings.swift`、`Keyboard/Sync/SyncEngine.swift`
+- iOS 入口：`platforms/ios/Keyboard/Engine/{RustEngine,EngineFactory}.swift`、`Keyboard/AI/AIController.swift`、`Shared/IMESettings.swift`、`Keyboard/Sync/SyncEngine.swift`、`Keyboard/UI/SwipeRevealHelper.swift`
 - Windows 入口：`crates/ime-tsf-win/src/lib.rs`、`tsf_com.rs`、`cand_ui.rs`、`cand_theme.rs`、`inproc_ui.rs`、`sync.rs`、`src/bin/ime_global_service.rs`

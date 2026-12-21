@@ -2,8 +2,8 @@ import UIKit
 
 /// 列表行里的圆角卡片：负责按下高亮与点按回调。
 ///
-/// 剪贴板与常用语面板改成系统 `UITableView` 的左滑操作（`UISwipeActionsConfiguration`）
-/// 之后，不再自己接管拖动手势，只把「卡片长什么样、按下去什么样、点一下干什么」留在这里。
+/// 剪贴板、常用语与词条管理面板用 `SwipeRevealHelper` 处理左滑露出按钮，
+/// 卡片只管「长什么样、按下去什么样、点一下干什么」。
 ///
 /// 不用 `UITapGestureRecognizer` 是因为它和外层滚动视图的 `UIPanGestureRecognizer`
 /// 会互相等待，快速点按时偶尔要点两下；直接处理 `touchesBegan/Ended` 最省事。

@@ -348,6 +348,8 @@ struct IMESettings: Codable, Equatable {
     var aiMode: AIMode = .apple
     /// 候选样式，默认经典候选栏
     var candidateStyle: CandidateStyle = .classic
+    /// 短词备选常显：1–4 字且候选/备选 2–3 个时用分隔符常显备选，点备选一次上屏
+    var inlineAlternatives: Bool = true
     /// 选用的本地模型（ModelCatalog 里的 id）；nil 表示还没选
     var localModelID: String?
     /// 选用的星语 Nova 模型（NovaModel 里的 id）；nil 表示用默认 Lite
@@ -415,6 +417,7 @@ struct IMESettings: Codable, Equatable {
         let d = IMESettings()
         aiMode = c.value(.aiMode) ?? d.aiMode
         candidateStyle = c.value(.candidateStyle) ?? d.candidateStyle
+        inlineAlternatives = c.value(.inlineAlternatives) ?? d.inlineAlternatives
         localModelID = c.value(.localModelID)
         novaModelID = c.value(.novaModelID)
         novaTreeCap = c.value(.novaTreeCap) ?? d.novaTreeCap

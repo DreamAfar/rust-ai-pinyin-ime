@@ -208,6 +208,8 @@ final class KeyboardViewController: UIInputViewController {
     private var hadActiveComposition = false
     /// 星语整句样式：当前展开备选的词块下标（每次输入重绘都收起）
     private var novaOpenedBlock: Int?
+    /// 短词备选自动展开：点备选要一次上屏；手动点词块展开仍保持「替换后继续组句」
+    private var novaShortAlternativesAutoOpened = false
     /// 点音节改字时，展示下标 → pager 候选下标的 1:1 映射
     private var novaLocalCandidateIndices: [Int] = []
     /// 编码行与候选栏共用栅格、滚动联动，只绑一次
@@ -968,6 +970,7 @@ final class KeyboardViewController: UIInputViewController {
                     if input.view.activeSyllableIndex != nil {
                         // 点音节改字：改画该音节的整张候选表，隐藏无意义的 0%
                         rootView.novaOverlayIfLoaded?.close()
+                        novaShortAlternativesAutoOpened = false
                         novaLocalCandidateIndices = Array(pager.candidates.indices)
                         panel.showLocalCandidates(pager.candidates.map(\.text), landscape: landscape)
                     } else {
@@ -976,9 +979,18 @@ final class KeyboardViewController: UIInputViewController {
                         panel.show(blocks, landscape: landscape, openedBlock: nil,
                                    alignment: alignment, syllableWidths: widths)
                         panel.highlightBlock(forSyllable: nil)
+                        // 短词且备选只有 2-3 个：直接展开备选，用户一点即上屏（和经典候选栏一致）
+                        if settings.inlineAlternatives, novaOpenedBlock == nil,
+                           let first = blocks.first,
+                           (1...4).contains(first.text.count),
+                           (2...3).contains(first.alternatives.count) {
+                            openNovaAlternatives(for: 0, feedbackEnabled: false)
+                        }
                     }
                 } else {
-                    rootView.bar.show(pager.candidates, hasMore: pager.hasMore, landscape: landscape)
+                    let inlineAlts = pager.candidates.indices.map { inlineAlternatives(for: $0) }
+                    rootView.bar.show(pager.candidates, alternatives: inlineAlts,
+                                      hasMore: pager.hasMore, landscape: landscape)
                 }
                 if rootView.isGridExpanded {
                     rootView.grid.show(pager.candidates, hasMore: pager.hasMore, landscape: landscape)
@@ -1985,6 +1997,43 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         input.loadMoreCandidates()
     }
 
+    /// 短词常显备选：优先按候选下标取词块，列表过滤过不可显示候选时再按文字回退匹配。
+    private func inlineAlternatives(for candidateIndex: Int) -> [IMECandidateAlternative] {
+        // 快捷设置关掉后完全走原候选栏；候选只有 2-3 个时一屏放得下，才常显备选
+        guard settings.inlineAlternatives,
+              (2...3).contains(pager.candidates.count),
+              pager.candidates.indices.contains(candidateIndex) else { return [] }
+        let candidate = pager.candidates[candidateIndex]
+        let blocks = input.view.candidateBlocks
+        let byIndex = blocks.indices.contains(candidateIndex) ? blocks[candidateIndex].first : nil
+        let byText = blocks.first(where: { $0.first?.text == candidate.text })?.first
+        for block in [byIndex, byText].compactMap({ $0 }) {
+            let alts = block.alternatives
+            if CandidateCell.showsInlineAlternatives(candidate: candidate, alternatives: alts) {
+                return alts
+            }
+        }
+        return []
+    }
+
+    func candidateBar(_ bar: CandidateBarView, didPickAlternative alternativeIndex: Int,
+                      forCandidate candidateIndex: Int) {
+        guard pager.candidates.indices.contains(candidateIndex),
+              let engineIndex = pager.engineIndex(at: candidateIndex) else { return }
+        let alts = inlineAlternatives(for: candidateIndex)
+        guard alts.indices.contains(alternativeIndex) else { return }
+        let alt = alts[alternativeIndex]
+        let blocks = input.view.candidateBlocks
+        let block = (blocks.indices.contains(candidateIndex) ? blocks[candidateIndex].first : nil)
+            ?? blocks.first(where: { $0.first?.text == pager.candidates[candidateIndex].text })?.first
+        guard let block else { return }
+        feedback.keyDown()
+        input.pickNovaChoiceAndCommit(
+            visibleIndex: engineIndex, start: block.start, end: block.end,
+            from: alt.from ?? block.start, text: alt.text)
+        render()
+    }
+
     func candidateBarDidToggleExpand(_ bar: CandidateBarView) {
         setGridExpanded(!rootView.isGridExpanded)
         render()
@@ -2075,11 +2124,18 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
 
     /// 点词块展开备选浮层
     func novaPanel(_ panel: NovaCandidatePanelView, didTapBlock index: Int, anchorX: CGFloat) {
+        openNovaAlternatives(for: index, feedbackEnabled: true)
+    }
+
+    /// 展开某个词块的备选。`feedbackEnabled = false` 用于短词场景的自动常显，不额外震动。
+    private func openNovaAlternatives(for index: Int, feedbackEnabled: Bool) {
         guard settings.candidateStyle == .nova else { return }
         let blocks = novaBlocks()
         guard blocks.indices.contains(index), !blocks[index].alternatives.isEmpty else { return }
-        feedback.keyDown()
+        if feedbackEnabled { feedback.keyDown() }
         novaOpenedBlock = index
+        novaShortAlternativesAutoOpened = !feedbackEnabled
+        let panel = rootView.novaBar
         let (alignment, widths) = novaAlignmentAndWidths()
         panel.show(blocks, landscape: rootView.landscape, openedBlock: index,
                    alignment: alignment, syllableWidths: widths)
@@ -2104,6 +2160,7 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
 
     func novaChoiceOverlayDidDismiss(_ overlay: NovaChoiceOverlayView) {
         novaOpenedBlock = nil
+        novaShortAlternativesAutoOpened = false
         overlay.close()
         rootView.strip.highlightSyllables(nil)
         let (alignment, widths) = novaAlignmentAndWidths()
@@ -2123,10 +2180,17 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         feedback.keyDown()
         let block = blocks[blockIndex]
         let alternative = block.alternatives[alternativeIndex]
-        input.pickNovaChoice(visibleIndex: candidateIndex,
-                             start: block.start, end: block.end,
-                             from: alternative.from ?? block.start, text: alternative.text)
+        if novaShortAlternativesAutoOpened {
+            input.pickNovaChoiceAndCommit(visibleIndex: candidateIndex,
+                                          start: block.start, end: block.end,
+                                          from: alternative.from ?? block.start, text: alternative.text)
+        } else {
+            input.pickNovaChoice(visibleIndex: candidateIndex,
+                                 start: block.start, end: block.end,
+                                 from: alternative.from ?? block.start, text: alternative.text)
+        }
         novaOpenedBlock = nil
+        novaShortAlternativesAutoOpened = false
         overlay.close()
     }
 }
@@ -2189,6 +2253,9 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
         case .candidateStyle:
             settings.candidateStyle = settings.candidateStyle == .nova ? .classic : .nova
             panelNotice = "候选样式：\(settings.candidateStyle.title)"
+        case .inlineAlternatives:
+            settings.inlineAlternatives.toggle()
+            panelNotice = settings.inlineAlternatives ? "短词备选：常显" : "短词备选：关闭"
         case .syllablePinyin:
             settings.syllableDisplay = settings.syllableDisplay == .pinyin ? .keys : .pinyin
             panelNotice = settings.syllableDisplay == .pinyin
@@ -2455,6 +2522,13 @@ extension KeyboardViewController: UserWordPanelDelegate {
     }
 
     func userWordPanelDidTapClose(_ panel: UserWordPanelView) {
+        rootView.toolPanel = nil
+        render()
+    }
+
+    func userWordPanelDidRequestDismiss(_ panel: UserWordPanelView) {
+        // 页脚上滑：和点「完成」等效，收起面板
+        guard rootView.toolPanel == .userWords else { return }
         rootView.toolPanel = nil
         render()
     }

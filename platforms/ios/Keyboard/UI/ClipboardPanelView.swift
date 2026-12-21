@@ -22,12 +22,11 @@ protocol ClipboardPanelDelegate: AnyObject {
 /// - **列表左右留边距**，行是浮在背景上的圆角卡片，不贴着屏幕边（贴边时手指一滑就出屏）；
 /// - 底部一条 30pt 的页脚放「共 N 条」和「清空」，不再像以前那样占一条整高的返回条 ——
 ///   收起面板靠工具栏上那颗剪贴板键再点一次，和语音面板一样；
-/// - 行尾**不放常驻按钮**，锁定和删除都收进系统左滑操作里
-///   （`UITableView` 的 trailing swipe actions），列表更干净。
+/// - 行尾**不放常驻按钮**，左滑一次露出「锁定 / 删除」，列表更干净；
+///   删除点一次变「确认删除」、再点一次才真删，不需要二次左滑。
 ///
-/// 之前自己写 `UIScrollView` + `SwipeRevealRow` 接管 `UIPanGestureRecognizer`，
-/// 和外层滚动视图抢手势，左滑一直露不出按钮。改用系统 `UITableView` 的左滑操作后，
-/// 「左滑露出按钮、同时只展开一行、和列表滚动互斥」都由 UIKit 负责。
+/// 用离散的 `UISwipeGestureRecognizer` 只认横向滑动，竖向滚动照常走 `UITableView`；
+/// 露出的按钮是普通 `UIButton`，点击命中可靠，同一时刻只展开一行。
 final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelegate, UIGestureRecognizerDelegate {
     struct State: Equatable {
         var entries: [ClipboardEntry] = []
@@ -56,11 +55,6 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
     private let clearButton = UIButton(type: .system)
 
     private var state = State()
-
-    /// 点了第一次「删除」的记录：3 秒内再点一次「确认删除」才真删。
-    /// 键盘扩展里弹不出确认框，这是删除类操作的统一二次确认套路。
-    private var pendingDeleteID: UUID?
-    private var pendingDeleteWork: DispatchWorkItem?
 
     private static let portraitRowHeight: CGFloat = 58
     private static let landscapeRowHeight: CGFloat = 46
@@ -127,7 +121,6 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
             self.delegate?.clipboardPanelDidTouchDown(self)
             if self.clearArmed {
                 self.disarmClear()
-                self.clearPendingDelete(refresh: false)
                 self.delegate?.clipboardPanelDidTapClear(self)
             } else {
                 self.armClear()
@@ -139,8 +132,6 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
-
-    deinit { pendingDeleteWork?.cancel() }
 
     // MARK: - 清空的二次确认
 
@@ -185,12 +176,6 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         if newState.entries.isEmpty { disarmClear() }
         clearButton.accessibilityLabel =
             hasPinned ? "清空剪贴板历史，锁定的记录会保留" : "清空剪贴板历史"
-        // 待确认的记录被删掉 / 清空了：确认状态作废
-        if let pending = pendingDeleteID,
-            !newState.entries.contains(where: { $0.id == pending })
-        {
-            clearPendingDelete(refresh: false)
-        }
         setNeedsLayout()
         tableView.reloadData()
     }
@@ -291,48 +276,6 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         return true
     }
 
-    // MARK: - 删除二次确认
-
-    /// 第一次点「删除」只记下待确认（不删），返回 true 表示这是第二次点、该动手了。
-    /// 系统会在第一次点击后把这一行收回去，所以卡片上会显示红字「再左滑确认删除」，
-    /// 再次左滑时删除按钮也变成「确认删除」；3 秒内没再点就自动作废。
-    private func confirmDelete(_ id: UUID) -> Bool {
-        if pendingDeleteID == id {
-            clearPendingDelete(refresh: true)
-            return true
-        }
-        pendingDeleteID = id
-        pendingDeleteWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.pendingDeleteID = nil
-            self.pendingDeleteWork = nil
-            self.refreshConfirmationUI()
-        }
-        pendingDeleteWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
-        refreshConfirmationUI()
-        return false
-    }
-
-    private func clearPendingDelete(refresh: Bool) {
-        pendingDeleteWork?.cancel()
-        pendingDeleteWork = nil
-        let hadPending = pendingDeleteID != nil
-        pendingDeleteID = nil
-        if refresh, hadPending { refreshConfirmationUI() }
-    }
-
-    /// 只刷新可见 cell 的确认样式，不 `reloadData`（否则会把展开的按钮收掉）
-    private func refreshConfirmationUI() {
-        for indexPath in tableView.indexPathsForVisibleRows ?? [] {
-            guard let cell = tableView.cellForRow(at: indexPath) as? ClipboardCell,
-                state.entries.indices.contains(indexPath.row) else { continue }
-            let entry = state.entries[indexPath.row]
-            cell.setConfirmingDelete(pendingDeleteID == entry.id)
-        }
-    }
-
     // MARK: - UITableViewDataSource
 
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
@@ -349,22 +292,18 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
             entry,
             landscape: state.landscape,
             sideInset: sideInset,
-            confirmingDelete: pendingDeleteID == entry.id,
             onTap: { [weak self] in
                 guard let self else { return }
-                self.clearPendingDelete(refresh: true)
                 self.delegate?.clipboardPanelDidTouchDown(self)
                 self.delegate?.clipboardPanel(self, didSelect: entry.text)
             },
             onTogglePin: { [weak self] in
                 guard let self else { return }
-                self.clearPendingDelete(refresh: true)
                 self.delegate?.clipboardPanelDidTouchDown(self)
                 self.delegate?.clipboardPanel(self, didTogglePin: entry.id)
             },
             onDelete: { [weak self] in
                 guard let self else { return }
-                self.clearPendingDelete(refresh: true)
                 self.delegate?.clipboardPanelDidTouchDown(self)
                 self.delegate?.clipboardPanel(self, didDelete: entry.id)
             })
@@ -377,75 +316,25 @@ final class ClipboardPanelView: UIView, UITableViewDataSource, UITableViewDelega
         rowHeight
     }
 
-    func tableView(
-        _ tableView: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath
-    ) -> UISwipeActionsConfiguration? {
-        guard state.entries.indices.contains(indexPath.row) else { return nil }
-        let entry = state.entries[indexPath.row]
-
-        let pinAction = UIContextualAction(
-            style: .normal, title: entry.pinned ? "解锁" : "锁定"
-        ) { [weak self] _, _, completion in
-            guard let self else {
-                completion(false)
-                return
-            }
-            self.clearPendingDelete(refresh: true)
-            self.delegate?.clipboardPanelDidTouchDown(self)
-            self.delegate?.clipboardPanel(self, didTogglePin: entry.id)
-            completion(true)
-        }
-        pinAction.image = KeyboardSymbolCache.image(
-            named: entry.pinned ? "lock.open.fill" : "lock.fill", pointSize: 17, weight: .medium)
-        pinAction.backgroundColor = KeyboardTheme.accent
-
-        let deleteAction = UIContextualAction(
-            style: .destructive, title: pendingDeleteID == entry.id ? "确认删除" : "删除"
-        ) { [weak self] _, _, completion in
-            guard let self else {
-                completion(false)
-                return
-            }
-            self.delegate?.clipboardPanelDidTouchDown(self)
-            if self.confirmDelete(entry.id) {
-                self.delegate?.clipboardPanel(self, didDelete: entry.id)
-                completion(true)
-            } else {
-                // 第一次点只进入待确认状态：收回去，3 秒内再左滑点「确认删除」才真删
-                completion(false)
-            }
-        }
-        deleteAction.image = KeyboardSymbolCache.image(named: "trash", pointSize: 17, weight: .medium)
-        deleteAction.backgroundColor = .systemRed
-
-        // trailing 配置里数组第一个在最靠右；旧的自绘按钮条顺序是「锁定在内、删除在最右」
-        let configuration = UISwipeActionsConfiguration(actions: [deleteAction, pinAction])
-        // 全滑直接触发第一个（删除）太容易误删，必须关掉
-        configuration.performsFirstActionWithFullSwipe = false
-        return configuration
-    }
 }
 
 /// 一行剪贴板记录：正文（最多两行）+ 时间。锁定项在左侧带一把小锁。
 ///
-/// 左滑的「锁定 / 解锁」「删除」交给 `UITableView` 的 trailing swipe actions；
+/// 左滑一次露出「锁定 / 解锁」「删除」按钮；删除点一次变「确认删除」、再点才真删。
 /// 卡片本身只负责显示、按下高亮、点一下上屏。
-/// 删除进入待确认时卡片变浅红、时间换成红字「再左滑确认删除」，让用户知道还差最后一下。
 final class ClipboardCell: UITableViewCell {
     static let reuseIdentifier = "ClipboardCell"
 
     private let card = SwipeCardView()
     private let entryLabel = UILabel()
     private let timeLabel = UILabel()
-    private let confirmLabel = UILabel()
     private let lockIcon = UIImageView()
     private let sourceLabel = UILabel()
+    private let reveal = SwipeRevealHelper()
 
-    private var onTap: (() -> Void)?
     private var onTogglePin: (() -> Void)?
     private var onDelete: (() -> Void)?
     private var pinned = false
-    private var isConfirming = false
     /// 来自其他设备的条目显示来源（PC / iOS），本机条目不显示
     private var sourceBadge: String?
 
@@ -460,7 +349,9 @@ final class ClipboardCell: UITableViewCell {
         backgroundColor = .clear
         contentView.backgroundColor = .clear
 
-        card.onTap = { [weak self] in self?.onTap?() }
+        reveal.install(contentView: contentView, card: card)
+        reveal.onStateChanged = { [weak self] in self?.setNeedsLayout() }
+        card.onTap = { [weak self] in self?.reveal.handleCardTap() }
         contentView.addSubview(card)
 
         lockIcon.image = KeyboardSymbolCache.image(named: "lock.fill", pointSize: 10)
@@ -489,13 +380,6 @@ final class ClipboardCell: UITableViewCell {
         sourceLabel.isHidden = true
         card.addSubview(sourceLabel)
 
-        confirmLabel.text = "再左滑确认删除"
-        confirmLabel.font = .systemFont(ofSize: 10.5, weight: .medium)
-        confirmLabel.textColor = .systemRed
-        confirmLabel.textAlignment = .right
-        confirmLabel.isHidden = true
-        card.addSubview(confirmLabel)
-
         isAccessibilityElement = true
         accessibilityTraits = .button
     }
@@ -506,7 +390,9 @@ final class ClipboardCell: UITableViewCell {
 
     override func prepareForReuse() {
         super.prepareForReuse()
-        onTap = nil
+        reveal.close()
+        reveal.apply(actions: [])
+        reveal.onCardTap = nil
         onTogglePin = nil
         onDelete = nil
         sourceBadge = nil
@@ -517,16 +403,22 @@ final class ClipboardCell: UITableViewCell {
         _ entry: ClipboardEntry,
         landscape: Bool,
         sideInset: CGFloat,
-        confirmingDelete: Bool,
         onTap: @escaping () -> Void,
         onTogglePin: @escaping () -> Void,
         onDelete: @escaping () -> Void
     ) {
         self.sideInset = sideInset
         self.pinned = entry.pinned
-        self.onTap = onTap
         self.onTogglePin = onTogglePin
         self.onDelete = onDelete
+        reveal.onCardTap = onTap
+        // 顺序：锁定在内侧、删除在最右（和原来的 trailing swipe actions 一致）
+        reveal.apply(actions: [
+            RevealAction(title: entry.pinned ? "解锁" : "锁定", width: 64) { onTogglePin() },
+            RevealAction(title: "删除", confirmedTitle: "确认删除", isDestructive: true, width: 76) {
+                onDelete()
+            },
+        ])
 
         entryLabel.text = entry.text
         entryLabel.font = .systemFont(ofSize: landscape ? 12.5 : 13.5)
@@ -534,6 +426,8 @@ final class ClipboardCell: UITableViewCell {
         sourceBadge = entry.source == "Windows" ? "PC" : nil
         sourceLabel.text = sourceBadge
         lockIcon.isHidden = !entry.pinned
+        // 锁定的行底色稍微提亮一点，一眼能看出它不会被清掉
+        card.normalColor = entry.pinned ? KeyboardTheme.panelCardActive : KeyboardTheme.panelCard
         accessibilityLabel = entry.text
         accessibilityHint = entry.pinned
             ? "已锁定，「清空」不会删掉它。左滑可以解锁或删除"
@@ -541,7 +435,7 @@ final class ClipboardCell: UITableViewCell {
         if let sourceBadge {
             accessibilityHint = "来自 \(sourceBadge)。" + (accessibilityHint ?? "")
         }
-        // 按钮在系统的左滑操作里，读屏摸不到 —— 用自定义动作把它们暴露出来。
+        // 按钮在左滑露出的区域里，读屏摸不到 —— 用自定义动作把它们暴露出来。
         // 这里直接删，不再走「点两次」：VoiceOver 的自定义动作本身就要先上下选、
         // 再双击执行，已经是两步了，再加一层只会让人删不掉
         accessibilityCustomActions = [
@@ -554,29 +448,7 @@ final class ClipboardCell: UITableViewCell {
                 return true
             },
         ]
-        isConfirming = confirmingDelete
-        applyColors()
         setNeedsLayout()
-    }
-
-    /// 删除待确认态：卡片换浅红底、右侧时间换成红字提示
-    func setConfirmingDelete(_ confirming: Bool) {
-        guard isConfirming != confirming else { return }
-        isConfirming = confirming
-        applyColors()
-        setNeedsLayout()
-    }
-
-    private func applyColors() {
-        if isConfirming {
-            card.normalColor = KeyboardTheme.destructiveSoft
-        } else {
-            // 锁定的行底色稍微提亮一点，一眼能看出它不会被清掉
-            card.normalColor = pinned ? KeyboardTheme.panelCardActive : KeyboardTheme.panelCard
-        }
-        timeLabel.isHidden = isConfirming
-        confirmLabel.isHidden = !isConfirming
-        sourceLabel.isHidden = isConfirming || sourceBadge == nil
     }
 
     override func layoutSubviews() {
@@ -584,18 +456,18 @@ final class ClipboardCell: UITableViewCell {
         // 卡片在 cell 内留左右边距、底部留 6pt 行距（坐标都在 cell / card 里算）
         let side = sideInset
         let box = contentView.bounds
-        card.frame = CGRect(
+        let baseFrame = CGRect(
             x: side, y: 0,
             width: max(0, box.width - side * 2), height: max(0, box.height - 6))
+        card.frame = reveal.layout(cardFrame: baseFrame, contentWidth: box.width, sideInset: side)
 
         let width = card.bounds.width
         let height = card.bounds.height
         let padX: CGFloat = 10
         let timeWidth: CGFloat = 36
-        let confirmWidth: CGFloat = isConfirming ? 84 : 0
-        let badgeWidth: CGFloat = (!isConfirming && sourceBadge != nil) ? 28 : 0
+        let badgeWidth: CGFloat = sourceBadge == nil ? 0 : 28
         let badgeGap: CGFloat = badgeWidth > 0 ? 4 : 0
-        let trailingWidth = isConfirming ? confirmWidth : timeWidth + badgeWidth + badgeGap
+        let trailingWidth = timeWidth + badgeWidth + badgeGap
         let lockWidth: CGFloat = lockIcon.isHidden ? 0 : 16
         lockIcon.frame = CGRect(x: padX, y: 0, width: lockWidth, height: height)
         timeLabel.frame = CGRect(
@@ -605,8 +477,6 @@ final class ClipboardCell: UITableViewCell {
                 x: width - padX - timeWidth - badgeGap - badgeWidth,
                 y: max(0, (height - 16) / 2), width: badgeWidth, height: 16)
         }
-        confirmLabel.frame = CGRect(
-            x: width - padX - confirmWidth, y: 0, width: confirmWidth, height: height)
         let textX = padX + lockWidth + (lockIcon.isHidden ? 0 : 2)
         entryLabel.frame = CGRect(
             x: textX, y: 4, width: max(0, width - padX - trailingWidth - 6 - textX),

@@ -701,6 +701,20 @@ final class InputController {
                                     start: start, end: end, from: clampedFrom, text: text))
     }
 
+    /// 候选栏常显备选：点一次就直接上屏。
+    /// 引擎对「覆盖整段输入」的备选已经返回 commit；只覆盖句中一段时仍留在组字态，
+    /// 这里补一次 commitFullSentence，保证触屏点备选的手感是一击上屏。
+    func pickNovaChoiceAndCommit(visibleIndex: Int, start: Int, end: Int, from: Int, text: String) {
+        guard let engine, engine.isComposing, end > start else { return }
+        let clampedFrom = max(start, min(from, end - 1))
+        let result = engine.pickNovaChoice(visibleIndex: visibleIndex,
+                                           start: start, end: end, from: clampedFrom, text: text)
+        apply(result)
+        if case .update = result, engine.isComposing {
+            apply(engine.commitFullSentence())
+        }
+    }
+
     func tapSyllable(at index: Int) {
         guard let engine, engine.isComposing else { return }
         let result = engine.tapSyllable(at: index)

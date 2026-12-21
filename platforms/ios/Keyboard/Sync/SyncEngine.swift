@@ -46,7 +46,7 @@ struct SyncItem: Codable, Equatable {
         let ms = Int64((entry.date.timeIntervalSince1970 * 1000).rounded())
         return SyncItem(key: entry.id.uuidString, updatedAt: 0, text: entry.text,
                         date: ms, pinned: entry.pinned,
-                        source: entry.source ?? deviceName)
+                        source: entry.source ?? SyncEngine.deviceName)
     }
 
     static func userWord(_ word: IMEUserWord) -> SyncItem {

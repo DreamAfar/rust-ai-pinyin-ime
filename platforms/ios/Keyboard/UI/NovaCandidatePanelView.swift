@@ -22,6 +22,20 @@ private func novaPercent(_ confidence: Float) -> String {
     String(format: "%.0f%%", max(0, min(1, confidence)) * 100)
 }
 
+/// 星语词块与备选按钮共用的宽度规则。
+/// 宽度只由「文字宽度 / 百分比宽度」里较大的那个加左右各 5pt 决定；
+/// 原来词块用 max(42, …) 兜底，单字被撑到 42pt，左右各空 12pt，
+/// 而两字词组按内容算只有 5pt，看起来单字边距明显偏宽。
+/// 这里只保留一个防空文本塌缩的小下限，不再给单字额外留白。
+enum NovaChipMetrics {
+    static func width(text: String, share: String, font: UIFont, shareFont: UIFont,
+                      horizontalPadding: CGFloat = 10, minimum: CGFloat = 32) -> CGFloat {
+        let textWidth = (text as NSString).size(withAttributes: [.font: font]).width
+        let shareWidth = (share as NSString).size(withAttributes: [.font: shareFont]).width
+        return max(minimum, ceil(max(textWidth, shareWidth)) + horizontalPadding)
+    }
+}
+
 /// 音节 ↔ 词块映射。引擎保证 1 音节 = 生成句里的 1 个汉字，词块的 start/end 是字符下标，
 /// 因此 syllable i 落在 start <= i < end 的词块里；这里只做 UI 对齐，不改引擎数据。
 struct NovaBlockAlignment {
@@ -114,12 +128,10 @@ private final class NovaChip: UIControl {
 
     static func preferredWidth(for block: IMECandidateBlock, font: UIFont, shareFont: UIFont,
                                showsShare: Bool = true) -> CGFloat {
-        let textWidth = (block.text as NSString).size(withAttributes: [.font: font]).width
-        let shareWidth = showsShare
-            ? (novaPercent(block.confidence) as NSString).size(withAttributes: [.font: shareFont]).width
-            : 0
-        // 手机上空间紧：左右各 5pt 内边距（原来 8pt），最小宽 42（原来 56）
-        return max(42, ceil(max(textWidth, shareWidth)) + 10)
+        NovaChipMetrics.width(
+            text: block.text,
+            share: showsShare ? novaPercent(block.confidence) : "",
+            font: font, shareFont: shareFont)
     }
 
     override func layoutSubviews() {
@@ -419,9 +431,10 @@ private final class NovaChoiceButton: UIControl {
     }
 
     static func preferredWidth(for alternative: IMECandidateAlternative, font: UIFont, shareFont: UIFont) -> CGFloat {
-        let textWidth = (alternative.text as NSString).size(withAttributes: [.font: font]).width
-        let shareWidth = (novaPercent(alternative.confidence) as NSString).size(withAttributes: [.font: shareFont]).width
-        return max(42, ceil(max(textWidth, shareWidth)) + 10)
+        NovaChipMetrics.width(
+            text: alternative.text,
+            share: novaPercent(alternative.confidence),
+            font: font, shareFont: shareFont)
     }
 
     override func layoutSubviews() {

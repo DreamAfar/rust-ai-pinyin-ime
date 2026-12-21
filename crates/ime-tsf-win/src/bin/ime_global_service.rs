@@ -7432,11 +7432,13 @@ const PAGE_HEADERS: [(&str, &str); 7] = [
     ("关于", "版本信息、快捷键速查与开源许可。"),
 ];
 /// 同步页四行输入框：(控件 ID, 顶部 y, 标签)
+/// 行距 34，最后一行「加密口令」的 label 落在 220..252、输入框 226..246，
+/// 必须完整落在卡片 1（78..260）内，否则会被后画的卡片 2 遮住。
 const SYNC_ROWS: [(isize, i32, &str); 4] = [
-    (ID_EDT_SYNC_URL, 120, "网址"),
-    (ID_EDT_SYNC_USER, 160, "账号"),
-    (ID_EDT_SYNC_PASS, 200, "密码"),
-    (ID_EDT_SYNC_ENCRYPTION_PASSPHRASE, 240, "加密口令"),
+    (ID_EDT_SYNC_URL, 118, "网址"),
+    (ID_EDT_SYNC_USER, 152, "账号"),
+    (ID_EDT_SYNC_PASS, 186, "密码"),
+    (ID_EDT_SYNC_ENCRYPTION_PASSPHRASE, 220, "加密口令"),
 ];
 const SHORTCUT_ROWS: [(&str, &str); 10] = [
     ("Shift（单击）", "切换中文 / 英文"),
@@ -8635,8 +8637,8 @@ unsafe fn paint_page_data(hdc: isize, r: &SettingsRes) {
 }
 
 unsafe fn paint_page_sync(hdc: isize, r: &SettingsRes) {
-    // 卡片 1：WebDAV 账号
-    s_card(hdc, 78, 244);
+    // 卡片 1：WebDAV 账号（加高到 260，容纳第 4 行「加密口令」输入框）
+    s_card(hdc, 78, 260);
     s_text(hdc, r.f_heading, C_TEXT, IN_L, 88, IN_L + 110, 110, "WebDAV 账号", T_LINE);
     s_text(
         hdc,
@@ -8660,33 +8662,33 @@ unsafe fn paint_page_sync(hdc: isize, r: &SettingsRes) {
         }
     }
 
-    // 卡片 2：同步内容
-    s_card(hdc, 254, 498);
-    s_text(hdc, r.f_heading, C_TEXT, IN_L, 264, IN_L + 90, 286, "同步内容", T_LINE);
+    // 卡片 2：同步内容（整体下移，避开加高后的卡片 1）
+    s_card(hdc, 270, 514);
+    s_text(hdc, r.f_heading, C_TEXT, IN_L, 280, IN_L + 90, 302, "同步内容", T_LINE);
     s_text(
         hdc,
         r.f_small,
         C_MUTED,
         IN_L + 92,
-        266,
+        282,
         IN_R,
-        286,
+        302,
         "与 iOS 键盘共用同一份远端数据，按条目合并，删除会同步到其他设备",
         T_LINE,
     );
 
-    // 卡片 3：操作
-    s_card(hdc, 506, 550);
+    // 卡片 3：操作。说明文字拆两行，避免长文本被 T_LINE 的省略号截断。
+    s_card(hdc, 522, 590);
     s_text(
         hdc,
         r.f_small,
         C_MUTED,
         IN_L,
-        514,
+        532,
         IN_R - 240,
-        544,
-        "账号、密码与加密口令仅保存在本机；云端只保存密文，两端口令必须一致",
-        T_LINE,
+        580,
+        "账号、密码与加密口令仅保存在本机；\n云端只保存密文，两端口令必须一致",
+        DT_WORDBREAK,
     );
 }
 
@@ -10432,7 +10434,7 @@ unsafe extern "system" fn wnd_proc_settings(
             let chk_sync_settings = btn(
                 "同步设置\n双拼方案、模糊音、候选排列与外观等输入设置（不含 API Key）",
                 IN_L,
-                292,
+                308,
                 IN_R - IN_L,
                 38,
                 ID_CHK_SYNC_SETTINGS,
@@ -10441,7 +10443,7 @@ unsafe extern "system" fn wnd_proc_settings(
             let chk_sync_phrases = btn(
                 "同步常用语\n与 iOS 键盘共享常用语，最多 200 条",
                 IN_L,
-                332,
+                348,
                 IN_R - IN_L,
                 38,
                 ID_CHK_SYNC_PHRASES,
@@ -10450,7 +10452,7 @@ unsafe extern "system" fn wnd_proc_settings(
             let chk_sync_clipboard = btn(
                 "同步剪贴板\n与 iOS 键盘共享剪贴板记录，最多 60 条",
                 IN_L,
-                372,
+                388,
                 IN_R - IN_L,
                 38,
                 ID_CHK_SYNC_CLIPBOARD,
@@ -10459,7 +10461,7 @@ unsafe extern "system" fn wnd_proc_settings(
             let chk_sync_user_words = btn(
                 "同步用户词\n手动添加的个人词条，在 Windows 与 iOS 间保持一致",
                 IN_L,
-                412,
+                428,
                 IN_R - IN_L,
                 38,
                 ID_CHK_SYNC_USER_WORDS,
@@ -10468,14 +10470,14 @@ unsafe extern "system" fn wnd_proc_settings(
             let chk_sync_auto = btn(
                 "自动同步\n数据变化后自动同步，并每 5 分钟检查一次（后台静默执行）",
                 IN_L,
-                452,
+                468,
                 IN_R - IN_L,
                 40,
                 ID_CHK_SYNC_AUTO,
                 PAGE_SYNC,
             );
-            btn("测试连接", IN_R - 232, 512, 112, 32, ID_BTN_SYNC_TEST, PAGE_SYNC);
-            btn("立即同步", IN_R - 112, 512, 112, 32, ID_BTN_SYNC_NOW, PAGE_SYNC);
+            btn("测试连接", IN_R - 232, 528, 112, 32, ID_BTN_SYNC_TEST, PAGE_SYNC);
+            btn("立即同步", IN_R - 112, 528, 112, 32, ID_BTN_SYNC_NOW, PAGE_SYNC);
 
             // ---- 底栏（所有页面共享） ----
             let lbl_status = mk(
