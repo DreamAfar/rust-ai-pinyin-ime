@@ -38,6 +38,8 @@ final class SpaceArcFanSettingsView: UIView {
         return button
     }
 
+    weak var delegate: SpaceArcFanSettingsViewDelegate?
+
     private var actions = IMESettings.SwipeAction.defaultFanActions
     private var backgroundPercent = IMESettings.defaultSpaceArcFanBackgroundPercent
     private var editingSlot: Int?

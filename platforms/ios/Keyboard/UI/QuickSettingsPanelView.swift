@@ -166,6 +166,7 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
     private enum Subpage: Equatable {
         case candidateSettings
         case novaInlineSettings
+        case spaceArcFanSettings
     }
     private let candidateSettingsView = CandidateSettingsView()
     private let novaInlineSettingsView = NovaInlineSettingsView()
