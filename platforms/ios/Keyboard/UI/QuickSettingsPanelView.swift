@@ -71,6 +71,14 @@ protocol QuickSettingsPanelDelegate: AnyObject {
     func quickSettingsPanelDidOpenNovaInlineSettings(_ panel: QuickSettingsPanelView)
     /// 星语内联数量子页面点「完成」返回网格
     func quickSettingsPanelDidFinishNovaInlineSettings(_ panel: QuickSettingsPanelView)
+    /// 扇形菜单页里改了十格动作表 / 底色不透明度（调用方负责保存并刷新键盘）
+    func quickSettingsPanel(_ panel: QuickSettingsPanelView,
+                            didChangeSpaceArcFanActions actions: [IMESettings.SwipeAction],
+                            backgroundPercent: Int)
+    /// 打开扇形菜单设置子页面
+    func quickSettingsPanelDidOpenSpaceArcFanSettings(_ panel: QuickSettingsPanelView)
+    /// 扇形菜单设置子页面点「完成」返回网格
+    func quickSettingsPanelDidFinishSpaceArcFanSettings(_ panel: QuickSettingsPanelView)
 }
 
 extension QuickSettingsPanelDelegate {
@@ -92,6 +100,11 @@ extension QuickSettingsPanelDelegate {
                             quad: Int) {}
     func quickSettingsPanelDidOpenNovaInlineSettings(_ panel: QuickSettingsPanelView) {}
     func quickSettingsPanelDidFinishNovaInlineSettings(_ panel: QuickSettingsPanelView) {}
+    func quickSettingsPanel(_ panel: QuickSettingsPanelView,
+                            didChangeSpaceArcFanActions actions: [IMESettings.SwipeAction],
+                            backgroundPercent: Int) {}
+    func quickSettingsPanelDidOpenSpaceArcFanSettings(_ panel: QuickSettingsPanelView) {}
+    func quickSettingsPanelDidFinishSpaceArcFanSettings(_ panel: QuickSettingsPanelView) {}
 }
 
 /// 点击工具栏齿轮后，在按键区原位展开的快捷配置面板（不改变键盘高度、不跳出宿主应用）。
@@ -103,7 +116,8 @@ extension QuickSettingsPanelDelegate {
 /// 而说明里大半是「已开启 / 已关闭」这种颜色已经说清楚的话。去掉之后三行排得下，
 /// 一格只回答「这是什么、开没开」。
 final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
-                                    CandidateSettingsViewDelegate, NovaInlineSettingsViewDelegate {
+                                    CandidateSettingsViewDelegate, NovaInlineSettingsViewDelegate,
+                                    SpaceArcFanSettingsViewDelegate {
     struct State: Equatable {
         var settings = IMESettings()
         var hasFullAccess = false
@@ -127,6 +141,7 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
         case letterSwipe
         case candidateSettings
         case novaInlineSettings
+        case spaceArcFanSettings
         case addUserWord
         case manageUserWords
         case syncData
@@ -154,6 +169,7 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
     }
     private let candidateSettingsView = CandidateSettingsView()
     private let novaInlineSettingsView = NovaInlineSettingsView()
+    private let spaceArcFanSettingsView = SpaceArcFanSettingsView()
     private var activeSubpage: Subpage?
 
     /// 第一次点「清空记忆」的时刻；3 秒内再点一次才真的清空
@@ -205,6 +221,9 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
         novaInlineSettingsView.isHidden = true
         novaInlineSettingsView.delegate = self
         addSubview(novaInlineSettingsView)
+        spaceArcFanSettingsView.isHidden = true
+        spaceArcFanSettingsView.delegate = self
+        addSubview(spaceArcFanSettingsView)
 
         apply(state)
     }
@@ -440,6 +459,9 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
                   icon: s.spaceArcFanEnabled ? "circle.hexagongrid.fill" : "circle.hexagongrid",
                   title: "扇形菜单",
                   isOn: s.spaceArcFanEnabled, dimmed: false, compact: compact)
+        // 扇形菜单设置：十格动作与底色不透明度（进入子页面；关掉开关也能先改好）
+        configure(.spaceArcFanSettings, icon: "circle.hexagongrid", title: "扇形设置",
+                  isOn: false, dimmed: false, compact: compact)
         configure(.toggle(.memoryReadout), icon: "memorychip", title: "内存",
                   isOn: newState.showsMemoryUsage, dimmed: false, compact: compact)
         // 工具栏显示哪些按钮（与 App 设置页「工具栏」共用同一组设置项）
@@ -475,6 +497,8 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
             candidateSettingsView.apply(s, landscape: compact)
         case .novaInlineSettings:
             novaInlineSettingsView.apply(s, landscape: compact)
+        case .spaceArcFanSettings:
+            spaceArcFanSettingsView.apply(s, landscape: compact)
         case nil:
             break
         }
@@ -505,6 +529,7 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
         case .letterSwipe: return "letterSwipe"
         case .candidateSettings: return "candidateSettings"
         case .novaInlineSettings: return "novaInlineSettings"
+        case .spaceArcFanSettings: return "spaceArcFanSettings"
         case .addUserWord: return "addUserWord"
         case .manageUserWords: return "manageUserWords"
         case .syncData: return "syncData"
@@ -564,6 +589,8 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
             showSubpage(.candidateSettings)
         case .novaInlineSettings:
             showSubpage(.novaInlineSettings)
+        case .spaceArcFanSettings:
+            showSubpage(.spaceArcFanSettings)
         case .addUserWord:
             delegate?.quickSettingsPanelDidTapAddUserWord(self)
         case .manageUserWords:
@@ -635,7 +662,7 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
             .toggle(.idlePrediction),
             .toggle(.emoji), .toggle(.typoCorrection), .toggle(.keyClickSound),
             .toggle(.haptics), .toggle(.keyPreview), .toggle(.spaceArcFan),
-            .toggle(.memoryReadout),
+            .spaceArcFanSettings, .toggle(.memoryReadout),
             .toggle(.toolbarQuickSettings), .toggle(.toolbarClipboard),
             .toggle(.toolbarPhrase), .toggle(.toolbarVoice),
             .addUserWord, .manageUserWords, .syncData,
@@ -729,6 +756,8 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
         candidateSettingsView.isHidden = activeSubpage != .candidateSettings
         novaInlineSettingsView.frame = bounds
         novaInlineSettingsView.isHidden = activeSubpage != .novaInlineSettings
+        spaceArcFanSettingsView.frame = bounds
+        spaceArcFanSettingsView.isHidden = activeSubpage != .spaceArcFanSettings
         layoutLinkHost()
     }
 
@@ -743,6 +772,8 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
             candidateSettingsView.apply(state.settings, landscape: state.landscape)
         case .novaInlineSettings:
             novaInlineSettingsView.apply(state.settings, landscape: state.landscape)
+        case .spaceArcFanSettings:
+            spaceArcFanSettingsView.apply(state.settings, landscape: state.landscape)
         }
         scrollView.isHidden = true
         pageControl.isHidden = true
@@ -752,6 +783,8 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
             delegate?.quickSettingsPanelDidOpenCandidateSettings(self)
         case .novaInlineSettings:
             delegate?.quickSettingsPanelDidOpenNovaInlineSettings(self)
+        case .spaceArcFanSettings:
+            delegate?.quickSettingsPanelDidOpenSpaceArcFanSettings(self)
         }
         setNeedsLayout()
     }
@@ -793,6 +826,20 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
 
     func novaInlineSettingsViewDidFinish(_ view: NovaInlineSettingsView) {
         delegate?.quickSettingsPanelDidFinishNovaInlineSettings(self)
+        resetToGrid()
+    }
+
+    func spaceArcFanSettingsView(_ view: SpaceArcFanSettingsView,
+                                 didChangeActions actions: [IMESettings.SwipeAction],
+                                 backgroundPercent: Int) {
+        state.settings.spaceArcFanActions = actions
+        state.settings.spaceArcFanBackgroundPercent = backgroundPercent
+        delegate?.quickSettingsPanel(self, didChangeSpaceArcFanActions: actions,
+                                     backgroundPercent: backgroundPercent)
+    }
+
+    func spaceArcFanSettingsViewDidFinish(_ view: SpaceArcFanSettingsView) {
+        delegate?.quickSettingsPanelDidFinishSpaceArcFanSettings(self)
         resetToGrid()
     }
 

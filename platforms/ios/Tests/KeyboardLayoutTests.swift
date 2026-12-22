@@ -890,4 +890,50 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertNotNil(dimmedIdleTile)
         XCTAssertEqual(dimmedIdleTile?.alpha, 0.5)
     }
+
+    /// 删除键下滑必须一路报到撤销入口，且一次手势只撤销一次；右滑途中下沉不能被误判成撤销。
+    func testBackspaceSwipeDownRequestsUndoOnceThroughRenderLoop() {
+        final class Bridge: KeyboardViewDelegate {
+            var undoCount = 0
+            var deleted = 0
+            func keyboardViewDidRequestUndoAll(_ keyboardView: KeyboardView) { undoCount += 1 }
+            func keyboardView(_ keyboardView: KeyboardView, didSlideDelete steps: Int) {
+                if steps < 0 { deleted += -steps }
+            }
+            func keyboardView(_ keyboardView: KeyboardView, didTrigger action: KeyAction) {}
+            func keyboardViewDidTouchDownKey(_ keyboardView: KeyboardView) {}
+        }
+
+        let bounds = CGRect(x: 0, y: 0, width: 402, height: 216)
+        let rows = KeyboardLayout.rows(for: .letters, chineseMode: true, showsGlobe: false)
+        var metrics = KeyboardGeometry.Metrics.portrait
+        metrics.rowGap = max(4, (bounds.height / CGFloat(rows.count) * 0.2).rounded())
+        let frames = KeyboardGeometry.layout(rows: rows, in: bounds, metrics: metrics)
+        let specs = rows.flatMap { $0 }
+        let backIdx = specs.firstIndex { $0.action == .backspace }!
+        let start = CGPoint(x: frames[backIdx].frame.midX, y: frames[backIdx].frame.midY)
+
+        let keyboardView = KeyboardView(frame: bounds)
+        let bridge = Bridge()
+        keyboardView.delegate = bridge
+        var cfg = KeyboardView.Config()
+        cfg.page = .letters
+        keyboardView.apply(cfg)
+        keyboardView.layoutIfNeeded()
+
+        // 下滑撤销：只触发一次，后续继续下滑 / 抬手都不再重复
+        keyboardView.dispatchTouchBegin(id: "undo", at: start)
+        keyboardView.dispatchTouchMove(id: "undo", to: CGPoint(x: start.x, y: start.y + 60))
+        XCTAssertEqual(bridge.undoCount, 1)
+        keyboardView.dispatchTouchMove(id: "undo", to: CGPoint(x: start.x, y: start.y + 90))
+        keyboardView.dispatchTouchEnd(id: "undo")
+        XCTAssertEqual(bridge.undoCount, 1, "一次手势只撤销一整批")
+
+        // 右滑途中手指下沉：保持横向删除，不误触发撤销
+        keyboardView.dispatchTouchBegin(id: "slide", at: start)
+        keyboardView.dispatchTouchMove(id: "slide", to: CGPoint(x: start.x - 30, y: start.y))
+        keyboardView.dispatchTouchMove(id: "slide", to: CGPoint(x: start.x - 40, y: start.y + 40))
+        keyboardView.dispatchTouchEnd(id: "slide")
+        XCTAssertEqual(bridge.undoCount, 1, "右滑下沉不能被当成下滑撤销")
+    }
 }

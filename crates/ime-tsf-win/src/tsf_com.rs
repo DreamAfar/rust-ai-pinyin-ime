@@ -2826,6 +2826,14 @@ unsafe extern "system" fn sink_on_key_down(
         *pf_eaten = 0;
         return S_OK;
     }
+    // 单独的 Shift 不作为一次输入上报：服务端会把 0x10 映射成 VirtualKey::Shift，
+    // 在拼写中按下 Shift 就立刻提交原码并切成英文，Shift+Tab 组合键根本来不及生效。
+    // 中英切换统一由 OnTestKeyUp 的「单击 Shift」判定（短按松开、期间没有其它按键）负责；
+    // 这里保留 LOCAL_SHIFT_TAP_ARMED，让松开 Shift 时仍能发出 key_up。
+    if matches!(vk, 0x10 | 0xA0 | 0xA1) {
+        *pf_eaten = 0;
+        return S_OK;
+    }
     let exe_name = current_exe_basename();
     if is_shell_appcontainer_host(&exe_name) {
         #[cfg(target_os = "windows")]

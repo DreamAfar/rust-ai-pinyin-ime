@@ -943,6 +943,7 @@ final class KeyboardViewController: UIInputViewController {
         config.memoryBadge = showsMemoryUsage ? KeyboardMemory.badgeText : nil
         config.arcFanEnabled = settings.spaceArcFanEnabled
         config.arcFanActions = settings.spaceArcFanActions
+        config.arcFanBackgroundPercent = settings.spaceArcFanBackgroundPercent
         config.letterSwipeMap = settings.letterSwipeMap.isEmpty ? nil : settings.letterSwipeMap
         config.keyPreviewEnabled = settings.keyPreview
         rootView.keyboard.apply(config)
@@ -2515,6 +2516,42 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
         settings.novaInlineDoubleTotal = d
         settings.novaInlineTripleTotal = t
         settings.novaInlineQuadTotal = q
+        settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        markAutoSyncDirty()
+        input.apply(settings)
+        render()
+    }
+
+    // MARK: - 扇形菜单设置
+
+    func quickSettingsPanelDidOpenSpaceArcFanSettings(_ panel: QuickSettingsPanelView) {
+        guard panelAcceptsTouches else { return }
+        feedback.keyDown()
+    }
+
+    func quickSettingsPanelDidFinishSpaceArcFanSettings(_ panel: QuickSettingsPanelView) {
+        guard panelAcceptsTouches else { return }
+        feedback.keyDown()
+    }
+
+    /// 扇形菜单页改了十格动作或底色：即时保存；render 会把新动作表 / 不透明度下发键盘视图
+    func quickSettingsPanel(_ panel: QuickSettingsPanelView,
+                            didChangeSpaceArcFanActions actions: [IMESettings.SwipeAction],
+                            backgroundPercent: Int) {
+        panelNotice = nil
+        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        let fan: [IMESettings.SwipeAction]
+        if actions.count == IMESettings.SwipeAction.defaultFanActions.count,
+           actions.allSatisfy({ IMESettings.SwipeAction.fanOptions.contains($0) }) {
+            fan = actions
+        } else {
+            fan = IMESettings.SwipeAction.defaultFanActions
+        }
+        let percent = IMESettings.spaceArcFanBackgroundRange.clamped(backgroundPercent)
+        guard settings.spaceArcFanActions != fan
+                || settings.spaceArcFanBackgroundPercent != percent else { return }
+        settings.spaceArcFanActions = fan
+        settings.spaceArcFanBackgroundPercent = percent
         settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
         markAutoSyncDirty()
         input.apply(settings)

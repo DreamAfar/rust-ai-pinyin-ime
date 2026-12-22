@@ -692,6 +692,45 @@ fn build_nova_candidate_spans(
     (segment_spans, syllable_spans)
 }
 
+/// 把候选的分段 span 归一化为「输入串字节偏移」。
+///
+/// 词库候选的 `segment_spans.start/end` 本来就是输入串字节偏移；星语/Nova 候选的
+/// `segment_spans` 是**候选文本字节偏移**（一个汉字 3 字节）。后者若直接拿去当输入串
+/// 偏移，双拼下输入 8 字节而候选 12 字节，提交时会把尾部字截掉（「移植功能」→「移植功」）。
+/// 借助 `syllable_spans`（输入串字节偏移，与候选字符一一对应）把每段映射回输入串区间。
+fn candidate_input_segment_spans(cand: &Candidate, input_len: usize) -> Vec<SegmentSpan> {
+    if cand.segment_spans.is_empty() {
+        return Vec::new();
+    }
+    let text = cand.text.as_str();
+    // 只有候选文本按这些偏移切片确实等于段文字时，才说明是候选文本偏移。
+    let uses_text_bytes = cand.segment_spans.iter().all(|sp| {
+        sp.start <= sp.end
+            && sp.end <= text.len()
+            && text.get(sp.start..sp.end) == Some(sp.text.as_str())
+    });
+    if !uses_text_bytes || cand.syllable_spans.len() != text.chars().count() {
+        return cand.segment_spans.clone();
+    }
+    cand.segment_spans
+        .iter()
+        .map(|sp| {
+            let start_char = text[..sp.start].chars().count();
+            let end_char = start_char + sp.text.chars().count();
+            let (Some(first), Some(last)) = (
+                cand.syllable_spans.get(start_char),
+                cand.syllable_spans.get(end_char.saturating_sub(1)),
+            ) else {
+                return sp.clone();
+            };
+            let mut mapped = sp.clone();
+            mapped.start = first.start.min(input_len);
+            mapped.end = last.end.min(input_len);
+            mapped
+        })
+        .collect()
+}
+
 /// 非 Nova 候选的兜底词块：直接取词库解码给出的分词结果，转成与 Nova 词块同型的
 /// 视图数据（蓝色普通块、无 share、无备选），让整句面板在异步结果到达前也有稳定样式。
 fn fallback_blocks_from_candidate(cand: &Candidate) -> Vec<CandidateBlockView> {
@@ -1767,7 +1806,7 @@ impl KeySession {
     }
 
     /// 整句模式 Tab：参考星语 `jump_block`，在候选词块之间向后跳，光标停在词块编码末尾，
-    /// 高亮该块并展开它的备选。没有焦点时从第一个词块开始；到最后一个词块后停在原地（不循环）。
+    /// 高亮该块并展开它的备选。没有焦点时从第一个词块开始；到最后一个词块后回到第一个（循环）。
     pub fn nova_focus_next_block(&mut self) -> KeyAction {
         let blocks = self.nova_focus_blocks();
         if blocks.is_empty() || self.last_syllable_spans.is_empty() {
@@ -1778,7 +1817,8 @@ impl KeySession {
             .and_then(|syl| blocks.iter().position(|b| syl >= b.start && syl < b.end));
         let target_idx = match current {
             None => 0,
-            Some(i) => (i + 1).min(blocks.len() - 1),
+            // 到末块后回到第一块，形成循环（与 Shift+Tab 的音节循环对称）
+            Some(i) => (i + 1) % blocks.len(),
         };
         let block = blocks[target_idx].clone();
         let last_syl = block
@@ -1791,7 +1831,7 @@ impl KeySession {
 
     /// 整句模式 Shift+Tab：在单个音节的编码之间向后跳，光标停在音节编码末尾，
     /// 高亮所在词块并优先展开该音节的单字备选。没有焦点时从第一个音节开始；
-    /// 当前是 Tab 聚焦的整词（光标停在块尾）时先进入该词块第一个字；到最后一个音节后停在原地。
+    /// 当前是 Tab 聚焦的整词（光标停在块尾）时先进入该词块第一个字；到最后一个音节后回到第一个（循环）。
     pub fn nova_focus_next_syllable(&mut self) -> KeyAction {
         let total = self.last_syllable_spans.len();
         if total == 0 {
@@ -1814,9 +1854,10 @@ impl KeySession {
                 if at_block_end && !self.nova_syllable_focus {
                     block
                         .map(|b| b.start.min(total - 1))
-                        .unwrap_or((syl + 1).min(total - 1))
+                        .unwrap_or((syl + 1) % total)
                 } else {
-                    (syl + 1).min(total - 1)
+                    // 到末音节后回到第一个，循环
+                    (syl + 1) % total
                 }
             }
         };
@@ -3746,7 +3787,9 @@ impl KeySession {
                 if sentence_mode {
                     // 星语 `alternatives` / `char_alternatives`（nova_sentences.lua）：
                     //   1. 焦点块多字且光标不在块尾：先列光标音节的同音单字（只换这一个字，
-                    //      非块尾时允许选当前字本身把词拆开），最多 4 个；
+                    //      非块尾时允许选当前字本身把词拆开）。**同音单字全部列出**，让翻页
+                    //      看到的仍是这个音节的单字（星语实测：de 的 的/得/地/德 都在前排，
+                    //      翻页继续是 de 的单字），不是被整词块备选挤到后面；
                     //   2. 同长度词（从块首音节起，最多 4 个，用于重切分）；
                     //   3. 更短长度：块长-1..1，每个长度 1 个；
                     //   4. 更长长度：块长+1..=3 音节，每个长度 1 个（如「候选」→「候选字」，
@@ -3802,7 +3845,15 @@ impl KeySession {
                         .map(|s| s.end)
                         .unwrap_or(self.input_buffer.len());
                     let whole = !self.nova_syllable_focus && self.cursor_pos == block_end_byte;
-                    let block_chars: Vec<char> = first_text.chars().collect();
+                    // 当前字要从**焦点块文本**里取，不能用整句文本 first_text 按
+                    // `syl_idx - block_start` 索引：block_start 是音节下标，first_text 是整句，
+                    // 光标在第二个词块时就会错取到整句首字（de 位置取成「干」），
+                    // 于是把不相干的字当「当前字」补进单字备选。
+                    let current_text = focus_block
+                        .as_ref()
+                        .map(|b| b.text.as_str())
+                        .unwrap_or(first_text.as_str());
+                    let block_chars: Vec<char> = current_text.chars().collect();
                     if !whole && block_len > 1 && syl_idx >= block_start && syl_idx < block_end {
                         let current = block_chars
                             .get(syl_idx - block_start)
@@ -3811,11 +3862,18 @@ impl KeySession {
                         let allow_current = syl_idx < block_end - 1;
                         let mut has_current = false;
                         let mut char_alts: Vec<String> = Vec::new();
+                        // 只认「跨度精确覆盖当前音节」的 1 字候选：词库在同音节查询里还会给
+                        // 从该音节起的整词（如 de → 得了/的了/德勒），不能当单字备选混进来。
+                        let cover_current = |c: &Candidate| {
+                            c.segment_spans.iter().all(|sp| {
+                                sp.start <= syl_span.start && sp.end >= syl_span.end
+                            })
+                        };
                         for c in &local_cands {
-                            if char_alts.len() >= 4 {
-                                break;
-                            }
                             if c.text.chars().count() != 1 || c.text.chars().any(|ch| ch.is_ascii()) {
+                                continue;
+                            }
+                            if !cover_current(c) {
                                 continue;
                             }
                             if !allow_current && c.text == current {
@@ -3827,15 +3885,15 @@ impl KeySession {
                             if !char_alts.iter().any(|t| t == &c.text) {
                                 char_alts.push(c.text.clone());
                             }
+                            if char_alts.len() >= NOVA_ALT_POOL_MAX {
+                                break;
+                            }
                         }
                         if allow_current
                             && !has_current
                             && !current.is_empty()
                             && !char_alts.iter().any(|t| t == &current)
                         {
-                            if char_alts.len() >= 4 {
-                                char_alts.truncate(3);
-                            }
                             char_alts.push(current.clone());
                         }
                         for text in char_alts {
@@ -3851,9 +3909,19 @@ impl KeySession {
                             });
                         }
                     }
-                    // 模型给出的整词备选（含置信度）优先保留，词库只在其后补缺；
-                    // 以前焦点态只从词库重建，会把模型备选里词库没覆盖到的字丢掉、顺序也变。
-                    if let Some(fb) = &focus_block {
+                    // 光标在词组中间时，备选列应该是「光标音节的单字 + 该音节起的组词」。
+                    // 不再把焦点词块自带的整词备选（focus_block.alternatives）整列塞进来——
+                    // 那是「得了」这个词的备选（的了/德勒/干…），会混进非当前音节的「干」，
+                    // 还会把 de 的同音单字挤到组词后面（星语实测前排全是 de 的单字）。
+                    // 模型置信度按文本回填到已在池中的条目，不新增条目。
+                    if !whole && block_len > 1 {
+                        for a in alts.iter_mut() {
+                            if let Some(c) = alt_conf.get(&a.text) {
+                                a.confidence = *c;
+                            }
+                        }
+                    } else if let Some(fb) = &focus_block {
+                        // 光标停在块尾（选整词）：整词块备选照旧进池，保持星语 whole 语义。
                         for a in &fb.alternatives {
                             if alts.len() >= NOVA_ALT_POOL_MAX {
                                 break;
@@ -4281,9 +4349,11 @@ impl KeySession {
             };
         }
         let n = self.input_buffer.len();
-        let span_start = chosen.segment_spans.first().map(|s| s.start).unwrap_or(0);
-        let span_end = chosen
-            .segment_spans
+        // 星语候选的 segment_spans 是候选文本字节偏移（汉字 3 字节），必须先换算回
+        // 输入串字节偏移，否则双拼下会把尾部字截断（「移植功能」→「移植功」）。
+        let input_spans = candidate_input_segment_spans(&chosen, n);
+        let span_start = input_spans.first().map(|s| s.start).unwrap_or(0);
+        let span_end = input_spans
             .last()
             .map(|s| s.end)
             .unwrap_or(chosen.consumed_len)
@@ -4336,7 +4406,7 @@ impl KeySession {
                         }
                     }
                 }
-                for seg in &chosen.segment_spans {
+                for seg in &input_spans {
                     let s_start = seg.start.min(n);
                     let s_end = seg.end.min(n);
                     if s_start >= s_end {
@@ -5777,10 +5847,112 @@ mod tests {
         assert!(session.input_buffer.is_empty(), "整词备选应直接上屏并清空输入");
     }
 
+    /// 星语候选的 segment_spans 是候选文本字节偏移（汉字 3 字节），
+    /// 提交时若当成输入串字节偏移，双拼下会截断尾部（「移植功能」→「移植功」）。
+    #[test]
+    fn nova_commit_keeps_shuangpin_sentence_tail() {
+        let mut session = new_test_session();
+        // 双拼输入 yi vi gs ng = 移植功能（每音节 2 字节，共 8 字节）
+        session.input_buffer = "yivigsng".to_string();
+        session.cursor_pos = 4;
+        session.cursor_syllable_mode = true;
+        session.explicit_focus_syllable = Some(1);
+        session.pinned_segments.insert(0, (4, "移植".to_string()));
+        session.sentence_before_pins = "抑制功能".to_string();
+        session.last_full_sentence = "移植功能".to_string();
+        // Nova 候选：segment_spans 按候选文本字节，syllable_spans 按输入串字节
+        let syl_spans = vec![
+            SegmentSpan::plain(0, 2, "移", "yi"),
+            SegmentSpan::plain(2, 4, "植", "vi"),
+            SegmentSpan::plain(4, 6, "功", "gs"),
+            SegmentSpan::plain(6, 8, "能", "ng"),
+        ];
+        session.last_syllable_spans = syl_spans.clone();
+        session.last_full_segments = syl_spans.clone();
+        session.current_candidates = vec![Candidate {
+            text: "移植功能".to_string(),
+            preedit: "yivigsng".to_string(),
+            consumed_len: 8,
+            l1_cost: 0.0,
+            final_score: 0.0,
+            ai_boosted: false,
+            tag: "[Nova test]".to_string(),
+            pronunciation_hint: None,
+            segments: vec!["移植".to_string(), "功能".to_string()],
+            segment_spans: vec![
+                SegmentSpan::plain(0, 3, "移", "yi"),
+                SegmentSpan::plain(3, 6, "植", "vi"),
+                SegmentSpan::plain(6, 9, "功", "gs"),
+                SegmentSpan::plain(9, 12, "能", "ng"),
+            ],
+            syllable_spans: syl_spans,
+            l1_colloc_bonus: 0.0,
+            l1_inferred_colloc_bonus: 0.0,
+            l1_reading_penalty: 0.0,
+        }];
+        let act = session.commit_candidate_global_index(0);
+        assert!(
+            matches!(&act, KeyAction::EatAndCommit { committed_text, .. } if committed_text == "移植功能"),
+            "整句上屏不能丢末尾字，实际 {act:?}"
+        );
+    }
+
     fn type_str(session: &mut KeySession, s: &str) {
         for ch in s.chars() {
             session.process_key(VirtualKey::Char(ch));
         }
+    }
+
+    /// 星语手动选字：光标停在词组中间时，前排是该音节的同音单字，且翻页继续是单字；
+    /// 整词块的备选（如「得了」带的「干」）不能混进来。选定单字后自动与后续编码拆块。
+    #[test]
+    fn sentence_cursor_midword_lists_syllable_chars_first() {
+        let mut s = new_test_session();
+        s.set_shuangpin(ShuangpinScheme::Xiaohe);
+        s.candidate_mode = CandidateMode::Sentence;
+        type_str(&mut s, "gjcvdele");
+        assert_eq!(s.last_full_sentence, "干脆得了");
+        let blocks = s.build_view_model().candidate_blocks[0].clone();
+        assert_eq!(
+            blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(),
+            vec!["干脆", "得了"]
+        );
+
+        // 光标停在 de 后（「得了」块的第一个音节后面，块内非块尾）
+        let de_end = s.last_syllable_spans[2].end;
+        s.cursor_pos = de_end;
+        s.cursor_syllable_mode = true;
+        s.recompute_candidates();
+        assert_eq!(s.sentence_focus_syllable(), Some(2), "焦点应是 de 音节");
+
+        let alts: Vec<&str> = s.nova_focus_alts.iter().map(|a| a.text.as_str()).collect();
+        // 前几个必须是 de 的同音单字，星语实测 的/得/地/德 都在最前
+        let head = &alts[..4];
+        assert!(
+            head.iter().all(|t| matches!(*t, "的" | "地" | "得" | "德")),
+            "前 4 个备选应是 de 的同音单字，实际: {head:?}（全部 {alts:?}）"
+        );
+        // 整词块「得了」的备选「干」是 gan 的字，不能混进 de 的候选列
+        assert!(!alts.contains(&"干"), "不应混入非当前音节的字: {alts:?}");
+        // 单字应全部排在组词之前：de 的单字（的/地/得/德/嘚/锝/底）都在任一 2 字词之前
+        let first_word = alts.iter().position(|t| t.chars().count() > 1).unwrap_or(alts.len());
+        assert!(
+            alts[..first_word].iter().all(|t| t.chars().count() == 1),
+            "单字应全部排在组词前: {alts:?}"
+        );
+        // 翻页后仍是 de 的单字（同音字够多，超过一页）
+        assert!(alts.len() > NOVA_ALT_PAGE_SIZE, "单字备选应够翻页: {alts:?}");
+
+        // 选 de 的单字后，自动与后面编码拆成独立词块
+        let pick = alts[0].to_string();
+        let from = s.nova_focus_alts[0].from.unwrap_or(2);
+        s.replace_nova_block(0, 2, 4, from, &pick);
+        let vm = s.build_view_model();
+        let texts: Vec<&str> = vm.candidate_blocks[0].iter().map(|b| b.text.as_str()).collect();
+        assert!(
+            texts.len() >= 3 && texts[1] == pick && texts[2] == "了",
+            "选定单字后应与后续编码拆块，实际: {texts:?}"
+        );
     }
 
     /// 无 Nova 模型时，星语词块兜底备选要够内联备选用：
@@ -8937,7 +9109,7 @@ mod tests {
     }
 
     /// 整句模式 Tab：照搬星语 jump_block，在候选词块之间向后跳，光标停在词块编码末尾，
-    /// 高亮该块并显示该块备选；没有焦点时从第一块开始，到最后一块停在原地。
+    /// 高亮该块并显示该块备选；没有焦点时从第一块开始，到最后一块循环回第一块。
     #[test]
     fn sentence_tab_focuses_word_blocks_in_order() {
         let mut s = new_test_session();
@@ -8975,21 +9147,25 @@ mod tests {
             );
         }
 
-        // 已到最后一块：再按 Tab 停在原地，不循环。
-        let last = blocks.last().unwrap();
-        let last_end = spans[last.end - 1].end;
+        // 已到最后一块：再按 Tab 循环回第一块。
+        let first = blocks.first().unwrap();
+        let first_end = spans[first.end - 1].end;
         s.process_key(VirtualKey::Tab);
-        assert_eq!(s.cursor_pos, last_end);
+        assert_eq!(s.cursor_pos, first_end, "末块再按 Tab 应回到第一块编码末尾");
         let vm = s.build_view_model();
         let focused = vm.candidate_blocks[0]
             .iter()
             .find(|b| b.focused)
-            .expect("最后一块应保持焦点");
-        assert_eq!(focused.text, last.text);
+            .expect("循环后第一块应有焦点");
+        assert_eq!(focused.text, first.text);
+        assert!(
+            !focused.alternatives.is_empty(),
+            "循环回第一块后仍应显示该块备选"
+        );
     }
 
     /// 整句模式 Shift+Tab：在单个音节的编码之间向后跳，光标停在音节编码末尾，
-    /// 显示该音节单字的备选；没有焦点时从第一个字开始，到最后一个音节停在原地。
+    /// 显示该音节单字的备选；没有焦点时从第一个字开始，到最后一个音节循环回第一个。
     #[test]
     fn sentence_shift_tab_focuses_syllables_with_char_alternatives() {
         let mut s = new_test_session();
@@ -9028,10 +9204,20 @@ mod tests {
             );
         }
 
-        // 已到最后一个音节：再按 Shift+Tab 停在原地。
-        let last_end = spans.last().unwrap().end;
+        // 已到最后一个音节：再按 Shift+Tab 循环回第一个音节。
+        let first_end = spans.first().unwrap().end;
         s.process_key(VirtualKey::ShiftTab);
-        assert_eq!(s.cursor_pos, last_end);
+        assert_eq!(s.cursor_pos, first_end, "末音节再按 Shift+Tab 应回到首音节编码末尾");
+        let vm = s.build_view_model();
+        let focused = vm.candidate_blocks[0]
+            .iter()
+            .find(|b| b.focused)
+            .expect("循环后首音节所在词块应有焦点");
+        assert!(
+            focused.start == 0 && focused.end > 0,
+            "循环后应高亮第一个音节所在词块: {:?}",
+            focused
+        );
     }
 
     /// Tab 聚焦整词（光标停在块尾）后再按 Shift+Tab：先进入该词块第一个字，

@@ -178,4 +178,29 @@ final class SpaceArcFanTests: XCTestCase {
         XCTAssertEqual(s.spaceArcFanActions, IMESettings.SwipeAction.defaultFanActions)
         XCTAssertEqual(s.spaceArcFanBackgroundPercent, 80)
     }
+
+    /// 扇形设置页保存的底色不透明度：坏值钳到 0–100，坏类型回退默认，往返保持
+    func testFanBackgroundPercentClampAndRoundTrip() throws {
+        XCTAssertEqual(IMESettings.spaceArcFanBackgroundRange, 0...100)
+        let high = try JSONDecoder().decode(IMESettings.self,
+            from: Data("{\"spaceArcFanBackgroundPercent\":200}".utf8))
+        XCTAssertEqual(high.spaceArcFanBackgroundPercent, 100)
+        let low = try JSONDecoder().decode(IMESettings.self,
+            from: Data("{\"spaceArcFanBackgroundPercent\":-7}".utf8))
+        XCTAssertEqual(low.spaceArcFanBackgroundPercent, 0)
+        let badType = try JSONDecoder().decode(IMESettings.self,
+            from: Data("{\"spaceArcFanBackgroundPercent\":\"很淡\"}".utf8))
+        XCTAssertEqual(badType.spaceArcFanBackgroundPercent,
+                       IMESettings.defaultSpaceArcFanBackgroundPercent)
+
+        var custom = IMESettings()
+        custom.spaceArcFanActions = [.cut, .copy, .paste, .selectAll, .quickSettings,
+                                     .commitFirstCandidate, .phrases, .clipboard,
+                                     .symbolPage, .toggleLanguage]
+        custom.spaceArcFanBackgroundPercent = 35
+        let back = try JSONDecoder().decode(IMESettings.self,
+                                            from: try JSONEncoder().encode(custom))
+        XCTAssertEqual(back.spaceArcFanActions, custom.spaceArcFanActions)
+        XCTAssertEqual(back.spaceArcFanBackgroundPercent, 35)
+    }
 }

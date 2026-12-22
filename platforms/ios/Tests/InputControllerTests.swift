@@ -692,4 +692,49 @@ final class InputControllerTests: XCTestCase {
         controller.beginField(FieldTraits())
         XCTAssertTrue(controller.idlePredictions.isEmpty)
     }
+
+    // MARK: - 删除键下滑撤销
+
+    /// 下滑撤销只回退最近一次删除手势；连续下滑可以逐批往回退。
+    func testUndoReversesDeleteGesturesBatchByBatch() {
+        output.hostText = "甲乙丙"
+        controller.hostTextDidChange()
+
+        // 第一次手势：删两个字，抬手封批
+        XCTAssertTrue(controller.slideDelete(-2))
+        XCTAssertEqual(output.hostText, "甲")
+        controller.sealDeleteBurst()
+
+        // 第二次手势：删一个字，抬手封批
+        XCTAssertTrue(controller.slideDelete(-1))
+        XCTAssertEqual(output.hostText, "")
+
+        XCTAssertTrue(controller.undoLastDeletion())
+        XCTAssertEqual(output.hostText, "甲", "第一次下滑只撤销第二批")
+        XCTAssertTrue(controller.undoLastDeletion())
+        XCTAssertEqual(output.hostText, "甲乙丙", "再下滑撤销第一批")
+        XCTAssertFalse(controller.undoLastDeletion(), "没有可撤销的记录时不应报成功")
+    }
+
+    /// 上滑清空（拼音组合 + 宿主文字）能被下滑整批恢复。
+    func testUndoRestoresClearAllCompositionAndHostText() {
+        output.hostText = "前文"
+        controller.hostTextDidChange()
+        type("ni")
+        XCTAssertTrue(controller.isComposing)
+
+        XCTAssertTrue(controller.clearAll())
+        XCTAssertFalse(controller.isComposing)
+        XCTAssertEqual(output.hostText, "", "上滑清空连输入框里的字一起清掉")
+
+        XCTAssertTrue(controller.undoLastDeletion())
+        XCTAssertEqual(output.hostText, "前文")
+        XCTAssertEqual(controller.view.preeditText, "ni", "拼音组合也要一起恢复")
+    }
+
+    /// 没有删过任何东西时下滑不该往宿主里插字。
+    func testUndoWithNothingDeletedIsNoop() {
+        XCTAssertFalse(controller.undoLastDeletion())
+        XCTAssertTrue(output.operations.isEmpty)
+    }
 }

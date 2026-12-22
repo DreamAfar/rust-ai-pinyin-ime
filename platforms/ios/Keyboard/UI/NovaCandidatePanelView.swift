@@ -110,7 +110,7 @@ struct NovaBlockAlignment {
     }
 }
 
-private final class NovaChip: UIControl {
+final class NovaChip: UIControl {
     let textLabel = UILabel()
     let shareLabel = UILabel()
     /// 局部音节选词时没有模型置信度，隐藏百分数，只留候选文字
@@ -167,19 +167,18 @@ private final class NovaChip: UIControl {
 
     static func preferredWidth(for block: IMECandidateBlock, font: UIFont, shareFont: UIFont,
                                showsShare: Bool = true) -> CGFloat {
-        NovaChipMetrics.width(
-            text: block.text,
-            share: showsShare ? novaPercent(block.confidence) : "",
-            font: font, shareFont: shareFont)
+        // 概率挪到词块下方第二行（词块加高），宽度只由文字决定，不再为百分比预留横向空间。
+        // 否则百分比会把单字块撑到 30pt+，同一词块内几个编码字母也跟着被撑开。
+        NovaChipMetrics.width(text: block.text, share: "", font: font, shareFont: shareFont)
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         let h = bounds.height
-        // 百分比区域高度跟着 share 字号走：基准 10pt 时约 13pt，字号放大后不裁切
+        // 概率固定占下方第二行：词块高度由 KeyboardRootView 在开启概率时加高，
+        // 不再用 h >= textHeight + shareHeight 把概率悄悄隐藏（那样开了开关也没用）。
         let shareHeight = ceil(shareLabel.font.lineHeight) + 1
-        let textHeight = ceil(textLabel.font.lineHeight)
-        let showShare = showsShare && h >= textHeight + shareHeight
+        let showShare = showsShare && h >= shareHeight + 14
         textLabel.frame = CGRect(x: 3, y: showShare ? 1 : 0, width: bounds.width - 6,
                                  height: showShare ? h - shareHeight : h)
         shareLabel.frame = CGRect(x: 3, y: h - shareHeight, width: bounds.width - 6, height: shareHeight - 1)
@@ -242,7 +241,8 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        guard !isSyncingOffset, scrollView.isDragging else { return }
+        // 抬手后的惯性滚动同样会改 contentOffset，只认 isDragging 会让两行在快滑后错开。
+        guard !isSyncingOffset else { return }
         onScroll?(scrollView.contentOffset.x)
     }
 
@@ -484,8 +484,8 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
                 button.layer.cornerRadius = 6
                 button.layer.cornerCurve = .continuous
                 button.accessibilityLabel = "备选 \(i + 1)：\(alt.text)"
-                let minWidth = ceil(40 * fontScale)
-                let w = max(minWidth, ceil((alt.text as NSString).size(withAttributes: [.font: font]).width) + 20)
+                // 与首选词块用同一套宽度规则（左右各 5pt、最小 32pt），边距一致
+                let w = NovaChipMetrics.width(text: alt.text, share: "", font: font, shareFont: shareFont)
                 button.frame = CGRect(x: x, y: 2, width: w, height: rowHeight)
                 x += w + 3
             }
@@ -574,7 +574,7 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
     private func feedbackLight() {}
 }
 
-private final class NovaChoiceButton: UIControl {
+final class NovaChoiceButton: UIControl {
     let textLabel = UILabel()
     let shareLabel = UILabel()
     /// 候选概率显示开关（关闭时隐藏百分比，只留文字）
@@ -614,18 +614,15 @@ private final class NovaChoiceButton: UIControl {
 
     static func preferredWidth(for alternative: IMECandidateAlternative, font: UIFont,
                                shareFont: UIFont, showsShare: Bool = true) -> CGFloat {
-        NovaChipMetrics.width(
-            text: alternative.text,
-            share: showsShare ? novaPercent(alternative.confidence) : "",
-            font: font, shareFont: shareFont)
+        // 与主词块一致：概率显示在下方第二行，宽度只按文字算。
+        NovaChipMetrics.width(text: alternative.text, share: "", font: font, shareFont: shareFont)
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         let h = bounds.height
         let shareHeight = ceil(shareLabel.font.lineHeight) + 1
-        let textHeight = ceil(textLabel.font.lineHeight)
-        let showShare = showsShare && h >= textHeight + shareHeight
+        let showShare = showsShare && h >= shareHeight + 14
         textLabel.frame = CGRect(x: 3, y: showShare ? 1 : 0, width: bounds.width - 6,
                                  height: showShare ? h - shareHeight : h)
         shareLabel.frame = CGRect(x: 3, y: h - shareHeight, width: bounds.width - 6, height: shareHeight - 1)

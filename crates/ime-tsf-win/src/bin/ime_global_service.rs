@@ -4150,6 +4150,14 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                         }
                     }
                 }
+                // 单独按 Shift 不是输入：不能走 from_win32_vk_ex（0x10 → VirtualKey::Shift），
+                // 否则拼写中按下 Shift 就会立刻提交原码并切成英文，Shift+Tab 组合键无法使用。
+                // 中英切换统一由 key_up 的「单击 Shift」判定（短按且期间没有其它按键）负责；
+                // 旧版 DLL 仍会把 Shift 的 key_down 发过来，这里一并拦掉。
+                "key_down" if matches!(req.vk, 0x10 | 0xA0 | 0xA1) => {
+                    st.shift_tap_armed = false;
+                    resp.eaten = false;
+                }
                 "key_down" => {
                     let vk = req.vk;
                     st.shift_tap_armed = false;
@@ -13304,12 +13312,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         RegisterClassExW(&wc_panel);
 
-        // 候选窗按物理像素渲染：先把线程切到 PER_MONITOR_AWARE_V2 再创建窗口，窗口的
-        // DPI 感知在创建那一刻定下来；建完立刻切回未感知上下文，状态栏与设置窗逻辑不变。
+        // 候选窗按物理像素渲染：先把线程切到 PER_MONITOR_AWARE_V2 再读 DPI、再创建窗口，
+        // 窗口的 DPI 感知在创建那一刻定下来；建完立刻切回未感知上下文，状态栏逻辑不变。
         // 否则 200% 缩放下整句面板的 1x 分层位图会被系统最近邻放大 2 倍，文字发虚带锯齿。
+        // 必须先切上下文再读 DPI：进程清单是 DPI_UNAWARE，未切换时 GetDpiForSystem()
+        // 固定返回 96，会让候选窗按 100% 绘制，而剪贴板/常用语面板按 150%/200% 绘制，
+        // 于是面板里输入框的候选栏字号、行距、锚点全部错位（看起来像 DPI 乱了）。
+        let prev_cand_dpi_ctx = set_thread_dpi_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let cand_dpi = get_dpi_for_system();
         CAND_DPI.store(cand_dpi as usize, Ordering::Relaxed);
-        let prev_cand_dpi_ctx = set_thread_dpi_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let init_cand_phys_pos = cand_logical_to_physical(init_cand_pos.0, init_cand_pos.1);
         let init_cand_scale = cand_scale();
         let hwnd_cand = CreateWindowExW(

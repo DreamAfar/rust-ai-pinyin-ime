@@ -357,6 +357,9 @@ struct IMESettings: Codable, Equatable {
     static let defaultNovaInlineDoubleTotal = 7
     static let defaultNovaInlineTripleTotal = 5
     static let defaultNovaInlineQuadTotal = 4
+    /// 扇形格子底色不透明度可调范围（0 = 全透明，100 = 不透明）
+    static let spaceArcFanBackgroundRange = 0...100
+    static let defaultSpaceArcFanBackgroundPercent = 80
 
     var aiMode: AIMode = .apple
     /// 候选样式，默认经典候选栏
@@ -419,7 +422,7 @@ struct IMESettings: Codable, Equatable {
     /// 扇形十格各绑什么动作（内圈五格在前）；坏表由 init(from:) 回退出厂值
     var spaceArcFanActions: [SwipeAction] = SwipeAction.defaultFanActions
     /// 扇形格子底色不透明度（0–100）
-    var spaceArcFanBackgroundPercent = 80
+    var spaceArcFanBackgroundPercent = IMESettings.defaultSpaceArcFanBackgroundPercent
     /// 工具栏显示剪贴板按钮
     var toolbarClipboard = true
     /// 工具栏显示常用语按钮
@@ -480,7 +483,8 @@ struct IMESettings: Codable, Equatable {
         } else {
             spaceArcFanActions = d.spaceArcFanActions
         }
-        spaceArcFanBackgroundPercent = c.value(.spaceArcFanBackgroundPercent) ?? d.spaceArcFanBackgroundPercent
+        spaceArcFanBackgroundPercent = Self.spaceArcFanBackgroundRange.clamped(
+            c.value(.spaceArcFanBackgroundPercent) ?? d.spaceArcFanBackgroundPercent)
         toolbarClipboard = c.value(.toolbarClipboard) ?? d.toolbarClipboard
         toolbarPhrase = c.value(.toolbarPhrase) ?? d.toolbarPhrase
     }

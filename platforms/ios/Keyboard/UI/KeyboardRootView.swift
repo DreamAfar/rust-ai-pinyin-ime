@@ -130,12 +130,15 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         setNeedsLayout()
     }
 
-    /// 候选概率显示开关：下发到已加载的星语词块行与备选浮层
+    /// 候选概率显示开关：下发到已加载的星语词块行与备选浮层。
+    /// 开启时候选行加高一行容纳百分比，键盘整体高度随之增长，按键区不被压缩。
     func setShowsCandidateProbability(_ shows: Bool) {
         guard shows != showCandidateProbability else { return }
         showCandidateProbability = shows
         novaBarIfLoaded?.setShowsConfidence(shows)
         novaOverlayIfLoaded?.setShowsConfidence(shows)
+        updateHeightIfNeeded()
+        setNeedsLayout()
     }
 
     /// 候选样式切换：经典候选栏与星语词块行互斥。
@@ -408,9 +411,11 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     /// 字号调小时不低于基准，避免默认外观变化。
     static func topHeight(landscape: Bool,
                           candidateFontSize: Int = IMESettings.defaultCandidateFontSize,
-                          syllableFontSize: Int = IMESettings.defaultSyllableFontSize) -> CGFloat {
+                          syllableFontSize: Int = IMESettings.defaultSyllableFontSize,
+                          showsProbability: Bool = false) -> CGFloat {
         stripHeight(landscape: landscape, syllableFontSize: syllableFontSize) + 1
-            + candidateRowHeight(landscape: landscape, candidateFontSize: candidateFontSize)
+            + candidateRowHeight(landscape: landscape, candidateFontSize: candidateFontSize,
+                                 showsProbability: showsProbability)
     }
 
     /// 音节栏高度：基准 18 / 15，编码字号增大时按「字号 + 上下留白」增高
@@ -421,18 +426,26 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         return max(base, ceil(fontSize + (landscape ? 3 : 4)))
     }
 
-    /// 候选行高度：基准竖屏 31 / 横屏 24，随候选词字号等比增高（不压缩按键高度）
+    /// 候选行高度：基准竖屏 31 / 横屏 24，随候选词字号等比增高（不压缩按键高度）。
+    /// 星语整句开启概率显示时额外加高一行，把百分比放到词块文字下方，而不是横向占宽。
     static func candidateRowHeight(landscape: Bool,
-                                   candidateFontSize: Int = IMESettings.defaultCandidateFontSize) -> CGFloat {
+                                   candidateFontSize: Int = IMESettings.defaultCandidateFontSize,
+                                   showsProbability: Bool = false) -> CGFloat {
         let base: CGFloat = landscape ? 24 : 31
-        return max(base, ceil(base * CGFloat(candidateFontSize) / CGFloat(IMESettings.defaultCandidateFontSize)))
+        let row = max(base, ceil(base * CGFloat(candidateFontSize) / CGFloat(IMESettings.defaultCandidateFontSize)))
+        guard showsProbability else { return row }
+        // 概率字号按候选字号等比缩放：竖屏基准 10pt / 横屏 9pt，行高约 +13pt
+        let shareBase: CGFloat = landscape ? 9 : 10
+        let scale = NovaCandidatePanelView.fontScale(forCandidateFontSize: candidateFontSize)
+        return row + ceil(shareBase * scale) + 3
     }
 
     /// 当前字号下的顶部高度（不含编辑栏 / 同步页）
     private var currentTopHeight: CGFloat {
         Self.topHeight(landscape: landscape,
                        candidateFontSize: candidateFontSize,
-                       syllableFontSize: syllableFontSize)
+                       syllableFontSize: syllableFontSize,
+                       showsProbability: showCandidateProbability)
     }
 
     private var currentStripHeight: CGFloat {
@@ -452,10 +465,12 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     static func preferredHeight(landscape: Bool, unfolded: Bool = false, width: CGFloat,
                                 editorHeight: CGFloat = 0,
                                 candidateFontSize: Int = IMESettings.defaultCandidateFontSize,
-                                syllableFontSize: Int = IMESettings.defaultSyllableFontSize) -> CGFloat {
+                                syllableFontSize: Int = IMESettings.defaultSyllableFontSize,
+                                showsProbability: Bool = false) -> CGFloat {
         editorHeight + topHeight(landscape: landscape,
                                  candidateFontSize: candidateFontSize,
-                                 syllableFontSize: syllableFontSize)
+                                 syllableFontSize: syllableFontSize,
+                                 showsProbability: showsProbability)
             + 4 * rowPitch(landscape: landscape, unfolded: unfolded, width: width)
     }
 
@@ -521,7 +536,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             height = Self.preferredHeight(landscape: landscape, unfolded: unfolded, width: width,
                                           editorHeight: activeEditorHeight,
                                           candidateFontSize: candidateFontSize,
-                                          syllableFontSize: syllableFontSize)
+                                          syllableFontSize: syllableFontSize,
+                                          showsProbability: showCandidateProbability)
         }
         if heightConstraint.constant != height { heightConstraint.constant = height }
     }

@@ -33,7 +33,9 @@ final class CompositionStripView: UIView, UIScrollViewDelegate {
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        guard !isSyncingOffset, scrollView.isDragging else { return }
+        // 不能只认 isDragging：抬手后的惯性滚动同样会改 contentOffset，
+        // 不同步就会让编码行与候选行在快速滑动后错开。isSyncingOffset 已挡住回环。
+        guard !isSyncingOffset else { return }
         onScroll?(scrollView.contentOffset.x)
     }
 
@@ -88,10 +90,11 @@ final class CompositionStripView: UIView, UIScrollViewDelegate {
         layoutContent()
     }
 
-    /// 音节 chip 的实际宽度，交给词块行按覆盖音节对齐；只返回当前可见的音节
+    /// 音节 chip 的实际宽度，交给词块行按覆盖音节对齐；只返回当前可见的音节。
+    /// 用紧凑宽度：编码文字 + 4pt，避免同一词块内双拼字母被 +8pt 内边距撑宽。
     var alignedChipWidths: [CGFloat] {
         guard let model else { return [] }
-        return chips.prefix(model.syllables.count).map(\.preferredWidth)
+        return chips.prefix(model.syllables.count).map(\.compactWidth)
     }
 
     /// 点词块时反查覆盖的音节并高亮；传 nil 清除
@@ -161,8 +164,9 @@ final class CompositionStripView: UIView, UIScrollViewDelegate {
             let syllable = syllables[i]
             chip.isHidden = false
             chip.configure(syllable, index: i, font: font)
-            // 候选栏回写栅格后逐列跟它对齐；字母比栅格宽时仍取较宽者，避免编码被压窄。
-            let natural = chip.preferredWidth
+            // 候选栏回写的栅格已经是「紧凑编码宽 vs 词块摊分宽」取大者，直接用它，
+            // 不要再 max(natural:+8)：否则同一词块内几个双拼编码又被 +8pt 撑开。
+            let natural = chip.compactWidth
             let width = i < widthOverride.count ? max(natural, widthOverride[i]) : natural
             chip.frame = CGRect(x: x, y: chipY, width: width, height: chipHeight)
             if i == model.scrollFocusIndex { focusFrame = chip.frame }

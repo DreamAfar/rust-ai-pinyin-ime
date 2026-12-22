@@ -42,6 +42,13 @@ final class SyllableChip: UIControl {
         return ceil(text.size(withAttributes: [.font: label.font as Any]).width) + 8
     }
 
+    /// 星语整句栅格对齐用：只留 4pt 内边距。原来的 +8pt 会被回写成每列下限，
+    /// 同一词块内几个双拼编码（如 ds / bu / ds）之间就被撑得很宽，和候选字块对不上。
+    var compactWidth: CGFloat {
+        let text = (label.text ?? "") as NSString
+        return ceil(text.size(withAttributes: [.font: label.font as Any]).width) + 4
+    }
+
     override var isHighlighted: Bool {
         didSet { updateBackground() }
     }

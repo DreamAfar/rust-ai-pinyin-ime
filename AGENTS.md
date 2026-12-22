@@ -50,6 +50,7 @@
 **规则**：
 - 拼音规则、双拼映射、模糊音、T9、纠错、词图/解码排序、用户词记忆、标点与智能标点、配置字段、候选视图模型、AI 编排与策略、Nova 生成与打分、tree_lm/llama 后端 —— 全部属于共享层。客户端只做展示与交互，**不得**在 Swift/Win32 代码里复制一份核心逻辑或常量表。
 - 需要新的核心能力时：先在对应共享 crate 增加公开 API，再由客户端调用。
+- **`Candidate.segment_spans` 有两套偏移语义**：词库候选是**输入串字节偏移**；星语/Nova 候选（`build_nova_candidate_spans` 生成）是**候选文本字节偏移**（汉字 3 字节）。`syllable_spans` 始终是输入串字节偏移且与候选字符一一对应。任何把 `segment_spans.start/end` 当输入串偏移用的地方（提交、锁定、按音节定位），必须先经 `ime-session::candidate_input_segment_spans()` 换算，否则双拼下会把尾部字截掉（8 字节输入 / 12 字节候选 → 「移植功能」上屏成「移植功」）。
 
 ---
 
@@ -73,7 +74,9 @@
   - 内联态退出音节栅格对齐（`alignedMode = false`），备选不参与编码行宽度回写；
   - **不要自动弹备选浮层**：旧实现短词自动 `openNovaAlternatives` 会盖住编码行、导致无法接着打字，已删除。浮层只在用户**手动点词块**时展开；收起/扇形菜单打断后要恢复内联备选（各处 `show(...)` 都要传 `inlineAlts`）。
 - **候选字号设置**：`IMESettings.candidateFontSize`（16–24pt，默认 20）与 `syllableFontSize`（10–17pt，默认 14）由快捷设置「候选设置」磁贴进入子页面调节（`CandidateSettingsView`，在 `QuickSettingsPanelView` 内原位切换，键盘高度不变）。经典候选字号竖屏=设置值、横屏 ×0.85；星语词块按 `NovaCandidatePanelView.fontScale(forCandidateFontSize:)`（设置值/20）等比缩放基准 17/15pt，百分比、正音提示、常显备选同步缩放；编码字号作用于 `CompositionStripView`（横屏 ×0.85，九宫格展开态保持放大比例）。字号变大时 `KeyboardRootView.topHeight/stripHeight/candidateRowHeight/preferredHeight` 自动增高（调小不低于基准），键盘整体向上长高、不压缩按键高度；新增字号相关换算请走这些静态函数，不要在视图里另写常量。
-- **候选概率显示开关**：`IMESettings.showCandidateProbability`（默认开）控制星语词块与展开备选浮层是否显示置信度百分比。关闭后 `NovaChip` / `NovaChoiceButton` 隐藏 `shareLabel`、宽度只按文字算、无障碍文案不再报置信度；`NovaCandidatePanelView` 的词块与编码行栅格对齐只看 `blockMode`（`localCandidateTexts == nil && !inlineActive`），不要因隐藏百分比而退出对齐。快捷设置「候选概率」磁贴（`QuickSettingsToggle.candidateProbability`）一键切换并即时保存；`KeyboardRootView.setShowsCandidateProbability` 下发到已加载/之后懒加载的星语面板与浮层，候选设置页预览也同步隐藏百分比。
+- **候选概率显示开关**：`IMESettings.showCandidateProbability`（默认开）控制星语词块与展开备选浮层是否显示置信度百分比。概率固定画在词块**下方第二行**，词块宽度**只按文字算**（`NovaChip.preferredWidth` / `NovaChoiceButton.preferredWidth` 传 `share: ""`），绝不为百分比预留横向空间——否则单字块被撑到 30pt+、同一词块内几个双拼编码跟着被撑宽。开启概率时 `KeyboardRootView.candidateRowHeight/topHeight/preferredHeight` 的 `showsProbability` 传 true 加高约 13/12pt（字号等比缩放），`setShowsCandidateProbability` 要 `updateHeightIfNeeded()` 让键盘整体长高、按键区不压缩；关闭后 `shareLabel.isHidden`、宽度不变、无障碍文案不再报置信度。词块与编码行栅格对齐只看 `blockMode`（`localCandidateTexts == nil && !inlineActive`），不受概率开关影响。快捷设置「候选概率」磁贴一键切换，`KeyboardRootView.setShowsCandidateProbability` 下发到面板与浮层，候选设置页预览同步。
+- **编码行与词块行对齐/联动**：两行在星语整句模式是一个整体——共用一套栅格、共用一次滚动。候选行按覆盖关系把词块宽度摊回音节栅格，`onSyllableWidthsChanged` 回写编码行；编码行用 `SyllableChip.compactWidth`（文字 + 4pt，不是 `preferredWidth` 的 +8pt）作为栅格起点，回写列宽直接采用、不再 `max(natural:+8)`，避免同一词块内 `ds / bu / ds` 被撑宽。两行的 `scrollViewDidScroll` **不能只认 `isDragging`**：抬手后的惯性滚动同样改 `contentOffset`，必须同步给另一行（`isSyncingOffset` 挡回环），否则快滑后错位。`panel.onScroll → strip.setScrollOffset`、`panel.onSyllableWidthsChanged → strip.applySyllableWidths` 在 `bindNovaScrollSyncIfNeeded` 里只绑一次。
+- **扇形菜单设置页**：快捷设置「扇形设置」磁贴进入 `SpaceArcFanSettingsView`（与候选设置 / 内联数量共用 `QuickSettingsPanelView.activeSubpage` 原位切换，不改键盘高度）。上排五格是内圈、下排五格是外圈，点格子从 `SwipeAction.fanOptions` 选动作，即时写回 `IMESettings.spaceArcFanActions`（必须满十格且都在 `fanOptions` 里，坏表回退出厂值；左右手共用同一份表）。同页可调 `spaceArcFanBackgroundPercent`（`spaceArcFanBackgroundRange = 0...100`，默认 80），经 `KeyboardView.Config.arcFanBackgroundPercent` 下发到 `SpaceArcFanMenuView.configure(backgroundAlpha:)`，不要再写死 0.8。改动走 `QuickSettingsPanelDelegate.quickSettingsPanel(_:didChangeSpaceArcFanActions:backgroundPercent:)` 一次保存 + `render()`，面板每次 render 都会同步子页面。
 
 ### 3.2 Windows（`crates/ime-tsf-win`）
 - TSF COM 外壳（`tsf_com.rs`）、overlay 协议（`inproc_ui.rs`、`WM_APP_TSF_OVERLAY_*`、`UI_PROTOCOL_VERSION`）。
@@ -81,6 +84,8 @@
 - 全局钩子服务与设置窗口（`src/bin/ime_global_service.rs`：`WH_KEYBOARD_LL`、无焦点悬浮候选框、状态栏、设置页、剪贴板/常用语悬浮面板 `wnd_proc_clip_panel` 与常用语编辑框 `wnd_proc_phrase_editor`）。
 - 体验台（`src/bin/ime_desktop_ui.rs`）、安装器（`src/bin/ime_installer.rs`）、Windows 打包脚本（`scripts/build_installer.ps1`、`scripts/build_nova_tree_shim.ps1`、`scripts/build_windows_nova_shim.ps1` 等）。
 - 通过 `ime-session` / `ime-ai` / `ime-llm` 的公开 Rust API 使用共享能力；`tsf_com.rs` 与 `lib.rs` 负责 re-export 共享类型（如 `TsfKeySession = KeySession`、`CandidateMode` 等）。
+- **整句快速定位与 Shift 单击切中英**：Tab / Shift+Tab 分别走 `nova_focus_next_block()` / `nova_focus_next_syllable()`，到末块 / 末音节后**循环回第一个**（不是停在原地）。Windows 单独的 Shift 键绝不能当输入交给 `session.process_key`——`from_win32_vk_ex(0x10, ...)` 会映射成 `VirtualKey::Shift`，拼写中按下就立即提交原码并切英文，Shift+Tab 组合根本来不及生效。TSF DLL 的 `sink_on_key_down` 对 0x10 / 0xA0 / 0xA1 直接放行且保留 `LOCAL_SHIFT_TAP_ARMED`，服务的 `handle_tsf_ipc_request` 另有带 guard 的 `"key_down"` 分支兜底拦住旧版 DLL。中英切换只在 `key_up` 经 `take_valid_shift_tap()` 判定（短按、按住期间没有其它按键）；macOS 侧对应 `ShiftTapDetector.noteKeyDown()` 取消组合键的单击判定。
+- **候选窗 DPI 采样顺序**：服务进程清单是 `DPI_UNAWARE`，`GetDpiForSystem()` 在线程未切到 `PER_MONITOR_AWARE_V2` 前固定返回 96。启动创建候选窗时必须**先 `set_thread_dpi_context(PER_MONITOR_AWARE_V2)`、再读 DPI 存 `CAND_DPI`、再创建窗口**，与设置窗 / 剪贴板面板的 `SETTINGS_DPI` 采样方式一致；否则高 DPI 下候选栏按 100% 绘制、面板按 150%/200% 绘制，在面板输入框里打字时候选字号、行距、锚点会整体错位。`cand_scale()`、`cand_logical_to_physical()`、`CandFonts::build()`、`cand_ui::paint_cand()` 必须共用同一个 `CAND_DPI`。
 
 ### 3.3 macOS（`platforms/macos`）
 - InputMethodKit 客户端外壳、菜单与设置界面；引擎通过 `ime-ffi` 调用。
@@ -149,7 +154,7 @@ ime-session/src/lib.rs        KeySession::set_nova_generator(Some(generator))
 5. **平台差异只在入口**：iOS 用 `cfg(feature = "nova-tree")` + 运行时 dlopen 动态框架（键盘扩展冷启动不映射 C++）；Windows 开 `nova-tree` + `llama-dlopen`（运行时 dlopen `nova_tree_shim.dll` / `ime_llm_shim.dll`，由 `scripts/build_nova_tree_shim.ps1`、`scripts/build_windows_nova_shim.ps1` 构建），模型路径由 `ManagedLocalLlm::nova_model_path` 与 `%LOCALAPPDATA%\RustAiPinyinIME` 决定。
 6. **短词无上文不让模型抢首选**（对齐星语原版 `nova-lm.cc` 的 `can_repick` / `repick_min_syllables = 3`）：少于 3 个音节、且没有左侧上文（`host_context` / 已上屏历史为空）时，正确写法由「词库 + 用户词频」决定，模型整句只作为补充候选提供词块/备选，**不提权为首选**（`nova_can_repick()` 判定，`ime-session` 候选合并处同时控制 `insert_at` / `nova_takes_priority` / `nova_promoted`）。原因：短输入无上下文时模型并不可靠，星语实测单字 68.0%→73.6%（跳过 repick 更好）；否则表现为「先显示词库首选『是』，模型回来又被改成别的」的跳变。3 音节及以上、或有上文时照常让模型 repick。改动此处必须保持 `nova_can_repick_matches_xingyu_short_input_rule` 测试通过。
 7. **星语备选池统一在 `ime-session` 构建**（两端共享，客户端只展示 `candidate_blocks[].alternatives` 与 `nova_alt_page/nova_alt_pages`）：
-   - 焦点态（光标在音节上）：模型 `focus_block.alternatives` 优先保留（含置信度），再用词库同长/更短/更长词补缺，`whole` 时补块首单字；句尾总览态（无焦点）：单块短词取该块，多块取第一个未固定且不确定/被纠错带备选的块，单字用同音字补到 `NOVA_ALT_POOL_MAX=24`，多字词无模型备选时用词库同长同音词兜底（补齐备选，便于星语面板展示）。
+   - 焦点态（光标在音节上）：**顺序严格照星语手动选字**——光标落在多字词块**中间**（非块尾）时，先列**光标音节的全部同音单字**（只取 `segment_spans` 精确覆盖该音节的 1 字候选，`de` → 的/地/得/德/嘚/…，不截断到 4 个，翻页继续是单字），单字全部排完后才是该音节起的组词（同长/更短/更长）；此时**不得**把焦点词块自带的整词备选（`focus_block.alternatives`，如「得了」带的「的了/德勒/干」）整列塞进候选列——「干」是 gan 的字，会混进 de 的备选且把单字挤到组词后，只按文本把模型置信度回填到已在池中的条目。光标停在**块尾**（`whole`，选整词）时反过来：整词块备选照旧进池，之后补块首单字。当前字必须从**焦点块文本**取（`focus_block.text`），不能用整句首选 `first_text` 按 `syl_idx - block_start` 索引——`block_start` 是音节下标，多词块时会错取成整句首字（de 位置取成「干」）并当「当前字」补进备选。句尾总览态（无焦点）：单块短词取该块，多块取第一个未固定且不确定/被纠错带备选的块，单字用同音字补到 `NOVA_ALT_POOL_MAX=24`，多字词无模型备选时用词库同长同音词兜底（补齐备选，便于星语面板展示）。
    - 池只归属首选整句候选（`nova_alt_target_text`），同页其它候选不得套用；每页 `NOVA_ALT_PAGE_SIZE=6` 由 `build_view_model` 切片，PageUp/PageDown 在整句模式一律翻备选页（不再翻经典候选页），PC 浮窗箭头按 `nova_alt_pages` 判定。
    - 页码重置用锚点 `(input_buffer, Option<focus_syl>)`：只有输入或焦点变化才回到第 1 页，AI 结果到达后的重算不打断用户正在看的页。
 

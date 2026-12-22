@@ -68,6 +68,8 @@ final class KeyboardView: UIView {
         var arcFanEnabled = false
         /// 扇形两圈十格各绑什么动作（内圈五格在前）
         var arcFanActions: [IMESettings.SwipeAction] = []
+        /// 扇形格子底色不透明度（0–100，由快捷设置「扇形设置」页调节）
+        var arcFanBackgroundPercent = IMESettings.defaultSpaceArcFanBackgroundPercent
         /// 字母键上下滑自定义映射；nil / 空表用出厂动作
         var letterSwipeMap: [String: IMESettings.LetterSwipe]? = nil
         /// 按键放大气泡总开关（快捷设置「按键气泡」）
@@ -784,7 +786,8 @@ final class KeyboardView: UIView {
         guard let geometry = arcFanGeometry, let side = arcFanSide else { return }
         let titles = config.arcFanActions.map { $0.shortTitle ?? "" }
         arcFanMenu.configure(side: side, geometry: geometry, titles: titles,
-                             backgroundAlpha: 0.8, highlighted: arcFanHighlight)
+                             backgroundAlpha: CGFloat(config.arcFanBackgroundPercent) / 100,
+                             highlighted: arcFanHighlight)
     }
 
     private func hideArcFan() {

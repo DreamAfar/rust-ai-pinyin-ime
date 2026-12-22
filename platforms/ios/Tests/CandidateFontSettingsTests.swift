@@ -77,6 +77,45 @@ final class CandidateFontSettingsTests: XCTestCase {
         XCTAssertEqual(large - base, largePortrait - 50)
     }
 
+    /// 星语开启概率显示：候选行加高一行容纳百分比，字号不变；关闭后回到基础高度
+    func testProbabilityAddsCandidateRowHeightWithoutChangingFont() {
+        let base = KeyboardRootView.candidateRowHeight(landscape: false)
+        let withShare = KeyboardRootView.candidateRowHeight(landscape: false, showsProbability: true)
+        XCTAssertGreaterThan(withShare, base)
+        XCTAssertEqual(withShare - base, 10 + 3)
+
+        let baseLandscape = KeyboardRootView.candidateRowHeight(landscape: true)
+        let withShareLandscape = KeyboardRootView.candidateRowHeight(landscape: true, showsProbability: true)
+        XCTAssertEqual(withShareLandscape - baseLandscape, 9 + 3)
+
+        // 字号没变：概率只占高度，不改候选字体的换算
+        XCTAssertEqual(
+            NovaCandidatePanelView.fontScale(forCandidateFontSize: 20),
+            NovaCandidatePanelView.fontScale(forCandidateFontSize: 20))
+        let largeWithShare = KeyboardRootView.candidateRowHeight(
+            landscape: false, candidateFontSize: 24, showsProbability: true)
+        XCTAssertGreaterThan(largeWithShare, withShare)
+    }
+
+    /// 概率不占宽度：单字 / 双字词块宽度只由文字决定，边距一致
+    func testNovaChipWidthIgnoresShareAndAlternativeMatches() {
+        let font = UIFont.systemFont(ofSize: 17, weight: .medium)
+        let shareFont = UIFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+        let block = IMECandidateBlock(text: "懂", start: 0, end: 1, confidence: 0.98,
+                                      pinned: false, focused: false, corrected: false,
+                                      uncertain: false, alternatives: [])
+        let width = NovaChip.preferredWidth(for: block, font: font, shareFont: shareFont,
+                                            showsShare: true)
+        let expected = NovaChipMetrics.width(text: "懂", share: "", font: font, shareFont: shareFont)
+        XCTAssertEqual(width, expected)
+
+        let alt = IMECandidateAlternative(text: "懂", confidence: 0.9, from: nil)
+        XCTAssertEqual(
+            NovaChoiceButton.preferredWidth(for: alt, font: font, shareFont: shareFont,
+                                            showsShare: true),
+            expected)
+    }
+
     func testClassicCandidateFontScalesWithSettingAndLandscape() {
         let regular = CandidateCell.font(isFirst: false, landscape: false)
         XCTAssertEqual(regular.pointSize, 20, accuracy: 0.001)

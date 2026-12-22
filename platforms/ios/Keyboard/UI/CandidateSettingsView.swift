@@ -457,12 +457,9 @@ private final class CandidateSettingsPreviewView: UIView {
             for (i, chip) in candidateViews.enumerated() {
                 guard i < novaTextLabels.count, i < novaShareLabels.count else { continue }
                 let text = novaTextLabels[i].text ?? ""
-                let share = novaShareLabels[i].text ?? ""
+                // 概率在下方第二行，宽度只按文字算，与真实词块一致
                 let textWidth = (text as NSString).size(withAttributes: [.font: candidateFont]).width
-                let shareWidth = showsShare
-                    ? (share as NSString).size(withAttributes: [.font: shareFont]).width
-                    : 0
-                let width = ceil(max(textWidth, shareWidth)) + 16
+                let width = ceil(textWidth) + 16
                 chip.frame = CGRect(x: cx, y: chipY, width: width, height: chipHeight)
                 novaTextLabels[i].frame = CGRect(
                     x: 2, y: 1, width: max(0, width - 4),
