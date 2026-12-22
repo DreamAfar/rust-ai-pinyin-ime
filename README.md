@@ -87,14 +87,15 @@ xcodegen generate              # 生成 AIPinyin.xcodeproj
 ### 4. Windows 端（安装与源码构建）
 
 - **普通用户**：在 [Releases](../../releases) 下载 `RustAI-Pinyin-IME-vX.Y.Z-windows-x64.zip` 解压，运行 `RustAI拼音输入法_安装程序.exe` 一键安装；可选在状态栏「⚙ 设置 → 输入法模式」注册为 TSF 系统输入法。
-- **开发者**（Windows 10/11 + Rust `x86_64-pc-windows-gnu`）：
+- **开发者**（Windows 10/11 + Rust `x86_64-pc-windows-msvc`，可选 `i686-pc-windows-msvc` 提供 32 位 TSF 组件）：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\sync_open_lexicons.ps1
-cargo build --release -p ime-tsf-win
 cargo test --workspace
-powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version 0.1.0
+powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1 -Version 0.2.51 -SkipLexiconDownload
 ```
+
+`build_installer.ps1` 会一键完成 x64 + x86 编译、两个 Nova 垫片、组装目录、zip 与 Inno Setup `setup.exe`（输出在 `release/`）。
 
 Windows 常用快捷键：`Shift`（单击）/`Ctrl+Space` 切中英，`空格`/`1`–`5` 选词，`↑`/`↓` 移动高亮，`←`/`→` 按音节移动光标，`-`/`=` 翻页，`Enter` 上屏原字母，`Esc` 取消，`，。？！；：` 整句上屏并附中文标点。
 

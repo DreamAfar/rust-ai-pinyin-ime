@@ -318,6 +318,74 @@ enum SyncEngine {
     static let clipboardFile = "clipboard.json"
     static let userWordsFile = "userwords.json"
 
+    /// key 是否已是标准 UUID（iOS 的 Phrase / ClipboardEntry 只能用 UUID 作身份）
+    static func isUUIDKey(_ key: String) -> Bool {
+        UUID(uuidString: key) != nil
+    }
+
+    private static func fnv1a64(_ bytes: [UInt8], seed: UInt64) -> UInt64 {
+        var hash = seed
+        for byte in bytes {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        return hash
+    }
+
+    /// 旧版 Windows 的非 UUID key（`phrase-<ms>-<seq>` / `clip-<ms>-<seq>`）→ 确定性 UUID。
+    /// 必须与 Windows 端 `sync.rs::legacy_uuid` 完全一致（FNV-1a 64 双种子 + 大端拼接），
+    /// 两端迁移同一个旧 key 得到同一个 UUID，才不会出现重复条目。
+    static func legacyKeyUUID(_ key: String) -> UUID {
+        let bytes = Array(key.utf8)
+        let high = fnv1a64(bytes, seed: 0xcbf2_9ce4_8422_2325)
+        let low = fnv1a64(bytes, seed: 0x8422_2325_cbf2_9ce4)
+        var raw = [UInt8](repeating: 0, count: 16)
+        for i in 0..<8 {
+            raw[i] = UInt8((high >> UInt64(56 - i * 8)) & 0xff)
+            raw[8 + i] = UInt8((low >> UInt64(56 - i * 8)) & 0xff)
+        }
+        raw[6] = (raw[6] & 0x0f) | 0x50
+        raw[8] = (raw[8] & 0x3f) | 0x80
+        let tuple: uuid_t = (raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+                             raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15])
+        return UUID(uuid: tuple)
+    }
+
+    /// 基线里去掉 iOS 无法表示的非 UUID 旧 key：这些条目本机从来就没有落盘过，
+    /// 留在基线里会被三方合并判成「本机已删除」而写成墓碑，反向把 Windows 的条目删掉。
+    static func uuidOnlyBaseline(_ items: [SyncItem]) -> [SyncItem] {
+        items.filter { isUUIDKey($0.key) }
+    }
+
+    /// 把远端条目里的旧版非 UUID key 规范化成确定性 UUID（与 Windows 迁移结果一致）。
+    /// 规范化后若撞到同一个 key（例如旧 key 的墓碑与迁移后的新 key 同时存在），
+    /// 优先保留未删除的那条，其次保留时间更新的那条，避免墓碑误删正常条目。
+    static func normalizeLegacyKeys(_ items: [SyncItem]) -> (items: [SyncItem], changed: Bool) {
+        var changed = false
+        var byKey: [String: SyncItem] = [:]
+        var order: [String] = []
+        for item in items {
+            var item = item
+            if !isUUIDKey(item.key) {
+                item.key = legacyKeyUUID(item.key).uuidString
+                changed = true
+            }
+            if let existing = byKey[item.key] {
+                let keepNew: Bool
+                if existing.deleted != item.deleted {
+                    keepNew = existing.deleted
+                } else {
+                    keepNew = item.updatedAt >= existing.updatedAt
+                }
+                if keepNew { byKey[item.key] = item }
+            } else {
+                byKey[item.key] = item
+                order.append(item.key)
+            }
+        }
+        return (order.compactMap { byKey[$0] }, changed)
+    }
+
     /// 测试连接：保证同步目录存在并读一次公共设置文件（404 也算连接成功）
     static func testConnection(_ config: SyncConfig) -> Result<Void, SyncError> {
         guard config.isValid else { return .failure(.invalidConfig) }
@@ -403,9 +471,11 @@ enum SyncEngine {
         if config.syncPhrases {
             let localItems = snapshot.phrases.map { SyncItem.phrase($0) }
             let (remoteDoc, remoteDocLegacy) = try loadCollection(client: client, file: phrasesFile, config: config)
-            let merge = SyncJSON.mergeCollection(base: state.phrases, local: localItems, remote: remoteDoc?.items ?? [],
+            let normalized = normalizeLegacyKeys(remoteDoc?.items ?? [])
+            let merge = SyncJSON.mergeCollection(base: uuidOnlyBaseline(state.phrases), local: localItems,
+                                                 remote: normalized.items,
                                                  now: now, maxItems: PhraseStore.maxCount, remoteMissing: remoteDoc == nil)
-            if merge.remoteChanged || remoteDocLegacy {
+            if merge.remoteChanged || remoteDocLegacy || normalized.changed {
                 try putCollection(client: client, file: phrasesFile, items: merge.items, now: now, config: config)
             }
             newState.phrases = merge.items
@@ -426,9 +496,11 @@ enum SyncEngine {
                 }
                 return item
             } ?? []
-            let merge = SyncJSON.mergeCollection(base: state.clipboard, local: localItems, remote: remoteItems,
+            let normalized = normalizeLegacyKeys(remoteItems)
+            let merge = SyncJSON.mergeCollection(base: uuidOnlyBaseline(state.clipboard), local: localItems,
+                                                 remote: normalized.items,
                                                  now: now, maxItems: ClipboardStore.maxEntries, remoteMissing: remoteDoc == nil)
-            if merge.remoteChanged || remoteDocLegacy {
+            if merge.remoteChanged || remoteDocLegacy || normalized.changed {
                 try putCollection(client: client, file: clipboardFile, items: merge.items, now: now, config: config)
             }
             newState.clipboard = merge.items
@@ -534,11 +606,19 @@ enum SyncEngine {
             used.insert(key)
         }
         for item in live where !used.contains(item.key) {
-            guard let id = UUID(uuidString: item.key) else { continue }
+            let id: UUID
+            if let parsed = UUID(uuidString: item.key) {
+                id = parsed
+            } else {
+                // 旧版 Windows 非 UUID key：按确定性映射接住，不再丢弃
+                id = legacyKeyUUID(item.key)
+                guard !used.contains(id.uuidString) else { continue }
+            }
             let text = (item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { continue }
             result.append(Phrase(id: id, text: text, alias: item.alias))
             used.insert(item.key)
+            used.insert(id.uuidString)
         }
         return Array(result.prefix(PhraseStore.maxCount))
     }
@@ -552,7 +632,7 @@ enum SyncEngine {
             let text = (item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty, !seenText.contains(text) else { continue }
             seenText.insert(text)
-            let id = UUID(uuidString: item.key) ?? UUID()
+            let id = UUID(uuidString: item.key) ?? legacyKeyUUID(item.key)
             let dateMs = item.date ?? item.updatedAt
             let date = Date(timeIntervalSince1970: Double(dateMs) / 1000)
             result.append(ClipboardEntry(

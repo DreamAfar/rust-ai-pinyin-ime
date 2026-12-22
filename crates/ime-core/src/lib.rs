@@ -1234,6 +1234,9 @@ impl ImeCoreEngine {
     pub fn forget_user_word(&mut self, input_code: &str, text: &str) -> bool {
         let removed = self.user_dict.forget_word(input_code, text);
         if removed {
+            // 重建 T9/二元派生索引并递增词库版本号，让晶格缓存立刻失效，
+            // 否则刚删掉的词还会继续从缓存/索引里被召回
+            self.user_dict.rebuild_derived_indexes();
             self.mark_user_dict_dirty();
         }
         removed
@@ -3151,5 +3154,55 @@ mod tests {
                 "{non_mod}+卡 不应获得副词/后缀加成"
             );
         }
+    }
+
+    /// 小鹤双拼短串回归：`bwzj` = bei'zan，精确整词「被赞」必须排在 2 键前缀单字「被/备/北…」之前，
+    /// 且不得把后半键 `zj` 当全拼字母/双声母补全造出「被自己/被追究」等词（`zj` 本身就是完整音节 zan）。
+    #[test]
+    fn test_xiaohe_shuangpin_exact_short_word_beats_prefix_chars() {
+        let mut engine = build_test_engine();
+        engine.set_shuangpin(ShuangpinScheme::Xiaohe);
+        let out = engine.decode("bwzj", AppScene::General, "");
+        let top: Vec<&str> = out.candidates.iter().take(6).map(|c| c.text.as_str()).collect();
+        assert_eq!(top.first().copied(), Some("被赞"), "bwzj top candidates: {:?}", top);
+        let pos_word = out.candidates.iter().position(|c| c.text == "被赞").unwrap();
+        let pos_char = out
+            .candidates
+            .iter()
+            .position(|c| c.text == "被" && c.consumed_len == 2)
+            .unwrap();
+        assert!(pos_word < pos_char, "整词应排在前缀单字前: {:?}", top);
+        for bogus in ["被自己", "被追究", "被逐渐", "杯中酒"] {
+            assert!(
+                !out.candidates.iter().any(|c| c.text == bogus),
+                "双拼 `bwzj` 不应把 `zj` 拆成双声母补全出 {bogus}: {:?}",
+                top
+            );
+        }
+        // 长串句尾带 `bwzj` 时也应得到「…被赞」而非「…被」
+        let full = engine.decode("djvliujkbwzj", AppScene::General, "");
+        assert_eq!(full.candidates[0].text, "淡妆出镜被赞");
+    }
+
+    /// 删除用户词后必须重建派生索引并递增词库版本号，否则刚删掉的词还会从缓存/索引里被召回
+    /// （用户词管理窗口的逐条删除也走这条路径）
+    #[test]
+    fn test_forget_user_word_rebuilds_derived_indexes_and_bumps_version() {
+        let mut engine = build_test_engine();
+        engine.commit_candidate_ex("beizan", "被赞", None, true);
+        assert!(engine.has_user_word("beizan", "被赞"));
+        let version_before = engine.user_dict.version();
+        let count_before = engine.user_dict.records.len();
+
+        assert!(engine.forget_user_word("beizan", "被赞"));
+
+        assert_eq!(engine.user_dict.records.len(), count_before - 1);
+        assert!(!engine.has_user_word("beizan", "被赞"));
+        assert!(
+            engine.user_dict.version() > version_before,
+            "删词后词库版本号必须递增，才能让晶格缓存失效"
+        );
+        // 再删一次不应再报告删除成功
+        assert!(!engine.forget_user_word("beizan", "被赞"));
     }
 }

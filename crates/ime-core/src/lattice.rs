@@ -203,6 +203,7 @@ impl BilingualLattice {
                     false,
                     fuzzy.typo_correction && !whole_input_is_english,
                     false,
+                    shuangpin,
                     &in_embedded_english,
                     input,
                     &spans_at,
@@ -213,6 +214,7 @@ impl BilingualLattice {
                     start_pos,
                     input,
                     &spans_at,
+                    shuangpin,
                     &mut edges_from[start_pos],
                 );
                 crate::corrector::collect_misread_edges(
@@ -238,6 +240,7 @@ impl BilingualLattice {
                             sep_node,
                             1,
                             1.35,
+                            shuangpin,
                             input,
                             &spans_at,
                             lexicon,
@@ -260,6 +263,7 @@ impl BilingualLattice {
                             sep_node,
                             1,
                             2.4,
+                            shuangpin,
                             input,
                             &spans_at,
                             lexicon,
@@ -877,6 +881,7 @@ impl BilingualLattice {
                     false,
                     false,
                     true,
+                    ShuangpinScheme::None,
                     &no_embedded_en,
                     input,
                     &spans_at,
@@ -887,6 +892,7 @@ impl BilingualLattice {
                     start_pos,
                     input,
                     &spans_at,
+                    ShuangpinScheme::None,
                     &mut edges_from[start_pos],
                 );
                 crate::corrector::collect_misread_edges(
@@ -1406,6 +1412,7 @@ fn collect_chinese_edges<'a>(
     adj_len2_used: bool,
     typo_correction: bool,
     t9_mode: bool,
+    shuangpin: ShuangpinScheme,
     in_embedded_english: &[bool],
     input: &str,
     spans_at: &[Vec<&'a SyllableSpan>],
@@ -1696,6 +1703,7 @@ fn collect_chinese_edges<'a>(
                 new_adj_len2,
                 typo_correction,
                 t9_mode,
+                shuangpin,
                 in_embedded_english,
                 input,
                 spans_at,
@@ -1772,6 +1780,7 @@ fn collect_chinese_edges<'a>(
                     false,
                     typo_correction,
                     t9_mode,
+                    shuangpin,
                     in_embedded_english,
                     input,
                     spans_at,
@@ -1786,7 +1795,14 @@ fn collect_chinese_edges<'a>(
     // 注意：若 `input[origin_start..n]` 本身已是单个合法完整音节（如 `qun`、`fan`、`zhuang`），绝不能将其韵尾（如 `qun` 中的 `n`）拆成第 2 个半音节去补全出「去年」等双字词！
     let whole_slice_lower = input[origin_start..n].to_ascii_lowercase();
     let whole_slice_is_single_syl = crate::pinyin::is_valid_or_alias_syllable(&whole_slice_lower);
-    if depth >= 1 && accum_fuzzy == 0.0 && effective_pos < n && !whole_slice_is_single_syl {
+    // 双拼模式跳过：剩余按键是双拼键位而非全拼字母片段（如小鹤 `bwzj` 的 `zj` 已是完整音节 zan，
+    // 若按全拼半音节/双首字母补全会把 `zj` 当成 z+j 造出「被自己/被追究」压过精确词「被赞」）。
+    if shuangpin == ShuangpinScheme::None
+        && depth >= 1
+        && accum_fuzzy == 0.0
+        && effective_pos < n
+        && !whole_slice_is_single_syl
+    {
         let rem_tail = &input[effective_pos..n];
         if rem_tail.len() <= 5 && rem_tail.bytes().all(|b| b.is_ascii_lowercase()) {
             let tail_is_valid_syl = crate::pinyin::is_valid_syllable(rem_tail);
@@ -2022,6 +2038,7 @@ fn collect_chinese_edges_from_sep<'a>(
     sep_node: u32,
     depth: usize,
     base_penalty: f32,
+    shuangpin: ShuangpinScheme,
     input: &str,
     spans_at: &[Vec<&'a SyllableSpan>],
     lexicon: &CompiledLexicon,
@@ -2067,6 +2084,7 @@ fn collect_chinese_edges_from_sep<'a>(
                 false,
                 false,
                 false,
+                shuangpin,
                 &[],
                 input,
                 spans_at,

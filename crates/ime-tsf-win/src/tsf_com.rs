@@ -889,6 +889,10 @@ static LAST_CARET_AUTHORITATIVE: AtomicBool = AtomicBool::new(false);
 static TSF_CARET_RETRY: AtomicBool = AtomicBool::new(false);
 static LOCAL_SHIFT_TAP_ARMED: AtomicBool = AtomicBool::new(false);
 static COMMIT_POLLER_STARTED: AtomicBool = AtomicBool::new(false);
+/// 最近一次 `OnTestKeyDown` 的判定结果：`OnKeyDown` 遇到 IPC 超时时据此保持
+/// 「已被本输入法认领的键必须继续吃掉」，避免已认领的字母既被服务处理又漏进宿主文档。
+static LOCAL_KEY_TEST_VK: AtomicU32 = AtomicU32::new(0);
+static LOCAL_KEY_TEST_EATEN: AtomicBool = AtomicBool::new(false);
 
 /// TIP 激活时缓存的 `ITfThreadMgr` 裸指针（已 AddRef），供
 /// `measure_anchor_from_thread_mgr()` 在**没有按键**的情况下反查焦点上下文。
@@ -1133,13 +1137,23 @@ pub fn ensure_appcontainer_dir_acl(dir: &std::path::Path) {
     }
 }
 
-/// 向中央守护服务 (`127.0.0.1:18435`) 发送一次 IPC 请求并等待响应
+/// 向中央守护服务 (`127.0.0.1:18435`) 发送一次 IPC 请求并等待响应（短超时，用于轮询/焦点类请求）
 pub fn send_tsf_ipc(req: &TsfIpcRequest) -> Option<TsfIpcResponse> {
+    send_tsf_ipc_with_timeout(req, 150)
+}
+
+/// 带自定义读超时的 IPC。
+///
+/// 按键（`test_key_down` / `key_down`）必须用足够宽的超时：服务端处理一次按键要跑规则解码、
+/// Nova 调度、视图模型构建，还要与主线程的 `sync_ui_windows` 争 `GLOBAL_STATE` 锁；偶发
+/// 100–300ms 很正常。超时后若直接返回 `eaten=0`，服务其实已经处理了该键，宿主又收到一个
+/// 字母，表现为「编码栏有它、光标处也漏出同一个字母」。
+pub fn send_tsf_ipc_with_timeout(req: &TsfIpcRequest, read_timeout_ms: u64) -> Option<TsfIpcResponse> {
     let addr = SocketAddr::from(([127, 0, 0, 1], TSF_IPC_PORT));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(30)).ok()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(100)).ok()?;
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(30)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(read_timeout_ms)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
 
     let mut payload = serde_json::to_string(req).ok()?;
     payload.push('\n');
@@ -2695,6 +2709,8 @@ unsafe extern "system" fn sink_on_test_key_down(
         return E_POINTER;
     }
     let vk = (w_param & 0xFF) as u32;
+    LOCAL_KEY_TEST_VK.store(vk, Ordering::SeqCst);
+    LOCAL_KEY_TEST_EATEN.store(false, Ordering::SeqCst);
     // 立即放行由 SendInput(KEYEVENTF_UNICODE) 注入的 VK_PACKET (0xE7) 字符事件
     if vk == 0xE7 || vk == 0 {
         *pf_eaten = 0;
@@ -2732,7 +2748,7 @@ unsafe extern "system" fn sink_on_test_key_down(
         return S_OK;
     }
 
-    if let Some(resp) = send_tsf_ipc(&TsfIpcRequest {
+    if let Some(resp) = send_tsf_ipc_with_timeout(&TsfIpcRequest {
         op: "test_key_down".to_string(),
         vk,
         shift,
@@ -2743,11 +2759,12 @@ unsafe extern "system" fn sink_on_test_key_down(
         exe_name,
         pid: std::process::id(),
         text_before: String::new(),
-    }) {
+    }, 1000) {
         *pf_eaten = if resp.eaten { 1 } else { 0 };
     } else {
         *pf_eaten = 0;
     }
+    LOCAL_KEY_TEST_EATEN.store(*pf_eaten != 0, Ordering::SeqCst);
     S_OK
 }
 
@@ -2897,7 +2914,7 @@ unsafe extern "system" fn sink_on_key_down(
     }
     let (shift, ctrl, alt) = query_key_modifiers();
 
-    if let Some(resp) = send_tsf_ipc(&TsfIpcRequest {
+    if let Some(resp) = send_tsf_ipc_with_timeout(&TsfIpcRequest {
         op: "key_down".to_string(),
         vk,
         shift,
@@ -2909,7 +2926,7 @@ unsafe extern "system" fn sink_on_key_down(
         pid: std::process::id(),
         // 光标前文本由本次 update_caret_from_context 的只读 edit session 顺便读出。
         text_before: LAST_TEXT_BEFORE.lock().map(|g| g.clone()).unwrap_or_default(),
-    }) {
+    }, 1000) {
         *pf_eaten = if resp.eaten { 1 } else { 0 };
         // 照抄星语 in-process UI：候选窗在宿主进程内创建，owner 为当前 active view，
         // 这样 Immersive/AppContainer 宿主（开始菜单、搜索框）不会被跨进程 topmost 浮窗遮挡。
@@ -2936,7 +2953,11 @@ unsafe extern "system" fn sink_on_key_down(
             commit_text_to_context(obj, pic, resp.commit_text, resp.use_tsf_commit);
         }
     } else {
-        *pf_eaten = 0;
+        // IPC 失败/超时：OnTestKeyDown 已经认领（eaten=1）的键仍需继续吃掉，
+        // 否则服务若其实已处理了这次按键，字母会同时出现在编码栏和宿主文档里。
+        let claimed = LOCAL_KEY_TEST_VK.load(Ordering::SeqCst) == vk
+            && LOCAL_KEY_TEST_EATEN.load(Ordering::SeqCst);
+        *pf_eaten = if claimed { 1 } else { 0 };
     }
     S_OK
 }

@@ -44,12 +44,15 @@ use std::net::TcpListener;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr::null;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 static DOWNLOAD_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static TSF_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// 当前组合所属的宿主进程 PID（由 TSF `key_down` 写入，提交/取消后清零）。
+/// 用于过滤其它后台进程发来的 `deactivate` / 焦点丢失取消消息，避免误关前景候选栏。
+static COMPOSITION_OWNER_PID: AtomicU32 = AtomicU32::new(0);
 /// 当前 Nova 是否真正走进程内前缀树打分（false 时仍走 llama-server HTTP 回退）。
 static NOVA_INPROC_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// 宿主进程内 TSF 候选窗注册信息（照抄星语 in-process UI 路线）。
@@ -698,6 +701,15 @@ unsafe extern "system" fn low_level_mouse_proc(n_code: i32, w_param: usize, l_pa
                 .unwrap_or(false);
             if inside {
                 if msg == 0x020A /* WM_MOUSEWHEEL */ {
+                    // 编辑态没有列表可滚，滚轮直接吃掉
+                    if PANEL_STATE
+                        .lock()
+                        .ok()
+                        .map(|st| st.editing.is_some())
+                        .unwrap_or(false)
+                    {
+                        return 1;
+                    }
                     let info = &*(l_param as *const MSLLHOOKSTRUCT);
                     let delta = ((info.mouse_data >> 16) as i16) as i32;
                     if delta != 0 {
@@ -719,7 +731,13 @@ unsafe extern "system" fn low_level_mouse_proc(n_code: i32, w_param: usize, l_pa
                     return 1;
                 }
             } else if matches!(msg, 0x0201 | 0x0204) {
-                // 点在状态栏上交给状态栏自己切换（否则会先收起又被点开）
+                // 编辑常用语时点面板外不自动收起，避免误点丢失正在输入的内容；
+                // 其余情况点在面板外收起（点在状态栏上交给状态栏自己切换，否则会先收起又被点开）
+                let editing = PANEL_STATE
+                    .lock()
+                    .ok()
+                    .map(|st| st.editing.is_some())
+                    .unwrap_or(false);
                 let over_status = GLOBAL_STATE
                     .try_lock()
                     .ok()
@@ -736,7 +754,7 @@ unsafe extern "system" fn low_level_mouse_proc(n_code: i32, w_param: usize, l_pa
                         })
                     })
                     .unwrap_or(false);
-                if !over_status {
+                if !editing && !over_status {
                     PostMessageW(panel_hwnd, WM_APP_HIDE_PANEL, 0, 0);
                 }
             }
@@ -1208,9 +1226,6 @@ const WS_VISIBLE: u32 = 0x10000000;
 const WS_CAPTION: u32 = 0x00C00000;
 const WS_SYSMENU: u32 = 0x00080000;
 const WS_TABSTOP: u32 = 0x00010000;
-const WS_BORDER: u32 = 0x00800000;
-const BS_PUSHBUTTON: u32 = 0x0000;
-const BS_DEFPUSHBUTTON: u32 = 0x0001;
 const WS_EX_TOPMOST: u32 = 0x00000008;
 const WS_EX_TOOLWINDOW: u32 = 0x00000080;
 const WS_EX_NOACTIVATE: u32 = 0x08000000;
@@ -2188,6 +2203,16 @@ const ID_BTN_NOVA_RESET: isize = 1420;
 const ID_BTN_NOVA_CANCEL: isize = 1421;
 const ID_BTN_NOVA_SAVE: isize = 1422;
 
+// ---- 用户词管理（独立窗口）控件 ID ----
+/// 设置「词库」页里打开用户词管理窗口的入口按钮
+const ID_BTN_OPEN_USER_WORDS: isize = 2300;
+const ID_LIST_USER_WORDS: isize = 2310;
+const ID_EDT_USER_WORD_SEARCH: isize = 2311;
+const ID_STATIC_USER_WORD_COUNT: isize = 2312;
+const ID_STATIC_USER_WORD_STATUS: isize = 2313;
+const ID_BTN_USER_WORD_DELETE: isize = 2314;
+const ID_BTN_USER_WORD_CLOSE: isize = 2315;
+
 /// 「候选与界面」页里成组出现的控件句柄（按子页签切换显隐）
 #[derive(Default, Clone, Copy)]
 struct CandCtrls {
@@ -2382,6 +2407,7 @@ fn cancel_composition_state(st: &mut GlobalImeState) {
         st.session.cancel_composition();
         st.eaten_vks = [false; 256];
     }
+    COMPOSITION_OWNER_PID.store(0, Ordering::Relaxed);
 }
 
 static GLOBAL_STATE: Mutex<Option<GlobalImeState>> = Mutex::new(None);
@@ -3080,6 +3106,11 @@ fn debug_log_caret(msg: &str) {
     }
     if let Some(tmp) = std::env::var_os("TEMP") {
         let path = std::path::PathBuf::from(tmp).join("ime_caret_debug.log");
+        // 诊断日志封顶 4MB：每键 8~10 次 open/append 的同步 I/O 叠上大文件会拖慢按键响应，
+        // 超时后表现为字母漏进宿主文档；开启诊断也不应把正常打字拖垮。
+        if std::fs::metadata(&path).map(|m| m.len() > 4 * 1024 * 1024).unwrap_or(false) {
+            return;
+        }
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let ts = std::time::SystemTime::now()
@@ -3311,17 +3342,26 @@ fn nova_panel_cand_idx(vm: &CandidateWindowViewModel) -> Option<usize> {
 }
 
 /// 从音节按键串算出整句面板的字母行、光标字符位置，以及每个词块的按键字符区间。
-fn nova_panel_geometry(vm: &CandidateWindowViewModel) -> (String, usize, Vec<usize>, Vec<(usize, usize)>) {
+fn nova_panel_geometry(
+    vm: &CandidateWindowViewModel,
+    preedit_mode: PreeditMode,
+    shuangpin: ShuangpinScheme,
+) -> (String, usize, Vec<usize>, Vec<(usize, usize)>) {
+    // 双拼下 `code_key` / `pinyin` 都是展开后的全拼；只有「原始按键」模式才需要从
+    // `raw_input` 按 span 区间切出用户实际敲的键（如 `dj vl`），否则整句面板字母行
+    // 会无视设置一直显示全拼。全拼与 T9 保持原行为（T9 的 `code_key` 是拼音字母）。
+    let show_raw_keys = shuangpin != ShuangpinScheme::None && preedit_mode == PreeditMode::RawKeys;
     let mut letters = String::new();
     let mut syllable_key_lens: Vec<usize> = Vec::with_capacity(vm.syllable_spans.len());
     for span in &vm.syllable_spans {
         // 只取原始按键字母：`code_key` 可能带分隔符 `'`（或个别候选按词拼接），
         // 分隔符若混进字母行会让每格宽度、音节起点和词块按键区间整体错位。
-        let key: String = span
-            .code_key
-            .chars()
-            .filter(|c| c.is_ascii_alphabetic())
-            .collect();
+        let piece = if show_raw_keys {
+            span.display_text_in(&vm.raw_input, false).to_string()
+        } else {
+            span.code_key.clone()
+        };
+        let key: String = piece.chars().filter(|c| c.is_ascii_alphabetic()).collect();
         let n = key.chars().count();
         letters.push_str(&key);
         syllable_key_lens.push(n);
@@ -3355,10 +3395,13 @@ fn nova_panel_geometry(vm: &CandidateWindowViewModel) -> (String, usize, Vec<usi
 fn build_nova_panel_from_vm(
     vm: &CandidateWindowViewModel,
     focus_range: Option<(usize, usize)>,
+    preedit_mode: PreeditMode,
+    shuangpin: ShuangpinScheme,
 ) -> Option<ime_tsf_win::cand_ui::NovaPanelView> {
     let ci = nova_panel_cand_idx(vm)?;
     let blocks = vm.candidate_blocks.get(ci)?;
-    let (letters, cursor_char, key_lens, key_ranges) = nova_panel_geometry(vm);
+    let (letters, cursor_char, key_lens, key_ranges) =
+        nova_panel_geometry(vm, preedit_mode, shuangpin);
     // 「整句样式 → 显示概率」关掉后，词块和备选格都不画 share，也不再为它留宽度/行高。
     let show_share = cand_theme().show_share;
     let inputs: Vec<NovaChipInput> = blocks
@@ -3413,7 +3456,13 @@ fn apply_nova_panel_digit(st: &mut GlobalImeState, digit: usize) -> NovaPanelDig
     }
     let vm = st.session.build_view_model();
     let focus_range = st.nova_alt_menu.as_ref().map(|m| (m.start, m.end));
-    let Some(panel) = build_nova_panel_from_vm(&vm, focus_range) else {
+    let app_cfg = &st.persistent_cfg.candidate_appearance;
+    let Some(panel) = build_nova_panel_from_vm(
+        &vm,
+        focus_range,
+        app_cfg.preedit_mode,
+        st.persistent_cfg.shuangpin,
+    ) else {
         return NovaPanelDigitOutcome::NotHandled;
     };
     let Some(chip_idx) = panel.choices_chip else {
@@ -3513,7 +3562,12 @@ fn build_cand_view(
         .as_ref()
         .map(|m| (m.start, m.end));
     let nova_panel = if st.persistent_cfg.candidate_mode == CandidateMode::Sentence {
-        build_nova_panel_from_vm(vm, focus_range)
+        build_nova_panel_from_vm(
+            vm,
+            focus_range,
+            app_cfg.preedit_mode,
+            st.persistent_cfg.shuangpin,
+        )
     } else {
         None
     };
@@ -4013,6 +4067,14 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
     let caps_on = (GetKeyState(0x14) & 0x0001) != 0;
     let caller_elevated = is_process_elevated(req.pid);
     let caller_fullscreen = is_foreground_fullscreen_app();
+    // 只有当前前景窗口所属进程的请求才允许触发「换宿主清空组合」：
+    // 否则旧窗口迟到的 deactivate/activate 会翻转 last_fg_exe，下一键把前景正在打的中文组合清掉（候选栏被关）。
+    let fg_hwnd_for_pid = GetForegroundWindow();
+    let mut fg_pid_for_pid: u32 = 0;
+    if fg_hwnd_for_pid != 0 {
+        GetWindowThreadProcessId(fg_hwnd_for_pid, &mut fg_pid_for_pid);
+    }
+    let caller_is_foreground = fg_pid_for_pid == 0 || fg_pid_for_pid == req.pid;
 
     let mut resp = TsfIpcResponse::default();
     let mut need_ui_sync = false;
@@ -4022,7 +4084,7 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
             st.tsf_mode_active = true;
             TSF_MODE_ACTIVE.store(true, Ordering::Relaxed);
 
-            if !req.exe_name.is_empty() && req.exe_name != st.last_fg_exe {
+            if caller_is_foreground && !req.exe_name.is_empty() && req.exe_name != st.last_fg_exe {
                 st.last_fg_exe = req.exe_name.clone();
                 st.session.on_foreground_process_changed(&req.exe_name);
                 st.punct_context.clear();
@@ -4039,10 +4101,16 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                     need_ui_sync = true;
                 }
                 "deactivate" => {
-                    cancel_composition_state(st);
-                    reset_candidate_anchor(st);
-                    INPROC_ANCHOR_VALID.store(false, Ordering::Relaxed);
-                    st.punct_context.clear();
+                    // 只允许当前组合所属宿主取消组合：其它后台进程/旧窗口的 deactivate
+                    // 若误清全局状态，会把前景正在打的候选栏直接关掉。
+                    let owner = COMPOSITION_OWNER_PID.load(Ordering::Relaxed);
+                    if owner == 0 || owner == req.pid {
+                        cancel_composition_state(st);
+                        reset_candidate_anchor(st);
+                        INPROC_ANCHOR_VALID.store(false, Ordering::Relaxed);
+                        st.punct_context.clear();
+                        COMPOSITION_OWNER_PID.store(0, Ordering::Relaxed);
+                    }
                     resp.eaten = false;
                     need_ui_sync = true;
                 }
@@ -4271,6 +4339,12 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                     if !resp.eaten {
                         st.record_passthrough_vk(vk, req.shift, req.ctrl, req.alt, caps_on);
                     }
+                    // 记录/清除当前组合的宿主 PID，供焦点丢失取消时过滤其它进程。
+                    if st.session.input_buffer.is_empty() {
+                        COMPOSITION_OWNER_PID.store(0, Ordering::Relaxed);
+                    } else {
+                        COMPOSITION_OWNER_PID.store(req.pid, Ordering::Relaxed);
+                    }
                 }
                 "key_up" => {
                     // TSF DLL 与全局键盘钩子双重保障单击 Shift 切换中英文，使用时间戳去重防止重复切换
@@ -4333,7 +4407,8 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                 let (has_prev_page, has_next_page) = overlay_page_flags(&vm);
                 let preedit_caret_chars = overlay_preedit_caret_chars(&vm);
                 let preedit_pinned = overlay_preedit_pinned(st, &vm);
-                let (nova_letters, nova_cursor, nova_syllable_lens, nova_key_ranges) = nova_panel_geometry(&vm);
+                let (nova_letters, nova_cursor, nova_syllable_lens, nova_key_ranges) =
+                    nova_panel_geometry(&vm, app.preedit_mode, st.persistent_cfg.shuangpin);
                 let nova_focus_range = st.nova_alt_menu.as_ref().map(|m| (m.start, m.end));
                 resp.overlay = Some(TsfCandidateOverlay {
                     visible: true,
@@ -4390,33 +4465,37 @@ fn spawn_tsf_ipc_server(hwnd_cand: isize) {
             return;
         };
         for stream in listener.incoming().flatten() {
+            // 每个连接独立线程处理：`poll_commit` 每 55ms 轮询一次，若和按键共用单线程
+            // 循环，一个慢请求（或 80ms 读超时）就会把后续按键排到 150ms 超时之外。
             let _ = stream.set_nodelay(true);
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(80)));
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(80)));
-            let Ok(mut writer) = stream.try_clone() else {
-                continue;
-            };
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            let mut notify_ui = false;
-            if reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
-                if let Ok(req) = serde_json::from_str::<TsfIpcRequest>(line.trim()) {
-                    let (resp, need_sync) = unsafe { handle_tsf_ipc_request(req) };
-                    notify_ui = need_sync;
-                    if let Ok(mut out) = serde_json::to_string(&resp) {
-                        out.push('\n');
-                        let _ = writer.write_all(out.as_bytes());
-                        let _ = writer.flush();
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+            std::thread::spawn(move || {
+                let Ok(mut writer) = stream.try_clone() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                let mut notify_ui = false;
+                if reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
+                    if let Ok(req) = serde_json::from_str::<TsfIpcRequest>(line.trim()) {
+                        let (resp, need_sync) = unsafe { handle_tsf_ipc_request(req) };
+                        notify_ui = need_sync;
+                        if let Ok(mut out) = serde_json::to_string(&resp) {
+                            out.push('\n');
+                            let _ = writer.write_all(out.as_bytes());
+                            let _ = writer.flush();
+                        }
                     }
                 }
-            }
-            drop(writer);
-            drop(reader);
-            if notify_ui && hwnd_cand != 0 {
-                unsafe {
-                    PostMessageW(hwnd_cand, WM_APP_TSF_SYNC, 0, 0);
+                drop(writer);
+                drop(reader);
+                if notify_ui && hwnd_cand != 0 {
+                    unsafe {
+                        PostMessageW(hwnd_cand, WM_APP_TSF_SYNC, 0, 0);
+                    }
                 }
-            }
+            });
         }
     });
 }
@@ -4511,8 +4590,18 @@ unsafe extern "system" fn low_level_keyboard_proc(
             let visible = IsWindowVisible(panel_hwnd) != 0;
             if m == WM_KEYDOWN {
                 if visible && kb.vk_code == 0x1B {
-                    PostMessageW(panel_hwnd, WM_APP_HIDE_PANEL, 0, 0);
-                    return 1;
+                    // 面板内联编辑且面板在前台时放行 Esc：输入法组合中由输入法取消组合，
+                    // 未组合时交给消息循环取消编辑；其它情况仍是一键收起面板。
+                    let editing_foreground = GetForegroundWindow() == panel_hwnd
+                        && PANEL_STATE
+                            .lock()
+                            .ok()
+                            .map(|st| st.editing.is_some())
+                            .unwrap_or(false);
+                    if !editing_foreground {
+                        PostMessageW(panel_hwnd, WM_APP_HIDE_PANEL, 0, 0);
+                        return 1;
+                    }
                 }
                 if kb.vk_code == 0x56 {
                     let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0;
@@ -4550,7 +4639,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
         }
         let panel_hwnd = PANEL_HWND.load(Ordering::Relaxed);
         if panel_hwnd != 0 && IsWindowVisible(panel_hwnd) != 0 {
-            ShowWindow(panel_hwnd, SW_HIDE);
+            hide_clip_panel();
         }
         // 宿主进程内候选窗也要收到 visible=false，并借此解锁旧锚点。
         sync_ui_windows();
@@ -4981,7 +5070,8 @@ unsafe fn push_overlay_to_inproc_ui() {
             let (has_prev_page, has_next_page) = overlay_page_flags(&vm);
             let preedit_caret_chars = overlay_preedit_caret_chars(&vm);
             let preedit_pinned = overlay_preedit_pinned(st, &vm);
-            let (nova_letters, nova_cursor, nova_syllable_lens, nova_key_ranges) = nova_panel_geometry(&vm);
+            let (nova_letters, nova_cursor, nova_syllable_lens, nova_key_ranges) =
+                nova_panel_geometry(&vm, app.preedit_mode, st.persistent_cfg.shuangpin);
             let nova_focus_range = st.nova_alt_menu.as_ref().map(|m| (m.start, m.end));
             OverlayPush {
                 overlay: Some(TsfCandidateOverlay {
@@ -5706,19 +5796,26 @@ const PANEL_ROW_H: i32 = 52;
 const PANEL_VISIBLE_ROWS: usize = 7;
 const PANEL_TAB_CLIP: (i32, i32) = (12, 96);
 const PANEL_TAB_PHRASE: (i32, i32) = (102, 186);
-/// 底部左侧主按钮（剪贴板页「清空」/ 常用语页「＋ 新增」）
+/// 底部左侧主按钮（剪贴板页「清空」/ 常用语页「＋ 新增」/ 编辑态「保存」）
 const PANEL_FOOTER_LEFT: (i32, i32) = (12, 98);
 const PANEL_FOOTER_CLOSE: (i32, i32) = (PANEL_W - 64, PANEL_W - 12);
 
 const ID_PHRASE_EDT_TEXT: isize = 2001;
 const ID_PHRASE_EDT_ALIAS: isize = 2002;
-const ID_PHRASE_BTN_SAVE: isize = 2003;
-const ID_PHRASE_BTN_CANCEL: isize = 2004;
+/// 内联编辑表单：输入框外框（逻辑坐标 l, t, r, b）与内嵌 EDIT 子控件位置。
+/// 子控件位置换算成物理像素用 `sc_settings`，与面板整体 DPI 缩放保持一致。
+const PHRASE_TEXT_FRAME: (i32, i32, i32, i32) = (18, 84, PANEL_W - 18, 124);
+const PHRASE_ALIAS_FRAME: (i32, i32, i32, i32) = (18, 168, PANEL_W - 18, 208);
+const PHRASE_EDIT_X: i32 = 28;
+const PHRASE_EDIT_W: i32 = PANEL_W - 56;
+const PHRASE_TEXT_EDIT_Y: i32 = 93;
+const PHRASE_ALIAS_EDIT_Y: i32 = 177;
+const PHRASE_EDIT_H: i32 = 22;
 
 static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
 static PANEL_HOTKEY_HELD: AtomicBool = AtomicBool::new(false);
-static PHRASE_EDITOR_HWND: AtomicIsize = AtomicIsize::new(0);
-static PHRASE_EDITOR_ID: Mutex<Option<String>> = Mutex::new(None);
+static PHRASE_EDIT_TEXT_HWND: AtomicIsize = AtomicIsize::new(0);
+static PHRASE_EDIT_ALIAS_HWND: AtomicIsize = AtomicIsize::new(0);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PanelHit {
@@ -5729,6 +5826,23 @@ enum PanelHit {
     Close,
     Row(usize),
     RowAction(usize, u8),
+    /// 编辑态底部「保存」
+    SavePhrase,
+    /// 编辑态底部「取消」
+    CancelEdit,
+}
+
+/// 面板内联编辑态：新增或修改一条常用语。表单直接显示在面板列表区域，
+/// 使用内嵌 EDIT 子控件接收输入（保留系统输入法组合能力），不再弹独立对话框。
+struct PhraseEditState {
+    /// 正在修改的常用语 id；None 表示新增
+    id: Option<String>,
+    /// 进入编辑前的焦点窗口，保存 / 取消 / 收起后还原，避免抢走宿主焦点
+    prev_fg: isize,
+    /// 校验 / 保存失败提示（在表单内显示，不再弹 MessageBox）
+    error: Option<String>,
+    /// 当前焦点输入框：0 无 / 1 正文 / 2 别名
+    focus: u8,
 }
 
 struct PanelState {
@@ -5739,6 +5853,7 @@ struct PanelState {
     phrases: Vec<ime_tsf_win::sync::PcPhrase>,
     pos: (i32, i32),
     clear_armed_at: u64,
+    editing: Option<PhraseEditState>,
 }
 
 static PANEL_STATE: Mutex<PanelState> = Mutex::new(PanelState {
@@ -5749,6 +5864,7 @@ static PANEL_STATE: Mutex<PanelState> = Mutex::new(PanelState {
     phrases: Vec::new(),
     pos: (0, 0),
     clear_armed_at: 0,
+    editing: None,
 });
 
 #[repr(C)]
@@ -5781,6 +5897,19 @@ fn panel_phrase_title(p: &ime_tsf_win::sync::PcPhrase) -> &str {
 }
 
 fn panel_hit_at(st: &PanelState, x: i32, y: i32) -> PanelHit {
+    // 内联编辑态：只有底栏「保存 / 取消」可点，页签与列表区域忽略点击
+    if st.editing.is_some() {
+        let footer_y = PANEL_H - PANEL_FOOTER_H;
+        if y >= footer_y + 6 && y < footer_y + 34 {
+            if x >= PANEL_FOOTER_LEFT.0 && x < PANEL_FOOTER_LEFT.1 {
+                return PanelHit::SavePhrase;
+            }
+            if x >= PANEL_FOOTER_CLOSE.0 && x < PANEL_FOOTER_CLOSE.1 {
+                return PanelHit::CancelEdit;
+            }
+        }
+        return PanelHit::None;
+    }
     if (8..36).contains(&y) {
         if x >= PANEL_TAB_CLIP.0 && x < PANEL_TAB_CLIP.1 {
             return PanelHit::Tab(0);
@@ -5863,19 +5992,25 @@ unsafe fn read_clipboard_text() -> Option<String> {
     Some(text)
 }
 
-/// 把当前剪贴板内容记进历史（后台线程读剪贴板，有变化时通知面板刷新）
-unsafe fn spawn_clipboard_ingest() {
+/// 把当前剪贴板内容记进历史（后台线程读剪贴板，有变化时通知面板刷新）。
+/// `trigger_sync` 为 true 时（打开面板），采集结束后立即触发一次自动同步，
+/// 保证本地新剪贴板先落盘再同步，避免与同步线程互相覆盖。
+unsafe fn spawn_clipboard_ingest(trigger_sync: bool) {
     let hwnd_panel = PANEL_HWND.load(Ordering::Relaxed);
     std::thread::spawn(move || {
-        let Some(text) = (unsafe { read_clipboard_text() }) else {
-            return;
-        };
-        if ime_tsf_win::sync::add_clipboard_text(&text) {
-            mark_auto_sync_dirty();
-            if hwnd_panel != 0 {
-                unsafe {
-                    PostMessageW(hwnd_panel, WM_APP_PANEL_REFRESH, 0, 0);
+        if let Some(text) = unsafe { read_clipboard_text() } {
+            if ime_tsf_win::sync::add_clipboard_text(&text) {
+                mark_auto_sync_dirty();
+                if hwnd_panel != 0 {
+                    unsafe {
+                        PostMessageW(hwnd_panel, WM_APP_PANEL_REFRESH, 0, 0);
+                    }
                 }
+            }
+        }
+        if trigger_sync {
+            unsafe {
+                trigger_sync_on_panel_open();
             }
         }
     });
@@ -5887,6 +6022,7 @@ unsafe fn clip_panel_visible() -> bool {
 }
 
 unsafe fn hide_clip_panel() {
+    end_phrase_edit(true);
     let h = PANEL_HWND.load(Ordering::Relaxed);
     if h != 0 {
         ShowWindow(h, SW_HIDE);
@@ -5899,7 +6035,7 @@ unsafe fn show_clip_panel(near_status: bool) {
         return;
     }
     panel_reload_data();
-    spawn_clipboard_ingest();
+    spawn_clipboard_ingest(true);
     let (raw_x, raw_y) = if near_status {
         let mut status = (0i32, 0i32);
         if let Ok(guard) = GLOBAL_STATE.lock() {
@@ -5966,7 +6102,7 @@ unsafe fn paint_clip_panel(hwnd: isize) {
     fill_rect_color(hdc, 0, 0, PANEL_W, PANEL_H, C_CARD);
     draw_fallback_border(hdc, PANEL_W, PANEL_H);
 
-    let (tab, scroll, hover, clear_armed, clipboard, phrases) = {
+    let (tab, scroll, hover, clear_armed, clipboard, phrases, edit_meta) = {
         let guard = PANEL_STATE.lock();
         match guard.as_ref() {
             Ok(st) => (
@@ -5976,18 +6112,22 @@ unsafe fn paint_clip_panel(hwnd: isize) {
                 st.clear_armed_at != 0,
                 st.clipboard.clone(),
                 st.phrases.clone(),
+                st.editing
+                    .as_ref()
+                    .map(|e| (e.id.is_none(), e.error.clone(), e.focus)),
             ),
-            Err(_) => (0, 0, PanelHit::None, false, Vec::new(), Vec::new()),
+            Err(_) => (0, 0, PanelHit::None, false, Vec::new(), Vec::new(), None),
         }
     };
     let _ = f;
+    let editing = edit_meta.is_some();
 
-    // 顶部页签
+    // 顶部页签（编辑态置灰，避免切换页签丢掉正在输入的内容）
     for (i, (title, (l, r))) in [("剪贴板", PANEL_TAB_CLIP), ("常用语", PANEL_TAB_PHRASE)]
         .iter()
         .enumerate()
     {
-        let selected = tab == i;
+        let selected = tab == i && !editing;
         s_round(
             hdc,
             *l,
@@ -6001,7 +6141,13 @@ unsafe fn paint_clip_panel(hwnd: isize) {
         s_text(
             hdc,
             if selected { res.f_body_bold } else { res.f_body },
-            if selected { C_ACCENT } else { C_TEXT2 },
+            if selected {
+                C_ACCENT
+            } else if editing {
+                C_DISABLED
+            } else {
+                C_TEXT2
+            },
             *l,
             8,
             *r,
@@ -6010,6 +6156,11 @@ unsafe fn paint_clip_panel(hwnd: isize) {
             T_CENTER,
         );
     }
+    let header_hint = match &edit_meta {
+        Some((true, _, _)) => "新增常用语",
+        Some((false, _, _)) => "修改常用语",
+        None => "Ctrl+Alt+V",
+    };
     s_text(
         hdc,
         res.f_small,
@@ -6018,305 +6169,422 @@ unsafe fn paint_clip_panel(hwnd: isize) {
         8,
         PANEL_W - 12,
         36,
-        "Ctrl+Alt+V",
+        header_hint,
         T_CENTER,
     );
     fill_rect_color(hdc, 0, PANEL_HEADER_H - 1, PANEL_W, PANEL_HEADER_H, C_BORDER);
 
-    // 列表
-    let list_top = PANEL_HEADER_H;
-    let list_bottom = PANEL_H - PANEL_FOOTER_H;
-    let count = if tab == 0 { clipboard.len() } else { phrases.len() };
-    if count == 0 {
-        let hint = if tab == 0 {
-            "还没有剪贴板记录\n复制文字后会自动记录到这里"
-        } else {
-            "还没有常用语\n点左下角「＋ 新增」添加一条"
-        };
+    // 编辑态：列表区域换成内联表单（真正的输入由内嵌 EDIT 子控件承担）
+    if let Some((_, error, focus)) = edit_meta.as_ref() {
+        let text_focus = *focus == 1;
+        let alias_focus = *focus == 2;
+        s_text(hdc, res.f_body, C_TEXT2, 18, 58, PANEL_W - 18, 80, "正文", T_LINE);
+        let (tl, tt, tr, tb) = PHRASE_TEXT_FRAME;
+        s_round(
+            hdc,
+            tl,
+            tt,
+            tr,
+            tb,
+            8,
+            C_CARD,
+            if text_focus { C_ACCENT } else { C_INPUT_BORDER },
+        );
+        if text_focus {
+            s_round(hdc, tl + 1, tt + 1, tr - 1, tb - 1, 7, C_CARD, C_ACCENT);
+        }
         s_text(
             hdc,
             res.f_body,
-            C_MUTED,
-            16,
-            list_top + 100,
-            PANEL_W - 16,
-            list_bottom - 60,
-            hint,
-            DT_CENTER | DT_WORDBREAK,
+            C_TEXT2,
+            18,
+            142,
+            PANEL_W - 18,
+            164,
+            "别名（可选）",
+            T_LINE,
         );
-    } else {
-        for rel in 0..PANEL_VISIBLE_ROWS {
-            let idx = scroll + rel;
-            if idx >= count {
-                break;
-            }
-            let y = list_top + rel as i32 * PANEL_ROW_H;
-            let row_hover = hover == PanelHit::Row(idx)
-                || matches!(hover, PanelHit::RowAction(i, _) if i == idx);
-            s_round(
+        let (al, at, ar, ab) = PHRASE_ALIAS_FRAME;
+        s_round(
+            hdc,
+            al,
+            at,
+            ar,
+            ab,
+            8,
+            C_CARD,
+            if alias_focus { C_ACCENT } else { C_INPUT_BORDER },
+        );
+        if alias_focus {
+            s_round(hdc, al + 1, at + 1, ar - 1, ab - 1, 7, C_CARD, C_ACCENT);
+        }
+        s_text(
+            hdc,
+            res.f_small,
+            C_MUTED,
+            18,
+            218,
+            PANEL_W - 18,
+            240,
+            "设置别名后，列表中只显示别名，不显示正文",
+            T_LINE,
+        );
+        if let Some(err) = error {
+            s_text(
                 hdc,
-                8,
-                y + 3,
-                PANEL_W - 8,
-                y + PANEL_ROW_H - 3,
-                8,
-                if row_hover { C_ACCENT_SOFT } else { C_CARD },
-                C_BORDER,
+                res.f_small,
+                rgb(196, 43, 28),
+                18,
+                250,
+                PANEL_W - 18,
+                274,
+                err,
+                T_LINE,
             );
-            if tab == 0 {
-                let e = &clipboard[idx];
-                // 从其他设备同步过来的条目显示来源标识（本机新增的不显示）
-                let badge = e
-                    .source
-                    .as_deref()
-                    .filter(|s| !s.is_empty() && *s != "Windows");
-                let text_right = if badge.is_some() {
-                    PANEL_W - 150
-                } else {
-                    PANEL_W - 96
-                };
-                s_text(
+        }
+    } else {
+        // 列表
+        let list_top = PANEL_HEADER_H;
+        let list_bottom = PANEL_H - PANEL_FOOTER_H;
+        let count = if tab == 0 { clipboard.len() } else { phrases.len() };
+        if count == 0 {
+            let hint = if tab == 0 {
+                "还没有剪贴板记录\n复制文字后会自动记录到这里"
+            } else {
+                "还没有常用语\n点左下角「＋ 新增」添加一条"
+            };
+            s_text(
+                hdc,
+                res.f_body,
+                C_MUTED,
+                16,
+                list_top + 100,
+                PANEL_W - 16,
+                list_bottom - 60,
+                hint,
+                DT_CENTER | DT_WORDBREAK,
+            );
+        } else {
+            for rel in 0..PANEL_VISIBLE_ROWS {
+                let idx = scroll + rel;
+                if idx >= count {
+                    break;
+                }
+                let y = list_top + rel as i32 * PANEL_ROW_H;
+                let row_hover = hover == PanelHit::Row(idx)
+                    || matches!(hover, PanelHit::RowAction(i, _) if i == idx);
+                s_round(
                     hdc,
-                    res.f_body,
-                    if e.pinned { C_ACCENT } else { C_TEXT },
-                    18,
-                    y + 4,
-                    text_right,
-                    y + PANEL_ROW_H - 4,
-                    &e.text,
-                    DT_WORDBREAK | DT_END_ELLIPSIS,
+                    8,
+                    y + 3,
+                    PANEL_W - 8,
+                    y + PANEL_ROW_H - 3,
+                    8,
+                    if row_hover { C_ACCENT_SOFT } else { C_CARD },
+                    C_BORDER,
                 );
-                if let Some(badge) = badge {
+                if tab == 0 {
+                    let e = &clipboard[idx];
+                    // 从其他设备同步过来的条目显示来源标识（本机新增的不显示）
+                    let badge = e
+                        .source
+                        .as_deref()
+                        .filter(|s| !s.is_empty() && *s != "Windows");
+                    let text_right = if badge.is_some() {
+                        PANEL_W - 150
+                    } else {
+                        PANEL_W - 96
+                    };
+                    s_text(
+                        hdc,
+                        res.f_body,
+                        if e.pinned { C_ACCENT } else { C_TEXT },
+                        18,
+                        y + 4,
+                        text_right,
+                        y + PANEL_ROW_H - 4,
+                        &e.text,
+                        DT_WORDBREAK | DT_END_ELLIPSIS,
+                    );
+                    if let Some(badge) = badge {
+                        s_round(
+                            hdc,
+                            PANEL_W - 146,
+                            y + 7,
+                            PANEL_W - 100,
+                            y + 25,
+                            6,
+                            C_ACCENT_SOFT,
+                            C_ACCENT,
+                        );
+                        s_text(
+                            hdc,
+                            res.f_small,
+                            C_ACCENT,
+                            PANEL_W - 146,
+                            y + 7,
+                            PANEL_W - 100,
+                            y + 25,
+                            badge,
+                            T_CENTER,
+                        );
+                    }
+                    let pin_hover = hover == PanelHit::RowAction(idx, 1);
                     s_round(
                         hdc,
-                        PANEL_W - 146,
-                        y + 7,
-                        PANEL_W - 100,
-                        y + 25,
+                        PANEL_W - 90,
+                        y + 12,
+                        PANEL_W - 52,
+                        y + 40,
                         6,
-                        C_ACCENT_SOFT,
-                        C_ACCENT,
+                        if pin_hover { C_HOVER } else { C_BG },
+                        C_BORDER,
                     );
                     s_text(
                         hdc,
                         res.f_small,
-                        C_ACCENT,
-                        PANEL_W - 146,
-                        y + 7,
-                        PANEL_W - 100,
-                        y + 25,
-                        badge,
+                        if pin_hover { C_ACCENT } else { C_TEXT2 },
+                        PANEL_W - 90,
+                        y + 12,
+                        PANEL_W - 52,
+                        y + 40,
+                        if e.pinned { "解锁" } else { "锁定" },
+                        T_CENTER,
+                    );
+                    let del_hover = hover == PanelHit::RowAction(idx, 2);
+                    s_round(
+                        hdc,
+                        PANEL_W - 48,
+                        y + 12,
+                        PANEL_W - 14,
+                        y + 40,
+                        6,
+                        if del_hover { rgb(253, 231, 233) } else { C_BG },
+                        C_BORDER,
+                    );
+                    s_text(
+                        hdc,
+                        res.f_small,
+                        if del_hover { rgb(196, 43, 28) } else { C_TEXT2 },
+                        PANEL_W - 48,
+                        y + 12,
+                        PANEL_W - 14,
+                        y + 40,
+                        "删除",
+                        T_CENTER,
+                    );
+                } else {
+                    let p = &phrases[idx];
+                    s_text(
+                        hdc,
+                        res.f_body,
+                        C_TEXT,
+                        18,
+                        y + 4,
+                        PANEL_W - 96,
+                        y + PANEL_ROW_H - 4,
+                        panel_phrase_title(p),
+                        T_LINE,
+                    );
+                    let edit_hover = hover == PanelHit::RowAction(idx, 1);
+                    s_round(
+                        hdc,
+                        PANEL_W - 90,
+                        y + 12,
+                        PANEL_W - 52,
+                        y + 40,
+                        6,
+                        if edit_hover { C_HOVER } else { C_BG },
+                        C_BORDER,
+                    );
+                    s_text(
+                        hdc,
+                        res.f_small,
+                        if edit_hover { C_ACCENT } else { C_TEXT2 },
+                        PANEL_W - 90,
+                        y + 12,
+                        PANEL_W - 52,
+                        y + 40,
+                        "修改",
+                        T_CENTER,
+                    );
+                    let del_hover = hover == PanelHit::RowAction(idx, 2);
+                    s_round(
+                        hdc,
+                        PANEL_W - 48,
+                        y + 12,
+                        PANEL_W - 14,
+                        y + 40,
+                        6,
+                        if del_hover { rgb(253, 231, 233) } else { C_BG },
+                        C_BORDER,
+                    );
+                    s_text(
+                        hdc,
+                        res.f_small,
+                        if del_hover { rgb(196, 43, 28) } else { C_TEXT2 },
+                        PANEL_W - 48,
+                        y + 12,
+                        PANEL_W - 14,
+                        y + 40,
+                        "删除",
                         T_CENTER,
                     );
                 }
-                let pin_hover = hover == PanelHit::RowAction(idx, 1);
-                s_round(
-                    hdc,
-                    PANEL_W - 90,
-                    y + 12,
-                    PANEL_W - 52,
-                    y + 40,
-                    6,
-                    if pin_hover { C_HOVER } else { C_BG },
-                    C_BORDER,
-                );
-                s_text(
-                    hdc,
-                    res.f_small,
-                    if pin_hover { C_ACCENT } else { C_TEXT2 },
-                    PANEL_W - 90,
-                    y + 12,
-                    PANEL_W - 52,
-                    y + 40,
-                    if e.pinned { "解锁" } else { "锁定" },
-                    T_CENTER,
-                );
-                let del_hover = hover == PanelHit::RowAction(idx, 2);
-                s_round(
-                    hdc,
-                    PANEL_W - 48,
-                    y + 12,
-                    PANEL_W - 14,
-                    y + 40,
-                    6,
-                    if del_hover { rgb(253, 231, 233) } else { C_BG },
-                    C_BORDER,
-                );
-                s_text(
-                    hdc,
-                    res.f_small,
-                    if del_hover { rgb(196, 43, 28) } else { C_TEXT2 },
-                    PANEL_W - 48,
-                    y + 12,
-                    PANEL_W - 14,
-                    y + 40,
-                    "删除",
-                    T_CENTER,
-                );
-            } else {
-                let p = &phrases[idx];
-                s_text(
-                    hdc,
-                    res.f_body,
-                    C_TEXT,
-                    18,
-                    y + 4,
-                    PANEL_W - 96,
-                    y + PANEL_ROW_H - 4,
-                    panel_phrase_title(p),
-                    T_LINE,
-                );
-                let edit_hover = hover == PanelHit::RowAction(idx, 1);
-                s_round(
-                    hdc,
-                    PANEL_W - 90,
-                    y + 12,
-                    PANEL_W - 52,
-                    y + 40,
-                    6,
-                    if edit_hover { C_HOVER } else { C_BG },
-                    C_BORDER,
-                );
-                s_text(
-                    hdc,
-                    res.f_small,
-                    if edit_hover { C_ACCENT } else { C_TEXT2 },
-                    PANEL_W - 90,
-                    y + 12,
-                    PANEL_W - 52,
-                    y + 40,
-                    "修改",
-                    T_CENTER,
-                );
-                let del_hover = hover == PanelHit::RowAction(idx, 2);
-                s_round(
-                    hdc,
-                    PANEL_W - 48,
-                    y + 12,
-                    PANEL_W - 14,
-                    y + 40,
-                    6,
-                    if del_hover { rgb(253, 231, 233) } else { C_BG },
-                    C_BORDER,
-                );
-                s_text(
-                    hdc,
-                    res.f_small,
-                    if del_hover { rgb(196, 43, 28) } else { C_TEXT2 },
-                    PANEL_W - 48,
-                    y + 12,
-                    PANEL_W - 14,
-                    y + 40,
-                    "删除",
-                    T_CENTER,
-                );
             }
-        }
-        // 滚动条（内容超过一屏时）
-        if count > PANEL_VISIBLE_ROWS {
-            let track_top = list_top + 8;
-            let track_bottom = list_bottom - 8;
-            let track_h = track_bottom - track_top;
-            let thumb_h = (track_h as usize * PANEL_VISIBLE_ROWS / count).max(24) as i32;
-            let max_scroll = panel_max_scroll_rows_from_count(count);
-            let thumb_y = track_top
-                + ((track_h - thumb_h) * scroll as i32 / max_scroll.max(1) as i32);
-            s_round(hdc, PANEL_W - 6, track_top, PANEL_W - 3, track_bottom, 2, C_BG, C_BG);
-            s_round(hdc, PANEL_W - 6, thumb_y, PANEL_W - 3, thumb_y + thumb_h, 2, C_INPUT_BORDER, C_INPUT_BORDER);
+            // 滚动条（内容超过一屏时）
+            if count > PANEL_VISIBLE_ROWS {
+                let track_top = list_top + 8;
+                let track_bottom = list_bottom - 8;
+                let track_h = track_bottom - track_top;
+                let thumb_h = (track_h as usize * PANEL_VISIBLE_ROWS / count).max(24) as i32;
+                let max_scroll = panel_max_scroll_rows_from_count(count);
+                let thumb_y = track_top
+                    + ((track_h - thumb_h) * scroll as i32 / max_scroll.max(1) as i32);
+                s_round(hdc, PANEL_W - 6, track_top, PANEL_W - 3, track_bottom, 2, C_BG, C_BG);
+                s_round(hdc, PANEL_W - 6, thumb_y, PANEL_W - 3, thumb_y + thumb_h, 2, C_INPUT_BORDER, C_INPUT_BORDER);
+            }
         }
     }
 
     // 底栏
     let footer_y = PANEL_H - PANEL_FOOTER_H;
     fill_rect_color(hdc, 0, footer_y, PANEL_W, footer_y + 1, C_BORDER);
-    let left_disabled = tab == 0 && clipboard.is_empty();
-    let left_hover = (tab == 0 && hover == PanelHit::Clear)
-        || (tab == 1 && hover == PanelHit::AddPhrase);
-    let left_title = if tab == 0 {
-        if clear_armed {
-            "确认清空"
-        } else {
-            "清空"
-        }
+    if editing {
+        let save_hover = hover == PanelHit::SavePhrase;
+        s_round(
+            hdc,
+            PANEL_FOOTER_LEFT.0,
+            footer_y + 7,
+            PANEL_FOOTER_LEFT.1,
+            footer_y + 33,
+            6,
+            if save_hover { C_ACCENT_DARK } else { C_ACCENT },
+            if save_hover { C_ACCENT_DARK } else { C_ACCENT },
+        );
+        s_text(
+            hdc,
+            res.f_small,
+            rgb(255, 255, 255),
+            PANEL_FOOTER_LEFT.0,
+            footer_y + 7,
+            PANEL_FOOTER_LEFT.1,
+            footer_y + 33,
+            "保存",
+            T_CENTER,
+        );
+        let cancel_hover = hover == PanelHit::CancelEdit;
+        s_round(
+            hdc,
+            PANEL_FOOTER_CLOSE.0,
+            footer_y + 7,
+            PANEL_FOOTER_CLOSE.1,
+            footer_y + 33,
+            6,
+            if cancel_hover { C_HOVER } else { C_BG },
+            C_BORDER,
+        );
+        s_text(
+            hdc,
+            res.f_small,
+            if cancel_hover { C_ACCENT } else { C_TEXT2 },
+            PANEL_FOOTER_CLOSE.0,
+            footer_y + 7,
+            PANEL_FOOTER_CLOSE.1,
+            footer_y + 33,
+            "取消",
+            T_CENTER,
+        );
     } else {
-        "＋ 新增"
-    };
-    s_round(
-        hdc,
-        PANEL_FOOTER_LEFT.0,
-        footer_y + 7,
-        PANEL_FOOTER_LEFT.1,
-        footer_y + 33,
-        6,
-        if left_hover && !left_disabled {
-            C_ACCENT_SOFT
+        let left_disabled = tab == 0 && clipboard.is_empty();
+        let left_hover = (tab == 0 && hover == PanelHit::Clear)
+            || (tab == 1 && hover == PanelHit::AddPhrase);
+        let left_title = if tab == 0 {
+            if clear_armed {
+                "确认清空"
+            } else {
+                "清空"
+            }
         } else {
-            C_BG
-        },
-        C_BORDER,
-    );
-    s_text(
-        hdc,
-        res.f_small,
-        if left_disabled {
-            C_DISABLED
-        } else if clear_armed {
-            rgb(196, 43, 28)
-        } else if left_hover {
-            C_ACCENT
+            "＋ 新增"
+        };
+        s_round(
+            hdc,
+            PANEL_FOOTER_LEFT.0,
+            footer_y + 7,
+            PANEL_FOOTER_LEFT.1,
+            footer_y + 33,
+            6,
+            if left_hover && !left_disabled {
+                C_ACCENT_SOFT
+            } else {
+                C_BG
+            },
+            C_BORDER,
+        );
+        s_text(
+            hdc,
+            res.f_small,
+            if left_disabled {
+                C_DISABLED
+            } else if clear_armed {
+                rgb(196, 43, 28)
+            } else if left_hover {
+                C_ACCENT
+            } else {
+                C_TEXT
+            },
+            PANEL_FOOTER_LEFT.0,
+            footer_y + 7,
+            PANEL_FOOTER_LEFT.1,
+            footer_y + 33,
+            left_title,
+            T_CENTER,
+        );
+        let close_hover = hover == PanelHit::Close;
+        s_round(
+            hdc,
+            PANEL_FOOTER_CLOSE.0,
+            footer_y + 7,
+            PANEL_FOOTER_CLOSE.1,
+            footer_y + 33,
+            6,
+            if close_hover { C_HOVER } else { C_BG },
+            C_BORDER,
+        );
+        s_text(
+            hdc,
+            res.f_small,
+            if close_hover { C_ACCENT } else { C_TEXT2 },
+            PANEL_FOOTER_CLOSE.0,
+            footer_y + 7,
+            PANEL_FOOTER_CLOSE.1,
+            footer_y + 33,
+            "关闭",
+            T_CENTER,
+        );
+        let count_text = if tab == 0 {
+            let pinned = clipboard.iter().filter(|e| e.pinned).count();
+            if pinned > 0 {
+                format!("共 {} 条 · {} 条锁定", clipboard.len(), pinned)
+            } else {
+                format!("共 {} 条", clipboard.len())
+            }
         } else {
-            C_TEXT
-        },
-        PANEL_FOOTER_LEFT.0,
-        footer_y + 7,
-        PANEL_FOOTER_LEFT.1,
-        footer_y + 33,
-        left_title,
-        T_CENTER,
-    );
-    let close_hover = hover == PanelHit::Close;
-    s_round(
-        hdc,
-        PANEL_FOOTER_CLOSE.0,
-        footer_y + 7,
-        PANEL_FOOTER_CLOSE.1,
-        footer_y + 33,
-        6,
-        if close_hover { C_HOVER } else { C_BG },
-        C_BORDER,
-    );
-    s_text(
-        hdc,
-        res.f_small,
-        if close_hover { C_ACCENT } else { C_TEXT2 },
-        PANEL_FOOTER_CLOSE.0,
-        footer_y + 7,
-        PANEL_FOOTER_CLOSE.1,
-        footer_y + 33,
-        "关闭",
-        T_CENTER,
-    );
-    let count_text = if tab == 0 {
-        let pinned = clipboard.iter().filter(|e| e.pinned).count();
-        if pinned > 0 {
-            format!("共 {} 条 · {} 条锁定", clipboard.len(), pinned)
-        } else {
-            format!("共 {} 条", clipboard.len())
-        }
-    } else {
-        format!("共 {} 条", phrases.len())
-    };
-    s_text(
-        hdc,
-        res.f_small,
-        C_MUTED,
-        106,
-        footer_y,
-        PANEL_W - 70,
-        footer_y + PANEL_FOOTER_H,
-        &count_text,
-        T_LINE,
-    );
+            format!("共 {} 条", phrases.len())
+        };
+        s_text(
+            hdc,
+            res.f_small,
+            C_MUTED,
+            106,
+            footer_y,
+            PANEL_W - 70,
+            footer_y + PANEL_FOOTER_H,
+            &count_text,
+            T_LINE,
+        );
+    }
 
     BitBlt(
         hdc_screen,
@@ -6340,207 +6608,232 @@ fn panel_max_scroll_rows_from_count(count: usize) -> usize {
     count.saturating_sub(PANEL_VISIBLE_ROWS)
 }
 
-/// 打开常用语新增 / 修改对话框（标准 EDIT/BUTTON 控件，需要键盘焦点）
-unsafe fn open_phrase_editor(editing: Option<ime_tsf_win::sync::PcPhrase>) {
-    let existing = PHRASE_EDITOR_HWND.load(Ordering::Relaxed);
-    if existing != 0 && IsWindow(existing) != 0 {
-        if let Some(p) = editing {
-            if let Ok(mut g) = PHRASE_EDITOR_ID.lock() {
-                *g = Some(p.id.clone());
-            }
-            set_ctrl_text(GetDlgItem(existing, ID_PHRASE_EDT_TEXT as i32), &p.text);
-            set_ctrl_text(
-                GetDlgItem(existing, ID_PHRASE_EDT_ALIAS as i32),
-                p.alias.as_deref().unwrap_or(""),
-            );
-        } else {
-            if let Ok(mut g) = PHRASE_EDITOR_ID.lock() {
-                *g = None;
-            }
-            set_ctrl_text(GetDlgItem(existing, ID_PHRASE_EDT_TEXT as i32), "");
-            set_ctrl_text(GetDlgItem(existing, ID_PHRASE_EDT_ALIAS as i32), "");
-        }
-        ShowWindow(existing, SW_SHOW);
-        SetForegroundWindow(existing);
-        SetFocus(GetDlgItem(existing, ID_PHRASE_EDT_TEXT as i32));
-        return;
-    }
+/// 面板内联常用语编辑：创建内嵌在面板里的 EDIT 子控件（标准控件，保留系统输入法组合能力）。
+unsafe fn create_phrase_edit_control(panel: isize, id: isize) -> isize {
     let h_inst = GetModuleHandleW(null());
-    let class = to_wide("RustAiGlobalImePhraseEditorV1");
-    let title = to_wide("常用语");
+    let cls = to_wide("EDIT");
+    let empty = to_wide("");
     let hwnd = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-        class.as_ptr(),
-        title.as_ptr(),
-        WS_POPUP | WS_CAPTION | WS_SYSMENU,
-        200,
-        160,
-        440,
-        210,
         0,
-        0,
+        cls.as_ptr(),
+        empty.as_ptr(),
+        WS_CHILD | ES_AUTOHSCROLL | WS_TABSTOP,
+        sc_settings(PHRASE_EDIT_X),
+        sc_settings(PHRASE_TEXT_EDIT_Y),
+        sc_settings(PHRASE_EDIT_W),
+        sc_settings(PHRASE_EDIT_H),
+        panel,
+        id,
         h_inst,
         null(),
     );
-    if hwnd == 0 {
-        return;
-    }
-    let font = GetStockObject(17 /* DEFAULT_GUI_FONT */);
-    let mk = |cls: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: isize| -> isize {
-        let c_w = to_wide(cls);
-        let t_w = to_wide(text);
-        let hc = CreateWindowExW(
-            0,
-            c_w.as_ptr(),
-            t_w.as_ptr(),
-            WS_CHILD | WS_VISIBLE | style,
-            x,
-            y,
-            w,
-            h,
-            hwnd,
-            id,
-            h_inst,
-            null(),
-        );
-        SendMessageW(hc, WM_SETFONT, font as usize, 0);
-        hc
-    };
-    mk("STATIC", "正文", 0, 16, 16, 72, 20, 0);
-    mk(
-        "EDIT",
-        "",
-        WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP,
-        96,
-        13,
-        320,
-        24,
-        ID_PHRASE_EDT_TEXT,
-    );
-    mk("STATIC", "别名", 0, 16, 56, 72, 20, 0);
-    mk(
-        "EDIT",
-        "",
-        WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP,
-        96,
-        53,
-        320,
-        24,
-        ID_PHRASE_EDT_ALIAS,
-    );
-    mk(
-        "STATIC",
-        "别名可选：设置后列表中只显示别名，不显示正文",
-        0,
-        96,
-        82,
-        320,
-        18,
-        0,
-    );
-    mk(
-        "BUTTON",
-        "取消",
-        WS_TABSTOP | BS_PUSHBUTTON,
-        240,
-        122,
-        80,
-        28,
-        ID_PHRASE_BTN_CANCEL,
-    );
-    mk(
-        "BUTTON",
-        "保存",
-        WS_TABSTOP | BS_DEFPUSHBUTTON,
-        328,
-        122,
-        80,
-        28,
-        ID_PHRASE_BTN_SAVE,
-    );
-    if let Some(p) = editing {
-        if let Ok(mut g) = PHRASE_EDITOR_ID.lock() {
-            *g = Some(p.id.clone());
+    if hwnd != 0 {
+        let font = sres().f_body;
+        if font != 0 {
+            SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
         }
-        set_ctrl_text(GetDlgItem(hwnd, ID_PHRASE_EDT_TEXT as i32), &p.text);
-        set_ctrl_text(
-            GetDlgItem(hwnd, ID_PHRASE_EDT_ALIAS as i32),
-            p.alias.as_deref().unwrap_or(""),
-        );
-    } else if let Ok(mut g) = PHRASE_EDITOR_ID.lock() {
-        *g = None;
     }
-    PHRASE_EDITOR_HWND.store(hwnd, Ordering::Relaxed);
-    ShowWindow(hwnd, SW_SHOW);
-    SetForegroundWindow(hwnd);
-    SetFocus(GetDlgItem(hwnd, ID_PHRASE_EDT_TEXT as i32));
+    hwnd
 }
 
-unsafe extern "system" fn wnd_proc_phrase_editor(
-    hwnd: isize,
-    msg: u32,
-    w_param: usize,
-    l_param: isize,
-) -> isize {
-    match msg {
-        WM_COMMAND => {
-            let id = (w_param & 0xFFFF) as isize;
-            let code = (w_param >> 16) & 0xFFFF;
-            if code == 0 && (id == ID_PHRASE_BTN_SAVE || id == ID_PHRASE_BTN_CANCEL) {
-                if id == ID_PHRASE_BTN_CANCEL {
-                    DestroyWindow(hwnd);
-                    return 0;
-                }
-                let text = get_ctrl_text(GetDlgItem(hwnd, ID_PHRASE_EDT_TEXT as i32));
-                let alias_raw = get_ctrl_text(GetDlgItem(hwnd, ID_PHRASE_EDT_ALIAS as i32));
-                let alias = if alias_raw.trim().is_empty() {
-                    None
-                } else {
-                    Some(alias_raw.as_str())
-                };
-                if text.trim().is_empty() {
-                    let msg_w = to_wide("正文不能为空");
-                    let cap_w = to_wide("常用语");
-                    MessageBoxW(hwnd, msg_w.as_ptr(), cap_w.as_ptr(), 0x30);
-                    return 0;
-                }
-                let editing_id = PHRASE_EDITOR_ID
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone());
-                let ok = if let Some(edit_id) = editing_id {
-                    ime_tsf_win::sync::update_phrase(&edit_id, &text, alias)
-                } else {
-                    ime_tsf_win::sync::add_phrase(&text, alias).is_some()
-                };
-                if !ok {
-                    let msg_w = to_wide("保存失败：正文为空或常用语已达 200 条上限");
-                    let cap_w = to_wide("常用语");
-                    MessageBoxW(hwnd, msg_w.as_ptr(), cap_w.as_ptr(), 0x30);
-                    return 0;
-                }
-                panel_reload_data();
-                mark_auto_sync_dirty();
-                let panel = PANEL_HWND.load(Ordering::Relaxed);
-                if panel != 0 {
-                    InvalidateRect(panel, null(), 0);
-                }
-                DestroyWindow(hwnd);
+unsafe fn ensure_phrase_edit_controls(panel: isize) -> (isize, isize) {
+    let mut text = PHRASE_EDIT_TEXT_HWND.load(Ordering::Relaxed);
+    if text == 0 || IsWindow(text) == 0 {
+        text = create_phrase_edit_control(panel, ID_PHRASE_EDT_TEXT);
+        PHRASE_EDIT_TEXT_HWND.store(text, Ordering::Relaxed);
+    }
+    let mut alias = PHRASE_EDIT_ALIAS_HWND.load(Ordering::Relaxed);
+    if alias == 0 || IsWindow(alias) == 0 {
+        alias = create_phrase_edit_control(panel, ID_PHRASE_EDT_ALIAS);
+        PHRASE_EDIT_ALIAS_HWND.store(alias, Ordering::Relaxed);
+    }
+    (text, alias)
+}
+
+unsafe fn layout_phrase_edit_controls() {
+    let text = PHRASE_EDIT_TEXT_HWND.load(Ordering::Relaxed);
+    if text != 0 {
+        SetWindowPos(
+            text,
+            0,
+            sc_settings(PHRASE_EDIT_X),
+            sc_settings(PHRASE_TEXT_EDIT_Y),
+            sc_settings(PHRASE_EDIT_W),
+            sc_settings(PHRASE_EDIT_H),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    let alias = PHRASE_EDIT_ALIAS_HWND.load(Ordering::Relaxed);
+    if alias != 0 {
+        SetWindowPos(
+            alias,
+            0,
+            sc_settings(PHRASE_EDIT_X),
+            sc_settings(PHRASE_ALIAS_EDIT_Y),
+            sc_settings(PHRASE_EDIT_W),
+            sc_settings(PHRASE_EDIT_H),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// 在面板内进入常用语新增 / 修改态：表单位于面板列表区域，不再弹出独立窗口。
+unsafe fn open_phrase_editor(editing: Option<ime_tsf_win::sync::PcPhrase>) {
+    let panel = PANEL_HWND.load(Ordering::Relaxed);
+    if panel == 0 {
+        return;
+    }
+    let (text_hwnd, alias_hwnd) = ensure_phrase_edit_controls(panel);
+    if text_hwnd == 0 || alias_hwnd == 0 {
+        return;
+    }
+    layout_phrase_edit_controls();
+    let id = editing.as_ref().map(|p| p.id.clone());
+    let text = editing.as_ref().map(|p| p.text.clone()).unwrap_or_default();
+    let alias = editing
+        .as_ref()
+        .and_then(|p| p.alias.clone())
+        .unwrap_or_default();
+    // 已经在编辑时沿用最初的 prev_fg，避免把面板自身当成还原目标
+    let prev_fg = PANEL_STATE
+        .lock()
+        .ok()
+        .and_then(|st| st.editing.as_ref().map(|e| e.prev_fg))
+        .unwrap_or_else(|| GetForegroundWindow());
+    if let Ok(mut st) = PANEL_STATE.lock() {
+        st.editing = Some(PhraseEditState {
+            id,
+            prev_fg,
+            error: None,
+            focus: 1,
+        });
+        st.hover = PanelHit::None;
+        st.clear_armed_at = 0;
+    }
+    set_ctrl_text(text_hwnd, &text);
+    set_ctrl_text(alias_hwnd, &alias);
+    ShowWindow(text_hwnd, SW_SHOW);
+    ShowWindow(alias_hwnd, SW_SHOW);
+    ShowWindow(panel, SW_SHOW);
+    // 编辑期间临时去掉 WS_EX_NOACTIVATE：面板平时无焦点点击上屏，编辑时必须能正常激活、
+    // 让内嵌 EDIT 拿到键盘焦点（退出编辑时在 end_phrase_edit 恢复）。
+    let ex = GetWindowLongPtrW(panel, GWL_EXSTYLE);
+    SetWindowLongPtrW(panel, GWL_EXSTYLE, ex & !(WS_EX_NOACTIVATE as isize));
+    SetForegroundWindow(panel);
+    SetFocus(text_hwnd);
+    // 修改已有条目时全选正文，方便直接覆盖；新增时为空，无副作用
+    SendMessageW(text_hwnd, 0x00B1 /* EM_SETSEL */, 0, -1);
+    InvalidateRect(panel, null(), 0);
+}
+
+/// 退出内联编辑态：隐藏输入子控件并清理状态；需要时把焦点还原给进入编辑前的窗口。
+unsafe fn end_phrase_edit(restore_focus: bool) {
+    let (was_editing, prev_fg) = match PANEL_STATE.lock() {
+        Ok(mut st) => match st.editing.take() {
+            Some(e) => (true, e.prev_fg),
+            None => (false, 0),
+        },
+        Err(_) => (false, 0),
+    };
+    let text = PHRASE_EDIT_TEXT_HWND.load(Ordering::Relaxed);
+    let alias = PHRASE_EDIT_ALIAS_HWND.load(Ordering::Relaxed);
+    if text != 0 {
+        ShowWindow(text, SW_HIDE);
+    }
+    if alias != 0 {
+        ShowWindow(alias, SW_HIDE);
+    }
+    let panel = PANEL_HWND.load(Ordering::Relaxed);
+    if panel != 0 {
+        if was_editing {
+            let ex = GetWindowLongPtrW(panel, GWL_EXSTYLE);
+            SetWindowLongPtrW(panel, GWL_EXSTYLE, ex | (WS_EX_NOACTIVATE as isize));
+        }
+        InvalidateRect(panel, null(), 0);
+        if restore_focus && was_editing {
+            if prev_fg != 0
+                && prev_fg != panel
+                && IsWindow(prev_fg) != 0
+                && GetForegroundWindow() == panel
+            {
+                SetForegroundWindow(prev_fg);
             }
-            0
         }
-        0x0010 /* WM_CLOSE */ => {
-            DestroyWindow(hwnd);
-            0
-        }
-        WM_DESTROY => {
-            PHRASE_EDITOR_HWND.store(0, Ordering::Relaxed);
-            if let Ok(mut g) = PHRASE_EDITOR_ID.lock() {
-                *g = None;
+    }
+}
+
+unsafe fn panel_cancel_phrase_edit() {
+    end_phrase_edit(true);
+}
+
+unsafe fn panel_focus_next_edit_field() {
+    let text = PHRASE_EDIT_TEXT_HWND.load(Ordering::Relaxed);
+    let alias = PHRASE_EDIT_ALIAS_HWND.load(Ordering::Relaxed);
+    if text == 0 || alias == 0 {
+        return;
+    }
+    let focus = PANEL_STATE
+        .lock()
+        .ok()
+        .and_then(|st| st.editing.as_ref().map(|e| e.focus))
+        .unwrap_or(0);
+    if focus == 1 {
+        SetFocus(alias);
+    } else {
+        SetFocus(text);
+    }
+}
+
+unsafe fn panel_save_phrase_edit() {
+    let panel = PANEL_HWND.load(Ordering::Relaxed);
+    let text_hwnd = PHRASE_EDIT_TEXT_HWND.load(Ordering::Relaxed);
+    let alias_hwnd = PHRASE_EDIT_ALIAS_HWND.load(Ordering::Relaxed);
+    let text = get_ctrl_text(text_hwnd);
+    let alias_raw = get_ctrl_text(alias_hwnd);
+    if text.trim().is_empty() {
+        if let Ok(mut st) = PANEL_STATE.lock() {
+            if let Some(e) = st.editing.as_mut() {
+                e.error = Some("正文不能为空".to_string());
             }
-            0
         }
-        _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+        if panel != 0 {
+            InvalidateRect(panel, null(), 0);
+        }
+        if text_hwnd != 0 {
+            SetFocus(text_hwnd);
+        }
+        return;
+    }
+    let alias = if alias_raw.trim().is_empty() {
+        None
+    } else {
+        Some(alias_raw.as_str())
+    };
+    let editing_id = PANEL_STATE
+        .lock()
+        .ok()
+        .and_then(|st| st.editing.as_ref().and_then(|e| e.id.clone()));
+    let ok = if let Some(edit_id) = editing_id {
+        ime_tsf_win::sync::update_phrase(&edit_id, &text, alias)
+    } else {
+        ime_tsf_win::sync::add_phrase(&text, alias).is_some()
+    };
+    if !ok {
+        if let Ok(mut st) = PANEL_STATE.lock() {
+            if let Some(e) = st.editing.as_mut() {
+                e.error = Some("保存失败：正文为空或常用语已达 200 条上限".to_string());
+            }
+        }
+        if panel != 0 {
+            InvalidateRect(panel, null(), 0);
+        }
+        return;
+    }
+    panel_reload_data();
+    mark_auto_sync_dirty();
+    end_phrase_edit(true);
+    if panel != 0 {
+        InvalidateRect(panel, null(), 0);
     }
 }
 
@@ -6551,8 +6844,64 @@ unsafe extern "system" fn wnd_proc_clip_panel(
     l_param: isize,
 ) -> isize {
     match msg {
-        WM_MOUSEACTIVATE => MA_NOACTIVATE,
+        WM_MOUSEACTIVATE => {
+            // 编辑态需要键盘焦点输入常用语；平时保持无焦点点击上屏
+            let editing = PANEL_STATE
+                .lock()
+                .ok()
+                .map(|st| st.editing.is_some())
+                .unwrap_or(false);
+            if editing {
+                1 /* MA_ACTIVATE */
+            } else {
+                MA_NOACTIVATE
+            }
+        }
         WM_ERASEBKGND => 1,
+        WM_CTLCOLOREDIT => {
+            SetBkColor(w_param as isize, C_CARD);
+            SetTextColor(w_param as isize, C_TEXT);
+            let br = sres().br_white;
+            if br != 0 {
+                br
+            } else {
+                GetStockObject(0 /* WHITE_BRUSH */)
+            }
+        }
+        WM_COMMAND => {
+            let id = (w_param & 0xFFFF) as isize;
+            let code = (w_param >> 16) & 0xFFFF;
+            if id == ID_PHRASE_EDT_TEXT || id == ID_PHRASE_EDT_ALIAS {
+                let field: u8 = if id == ID_PHRASE_EDT_TEXT { 1 } else { 2 };
+                if code == EN_SETFOCUS {
+                    if let Ok(mut st) = PANEL_STATE.lock() {
+                        if let Some(e) = st.editing.as_mut() {
+                            e.focus = field;
+                        }
+                    }
+                    InvalidateRect(hwnd, null(), 0);
+                } else if code == EN_KILLFOCUS {
+                    if let Ok(mut st) = PANEL_STATE.lock() {
+                        if let Some(e) = st.editing.as_mut() {
+                            if e.focus == field {
+                                e.focus = 0;
+                            }
+                        }
+                    }
+                    InvalidateRect(hwnd, null(), 0);
+                } else if code == 0x0300 /* EN_CHANGE */ {
+                    let had_error = PANEL_STATE
+                        .lock()
+                        .ok()
+                        .and_then(|mut st| st.editing.as_mut().and_then(|e| e.error.take()))
+                        .is_some();
+                    if had_error {
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                }
+            }
+            0
+        }
         WM_APP_PANEL_REFRESH => {
             panel_reload_data();
             InvalidateRect(hwnd, null(), 0);
@@ -6660,6 +7009,8 @@ unsafe extern "system" fn wnd_proc_clip_panel(
                     InvalidateRect(hwnd, null(), 0);
                 }
                 PanelHit::AddPhrase => open_phrase_editor(None),
+                PanelHit::SavePhrase => panel_save_phrase_edit(),
+                PanelHit::CancelEdit => panel_cancel_phrase_edit(),
                 PanelHit::Row(idx) => {
                     let text = PANEL_STATE.lock().ok().and_then(|st| {
                         if st.tab == 0 {
@@ -6779,21 +7130,10 @@ unsafe extern "system" fn wnd_proc_status(
         }
         WM_APP_TSF_CANCEL_COMPOSITION => {
             // 宿主进程内 TSF 焦点丢失：只取消输入，不改 Tip 激活状态。
-            if let Ok(mut guard) = GLOBAL_STATE.lock() {
-                if let Some(st) = guard.as_mut() {
-                    cancel_composition_state(st);
-                    reset_candidate_anchor(st);
-                }
-            }
-            INPROC_ANCHOR_VALID.store(false, Ordering::Relaxed);
-            sync_ui_windows();
-            0
-        }
-        WM_APP_TSF_TIP_STATE => {
-            let active = w_param != 0;
-            let pid = l_param as u32;
-            note_tip_state(pid, active);
-            if !active {
+            // 只处理当前组合所属进程发来的取消，别让后台窗口/旧进程的焦点事件误关候选栏。
+            let sender_pid = w_param as u32;
+            let owner = COMPOSITION_OWNER_PID.load(Ordering::Relaxed);
+            if sender_pid == 0 || owner == 0 || sender_pid == owner {
                 if let Ok(mut guard) = GLOBAL_STATE.lock() {
                     if let Some(st) = guard.as_mut() {
                         cancel_composition_state(st);
@@ -6801,6 +7141,27 @@ unsafe extern "system" fn wnd_proc_status(
                     }
                 }
                 INPROC_ANCHOR_VALID.store(false, Ordering::Relaxed);
+                COMPOSITION_OWNER_PID.store(0, Ordering::Relaxed);
+                sync_ui_windows();
+            }
+            0
+        }
+        WM_APP_TSF_TIP_STATE => {
+            let active = w_param != 0;
+            let pid = l_param as u32;
+            note_tip_state(pid, active);
+            if !active {
+                let owner = COMPOSITION_OWNER_PID.load(Ordering::Relaxed);
+                if pid == 0 || owner == 0 || pid == owner {
+                    if let Ok(mut guard) = GLOBAL_STATE.lock() {
+                        if let Some(st) = guard.as_mut() {
+                            cancel_composition_state(st);
+                            reset_candidate_anchor(st);
+                        }
+                    }
+                    INPROC_ANCHOR_VALID.store(false, Ordering::Relaxed);
+                    COMPOSITION_OWNER_PID.store(0, Ordering::Relaxed);
+                }
             }
             update_status_bar_visibility(hwnd);
             sync_ui_windows();
@@ -6812,7 +7173,7 @@ unsafe extern "system" fn wnd_proc_status(
             0
         }
         WM_CLIPBOARDUPDATE => {
-            spawn_clipboard_ingest();
+            spawn_clipboard_ingest(false);
             0
         }
         0x0113 /* WM_TIMER */ if w_param == STATUS_AUTOHIDE_TIMER_ID => {
@@ -8560,14 +8921,14 @@ unsafe fn paint_page_lib(hdc: isize, r: &SettingsRes) {
     );
 
     // 卡片 B：个人输入记忆
-    s_card(hdc, 200, 340);
+    s_card(hdc, 200, 360);
     s_text(hdc, r.f_heading, C_TEXT, IN_L, 210, IN_R - 130, 232, "个人输入记忆", T_LINE);
     s_text(
         hdc,
         r.f_small,
         C_TEXT2,
         IN_L,
-        240,
+        238,
         IN_R - 130,
         300,
         "常选的字词会自动提升为首选，并记住词语搭配习惯。\n数据仅保存在本机 user_dict.json，不上传云端；清空后不可恢复。",
@@ -8575,16 +8936,16 @@ unsafe fn paint_page_lib(hdc: isize, r: &SettingsRes) {
     );
 
     // 卡片 C：词库文件
-    s_card(hdc, 350, 446);
-    s_text(hdc, r.f_heading, C_TEXT, IN_L, 360, IN_R - 140, 382, "词库文件", T_LINE);
+    s_card(hdc, 370, 474);
+    s_text(hdc, r.f_heading, C_TEXT, IN_L, 380, IN_R - 140, 402, "词库文件", T_LINE);
     s_text(
         hdc,
         r.f_small,
         C_MUTED,
         IN_L,
-        388,
-        IN_R - 140,
         406,
+        IN_R - 140,
+        424,
         &lexicon_dir().display().to_string(),
         T_LINE,
     );
@@ -9296,7 +9657,7 @@ fn sync_status_line() -> String {
         }
     } else if cfg.is_valid() {
         if cfg.auto_sync {
-            "自动同步已开启（数据变化或每 5 分钟）；也可点「立即同步」。".to_string()
+            "自动同步已开启（数据变化、打开剪贴板/常用语面板或每 5 分钟）；也可点「立即同步」。".to_string()
         } else {
             "点击「测试连接」检查账号，或直接点击「立即同步」。".to_string()
         }
@@ -9341,36 +9702,9 @@ unsafe fn apply_sync_outcome_global(
     updated
 }
 
-/// 自动同步定时检查：配置有效且开启自动同步时，按「数据变化防抖 / 5 分钟周期 / 失败退避」触发后台同步
-unsafe fn auto_sync_tick() {
-    if SYNC_OP_IN_PROGRESS.load(Ordering::SeqCst) {
-        return;
-    }
-    let cfg = ime_tsf_win::sync::SyncConfig::load();
-    if !cfg.auto_sync || !cfg.is_valid() || !cfg.has_any_category() {
-        return;
-    }
-    let now_mono = mono_ms();
-    let dirty_at = AUTO_SYNC_DIRTY_AT_MS.load(Ordering::Relaxed);
-    let dirty_due = dirty_at != 0 && now_mono.saturating_sub(dirty_at) >= AUTO_SYNC_DEBOUNCE_MS;
-    let now_wall = now_wall_ms();
-    let periodic_due =
-        cfg.last_sync_at <= 0 || now_wall.saturating_sub(cfg.last_sync_at) >= AUTO_SYNC_INTERVAL_MS;
-    if !dirty_due && !periodic_due {
-        return;
-    }
-    let fails = AUTO_SYNC_FAIL_COUNT.load(Ordering::Relaxed);
-    if fails > 0 {
-        let backoff = match fails {
-            1 => 60_000,
-            2 => 120_000,
-            3 => 300_000,
-            _ => 600_000,
-        };
-        if now_mono.saturating_sub(AUTO_SYNC_LAST_FAIL_MS.load(Ordering::Relaxed)) < backoff {
-            return;
-        }
-    }
+/// 在后台线程执行一次同步，并把结果写回设置页、候选与剪贴板/常用语面板。
+/// 调用方负责保证 `SYNC_OP_IN_PROGRESS` 未被占用。
+unsafe fn spawn_auto_sync(cfg: ime_tsf_win::sync::SyncConfig) {
     if SYNC_OP_IN_PROGRESS.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -9434,6 +9768,52 @@ unsafe fn auto_sync_tick() {
             }
         }
     });
+}
+
+/// 打开剪贴板/常用语面板时立即触发一次自动同步：
+/// 不受「数据变化 5 秒防抖」和「5 分钟周期」限制，让面板打开就能看到另一台设备刚同步的数据。
+unsafe fn trigger_sync_on_panel_open() {
+    if SYNC_OP_IN_PROGRESS.load(Ordering::SeqCst) {
+        return;
+    }
+    let cfg = ime_tsf_win::sync::SyncConfig::load();
+    if !cfg.auto_sync || !cfg.is_valid() || !cfg.has_any_category() {
+        return;
+    }
+    spawn_auto_sync(cfg);
+}
+
+/// 自动同步定时检查：配置有效且开启自动同步时，按「数据变化防抖 / 5 分钟周期 / 失败退避」触发后台同步
+unsafe fn auto_sync_tick() {
+    if SYNC_OP_IN_PROGRESS.load(Ordering::SeqCst) {
+        return;
+    }
+    let cfg = ime_tsf_win::sync::SyncConfig::load();
+    if !cfg.auto_sync || !cfg.is_valid() || !cfg.has_any_category() {
+        return;
+    }
+    let now_mono = mono_ms();
+    let dirty_at = AUTO_SYNC_DIRTY_AT_MS.load(Ordering::Relaxed);
+    let dirty_due = dirty_at != 0 && now_mono.saturating_sub(dirty_at) >= AUTO_SYNC_DEBOUNCE_MS;
+    let now_wall = now_wall_ms();
+    let periodic_due =
+        cfg.last_sync_at <= 0 || now_wall.saturating_sub(cfg.last_sync_at) >= AUTO_SYNC_INTERVAL_MS;
+    if !dirty_due && !periodic_due {
+        return;
+    }
+    let fails = AUTO_SYNC_FAIL_COUNT.load(Ordering::Relaxed);
+    if fails > 0 {
+        let backoff = match fails {
+            1 => 60_000,
+            2 => 120_000,
+            3 => 300_000,
+            _ => 600_000,
+        };
+        if now_mono.saturating_sub(AUTO_SYNC_LAST_FAIL_MS.load(Ordering::Relaxed)) < backoff {
+            return;
+        }
+    }
+    spawn_auto_sync(cfg);
 }
 
 unsafe fn read_settings_controls_into_cfg(ctrls: &SettingsControls, cfg: &mut ImePersistentConfig) {
@@ -10363,8 +10743,9 @@ unsafe extern "system" fn wnd_proc_settings(
             let _ = (&mut layout_h, &mut layout_v, &mut chk_show_preedit, &mut preedit_raw, &mut preedit_pinyin, &mut btn_unreg_tsf, &mut btn_reg_tsf);
 
             // ---- 第 3 页：词库 ----
-            let _btn_clear_mem = btn("清空记忆", IN_R - 112, 300, 112, 32, ID_BTN_CLEAR_MEM, PAGE_LIB);
-            let _btn_open_lex_dir = btn("打开词库目录", IN_R - 128, 396, 128, 32, ID_BTN_OPEN_LEX_DIR, PAGE_LIB);
+            let _btn_manage_user_words = btn("管理用户词…", IN_L, 310, 140, 32, ID_BTN_OPEN_USER_WORDS, PAGE_LIB);
+            let _btn_clear_mem = btn("清空记忆", IN_R - 112, 310, 112, 32, ID_BTN_CLEAR_MEM, PAGE_LIB);
+            let _btn_open_lex_dir = btn("打开词库目录", IN_R - 128, 408, 128, 32, ID_BTN_OPEN_LEX_DIR, PAGE_LIB);
 
             // ---- 第 4 页：智能选词 ----
             let mode_left = IN_L + 130;
@@ -10914,6 +11295,9 @@ unsafe extern "system" fn wnd_proc_settings(
                     a.preedit_font_size = a.preedit_font_size.saturating_add(1)
                 }),
                 // ---- 候选与界面：整句面板样式 ----
+                ID_BTN_OPEN_USER_WORDS => {
+                    open_user_words_window(hwnd);
+                }
                 ID_BTN_OPEN_NOVA_EDITOR => {
                     open_nova_theme_editor(hwnd);
                 }
@@ -11004,6 +11388,11 @@ unsafe extern "system" fn wnd_proc_settings(
                         let res = (|| -> Result<(), String> {
                             ManagedLocalLlm::import_nova_model_local(&path, tier)?;
                             ManagedLocalLlm::apply_nova_tier_config(&mut nova_cfg, tier)?;
+                            // GPT 档位走进程内 tree_lm / shim 直读 GGUF，由 sync_nova_generator
+                            // 加载，不需要 llama-server.exe；只有 Qwen 档位才需要 HTTP 服务。
+                            if tier.is_gpt2() {
+                                return Ok(());
+                            }
                             unsafe {
                                 set_ctrl_text(lbl, "正在启动星语整句模型…");
                             }
@@ -11974,6 +12363,646 @@ unsafe fn open_nova_theme_editor(owner: isize) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 用户词管理窗口（浏览 / 搜索 / 逐条删除个人词库记录）
+// ---------------------------------------------------------------------------
+
+const USER_WORDS_W: i32 = 760;
+const USER_WORDS_H: i32 = 560;
+const USER_WORD_ROW_H: i32 = 34;
+const USER_WORDS_LIST_X: i32 = 24;
+const USER_WORDS_LIST_Y: i32 = 146;
+const USER_WORDS_LIST_W: i32 = USER_WORDS_W - 48;
+const USER_WORDS_LIST_H: i32 = USER_WORDS_H - USER_WORDS_LIST_Y - 68;
+
+const LB_ADDSTRING: u32 = 0x0180;
+const LB_RESETCONTENT: u32 = 0x0184;
+const LB_GETSEL: u32 = 0x0187;
+const LB_GETCOUNT: u32 = 0x018B;
+const LB_SETITEMHEIGHT: u32 = 0x01A0;
+const LBS_NOTIFY: u32 = 0x0001;
+const LBS_OWNERDRAWFIXED: u32 = 0x0010;
+const LBS_NOINTEGRALHEIGHT: u32 = 0x0100;
+const LBS_EXTENDEDSEL: u32 = 0x0800;
+const WS_VSCROLL: u32 = 0x0020_0000;
+const WM_CTLCOLORLISTBOX: u32 = 0x0134;
+const EN_CHANGE: usize = 0x0300;
+const EM_SETCUEBANNER: u32 = 0x1501;
+const SS_RIGHT: u32 = 0x0002;
+
+static USER_WORDS_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// 用户词列表里的一行（来自 `UserDict.records`：打字上屏学习到的个人词频记录）
+#[derive(Clone)]
+struct UserWordRow {
+    code_key: String,
+    text: String,
+    commit_count: u32,
+    explicit_count: u32,
+    manual: bool,
+    last_updated_secs: u64,
+    last_seq: u64,
+}
+
+/// 当前窗口里过滤后的可见行，下标与 LISTBOX 条目一一对应
+static USER_WORDS_VIEW: Mutex<Vec<UserWordRow>> = Mutex::new(Vec::new());
+
+/// 读取个人词库全部记录，按最近使用倒序（时间相同看序号，再看上屏次数）
+fn user_word_rows_snapshot() -> Vec<UserWordRow> {
+    let mut rows: Vec<UserWordRow> = Vec::new();
+    if let Ok(guard) = GLOBAL_STATE.lock() {
+        if let Some(st) = guard.as_ref() {
+            rows.extend(st.session.core.user_dict.records.values().map(|r| UserWordRow {
+                code_key: r.code_key.clone(),
+                text: r.text.clone(),
+                commit_count: r.commit_count,
+                explicit_count: r.explicit_count,
+                manual: r.manual,
+                last_updated_secs: r.last_updated_secs,
+                last_seq: r.last_seq,
+            }));
+        }
+    }
+    rows.sort_by(|a, b| {
+        b.last_updated_secs
+            .cmp(&a.last_updated_secs)
+            .then_with(|| b.last_seq.cmp(&a.last_seq))
+            .then_with(|| b.commit_count.cmp(&a.commit_count))
+            .then_with(|| a.text.cmp(&b.text))
+    });
+    rows
+}
+
+fn format_user_word_time(updated: u64, now: u64) -> String {
+    let diff = now.saturating_sub(updated);
+    if diff < 60 {
+        "刚刚".to_string()
+    } else if diff < 3600 {
+        format!("{} 分钟前", diff / 60)
+    } else if diff < 86400 {
+        format!("{} 小时前", diff / 3600)
+    } else if diff < 2_592_000 {
+        format!("{} 天前", diff / 86400)
+    } else {
+        format!("{} 个月前", diff / 2_592_000)
+    }
+}
+
+/// 重建列表条目：读搜索框过滤、填 LISTBOX、更新计数；空列表时隐藏 LISTBOX 露出空状态提示
+unsafe fn refresh_user_words_list(hwnd: isize) {
+    let list = GetDlgItem(hwnd, ID_LIST_USER_WORDS as i32);
+    let edit = GetDlgItem(hwnd, ID_EDT_USER_WORD_SEARCH as i32);
+    let query = if edit != 0 {
+        get_ctrl_text(edit).to_lowercase()
+    } else {
+        String::new()
+    };
+    let all = user_word_rows_snapshot();
+    let total = all.len();
+    let view: Vec<UserWordRow> = all
+        .into_iter()
+        .filter(|row| {
+            query.is_empty()
+                || row.text.to_lowercase().contains(&query)
+                || row.code_key.to_lowercase().contains(&query)
+        })
+        .collect();
+    let shown = view.len();
+    if let Ok(mut g) = USER_WORDS_VIEW.lock() {
+        *g = view.clone();
+    }
+    if list != 0 {
+        SendMessageW(list, LB_RESETCONTENT, 0, 0);
+        for row in &view {
+            let mut w: Vec<u16> = row.text.encode_utf16().collect();
+            w.push(0);
+            SendMessageW(list, LB_ADDSTRING, 0, w.as_ptr() as isize);
+        }
+        if !view.is_empty() {
+            SendMessageW(list, LB_SETITEMHEIGHT, 0, sc_settings(USER_WORD_ROW_H) as isize);
+            InvalidateRect(list, null(), 1);
+        }
+        ShowWindow(list, if view.is_empty() { SW_HIDE } else { SW_SHOW });
+    }
+    let count = GetDlgItem(hwnd, ID_STATIC_USER_WORD_COUNT as i32);
+    if count != 0 {
+        let txt = if query.is_empty() {
+            format!("共 {total} 条")
+        } else {
+            format!("显示 {shown} / 共 {total} 条")
+        };
+        set_ctrl_text(count, &txt);
+    }
+    InvalidateRect(hwnd, null(), 0);
+}
+
+/// 画一行用户词（OWNERDRAWFIXED LISTBOX 的 WM_DRAWITEM）
+unsafe fn draw_user_word_list_item(dis: &DRAWITEMSTRUCT) {
+    let prev_scale = ui_scale();
+    set_ui_scale(settings_scale());
+    let r = sres();
+    let hdc = dis.hdc;
+    let rc = RECT {
+        left: to_logical(dis.rc_item.left),
+        top: to_logical(dis.rc_item.top),
+        right: to_logical(dis.rc_item.right),
+        bottom: to_logical(dis.rc_item.bottom),
+    };
+    let selected = dis.item_state & ODS_SELECTED != 0;
+    fill_rect_color(
+        hdc,
+        rc.left,
+        rc.top,
+        rc.right,
+        rc.bottom,
+        if selected { C_ACCENT_SOFT } else { C_CARD },
+    );
+    fill_rect_color(hdc, rc.left + 14, rc.bottom - 1, rc.right - 14, rc.bottom, C_BORDER);
+    let idx = dis.item_id as usize;
+    let row = USER_WORDS_VIEW
+        .lock()
+        .ok()
+        .and_then(|v| v.get(idx).cloned());
+    if let Some(row) = row {
+        SetBkMode(hdc, TRANSPARENT);
+        s_text(
+            hdc,
+            r.f_body_bold,
+            C_TEXT,
+            rc.left + 14,
+            rc.top,
+            rc.left + 170,
+            rc.bottom,
+            &row.text,
+            T_LINE,
+        );
+        s_text(
+            hdc,
+            r.f_small,
+            if row.manual { C_ACCENT } else { C_MUTED },
+            rc.left + 170,
+            rc.top,
+            rc.left + 214,
+            rc.bottom,
+            if row.manual { "手动" } else { "学习" },
+            T_LINE,
+        );
+        s_text(
+            hdc,
+            r.f_small,
+            C_TEXT2,
+            rc.left + 214,
+            rc.top,
+            rc.left + 382,
+            rc.bottom,
+            &row.code_key,
+            T_LINE,
+        );
+        s_text(
+            hdc,
+            r.f_small,
+            C_TEXT2,
+            rc.left + 382,
+            rc.top,
+            rc.left + 466,
+            rc.bottom,
+            &format!("{} 次", row.commit_count),
+            T_LINE,
+        );
+        s_text(
+            hdc,
+            r.f_small,
+            if row.explicit_count > 0 { C_TEXT2 } else { C_MUTED },
+            rc.left + 466,
+            rc.top,
+            rc.left + 552,
+            rc.bottom,
+            &format!("{} 次", row.explicit_count),
+            T_LINE,
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        s_text(
+            hdc,
+            r.f_small,
+            C_MUTED,
+            rc.left + 560,
+            rc.top,
+            rc.right - 8,
+            rc.bottom,
+            &format_user_word_time(row.last_updated_secs, now),
+            T_LINE,
+        );
+    }
+    set_ui_scale(prev_scale);
+}
+
+/// 绘制用户词窗口背景（标题、说明、表头、空状态、底部分隔线）
+unsafe fn paint_user_words(hwnd: isize) {
+    let prev_scale = ui_scale();
+    set_ui_scale(settings_scale());
+    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+    let hdc_screen = BeginPaint(hwnd, &mut ps);
+    let hdc = CreateCompatibleDC(hdc_screen);
+    let hbm = CreateCompatibleBitmap(hdc_screen, sc(USER_WORDS_W), sc(USER_WORDS_H));
+    let old_bm = SelectObject(hdc, hbm);
+    SetBkMode(hdc, TRANSPARENT);
+    let r = sres();
+
+    fill_rect_color(hdc, 0, 0, USER_WORDS_W, USER_WORDS_H, C_CARD);
+
+    s_text(
+        hdc,
+        r.f_title,
+        C_TEXT,
+        24,
+        16,
+        USER_WORDS_W - 24,
+        50,
+        "用户词管理",
+        T_LINE,
+    );
+    s_text(
+        hdc,
+        r.f_small,
+        C_TEXT2,
+        24,
+        54,
+        USER_WORDS_W - 24,
+        74,
+        "这里列出上屏确认过的字词（个人词库）。删除后不再优先推荐，以后重新上屏会再次学习。",
+        T_LINE,
+    );
+
+    // 表头（与列表行内的列位置对齐：列表从 x=24 起）
+    let lx = USER_WORDS_LIST_X;
+    s_text(hdc, r.f_small, C_MUTED, lx + 14, 112, lx + 170, 136, "词", T_LINE);
+    s_text(hdc, r.f_small, C_MUTED, lx + 170, 112, lx + 214, 136, "类型", T_LINE);
+    s_text(hdc, r.f_small, C_MUTED, lx + 214, 112, lx + 382, 136, "编码", T_LINE);
+    s_text(hdc, r.f_small, C_MUTED, lx + 382, 112, lx + 466, 136, "上屏次数", T_LINE);
+    s_text(hdc, r.f_small, C_MUTED, lx + 466, 112, lx + 552, 136, "主动改选", T_LINE);
+    s_text(hdc, r.f_small, C_MUTED, lx + 560, 112, lx + 706, 136, "最近使用", T_LINE);
+    fill_rect_color(hdc, 24, 140, USER_WORDS_W - 24, 141, C_BORDER);
+
+    // 列表为空（LISTBOX 被隐藏）时显示空状态提示
+    let empty = USER_WORDS_VIEW
+        .lock()
+        .map(|v| v.is_empty())
+        .unwrap_or(true);
+    if empty {
+        let edit = GetDlgItem(hwnd, ID_EDT_USER_WORD_SEARCH as i32);
+        let searching = edit != 0 && !get_ctrl_text(edit).is_empty();
+        let msg = if searching {
+            "没有匹配的用户词"
+        } else {
+            "还没有用户词记录\n用输入法上屏确认过的字词会出现在这里"
+        };
+        s_text(
+            hdc,
+            r.f_body,
+            C_MUTED,
+            USER_WORDS_LIST_X,
+            USER_WORDS_LIST_Y + 80,
+            USER_WORDS_W - USER_WORDS_LIST_X,
+            USER_WORDS_LIST_Y + 210,
+            msg,
+            DT_CENTER | DT_WORDBREAK,
+        );
+    }
+
+    fill_rect_color(
+        hdc,
+        24,
+        USER_WORDS_H - 64,
+        USER_WORDS_W - 24,
+        USER_WORDS_H - 63,
+        C_BORDER,
+    );
+
+    BitBlt(hdc_screen, 0, 0, sc(USER_WORDS_W), sc(USER_WORDS_H), hdc, 0, 0, SRCCOPY);
+    SelectObject(hdc, old_bm);
+    DeleteObject(hbm);
+    DeleteDC(hdc);
+    EndPaint(hwnd, &ps);
+    set_ui_scale(prev_scale);
+}
+
+unsafe fn create_user_words_controls(hwnd: isize) {
+    let r = sres();
+    let h_inst = GetModuleHandleW(null());
+    let mk = |cls: &str,
+              text: &str,
+              style: u32,
+              x: i32,
+              y: i32,
+              w: i32,
+              h: i32,
+              id: isize,
+              font: isize|
+     -> isize {
+        let c_w = to_wide(cls);
+        let t_w = to_wide(text);
+        let hc = CreateWindowExW(
+            0,
+            c_w.as_ptr(),
+            t_w.as_ptr(),
+            WS_CHILD | WS_VISIBLE | style,
+            sc_settings(x),
+            sc_settings(y),
+            sc_settings(w),
+            sc_settings(h),
+            hwnd,
+            id,
+            h_inst,
+            null(),
+        );
+        SendMessageW(hc, WM_SETFONT, font as usize, 0);
+        hc
+    };
+
+    mk("STATIC", "搜索", SS_NOPREFIX, 24, 92, 40, 22, 0, r.f_small);
+    let edt = mk(
+        "EDIT",
+        "",
+        ES_AUTOHSCROLL | WS_TABSTOP,
+        66,
+        88,
+        260,
+        26,
+        ID_EDT_USER_WORD_SEARCH,
+        r.f_body,
+    );
+    let cue = to_wide("按词或编码搜索");
+    SendMessageW(edt, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
+    mk(
+        "STATIC",
+        "",
+        SS_NOPREFIX | SS_RIGHT,
+        USER_WORDS_W - 320,
+        92,
+        296,
+        22,
+        ID_STATIC_USER_WORD_COUNT,
+        r.f_small,
+    );
+
+    mk(
+        "LISTBOX",
+        "",
+        WS_VSCROLL | WS_TABSTOP | LBS_OWNERDRAWFIXED | LBS_NOTIFY | LBS_EXTENDEDSEL | LBS_NOINTEGRALHEIGHT,
+        USER_WORDS_LIST_X,
+        USER_WORDS_LIST_Y,
+        USER_WORDS_LIST_W,
+        USER_WORDS_LIST_H,
+        ID_LIST_USER_WORDS,
+        r.f_body,
+    );
+
+    mk(
+        "STATIC",
+        "",
+        SS_NOPREFIX,
+        24,
+        USER_WORDS_H - 50,
+        USER_WORDS_W - 300,
+        22,
+        ID_STATIC_USER_WORD_STATUS,
+        r.f_small,
+    );
+    mk(
+        "BUTTON",
+        "删除所选",
+        BS_OWNERDRAW | WS_TABSTOP,
+        USER_WORDS_W - 244,
+        USER_WORDS_H - 54,
+        108,
+        32,
+        ID_BTN_USER_WORD_DELETE,
+        r.f_body,
+    );
+    mk(
+        "BUTTON",
+        "关闭",
+        BS_OWNERDRAW | WS_TABSTOP,
+        USER_WORDS_W - 128,
+        USER_WORDS_H - 54,
+        104,
+        32,
+        ID_BTN_USER_WORD_CLOSE,
+        r.f_body,
+    );
+}
+
+/// 删除 LISTBOX 里选中的用户词记录（逐条 `forget_user_word` + 落盘）
+unsafe fn delete_selected_user_words(hwnd: isize) {
+    let list = GetDlgItem(hwnd, ID_LIST_USER_WORDS as i32);
+    let status = GetDlgItem(hwnd, ID_STATIC_USER_WORD_STATUS as i32);
+    if list == 0 {
+        return;
+    }
+    let count = SendMessageW(list, LB_GETCOUNT, 0, 0).max(0) as usize;
+    let mut picked: Vec<UserWordRow> = Vec::new();
+    if let Ok(view) = USER_WORDS_VIEW.lock() {
+        for i in 0..count {
+            if SendMessageW(list, LB_GETSEL, i, 0) > 0 {
+                if let Some(row) = view.get(i) {
+                    picked.push(row.clone());
+                }
+            }
+        }
+    }
+    if picked.is_empty() {
+        if status != 0 {
+            set_ctrl_text(status, "请先在列表里选中要删除的词（按住 Ctrl / Shift 可多选）");
+        }
+        return;
+    }
+
+    let msg = if picked.len() == 1 {
+        format!(
+            "确定删除用户词「{}」（{}）？\n\n删除后输入法不再优先推荐它；以后重新上屏会再次学习。",
+            picked[0].text, picked[0].code_key
+        )
+    } else {
+        format!(
+            "确定删除选中的 {} 条用户词？\n\n删除后输入法不再优先推荐它们；以后重新上屏会再次学习。",
+            picked.len()
+        )
+    };
+    let tw = to_wide(&msg);
+    let cw = to_wide("删除用户词");
+    const MB_YESNO: u32 = 0x0000_0004;
+    const MB_ICONWARNING: u32 = 0x0000_0030;
+    const IDYES: i32 = 6;
+    if MessageBoxW(hwnd, tw.as_ptr(), cw.as_ptr(), MB_YESNO | MB_ICONWARNING) != IDYES {
+        return;
+    }
+
+    let mut removed = 0usize;
+    if let Ok(mut guard) = GLOBAL_STATE.lock() {
+        if let Some(st) = guard.as_mut() {
+            for row in &picked {
+                if st.session.core.forget_user_word(&row.code_key, &row.text) {
+                    removed += 1;
+                    st.session.ai.invalidate_cache_for_pinyin(&row.code_key);
+                }
+            }
+            st.session.core.flush_user_dict();
+        }
+    }
+    mark_auto_sync_dirty();
+    refresh_user_words_list(hwnd);
+    sync_ui_windows();
+    if status != 0 {
+        set_ctrl_text(status, &format!("已删除 {removed} 条用户词"));
+    }
+}
+
+unsafe extern "system" fn wnd_proc_user_words(
+    hwnd: isize,
+    msg: u32,
+    w_param: usize,
+    l_param: isize,
+) -> isize {
+    match msg {
+        WM_CREATE => {
+            create_user_words_controls(hwnd);
+            refresh_user_words_list(hwnd);
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            paint_user_words(hwnd);
+            0
+        }
+        WM_DRAWITEM => {
+            if l_param != 0 {
+                let dis = &*(l_param as *const DRAWITEMSTRUCT);
+                if dis.ctl_id as isize == ID_LIST_USER_WORDS {
+                    draw_user_word_list_item(dis);
+                } else {
+                    settings_draw_item(dis);
+                }
+            }
+            1
+        }
+        WM_CTLCOLORSTATIC => {
+            SetBkColor(w_param as isize, C_CARD);
+            SetTextColor(w_param as isize, C_TEXT2);
+            sres().br_white
+        }
+        WM_CTLCOLOREDIT => {
+            SetBkColor(w_param as isize, C_CARD);
+            SetTextColor(w_param as isize, C_TEXT);
+            sres().br_white
+        }
+        WM_CTLCOLORLISTBOX => {
+            SetBkColor(w_param as isize, C_CARD);
+            SetTextColor(w_param as isize, C_TEXT);
+            sres().br_white
+        }
+        WM_COMMAND => {
+            let id = (w_param & 0xFFFF) as isize;
+            let notify = (w_param >> 16) & 0xFFFF;
+            if id == ID_BTN_USER_WORD_CLOSE {
+                if notify == BN_CLICKED || notify == BN_DOUBLECLICKED {
+                    DestroyWindow(hwnd);
+                }
+                return 0;
+            }
+            if id == ID_BTN_USER_WORD_DELETE {
+                if notify == BN_CLICKED || notify == BN_DOUBLECLICKED {
+                    delete_selected_user_words(hwnd);
+                }
+                return 0;
+            }
+            if id == ID_EDT_USER_WORD_SEARCH && notify == EN_CHANGE {
+                refresh_user_words_list(hwnd);
+                let status = GetDlgItem(hwnd, ID_STATIC_USER_WORD_STATUS as i32);
+                if status != 0 {
+                    set_ctrl_text(status, "");
+                }
+                return 0;
+            }
+            0
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            USER_WORDS_HWND.store(0, Ordering::Relaxed);
+            if let Ok(mut g) = USER_WORDS_VIEW.lock() {
+                g.clear();
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+    }
+}
+
+/// 打开（或激活已有的）用户词管理窗口
+unsafe fn open_user_words_window(owner: isize) {
+    let existing = USER_WORDS_HWND.load(Ordering::Relaxed);
+    if existing != 0 && IsWindow(existing) != 0 {
+        refresh_user_words_list(existing);
+        ShowWindow(existing, SW_SHOW);
+        BringWindowToTop(existing);
+        SetForegroundWindow(existing);
+        return;
+    }
+    let class = to_wide("RustAiGlobalImeUserWordsV1");
+    let style = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    let mut wr = RECT {
+        left: 0,
+        top: 0,
+        right: sc_settings(USER_WORDS_W),
+        bottom: sc_settings(USER_WORDS_H),
+    };
+    AdjustWindowRectEx(&mut wr, style, 0, WS_EX_APPWINDOW);
+    let (ow, oh) = (wr.right - wr.left, wr.bottom - wr.top);
+    // 以设置窗为中心
+    let mut rc_owner = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let (mut px, mut py) = (0, 0);
+    if owner != 0 && GetWindowRect(owner, &mut rc_owner) != 0 {
+        px = rc_owner.left + (rc_owner.right - rc_owner.left - ow) / 2;
+        py = rc_owner.top + (rc_owner.bottom - rc_owner.top - oh) / 2;
+    } else if let Some((pw, ph)) = primary_physical_size() {
+        px = (pw - ow) / 2;
+        py = (ph - oh) / 2;
+    }
+    let prev_dpi_ctx = set_thread_dpi_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let hwnd = CreateWindowExW(
+        WS_EX_APPWINDOW,
+        class.as_ptr(),
+        to_wide("用户词管理").as_ptr(),
+        style,
+        px.max(0),
+        py.max(0),
+        ow,
+        oh,
+        owner,
+        0,
+        GetModuleHandleW(null()),
+        null(),
+    );
+    if prev_dpi_ctx != 0 {
+        set_thread_dpi_context(prev_dpi_ctx);
+    }
+    if hwnd != 0 {
+        USER_WORDS_HWND.store(hwnd, Ordering::Relaxed);
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let is_self_test = args.iter().any(|a| a == "--self-test");
@@ -12238,6 +13267,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         RegisterClassExW(&wc_editor);
 
+        let user_words_class = to_wide("RustAiGlobalImeUserWordsV1");
+        let wc_user_words = WNDCLASSEXW {
+            cb_size: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 3,
+            lpfn_wnd_proc: wnd_proc_user_words,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance,
+            h_icon: h_icon_big,
+            h_cursor,
+            hbr_background: CreateSolidBrush(C_BG),
+            lpsz_menu_name: null(),
+            lpsz_class_name: user_words_class.as_ptr(),
+            h_icon_sm,
+        };
+        RegisterClassExW(&wc_user_words);
+
         let panel_class = to_wide("RustAiGlobalImeClipPanelV1");
         let wc_panel = WNDCLASSEXW {
             cb_size: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -12254,23 +13300,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             h_icon_sm,
         };
         RegisterClassExW(&wc_panel);
-
-        let phrase_editor_class = to_wide("RustAiGlobalImePhraseEditorV1");
-        let wc_phrase_editor = WNDCLASSEXW {
-            cb_size: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: 3,
-            lpfn_wnd_proc: wnd_proc_phrase_editor,
-            cb_cls_extra: 0,
-            cb_wnd_extra: 0,
-            h_instance,
-            h_icon: h_icon_big,
-            h_cursor,
-            hbr_background: CreateSolidBrush(C_BG),
-            lpsz_menu_name: null(),
-            lpsz_class_name: phrase_editor_class.as_ptr(),
-            h_icon_sm,
-        };
-        RegisterClassExW(&wc_phrase_editor);
 
         // 候选窗按物理像素渲染：先把线程切到 PER_MONITOR_AWARE_V2 再创建窗口，窗口的
         // DPI 感知在创建那一刻定下来；建完立刻切回未感知上下文，状态栏与设置窗逻辑不变。
@@ -12401,7 +13430,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             panel_class.as_ptr(),
             to_wide("剪贴板与常用语").as_ptr(),
-            WS_POPUP,
+            WS_POPUP | WS_CLIPCHILDREN,
             sc_settings(120),
             sc_settings(120),
             sc_settings(PANEL_W),
@@ -12460,13 +13489,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if hwnd_settings != 0 && IsDialogMessageW(hwnd_settings, &mut msg) != 0 {
                 continue;
             }
-            // 常用语新增 / 修改对话框同样支持 Tab 与 Esc
-            let phrase_editor_hwnd = PHRASE_EDITOR_HWND.load(Ordering::Relaxed);
-            if phrase_editor_hwnd != 0
-                && IsWindowVisible(phrase_editor_hwnd) != 0
-                && IsDialogMessageW(phrase_editor_hwnd, &mut msg) != 0
+            // 常用语内联编辑：Enter 保存 / Esc 取消 / Tab 切换输入框。
+            // 只在面板本身是前台窗口时处理，且输入法组合期间这些键会被输入法先行消费。
+            let panel_hwnd = PANEL_HWND.load(Ordering::Relaxed);
+            if panel_hwnd != 0
+                && IsWindowVisible(panel_hwnd) != 0
+                && msg.message == WM_KEYDOWN
+                && GetForegroundWindow() == panel_hwnd
+                && PANEL_STATE
+                    .lock()
+                    .ok()
+                    .map(|st| st.editing.is_some())
+                    .unwrap_or(false)
             {
-                continue;
+                match msg.w_param as u32 {
+                    0x1B /* VK_ESCAPE */ => {
+                        panel_cancel_phrase_edit();
+                        continue;
+                    }
+                    0x0D /* VK_RETURN */ => {
+                        panel_save_phrase_edit();
+                        continue;
+                    }
+                    0x09 /* VK_TAB */ => {
+                        panel_focus_next_edit_field();
+                        continue;
+                    }
+                    _ => {}
+                }
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -12487,7 +13537,93 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_sentinel_caret_point, overlay_page_flags, CandidateWindowViewModel};
+    use super::{
+        is_sentinel_caret_point, overlay_page_flags, panel_hit_at, CandidateWindowViewModel,
+        PanelHit, PanelState, PhraseEditState, PANEL_FOOTER_H, PANEL_H, PANEL_W,
+    };
+
+    /// 回归：常用语新增/修改改为面板内联表单后，编辑态只响应底栏「保存 / 取消」，
+    /// 页签与列表区域不再命中（避免误触把正在输入的内容弄丢）。
+    #[test]
+    fn panel_hit_at_edit_mode_only_handles_save_and_cancel() {
+        let footer_y = PANEL_H - PANEL_FOOTER_H;
+        let editing = PanelState {
+            tab: 1,
+            scroll_rows: 0,
+            hover: PanelHit::None,
+            clipboard: Vec::new(),
+            phrases: Vec::new(),
+            pos: (0, 0),
+            clear_armed_at: 0,
+            editing: Some(PhraseEditState {
+                id: None,
+                prev_fg: 0,
+                error: None,
+                focus: 1,
+            }),
+        };
+        assert_eq!(panel_hit_at(&editing, 40, footer_y + 20), PanelHit::SavePhrase);
+        assert_eq!(
+            panel_hit_at(&editing, PANEL_W - 30, footer_y + 20),
+            PanelHit::CancelEdit
+        );
+        // 页签与列表区在编辑态不响应
+        assert_eq!(panel_hit_at(&editing, 50, 20), PanelHit::None);
+        assert_eq!(panel_hit_at(&editing, 100, 100), PanelHit::None);
+
+        // 非编辑态：常用语页左下角仍是「＋ 新增」
+        let listing = PanelState {
+            editing: None,
+            ..editing
+        };
+        assert_eq!(panel_hit_at(&listing, 40, footer_y + 20), PanelHit::AddPhrase);
+    }
+
+    /// 回归：双拼模式下星语整句面板顶部字母行必须跟「预编辑显示内容」设置走。
+    /// 原始按键显示用户敲的键（`djvl`），拼音编码显示展开全拼（`danzhuang`）；
+    /// 不能一直用 `span.code_key`（双拼下它就是全拼，导致原始按键设置失效）。
+    #[test]
+    fn nova_panel_letters_follow_preedit_mode_in_shuangpin() {
+        use super::{nova_panel_geometry, CandidateWindowViewModel, PreeditMode, ShuangpinScheme};
+        use ime_core::SegmentSpan;
+        let span = |start, end, text: &str, code_key: &str| SegmentSpan::with_pinyin(
+            start,
+            end,
+            text.to_string(),
+            code_key.to_string(),
+            code_key.to_string(),
+        );
+        let vm = CandidateWindowViewModel {
+            raw_input: "djvl".to_string(),
+            syllable_spans: vec![
+                span(0, 2, "淡", "dan"),
+                span(2, 4, "妆", "zhuang"),
+            ],
+            ..Default::default()
+        };
+        let (letters, _cursor, lens, _) =
+            nova_panel_geometry(&vm, PreeditMode::RawKeys, ShuangpinScheme::Xiaohe);
+        assert_eq!(letters, "djvl");
+        assert_eq!(lens, vec![2, 2]);
+
+        let (letters, _cursor, lens, _) =
+            nova_panel_geometry(&vm, PreeditMode::Pinyin, ShuangpinScheme::Xiaohe);
+        assert_eq!(letters, "danzhuang");
+        assert_eq!(lens, vec![3, 6]);
+
+        // 全拼模式保持原有行为：无论开关如何都显示完整拼音
+        let full = CandidateWindowViewModel {
+            raw_input: "danzhuang".to_string(),
+            syllable_spans: vec![
+                span(0, 3, "淡", "dan"),
+                span(3, 9, "妆", "zhuang"),
+            ],
+            ..Default::default()
+        };
+        let (letters, _, _, _) =
+            nova_panel_geometry(&full, PreeditMode::RawKeys, ShuangpinScheme::None);
+        assert_eq!(letters, "danzhuang");
+    }
 
     /// 回归：整句模式下 PC 面板翻页箭头应跟随备选页（nova_alt_page/nova_alt_pages），
     /// 否则总览/焦点备选有多页时箭头永远显示「无下一页」，用户翻不到第 2 页。

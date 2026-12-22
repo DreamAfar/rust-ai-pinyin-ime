@@ -1,7 +1,9 @@
 # Build ime_llm_shim.dll for Windows in-process Nova.
 #
-# This shim does not need llama.h or a static lib: it dynamically loads the
-# llama.dll / ggml.dll already shipped with the installer.
+# This shim does not need llama.h or a static lib: at runtime it LoadLibraryA's
+# llama.dll / ggml.dll from the Qwen engine directory. Nova GPT/Lite models use
+# nova_tree_shim.dll (NovaTreeScorer) first; this shim is the llama.cpp fallback.
+# Needs MSVC (cl.exe) + Windows SDK, found through vswhere.exe.
 param(
     [string[]]$OutDir = @()
 )

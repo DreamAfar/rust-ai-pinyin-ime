@@ -15,6 +15,7 @@ use ime_ai::{
 
 pub mod emoji;
 pub mod punctuation;
+pub mod typing_log;
 pub use punctuation::{
     smart_chinese_punctuation, win32_vk_to_ascii, win32_vk_to_punct_ascii, SmartPunctuationContext,
 };
@@ -22,6 +23,7 @@ use ime_core::user_dict::UserWordRecord;
 use ime_core::{
     AppScene, Candidate, FuzzyPinyinConfig, ImeCoreEngine, SegmentSpan, ShuangpinScheme, T9SyllableOption,
 };
+use ime_lexicon::CompiledLexicon;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -555,6 +557,51 @@ const NOVA_REPICK_MIN_SYLLABLES: usize = 3;
 /// 正确写法由词库 + 用户词频决定，模型不覆盖首选；有上文或够长时模型照常 repick。
 fn nova_can_repick(syllable_count: usize, has_left_context: bool) -> bool {
     syllable_count >= NOVA_REPICK_MIN_SYLLABLES || has_left_context
+}
+
+/// 查词库里「文本 + 全拼音节键」对应条目的原始词频权重（未经长度折扣）。
+fn lexicon_raw_weight(lexicon: &CompiledLexicon, text: &str, syllables: &str) -> Option<f64> {
+    let key = syllables.trim_matches('\'');
+    let syl_count = key.split('\'').count();
+    for id in lexicon.syllable_trie().exact_lookup(key).iter() {
+        let entry = lexicon.entry(id);
+        if entry.text() == text && entry.syllable_count() as usize == syl_count {
+            return Some(entry.raw_weight());
+        }
+    }
+    None
+}
+
+/// 模型整句把一个长尾整词（词库里的「忒宽了」，原始权重 3333）抬到高频词 + 后缀组合
+/// （「退款 + 了」，退款权重 63750）前面时，不让模型靠 logprob 抢首选。
+///
+/// rime-ice 长尾里存在不少读音相同、但远不如常用词组合自然的整词；词库 cost 已被多音节长度
+/// 折扣拉低，模型又只看 token 概率，短句无上文时就会把「退款了」打成「忒宽了」。
+/// 这里只在「规则首选是完整覆盖的多段组合 + 模型首选是单段整词 + 整词原始词频远低于组合首词」
+/// 的窄场景里保护规则首选，不影响正常的模型纠错。
+fn nova_is_low_freq_whole_word_rival(
+    lexicon: &CompiledLexicon,
+    generated: &NovaCandidate,
+    rule_top: &Candidate,
+    spans: &[SegmentSpan],
+) -> bool {
+    if generated.text.chars().count() < 2
+        || rule_top.segment_spans.len() < 2
+        || rule_top.consumed_len != spans.iter().map(|s| s.end - s.start).sum::<usize>()
+    {
+        return false;
+    }
+    let model_key = spans.iter().map(|s| s.pinyin.as_str()).collect::<Vec<_>>().join("'");
+    let Some(model_weight) = lexicon_raw_weight(lexicon, &generated.text, &model_key) else {
+        return false;
+    };
+    let Some(first) = rule_top.segment_spans.first() else {
+        return false;
+    };
+    let Some(first_weight) = lexicon_raw_weight(lexicon, &first.text, &first.code_key) else {
+        return false;
+    };
+    model_weight * 3.0 < first_weight
 }
 
 /// 交给 AI 调度器的某个候选文本的个人记忆：记忆强度，以及这个词有没有主动改选过
@@ -1109,6 +1156,8 @@ impl KeySession {
     /// 取消当前组合：清空拼音缓冲、锁定词块、候选与翻页状态，并丢弃待采纳的 Ghost Text。
     /// 不上屏任何内容；不改变中英模式、场景与上文
     pub fn cancel_composition(&mut self) {
+        // 打字时间线诊断：取消/清空时丢弃当前句子计时。
+        typing_log::cancelled();
         self.reset_input_state();
         self.pending_ghost_text = None;
     }
@@ -1913,6 +1962,15 @@ impl KeySession {
         // 每次输入结束（上屏、取消、删空）都经过这里：把这次输入期间学到的东西交给个人词库的写盘线程。
         // 学习接口本身只改内存，所以一次输入不管学了几条，至多在这里取一份快照；没有改动时是空操作
         self.core.flush_user_dict();
+        // 一句输入结束后必须丢弃 Nova 的跨击键缓存（beam_reuse / word_reuse / 结果缓存）。
+        // 否则下一句会复用上一句前缀的 beam 节点与分数，出现「其前五大」被写成「七千五大」
+        // 这类字形偏差——缓存键只含模型+上文，不含音节序列，跨句天然不安全。
+        // 用 reset_for_new_sentence（清缓存 + 发 Cancel），不 reset 前缀树，避免动到在途持久节点。
+        if !self.input_buffer.is_empty() {
+            if let Some(nova) = self.nova.as_ref() {
+                nova.reset_for_new_sentence();
+            }
+        }
         self.input_buffer.clear();
         self.cursor_pos = 0;
         self.touch_edit_range = None;
@@ -1977,6 +2035,8 @@ impl KeySession {
                 if self.english_passthrough_mode {
                     return KeyAction::PassThrough;
                 }
+                // 打字时间线诊断：记录按键（句子第一键会初始化计时）。
+                typing_log::key_pressed(&ch.to_string(), &self.input_buffer);
                 self.pending_ghost_text = None;
                 self.full_sentence_selected = false;
                 // 触屏模式下点选某个错误音节（如把 mei 输成 nei 后点选 nei）再按字母键时，
@@ -2936,6 +2996,7 @@ impl KeySession {
             .as_deref()
             .unwrap_or(&self.committed_history);
         let is_t9 = self.is_t9_composing();
+        let lexicon = &self.core.lexicon;
         let l1 = if is_t9 {
             self.core.decode_t9_with_pins_and_anchors(
                 &self.input_buffer,
@@ -2975,6 +3036,8 @@ impl KeySession {
         let nova_hit = self.nova.as_ref().and_then(|nova| {
             nova_spans.as_ref().and_then(|spans| {
                 let syllables: Vec<String> = spans.iter().map(|s| s.pinyin.clone()).collect();
+                // 打字时间线诊断：记录 Nova 请求投递时刻（用于算请求→结果耗时）。
+                typing_log::nova_requested();
                 nova.request(context, &syllables)
             })
         });
@@ -3012,10 +3075,15 @@ impl KeySession {
         let mut nova_promoted: Option<String> = None;
         if let (Some(hits), Some(spans)) = (nova_hit, nova_spans.as_ref()) {
             // base_cost 取去重前的 L1 首选，保持 Nova 提权幅度与旧逻辑一致。
-            let base_cost = l1_candidates
-                .first()
-                .map(|c| c.l1_cost)
-                .unwrap_or(0.0);
+            let rule_top = l1_candidates.first().cloned();
+            let base_cost = rule_top.as_ref().map(|c| c.l1_cost).unwrap_or(0.0);
+            // 模型整句是长尾整词、规则首选是高频词组合时，记下要保护的首选文本。
+            let weak_rival_text = rule_top.as_ref().and_then(|top| {
+                hits.first().and_then(|g| {
+                    nova_is_low_freq_whole_word_rival(lexicon, g, top, spans)
+                        .then(|| g.text.clone())
+                })
+            });
             // 装了 Nova 调度器就应走星语提权逻辑（正常由 set_nova_generator 同步模式，
             // 这里再兜底一次，避免任何路径漏设 local_model_mode 把模型整句压到词库后面）。
             let nova_gpt2_mode =
@@ -3073,6 +3141,7 @@ impl KeySession {
                 lexicon_exact_word
                     .as_ref()
                     .is_some_and(|word| word.as_str() != text)
+                    || weak_rival_text.as_deref() == Some(text)
             };
             for (rank, hit) in hits.into_iter().take(4).enumerate() {
                 if hit.text.chars().count() != spans.len() || !hit.score.is_finite() {
@@ -3135,12 +3204,18 @@ impl KeySession {
                 }
                 if nova_gpt2_mode && nova_promoted.is_none() {
                     // 词库可信整词与模型生造整句不一致时，不把生造句提为首选；词库整词继续留在首位。
+                    // 模型整句是低频长尾对手（如「忒宽了」）时同理：保护规则首选（「退款了」），
+                    // 而不是把对手文本当成要提权的文本。
                     // 模型结果仍作为候选保留（带词块），用户可在整句面板里点选/翻页查看。
+                    let protected_rule_text = weak_rival_text
+                        .as_ref()
+                        .and_then(|_| rule_top.as_ref().map(|top| top.text.clone()));
                     nova_promoted = Some(
                         lexicon_exact_word
                             .as_ref()
                             .filter(|word| word.as_str() != generated.text.as_str())
                             .cloned()
+                            .or(protected_rule_text)
                             .unwrap_or_else(|| generated.text.clone()),
                     );
                 }
@@ -3822,6 +3897,10 @@ impl KeySession {
         if self.emoji_candidates_enabled && self.pinned_segments.is_empty() {
             emoji::insert_emoji_candidates(&mut self.current_candidates, self.input_buffer.len());
         }
+        // 打字时间线诊断：候选就绪（区分按键触发的规则候选 / Nova 异步修正）。
+        if let Some(top) = self.current_candidates.first() {
+            typing_log::candidates_ready(&top.text);
+        }
     }
 
     /// 把「只覆盖了前几个音节的单字」收成连续的一块，多出来的挪到候选表末尾。
@@ -3920,6 +3999,8 @@ impl KeySession {
             || self.selected_candidate_index > 0
             || self.full_sentence_selected;
         if !self.input_buffer.is_empty() && !user_is_navigating {
+            // 这次 recompute 由 Nova 异步结果触发，候选就绪时记为「修正」。
+            typing_log::begin_nova_phase();
             self.recompute_candidates();
         }
         self.build_view_model()
@@ -4292,6 +4373,8 @@ impl KeySession {
     }
 
     fn append_history(&mut self, text: &str) {
+        // 打字时间线诊断：所有上屏都经过 append_history，在此结算整句。
+        typing_log::committed(text);
         self.committed_history.push_str(text);
         if self.committed_history.chars().count() > HISTORY_MAX_CHARS {
             let chars: Vec<char> = self.committed_history.chars().collect();
@@ -4480,28 +4563,47 @@ impl KeySession {
                 fallback_block_flags[i] = true;
             }
         }
-        // 单字兜底：同页其它单字候选作为备选列（星语单字面板：1 一 / 2 已 / 3 壹…）。
+        // 单字兜底：星语单字内联备选上限是首选 + 9 个备选（共 10 个）。
+        // 不能只看同页其它单字候选——一页只有 5 个候选时只凑得出 4 个备选；
+        // 直接从词库按当前音节查全部同音单字，取前 9 个。
         for i in 0..candidate_blocks.len() {
             if !fallback_block_flags[i] || candidate_blocks[i].len() != 1 {
                 continue;
             }
-            if visible_candidates[i].text.chars().count() != 1 {
+            let current = visible_candidates[i].text.clone();
+            if current.chars().count() != 1 || current.is_ascii() {
                 continue;
             }
-            let current = visible_candidates[i].text.clone();
-            let alts: Vec<CandidateBlockAlternative> = visible_candidates
-                .iter()
-                .enumerate()
-                .filter(|(j, c)| {
-                    *j != i && c.text != current && c.text.chars().count() == 1
-                })
-                .take(6)
-                .map(|(_, c)| CandidateBlockAlternative {
+            if visible_candidates[i].syllable_spans.len() != 1 {
+                continue;
+            }
+            let sp = &visible_candidates[i].syllable_spans[0];
+            let cands = self.core.query_segment_alternatives_with_context(
+                &self.input_buffer,
+                sp.start,
+                sp.end,
+                None,
+                None,
+            );
+            let mut seen = std::collections::HashSet::new();
+            seen.insert(current.clone());
+            let mut alts: Vec<CandidateBlockAlternative> = Vec::new();
+            for c in &cands {
+                if alts.len() >= 9 {
+                    break;
+                }
+                if c.text.chars().count() != 1 || c.text.chars().any(|ch| ch.is_ascii()) {
+                    continue;
+                }
+                if !seen.insert(c.text.clone()) {
+                    continue;
+                }
+                alts.push(CandidateBlockAlternative {
                     text: c.text.clone(),
                     confidence: 0.0,
                     from: None,
-                })
-                .collect();
+                });
+            }
             if !alts.is_empty() {
                 candidate_blocks[i][0].alternatives = alts;
             }
@@ -4557,12 +4659,19 @@ impl KeySession {
                     None,
                     None,
                 );
+                // 内联备选上限（不含首选）：双字 7、三字 4、四字 3，更长词保持 3。
+                // 与星语面板「首选+备选」共 10 / 8 / 5 / 4 个的口径对齐。
+                let alt_limit = match block_len {
+                    2 => 7,
+                    3 => 4,
+                    _ => 3,
+                };
                 let mut seen = std::collections::HashSet::new();
                 seen.insert(block.text.clone());
                 let mut alts: Vec<CandidateBlockAlternative> = Vec::new();
                 for pass in 0..2 {
                     for c in &cands {
-                        if alts.len() >= 3 {
+                        if alts.len() >= alt_limit {
                             break;
                         }
                         if c.text.chars().count() != block_len
@@ -4582,6 +4691,7 @@ impl KeySession {
                             from: Some(block.start),
                         });
                     }
+                    // 第一遍（非纠错）已拿到 2 个就不再混入纠错候选
                     if alts.len() >= 2 {
                         break;
                     }
@@ -5515,6 +5625,39 @@ mod tests {
         for ch in s.chars() {
             session.process_key(VirtualKey::Char(ch));
         }
+    }
+
+    /// 无 Nova 模型时，星语词块兜底备选要够内联备选用：
+    /// 单字最多 9 个备选（首选 + 9 共 10 个），双字最多 7 个备选（首选 + 7 共 8 个）。
+    #[test]
+    fn fallback_blocks_offer_inline_alternative_counts() {
+        let mut single = new_test_session();
+        type_str(&mut single, "shi");
+        let vm = single.build_view_model();
+        let blocks = vm.candidate_blocks.first().cloned().unwrap_or_default();
+        let first = vm
+            .visible_candidates
+            .first()
+            .map(|c| c.text.as_str())
+            .unwrap_or("");
+        assert_eq!(blocks.len(), 1, "单字应为一个词块: {first} {blocks:?}");
+        let alts: Vec<&str> = blocks[0].alternatives.iter().map(|a| a.text.as_str()).collect();
+        assert_eq!(alts.len(), 9, "单字兜底备选应满 9 个（{first}）: {alts:?}");
+        assert!(!alts.contains(&first), "备选不能包含首选 {first}: {alts:?}");
+
+        let mut double = new_test_session();
+        type_str(&mut double, "shishi");
+        let vm = double.build_view_model();
+        let blocks = vm.candidate_blocks.first().cloned().unwrap_or_default();
+        let first = vm
+            .visible_candidates
+            .first()
+            .map(|c| c.text.as_str())
+            .unwrap_or("");
+        assert_eq!(blocks.len(), 1, "双字词应为一个词块: {first} {blocks:?}");
+        let alts: Vec<&str> = blocks[0].alternatives.iter().map(|a| a.text.as_str()).collect();
+        assert_eq!(alts.len(), 7, "双字兜底备选应满 7 个（{first}）: {alts:?}");
+        assert!(!alts.contains(&first), "备选不能包含首选 {first}: {alts:?}");
     }
 
     /// 双拼下「敲了半个词就把整个词顶上来」的回归：`hzxr`（hou'xuan，2 音节）不能召回
@@ -9057,6 +9200,28 @@ mod tests {
         assert!(!session.nova_result_pending(), "Nova 后台计算超时");
         let _ = session.refresh_candidates_after_ai();
         session
+    }
+
+    /// 回归：模型把长尾整词「忒宽了」抬到高频组合「退款 + 了」前面。
+    /// 词库 cost 受多音节长度折扣影响，长尾整词的原始词频远低于「退款」，
+    /// 模型只看 token 概率时会在 3 音节无上文的短句里推翻明显更常用的写法。
+    #[test]
+    fn regression_nova_keeps_common_word_phrase_over_low_freq_whole_word() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent().unwrap().parent().unwrap().to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(&root).unwrap();
+        let pairs = [("tui", '忒'), ("kuan", '宽'), ("le", '了')];
+        let input = keys_for(ShuangpinScheme::Xiaohe, &["tui", "kuan", "le"]).unwrap();
+        let session = fixed_nova_session(
+            &lexicon, "tuikuanle", &pairs, ShuangpinScheme::Xiaohe, &input,
+        );
+        let vm = session.build_view_model();
+        let top = vm.visible_candidates.first().expect("应有候选");
+        assert_eq!(top.text, "退款了", "常用词组合不应被长尾整词顶掉: {:?}", top.text);
+        let blocks: Vec<String> = vm.candidate_blocks.first().map(|bs| {
+            bs.iter().map(|b| b.text.clone()).collect()
+        }).unwrap_or_default();
+        assert_eq!(blocks, vec!["退款", "了"], "首选应按词切块而不是整词/单字: {blocks:?}");
     }
 
     /// 回归：全拼单音节 span 曾漏填 `pinyin`（`split_edge_into_syllables` 提前 return），

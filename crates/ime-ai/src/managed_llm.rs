@@ -443,6 +443,10 @@ impl ManagedLocalLlm {
         let Some(tier) = Self::nova_tier_for_config(config) else {
             return;
         };
+        // GPT 档位由进程内 tree_lm / shim 直读 GGUF，无需在本机托管 HTTP 服务。
+        if tier.is_gpt2() {
+            return;
+        }
         if !Self::is_nova_tier_downloaded(tier) {
             return;
         }
@@ -531,6 +535,11 @@ impl ManagedLocalLlm {
         let model_ok = fs::metadata(Self::nova_tier_model_path(tier))
             .map(|m| m.len() >= tier.min_model_bytes())
             .unwrap_or(false);
+        // GPT 档位（内置/Lite）走进程内 tree_lm / shim 直读 GGUF，不依赖 llama-server.exe。
+        // 全新安装包只分发 shim，若继续要求引擎会误判为"未下载"。
+        if tier.is_gpt2() {
+            return model_ok;
+        }
         Self::engine_exe_path().exists() && model_ok
     }
 
@@ -593,7 +602,9 @@ impl ManagedLocalLlm {
         if !source.exists() {
             return Err(format!("找不到模型文件: {}", source.display()));
         }
-        if !Self::engine_exe_path().exists() {
+        // GPT 档位（内置/Lite）走进程内 tree_lm / shim 直读 GGUF，不需要 llama-server.exe。
+        // 全新安装包只分发 shim 不分发引擎，旧检查会让本地导入永远失败。
+        if !tier.is_gpt2() && !Self::engine_exe_path().exists() {
             return Err(
                 "未找到内置推理引擎 llama-server.exe，请先联网下载引擎，或将 llama.cpp 放到 local_llm 目录"
                     .to_string(),

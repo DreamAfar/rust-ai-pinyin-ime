@@ -976,7 +976,7 @@ final class KeyboardViewController: UIInputViewController {
                     } else {
                         novaOpenedBlock = nil
                         novaLocalCandidateIndices = []
-                        // 短词单块、备选 2-3 个：备选内联显示在首选后面，点一下直接上屏。
+                        // 短词单块、至少 1 个备选：备选内联显示在首选后面（数量按词长封顶），点一下直接上屏。
                         // 不再自动弹浮层——浮层会盖住编码行，导致无法接着打字。
                         let inlineAlts = novaInlineAlternatives(for: blocks)
                         panel.show(blocks, landscape: landscape, openedBlock: nil,
@@ -1637,9 +1637,14 @@ extension KeyboardViewController: KeyboardViewDelegate {
         }
         rootView.toolPanel = panel
         switch panel {
-        case .clipboard: refreshClipboardPanel()
-        case .phrase: refreshPhrasePanel()
-        case .userWords: refreshUserWordPanel()
+        case .clipboard:
+            refreshClipboardPanel()
+            triggerSyncOnPanelOpen()
+        case .phrase:
+            refreshPhrasePanel()
+            triggerSyncOnPanelOpen()
+        case .userWords:
+            refreshUserWordPanel()
         }
         render()
     }
@@ -2094,14 +2099,16 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
                                   uncertain: false, alternatives: [])]
     }
 
-    /// 星语整句模式下短词的内联备选：整句只有一个词块、1-4 字、备选 2-3 个才内联，
-    /// 与经典候选栏同一口径。多词块整句仍需点词块展开，避免把整句挤成一屏。
+    /// 星语整句模式下短词的内联备选：整句只有一个词块、1-4 字、至少 1 个备选就内联；
+    /// 显示数量按词长封顶（1 字 9、2 字 7、3 字 4、4 字 3 个备选，加首选即 10/8/5/4 个）。
+    /// 多词块整句仍需点词块展开，避免把整句挤成一屏。经典候选栏不走这里，口径不变。
     private func novaInlineAlternatives(for blocks: [IMECandidateBlock]) -> [IMECandidateAlternative] {
         guard settings.inlineAlternatives, let first = blocks.first,
               NovaChipMetrics.showsInlineAlternatives(block: first, blockCount: blocks.count) else {
             return []
         }
-        return first.alternatives
+        let limit = NovaChipMetrics.inlineAlternativeLimit(forTextLength: first.text.count)
+        return Array(first.alternatives.prefix(limit))
     }
 
     /// 音节 ↔ 词块对齐数据：音节 chip 的实际宽度 + 词块覆盖关系
@@ -3024,6 +3031,18 @@ extension KeyboardViewController: SyncConfigViewDelegate {
     private func markAutoSyncDirty() {
         guard !isApplyingSyncOutcome else { return }
         autoSyncDirtyAt = Date()
+    }
+
+    /// 打开剪贴板 / 常用语面板时立即同步一次：不等 5 秒防抖与 5 分钟周期，
+    /// 面板内容会在同步完成后由 applySyncOutcome 刷新。
+    private func triggerSyncOnPanelOpen() {
+        guard isVisible, !appearSetupPending, !syncBusy, !autoSyncInFlight else { return }
+        guard !rootView.isSyncConfigMode, !input.isComposing else { return }
+        guard effectiveHasFullAccess else { return }
+        let config = SyncConfig.load()
+        syncConfig = config
+        guard config.autoSync, config.isValid, config.hasAnyCategorySelected else { return }
+        startAutoSync(config)
     }
 
     /// 定时检查：仅键盘可见、未在同步页、未组字、已开启完全访问且配置有效时执行。

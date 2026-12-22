@@ -27,7 +27,12 @@ if ([string]::IsNullOrWhiteSpace($NovaLmDir)) {
     $NovaLmDir = $env:NOVA_LM_DIR
 }
 if ([string]::IsNullOrWhiteSpace($NovaLmDir)) {
-    $NovaLmDir = Join-Path (Split-Path -Parent $RootDir) "nova-macos\nova-lm"
+    $depsNovaLm = Join-Path $RootDir "deps\nova-lm"
+    if (Test-Path (Join-Path $depsNovaLm "tree_lm.h")) {
+        $NovaLmDir = $depsNovaLm
+    } else {
+        $NovaLmDir = Join-Path (Split-Path -Parent $RootDir) "nova-macos\nova-lm"
+    }
 }
 if (-not (Test-Path (Join-Path $NovaLmDir "tree_lm.h"))) {
     throw "tree_lm.h not found in $NovaLmDir. Set -NovaLmDir or NOVA_LM_DIR."
@@ -47,11 +52,22 @@ if ([string]::IsNullOrWhiteSpace($GgmlLibDir) -and -not [string]::IsNullOrWhiteS
     $GgmlLibDir = Join-Path $ggmlPrefix "lib"
 }
 if ([string]::IsNullOrWhiteSpace($GgmlIncludeDir)) {
-    $GgmlIncludeDir = Join-Path (Split-Path -Parent $RootDir) "ggml\include"
+    $depsInclude = Join-Path $RootDir "deps\ggml\include"
+    if (Test-Path (Join-Path $depsInclude "gguf.h")) {
+        $GgmlIncludeDir = $depsInclude
+    } else {
+        $GgmlIncludeDir = Join-Path (Split-Path -Parent $RootDir) "ggml\include"
+    }
 }
 if ([string]::IsNullOrWhiteSpace($GgmlLibDir)) {
-    $GgmlLibDir = Join-Path (Split-Path -Parent $RootDir) "ggml\build\src"
+    $depsLib = Join-Path $RootDir "deps\ggml\lib"
+    if (Test-Path (Join-Path $depsLib "ggml.lib")) {
+        $GgmlLibDir = $depsLib
+    } else {
+        $GgmlLibDir = Join-Path (Split-Path -Parent $RootDir) "ggml\build\src"
+    }
 }
+Write-Host "tree_lm deps: nova-lm=$NovaLmDir | ggml.include=$GgmlIncludeDir | ggml.lib=$GgmlLibDir"
 if (-not (Test-Path (Join-Path $GgmlIncludeDir "gguf.h"))) {
     throw "gguf.h not found in $GgmlIncludeDir. Set -GgmlIncludeDir / GGML_INCLUDE_DIR."
 }

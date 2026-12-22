@@ -66,7 +66,7 @@
   - 复用 `Keyboard/UI/SwipeRevealHelper.swift` 与 `RevealAction`，不要各面板各写一套；VoiceOver 自定义动作仍可直接执行（读屏本身已是两步）。
 - **短词常显备选**：候选为 1–4 字、且候选数/备选数为 2–3 时，候选栏一屏放得下，直接常显备选并用分隔符 `｜` 隔开；点备选一次上屏（`InputController.pickNovaChoiceAndCommit`）。首选文字用 `keyText`，分隔符号用 `secondaryText`，备选文字用 `keyText` 配浅色卡片底，和电脑端「正文主色、编号/背景灰」一致。快捷设置「短词备选」磁贴（`IMESettings.inlineAlternatives`，默认开）可整体关闭，关闭后回到原候选栏。
 - **星语词块宽度**：词块与备选按钮统一走 `NovaChipMetrics.width`，宽度由文字/百分比的实际宽度 + 左右各 5pt 决定，最小宽只用于防空文本塌缩。不要给单字再套一个大的最小宽度，否则单字会比两字词组显出明显更宽的左右留白。
-- **星语整句候选的短词备选**：候选样式为「星语整句」时，短词备选也走内联常显，但样式与经典候选栏不同，按 `NovaChipMetrics.showsInlineAlternatives(block:blockCount:)` 判定（整句只有一个词块、1–4 字、备选 2–3 个）：
+- **星语整句候选的短词备选**：候选样式为「星语整句」时，短词备选也走内联常显，但样式与经典候选栏不同，按 `NovaChipMetrics.showsInlineAlternatives(block:blockCount:)` 判定（整句只有一个词块、1–4 字、**至少 1 个备选**）；显示数量按词长封顶（`NovaChipMetrics.inlineAlternativeLimit`）：单字 9 个备选、双字 7 个、三字 4 个、四字 3 个，加首选即共 10 / 8 / 5 / 4 个。经典候选栏的 `CandidateCell.showsInlineAlternatives` 仍是「候选数/备选数 2–3」口径，不随星语放宽：
   - 首选词块保留语义色（普通蓝底白字），内联时**隐藏百分比**（`shareVisible = false`），宽度只按文字算；
   - 首选与备选之间是 3pt 宽的**灰色竖条**（`novaShareText`，非全角字符）；
   - 备选是**灰底白字圆角块**（`novaAltFill` + `novaChipText`，cornerRadius 6），与首选同高、字号一致；点一下走 `novaPanel(_:didPickInlineAlternative:)` → `pickNovaChoiceAndCommit` 一次上屏；
@@ -77,7 +77,7 @@
 - TSF COM 外壳（`tsf_com.rs`）、overlay 协议（`inproc_ui.rs`、`WM_APP_TSF_OVERLAY_*`、`UI_PROTOCOL_VERSION`）。
 - 候选窗/整句面板绘制与交互（`cand_ui.rs`、`cand_theme.rs`：`CandTheme`、`NOVA_COLOR_FIELDS`、`NOVA_STYLE_FIELDS`、GDI/GDI+ 视图模型渲染）。
 - 全局钩子服务与设置窗口（`src/bin/ime_global_service.rs`：`WH_KEYBOARD_LL`、无焦点悬浮候选框、状态栏、设置页、剪贴板/常用语悬浮面板 `wnd_proc_clip_panel` 与常用语编辑框 `wnd_proc_phrase_editor`）。
-- 体验台（`src/bin/ime_desktop_ui.rs`）、安装器（`src/bin/ime_installer.rs`）、Windows 打包脚本（`scripts/package_release.ps1`、`scripts/build_nova_tree_shim.ps1` 等）。
+- 体验台（`src/bin/ime_desktop_ui.rs`）、安装器（`src/bin/ime_installer.rs`）、Windows 打包脚本（`scripts/build_installer.ps1`、`scripts/build_nova_tree_shim.ps1`、`scripts/build_windows_nova_shim.ps1` 等）。
 - 通过 `ime-session` / `ime-ai` / `ime-llm` 的公开 Rust API 使用共享能力；`tsf_com.rs` 与 `lib.rs` 负责 re-export 共享类型（如 `TsfKeySession = KeySession`、`CandidateMode` 等）。
 
 ### 3.3 macOS（`platforms/macos`）
@@ -147,7 +147,7 @@ ime-session/src/lib.rs        KeySession::set_nova_generator(Some(generator))
 5. **平台差异只在入口**：iOS 用 `cfg(feature = "nova-tree")` + 运行时 dlopen 动态框架（键盘扩展冷启动不映射 C++）；Windows 开 `nova-tree` + `llama-dlopen`（运行时 dlopen `nova_tree_shim.dll` / `ime_llm_shim.dll`，由 `scripts/build_nova_tree_shim.ps1`、`scripts/build_windows_nova_shim.ps1` 构建），模型路径由 `ManagedLocalLlm::nova_model_path` 与 `%LOCALAPPDATA%\RustAiPinyinIME` 决定。
 6. **短词无上文不让模型抢首选**（对齐星语原版 `nova-lm.cc` 的 `can_repick` / `repick_min_syllables = 3`）：少于 3 个音节、且没有左侧上文（`host_context` / 已上屏历史为空）时，正确写法由「词库 + 用户词频」决定，模型整句只作为补充候选提供词块/备选，**不提权为首选**（`nova_can_repick()` 判定，`ime-session` 候选合并处同时控制 `insert_at` / `nova_takes_priority` / `nova_promoted`）。原因：短输入无上下文时模型并不可靠，星语实测单字 68.0%→73.6%（跳过 repick 更好）；否则表现为「先显示词库首选『是』，模型回来又被改成别的」的跳变。3 音节及以上、或有上文时照常让模型 repick。改动此处必须保持 `nova_can_repick_matches_xingyu_short_input_rule` 测试通过。
 7. **星语备选池统一在 `ime-session` 构建**（两端共享，客户端只展示 `candidate_blocks[].alternatives` 与 `nova_alt_page/nova_alt_pages`）：
-   - 焦点态（光标在音节上）：模型 `focus_block.alternatives` 优先保留（含置信度），再用词库同长/更短/更长词补缺，`whole` 时补块首单字；句尾总览态（无焦点）：单块短词取该块，多块取第一个未固定且不确定/被纠错带备选的块，单字用同音字补到 `NOVA_ALT_POOL_MAX=24`，多字词无模型备选时用词库同长同音词兜底（2–3 个，便于 iOS 内联常显）。
+   - 焦点态（光标在音节上）：模型 `focus_block.alternatives` 优先保留（含置信度），再用词库同长/更短/更长词补缺，`whole` 时补块首单字；句尾总览态（无焦点）：单块短词取该块，多块取第一个未固定且不确定/被纠错带备选的块，单字用同音字补到 `NOVA_ALT_POOL_MAX=24`，多字词无模型备选时用词库同长同音词兜底（补齐备选，便于星语面板展示）。
    - 池只归属首选整句候选（`nova_alt_target_text`），同页其它候选不得套用；每页 `NOVA_ALT_PAGE_SIZE=6` 由 `build_view_model` 切片，PageUp/PageDown 在整句模式一律翻备选页（不再翻经典候选页），PC 浮窗箭头按 `nova_alt_pages` 判定。
    - 页码重置用锚点 `(input_buffer, Option<focus_syl>)`：只有输入或焦点变化才回到第 1 页，AI 结果到达后的重算不打断用户正在看的页。
 
@@ -227,8 +227,8 @@ NOVA 的 `crates/ime-tsf-win` 对共享 crate 只有以下 4 处缺口，已在�
 ### 8.3 Windows 进程内垫片与打包脚本（已补齐）
 
 - **`llama-dlopen` 兜底已启用**：`crates/ime-tsf-win` 的 `ime-llm` 依赖开 `features = ["llama-dlopen", "nova-tree"]`；`crates/ime-llm/shim/ime_llm_shim_win.cpp`（运行时 `LoadLibraryA` 加载 llama.dll / ggml.dll）、`ime_llm_shim.def`、`scripts/build_windows_nova_shim.ps1` 与 `llama.rs` 的 Windows `sys` 模块均已并入。加载顺序：`NovaTreeScorer`（tree_lm）优先 → `NovaLlmScorer`（llama.cpp 垫片）兜底 → HTTP。
-- **打包脚本**：`scripts/build_installer.ps1` / `build_installer.bat` / `installer.iss` 已并入（一键编译 x64 + x86 TSF、构建两个垫片、组装目录、zip、Inno Setup setup.exe）；`package_release.ps1` 同步打包 `ime_llm_shim.dll` 与 `nova_tree_shim.dll`（主目录 + `local_llm/`）。
-- **全局版 exe 命名**：统一为 `RustAI拼音输入法.exe`（`package_release.ps1`、`installer.iss` 的 `MyAppExeName`；`ime_installer.rs` 同时兼容旧名 `_全局版.exe` 以便升级覆盖）。
+- **打包脚本**：`scripts/build_installer.ps1` / `build_installer.bat` / `installer.iss` 是一键入口（编译 x64 + x86 TSF、构建两个垫片、组装目录、zip、Inno Setup setup.exe；旧 `package_release.ps1` 功能重复且停留在 32 位 MinGW 旧路径，已删除）。
+- **全局版 exe 命名**：统一为 `RustAI拼音输入法.exe`（`build_installer.ps1`、`installer.iss` 的 `MyAppExeName`；`ime_installer.rs` 同时兼容旧名 `_全局版.exe` 以便升级覆盖）。
 - **仍未合并**：NOVA 分支的调试小工具（`scripts/dev_reload.ps1`、`click_settings.py`、`shot_win.py`、`type_keys.py`、`bmp_*.py`）与 32 位 `i686-pc-windows-msvc` 之外的旧 MinGW 路径细节，需要时再从 `ios-nova-inprocess` 取。
 
 ---
@@ -247,6 +247,18 @@ NOVA 的 `crates/ime-tsf-win` 对共享 crate 只有以下 4 处缺口，已在�
 - **不要**在共享 crate 里 `use ime_tsf_win` 或依赖客户端 UI；客户端只通过公开 API 反向使用共享能力。
 - **不要自行 `git push`**：改完保留本地改动（可本地提交），等用户明确要求推送时再推。
 - 涉及候选/解码/排序/Nova 准确率的行为改动，先跑相关单测与评测（`ime-ffi/examples/nova_eval_tree.rs`、`ime-llm/examples/gen_bench.rs`、`ime-ai/tests/inprocess_backends.rs`），并在提交信息中写明前后指标。
+- **星语同题对比（对齐预期效果的客观尺度）**：本机有星语本体、源码、模型与官方评测集（见 `scripts/xingyu_compare.py` 顶部路径）。同一份 `nova-eval.tsv` 用星语本体和本引擎各回放一遍，用星语官方打分器评分并逐句 diff：
+  ```bash
+  # 日常改动：前 20 句快速验证（两侧都开 gpt2 模型，自然码 + 上文 + 不开 Qwen）
+  python scripts/xingyu_compare.py 20
+  # 只比规则基线（最快，排查解码器改动）
+  python scripts/xingyu_compare.py 20 --no-nova
+  # 发版前：全量 5736 句
+  python scripts/xingyu_compare.py
+  ```
+  产物在 `data/eval/compare/`（已 gitignore）：`diff.tsv` 是「仅星语对」的待改进清单。工具由 `tools/xingyu-replay`（动态加载星语 `rime.dll`）和 `tools/rust-replay`（本引擎逐键回放）组成，改动前需先各自 `cargo build --release`。
+  - 口径必须两侧一致：自然码 `zrm`、带 `context`、Nova gpt2、**beam 20**。本引擎回放器走产品实际后端 `tree_lm`（`NovaTreeScorer`，与星语同源，不受 llama.cpp `n_seq_max` 限制）；旧的 llama.cpp 后端需显式 `NOVA_EVAL_NOVA_BACKEND=llama` 才会启用，且会出现 `NoKvSlot` / 前缀树 seq 耗尽 / 词库整句失效，那种结果无效，不要用旧口径对比。
+  - 每次改动后对比：若「仅星语对」的用例增加，说明对齐度下降，必须查清再交付；`diff.tsv` 里反复出现的用例要固化进 `data/eval/historical_regression_cases.tsv` 与对应单测。
 
 ---
 

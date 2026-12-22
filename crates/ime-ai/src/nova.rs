@@ -403,6 +403,11 @@ fn build_gpt2_vocab(tokens: Vec<String>) -> (HashMap<i64, String>, HashMap<char,
 const WORD_SENTENCE_CANDIDATES: usize = 24;
 /// 每个音节跨度最多取多少个词库词（按词频/代价排序）。
 const WORDS_PER_SPAN: usize = 16;
+/// 每个词块最多从模型 beam 里取多少个同音写法作备选（以前只取份额最高的 1 个，
+/// 词库没有同音词的短词（如三字词「动不动」）因此只有一个模型备选）。
+const NOVA_MODEL_ALTERNATIVES: usize = 4;
+/// 词块备选池上限：单字内联备选最多要 9 个（首选 + 9 备选共 10 个），浮层也复用这份列表。
+const NOVA_ALTERNATIVES_MAX: usize = 9;
 /// 词级整句搜索每个位置保留的路径数。
 const WORD_BEAM: usize = 32;
 /// 词级整句搜索一次最多覆盖的音节数（与星语 `MAX_WORD_SYLLABLES` 一致）。
@@ -443,8 +448,14 @@ fn nova_bpe_beam_cap() -> usize {
         .unwrap_or(12)
 }
 /// 逐键增量调度：取消 debounce 攒帧，每键到达立即算、只提交最新帧。
+///
+/// 默认开启：逐键立即计算让 tree_lm 前缀缓存逐帧建立，末键只算增量，
+/// 既降末键延迟又提升准确率（debounce 折叠中间帧会让快速打字时缓存失效、
+/// 末键冷启动整句，长句可达 1.2-1.8s）。设 NOVA_STREAMING=0 可回退到旧 debounce 口径。
 fn nova_streaming() -> bool {
-    std::env::var("NOVA_STREAMING").map(|v| v == "1").unwrap_or(false)
+    std::env::var("NOVA_STREAMING")
+        .map(|v| v != "0")
+        .unwrap_or(true)
 }
 
 /// 星语 `norm()`：的/地/得、他/她/它在计算 share 时算同一类，
@@ -639,17 +650,22 @@ fn attach_nova_blocks(
             let cur: String = chars[start..end].iter().collect();
             let cls = nova_norm(&cur);
             let confidence = mass.get(&cls).copied().unwrap_or(0.0);
-            let (alt_text, alt_conf) = mass
+            // 模型 beam 里与当前写法不同的同音写法，按句子份额从高到低取前几个作备选。
+            // 星语原版只取份额最高的 1 个，词库没有同音词的短词（如「动不动」）只剩 1 个备选，
+            // 内联备选就永远凑不够数；这里多取几个，内联与浮层都够用。
+            let mut alt_writings: Vec<(String, f64)> = mass
                 .iter()
                 .filter(|(k, _)| **k != cls)
-                .max_by(|a, b| a.1.total_cmp(b.1))
                 .map(|(k, v)| {
                     (
                         shown.get(k).map(|(_, t)| t.clone()).unwrap_or_default(),
                         *v,
                     )
                 })
-                .unwrap_or_default();
+                .filter(|(text, _)| !text.is_empty() && text != &cur)
+                .collect();
+            alt_writings.sort_by(|a, b| b.1.total_cmp(&a.1));
+            alt_writings.truncate(NOVA_MODEL_ALTERNATIVES);
 
             // 词频份额：星语 `span_weights` 用同编码候选的相对权重；紫块只在词频也支持别的写法时出现。
             let freq = lexicon_span_shares(lexicon, &syllables[start..end], &chars[start..end]);
@@ -670,7 +686,7 @@ fn attach_nova_blocks(
                     confidence: *share,
                 })
                 .collect();
-            if !alt_text.is_empty() && alt_text != cur {
+            for (alt_text, alt_conf) in alt_writings {
                 if let Some(existing) = alternatives.iter_mut().find(|a| a.text == alt_text) {
                     existing.confidence = existing.confidence.max(alt_conf);
                 } else {
@@ -681,7 +697,7 @@ fn attach_nova_blocks(
                 }
             }
             alternatives.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
-            alternatives.truncate(8);
+            alternatives.truncate(NOVA_ALTERNATIVES_MAX);
 
             blocks.push(NovaBlock {
                 text: cur,
@@ -1505,6 +1521,23 @@ impl NovaGenerator {
         }
     }
 
+    /// 候选池的统一收尾：回填音节并按词库切词块。
+    ///
+    /// 两条生成路径都必须走这里。此前只有 `merge_gpt2_candidates`（星语 GPT-2）挂了词块，
+    /// Nova Large/Ultra 的 `pinyin_generation` 路径返回的候选 `blocks` 全为空，
+    /// UI 只能回退到逐字 span：整词候选 1 秒后就被拆成单字块（见回归测试）。
+    fn finalize_candidates(
+        &self,
+        mut candidates: Vec<NovaCandidate>,
+        syllables: &[String],
+    ) -> Vec<NovaCandidate> {
+        for item in &mut candidates {
+            item.syllables = syllables.to_vec();
+        }
+        attach_nova_blocks(&mut candidates, &self.lexicon, syllables);
+        candidates
+    }
+
     /// 统一字级 beam 与词库整句候选的合并：排序 → 按文本去重 → 截断 → 星语后处理 → 重算词块。
     /// 进程内与 HTTP 两条路径都走这里，保证候选池结构一致。
     fn merge_gpt2_candidates(
@@ -1513,9 +1546,6 @@ impl NovaGenerator {
         mut word_out: Vec<NovaCandidate>,
         syllables: &[String],
     ) -> Vec<NovaCandidate> {
-        for item in &mut word_out {
-            item.syllables = syllables.to_vec();
-        }
         char_out.append(&mut word_out);
         char_out.sort_by(|a, b| b.score.total_cmp(&a.score));
         let mut seen = HashSet::new();
@@ -1528,8 +1558,7 @@ impl NovaGenerator {
         if nova_de_rule() {
             self.apply_de_rule(&mut char_out, syllables);
         }
-        attach_nova_blocks(&mut char_out, &self.lexicon, syllables);
-        char_out
+        self.finalize_candidates(char_out, syllables)
     }
 
     /// 按拼音音节生成整句候选。失败时返回空列表，调用方应回退到规则候选。
@@ -1587,7 +1616,7 @@ impl NovaGenerator {
             };
         }
         let mut cache: LogprobCache = HashMap::new();
-        let mut out = self.rank_word_candidates(
+        let out = self.rank_word_candidates(
             &prefix,
             candidates,
             syllables,
@@ -1595,10 +1624,8 @@ impl NovaGenerator {
             |_ids, text| text.chars().count() == syllables.len(),
             &mut cache,
         );
-        for item in &mut out {
-            item.syllables = syllables.to_vec();
-        }
-        out
+        // Nova Large/Ultra 也必须挂词块，否则 UI 回退成逐字 span，整词候选会被拆开。
+        self.finalize_candidates(out, syllables)
     }
 
     /// 星语式 GPT-2 路线：charmap 约束的逐字 beam 为主路径，词库整句候选作为补充，统一按整句 logprob 重选。
@@ -2169,6 +2196,9 @@ struct NovaInner {
     generation: AtomicU64,
     pending: Mutex<Option<u64>>,
     cache: Mutex<HashMap<String, Vec<NovaCandidate>>>,
+    /// 最近一次写入结果缓存的 key（context + 音节序列）。评测逐键模式用它确定性地
+    /// 判断「末键结果是否已就绪」，避免被中间帧的 notify/pending 间歇误判。
+    last_written_key: Mutex<Option<String>>,
     notify: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
@@ -2202,6 +2232,7 @@ impl NovaScheduler {
             generation: AtomicU64::new(0),
             pending: Mutex::new(None),
             cache: Mutex::new(HashMap::new()),
+            last_written_key: Mutex::new(None),
             notify: Mutex::new(None),
         });
         let worker_inner = Arc::clone(&inner);
@@ -2278,6 +2309,9 @@ impl NovaScheduler {
                     }
                     cache.insert(job.cache_key.clone(), result);
                 }
+                if let Ok(mut last) = worker_inner.last_written_key.lock() {
+                    *last = Some(job.cache_key.clone());
+                }
                 if let Ok(mut pending) = worker_inner.pending.lock() {
                     if pending.as_ref() == Some(&job.gen_id) {
                         pending.take();
@@ -2318,6 +2352,12 @@ impl NovaScheduler {
             .lock()
             .map(|g| g.is_some())
             .unwrap_or(false)
+    }
+
+    /// 最近一次写入结果缓存的 key（context + 音节序列）。评测逐键模式用它判断
+    /// 末键结果是否已就绪：只有 last_written_key 与末键请求的 key 一致才算完成。
+    pub fn last_written_key(&self) -> Option<String> {
+        self.inner.last_written_key.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn cancel_pending(&self) {
@@ -2672,6 +2712,96 @@ mod tests {
         );
     }
 
+    /// 词块备选不能只取模型 beam 里份额最高的一种写法：词库没有独立同音词的三字词
+    /// （如「动不动」→「懂不懂」）也要能从模型 beam 拿到多个同音写法。
+    #[test]
+    fn attach_nova_blocks_collects_multiple_model_alternatives() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(&root).unwrap();
+        let syllables: Vec<String> = ["dong", "bu", "dong"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let cases = [
+            ("动不动", -1.0),
+            ("懂不懂", -1.2),
+            ("东不东", -1.4),
+            ("洞不洞", -1.6),
+        ];
+        let mut candidates: Vec<NovaCandidate> = cases
+            .iter()
+            .map(|(text, score)| NovaCandidate {
+                text: (*text).to_string(),
+                score: *score,
+                full_score: *score,
+                syllables: syllables.clone(),
+                blocks: Vec::new(),
+            })
+            .collect();
+        attach_nova_blocks(&mut candidates, &lexicon, &syllables);
+        let top = &candidates[0];
+        assert_eq!(
+            top.blocks.len(),
+            1,
+            "动不动应切成单个词块: {:?}",
+            top.blocks.iter().map(|b| &b.text).collect::<Vec<_>>()
+        );
+        let alts: Vec<&str> = top.blocks[0]
+            .alternatives
+            .iter()
+            .map(|a| a.text.as_str())
+            .collect();
+        for expected in ["懂不懂", "东不东", "洞不洞"] {
+            assert!(
+                alts.contains(&expected),
+                "模型 beam 的多个同音写法都应成为备选，缺 {expected}: {alts:?}"
+            );
+        }
+    }
+
+    /// 单字内联备选需要首选 + 9 个同音字，词块备选池必须能给出 9 个（不能被截到 8 个）。
+    #[test]
+    fn attach_nova_blocks_keeps_nine_alternatives_for_single_char() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(&root).unwrap();
+        let syllables = vec!["shi".to_string()];
+        let texts = ["是", "时", "事", "十", "使", "世", "市", "式", "视", "试", "室"];
+        let mut candidates: Vec<NovaCandidate> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| NovaCandidate {
+                text: (*text).to_string(),
+                score: -1.0 - i as f64 * 0.01,
+                full_score: -1.0 - i as f64 * 0.01,
+                syllables: syllables.clone(),
+                blocks: Vec::new(),
+            })
+            .collect();
+        attach_nova_blocks(&mut candidates, &lexicon, &syllables);
+        let alts: Vec<&str> = candidates[0].blocks[0]
+            .alternatives
+            .iter()
+            .map(|a| a.text.as_str())
+            .collect();
+        assert_eq!(alts.len(), NOVA_ALTERNATIVES_MAX, "{alts:?}");
+        assert!(!alts.contains(&"是"), "备选不能包含当前首选: {alts:?}");
+        assert_eq!(
+            candidates[0].blocks[0].text,
+            "是",
+            "单字应保持一个词块"
+        );
+    }
+
     /// 词块切分按词库代价做 DP：能成词的音节必须合并成一个词块，
     /// 不能把「测试」「服务」「人民」这类词拆开，也不能把低频三字词（如「服务人」）拼得比
     /// 「服务 + 人民」更优。
@@ -2694,5 +2824,29 @@ mod tests {
             let spans = segment_nova_sentence(&lexicon, &s, &chars);
             assert_eq!(spans, expected, "{text} 词块切分不对");
         }
+    }
+
+    /// 回归：Nova Large/Ultra（`pinyin_generation`）路径的候选也必须挂词块。
+    /// 旧实现只在 GPT-2 合并路径挂词块，模型候选 `blocks` 为空，
+    /// UI 回退到逐字 span —— 打字约 1 秒后整词候选「显示画面」就被拆成「显 / 示 / 画 / 面」。
+    #[test]
+    fn finalize_candidates_attaches_word_blocks_for_pinyin_generation() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent().unwrap().parent().unwrap().to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(&root).unwrap();
+        let generator = NovaGenerator::new(NovaConfig::default(), &lexicon).unwrap();
+        let syllables: Vec<String> = ["xian", "shi", "hua", "mian"]
+            .iter().map(|s| s.to_string()).collect();
+        let raw = NovaCandidate {
+            text: "显示画面".to_string(),
+            score: -1.0,
+            full_score: -4.0,
+            syllables: Vec::new(),
+            blocks: Vec::new(),
+        };
+        let out = generator.finalize_candidates(vec![raw], &syllables);
+        let blocks: Vec<&str> = out[0].blocks.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(blocks, vec!["显示", "画面"], "整词必须切成词块而不是单字");
+        assert_eq!(out[0].syllables, syllables, "音节信息也必须回填");
     }
 }

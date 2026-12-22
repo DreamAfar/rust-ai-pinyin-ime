@@ -31,6 +31,10 @@ private func novaPercent(_ confidence: Float) -> String {
 /// 而两字词组按内容算只有 5pt，看起来单字边距明显偏宽。
 /// 这里只保留一个防空文本塌缩的小下限，不再给单字额外留白。
 enum NovaChipMetrics {
+    /// 整句长词块行（与音节栅格对齐）里相邻词块之间的水平间距。
+    /// 编码行音节栅格使用同一间距，两行才能逐列对齐。
+    static let alignedBlockGap: CGFloat = 2
+
     static func width(text: String, share: String, font: UIFont, shareFont: UIFont,
                       horizontalPadding: CGFloat = 10, minimum: CGFloat = 32) -> CGFloat {
         let textWidth = (text as NSString).size(withAttributes: [.font: font]).width
@@ -38,11 +42,24 @@ enum NovaChipMetrics {
         return max(minimum, ceil(max(textWidth, shareWidth)) + horizontalPadding)
     }
 
-    /// 星语整句模式下短词内联备选的显示条件，与经典候选栏 CandidateCell 同一口径：
-    /// 1-4 字、备选 2-3 个。整句只有一个词块时才内联（多词块整句仍需点词块展开）。
+    /// 星语整句模式下短词内联备选的显示条件：整句只有一个词块、1-4 字、至少 1 个备选即内联。
+    /// 注意：经典候选栏 `CandidateCell.showsInlineAlternatives` 仍保持「2-3 个备选」口径，两者不再共用条件。
     static func showsInlineAlternatives(block: IMECandidateBlock, blockCount: Int) -> Bool {
         guard blockCount == 1 else { return false }
-        return (1...4).contains(block.text.count) && (2...3).contains(block.alternatives.count)
+        return inlineAlternativeLimit(forTextLength: block.text.count) > 0
+            && !block.alternatives.isEmpty
+    }
+
+    /// 星语整句模式内联常显的备选上限（不含首选）：单字 9、双字 7、三字 4、四字 3。
+    /// 对应「首选 + 备选」合计 10 / 8 / 5 / 4 个；其它长度返回 0（不内联）。
+    static func inlineAlternativeLimit(forTextLength count: Int) -> Int {
+        switch count {
+        case 1: return 9
+        case 2: return 7
+        case 3: return 4
+        case 4: return 3
+        default: return 0
+        }
     }
 }
 
@@ -229,7 +246,7 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
     }
 
     /// `openedBlock` 是正在展开备选的词块下标；同一次 render 里保留它，避免点开后立刻被重绘关掉
-    /// `inlineAlts` 是首个词块要内联显示的短词备选：只在单块短词、2-3 个备选时由控制器传入。
+    /// `inlineAlts` 是首个词块要内联显示的短词备选：只在单块短词、有备选时由控制器按词长截断后传入。
     func show(_ newBlocks: [IMECandidateBlock], landscape newLandscape: Bool, openedBlock: Int?,
               alignment newAlignment: NovaBlockAlignment? = nil,
               syllableWidths newWidths: [CGFloat] = [],
@@ -337,7 +354,7 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
         // 有音节宽度数据时整行按音节栅格对齐。关键：候选词宽度以「能显示下文字 + 百分比」为准，
         // 音节栅格反向补足到同样宽度——不能反过来把词块压成编码字母宽（双拼单音节仅约 25pt，
         // 汉字加百分比放不下，会被截成 ced... / …）。全拼字母多、双拼字母少，都由这个下限兜住。
-        let gap: CGFloat = alignedMode ? 1 : 3
+        let gap: CGFloat = alignedMode ? NovaChipMetrics.alignedBlockGap : 3
 
         // 第一遍：算出每块的内容最小宽，并按覆盖关系把宽度需求摊回到音节栅格。
         // 一个块覆盖 N 个音节就分到 N 个音节上，栅格各列取 max(原编码宽, 摊到的内容宽)，
@@ -382,7 +399,7 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
                range.upperBound <= grid.count, range.lowerBound < range.upperBound {
                 var aligned: CGFloat = 0
                 for s in range.lowerBound..<range.upperBound { aligned += grid[s] }
-                aligned += CGFloat(range.upperBound - range.lowerBound - 1)
+                aligned += CGFloat(range.upperBound - range.lowerBound - 1) * NovaChipMetrics.alignedBlockGap
                 width = max(width, aligned)
             }
             chip.frame = CGRect(x: x, y: 2, width: width, height: rowHeight)

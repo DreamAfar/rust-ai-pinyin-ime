@@ -147,7 +147,9 @@ final class CompositionStripView: UIView, UIScrollViewDelegate {
             let width = i < widthOverride.count ? max(natural, widthOverride[i]) : natural
             chip.frame = CGRect(x: x, y: chipY, width: width, height: chipHeight)
             if i == model.scrollFocusIndex { focusFrame = chip.frame }
-            x += width + (prominent ? 3 : 1)
+            // 星语整句栅格对齐态（widthOverride 非空）使用与词块行一致的 2pt 间距，保持逐列对齐
+            let gap: CGFloat = prominent ? 3 : (widthOverride.isEmpty ? 1 : NovaChipMetrics.alignedBlockGap)
+            x += width + gap
         }
 
         // 整句预览：选定的字用强调色，其余灰色。整句星语模式下由词块行承担，这里不显示

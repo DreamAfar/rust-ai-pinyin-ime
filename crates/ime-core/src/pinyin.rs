@@ -990,7 +990,9 @@ pub fn extract_syllable_spans(
 
     // Pass 2: QWERTY 邻键误触（原串非合法音节 -> 1 步邻键合法音节，如 `renfuomeishi` 的 `fuo -> duo`）。
     // 严格通过边界可达性与非跨音节内部剪枝，避免在干净全拼上生成 `ian/uan/zho/gji/nqi/yim` 等跨界噪声边。
-    if fuzzy.typo_correction && n >= 3 {
+    // 双拼模式不适用：双拼的 2 键是键位编码而非全拼字母，合法键对（如小鹤 `zj` = zan）本身
+    // 就解得出精确音节，若再当非法全拼做邻键纠错会造出 `zj -> zi` 的假纠错词（杯子/被子）压过精确词。
+    if fuzzy.typo_correction && n >= 3 && shuangpin == ShuangpinScheme::None {
         let mut exact_multi: Vec<(usize, usize)> = Vec::new();
         let mut exact_ends = vec![false; n + 1];
         let mut exact_starts = vec![false; n + 1];

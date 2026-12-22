@@ -341,13 +341,17 @@ pub struct PcClipboardEntry {
 }
 
 pub fn load_phrases() -> Vec<PcPhrase> {
-    std::fs::read_to_string(phrases_path())
+    let mut items: Vec<PcPhrase> = std::fs::read_to_string(phrases_path())
         .ok()
         .and_then(|s| serde_json::from_str::<Vec<PcPhrase>>(&s).ok())
         .unwrap_or_default()
         .into_iter()
         .filter(|p| !p.text.trim().is_empty())
-        .collect()
+        .collect();
+    if migrate_ids(&mut items, |p| &mut p.id) {
+        save_phrases(&items);
+    }
+    items
 }
 
 fn save_phrases(items: &[PcPhrase]) {
@@ -355,13 +359,17 @@ fn save_phrases(items: &[PcPhrase]) {
 }
 
 pub fn load_clipboard() -> Vec<PcClipboardEntry> {
-    std::fs::read_to_string(clipboard_path())
+    let mut items: Vec<PcClipboardEntry> = std::fs::read_to_string(clipboard_path())
         .ok()
         .and_then(|s| serde_json::from_str::<Vec<PcClipboardEntry>>(&s).ok())
         .unwrap_or_default()
         .into_iter()
         .filter(|e| !e.text.trim().is_empty())
-        .collect()
+        .collect();
+    if migrate_ids(&mut items, |e| &mut e.id) {
+        save_clipboard(&items);
+    }
+    items
 }
 
 fn save_clipboard(items: &[PcClipboardEntry]) {
@@ -374,9 +382,111 @@ fn save_clipboard(items: &[PcClipboardEntry]) {
 
 static NEXT_LOCAL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn new_local_id(prefix: &str) -> String {
-    let seq = NEXT_LOCAL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("{prefix}-{}-{seq}", now_ms())
+/// 生成 UUID v4（大写、带连字符）。
+///
+/// 同步条目的 `key` 必须用 UUID：iOS 端 `Phrase.id` / `ClipboardEntry.id` 是 `UUID`，
+/// 非 UUID 的 key（旧版 Windows 的 `phrase-<ms>-<seq>` / `clip-<ms>-<seq>`）会被 iOS
+/// 在重建本地列表时丢弃，下一次同步就会把远端条目当成本机删除写成墓碑，
+/// 导致 Windows 新增的常用语 / 剪贴板在 iOS 同步后被清掉。
+fn new_uuid() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        // 随机源不可用时退回时间戳 + 序列 + 进程号混合，仍保持合法 UUID 形状
+        let seq = NEXT_LOCAL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as u128;
+        let mixed = ((now_ms() as u128) << 32) ^ (seq << 8) ^ (std::process::id() as u128);
+        bytes.copy_from_slice(&mixed.to_be_bytes());
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format_uuid(&bytes)
+}
+
+fn format_uuid(bytes: &[u8; 16]) -> String {
+    format!(
+        "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+fn fnv1a64(bytes: &[u8], seed: u64) -> u64 {
+    let mut hash = seed;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// 旧版非 UUID 本地 ID（`phrase-<ms>-<seq>` / `clip-<ms>-<seq>`）→ 确定性 UUID。
+/// 与 iOS `SyncEngine.legacyKeyUUID` 使用同一算法（FNV-1a 64 双种子 + 大端拼接），
+/// 两端各自迁移同一个旧 key 会得到同一个 UUID，不会产生重复条目。
+fn legacy_uuid(id: &str) -> String {
+    let bytes = id.as_bytes();
+    let high = fnv1a64(bytes, 0xcbf2_9ce4_8422_2325);
+    let low = fnv1a64(bytes, 0x8422_2325_cbf2_9ce4);
+    let mut raw = [0u8; 16];
+    raw[..8].copy_from_slice(&high.to_be_bytes());
+    raw[8..].copy_from_slice(&low.to_be_bytes());
+    raw[6] = (raw[6] & 0x0f) | 0x50;
+    raw[8] = (raw[8] & 0x3f) | 0x80;
+    format_uuid(&raw)
+}
+
+/// 是否为标准 8-4-4-4-12 十六进制 UUID 字符串（大小写均可）
+fn is_uuid_string(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (i, b) in bytes.iter().enumerate() {
+        let ok = match i {
+            8 | 13 | 18 | 23 => *b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// 把历史遗留的非 UUID / 重复 / 空 ID 迁移成 UUID，返回是否有改动。
+/// 旧版 Windows 用 `phrase-<ms>-<seq>` / `clip-<ms>-<seq>`，与 iOS 同步会丢数据；
+/// 非 UUID 的旧 ID 按确定性映射（`legacy_uuid`）迁移，保证与 iOS 换算结果一致，
+/// 重复 / 空 ID 只能用新的随机 UUID。
+fn migrate_ids<T, F>(items: &mut [T], mut id_of: F) -> bool
+where
+    F: FnMut(&mut T) -> &mut String,
+{
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut changed = false;
+    for item in items.iter_mut() {
+        let id = id_of(item);
+        if !is_uuid_string(id) {
+            let derived = if id.trim().is_empty() {
+                new_uuid()
+            } else {
+                legacy_uuid(id)
+            };
+            let next = if seen.contains(&derived) {
+                new_uuid()
+            } else {
+                derived
+            };
+            *id = next;
+            seen.insert(id.clone());
+            changed = true;
+        } else if !seen.insert(id.clone()) {
+            *id = new_uuid();
+            seen.insert(id.clone());
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// 清掉首尾空白后过长的剪贴板文本截到上限（按字符计，避免截断 UTF-8）
@@ -423,7 +533,7 @@ fn merge_clipboard_text(entries: &mut Vec<PcClipboardEntry>, text: &str, now: i6
     entries.insert(
         0,
         PcClipboardEntry {
-            id: new_local_id("clip"),
+            id: new_uuid(),
             text: capped,
             date: now,
             pinned,
@@ -496,7 +606,7 @@ pub fn add_phrase(text: &str, alias: Option<&str>) -> Option<PcPhrase> {
         return None;
     }
     let phrase = PcPhrase {
-        id: new_local_id("phrase"),
+        id: new_uuid(),
         text: trimmed.to_string(),
         alias: clean_alias(alias),
     };
@@ -1893,5 +2003,110 @@ mod tests {
         let mut entries: Vec<PcClipboardEntry> = Vec::new();
         assert!(merge_clipboard_text(&mut entries, "from pc", 1));
         assert_eq!(entries[0].source.as_deref(), Some("Windows"));
+    }
+
+    /// 回归：PC 新增条目必须用 UUID 作为同步 key。旧版用 `phrase-<ms>-<seq>`，
+    /// iOS 端 `Phrase.id` 是 UUID 解析失败会丢弃该条，下次 iOS 同步就把它写成墓碑删掉。
+    #[test]
+    fn new_sync_ids_are_ios_parseable_uuids() {
+        let id = new_uuid();
+        assert_eq!(id.len(), 36);
+        assert!(is_uuid_string(&id));
+        assert!(id.bytes().all(|b| !b.is_ascii_lowercase()));
+        // UUID v4：版本位 4，变体位 8/9/A/B
+        let b = id.as_bytes();
+        assert_eq!(b[14], b'4');
+        assert!(matches!(b[19], b'8' | b'9' | b'A' | b'B'));
+        assert_ne!(new_uuid(), id);
+
+        let mut entries: Vec<PcClipboardEntry> = Vec::new();
+        assert!(merge_clipboard_text(&mut entries, "new clip", 1));
+        assert!(is_uuid_string(&entries[0].id));
+    }
+
+    /// 回归：旧版 `phrase-...` / `clip-...` 或重复 ID 读取时迁移成 UUID，合法 UUID 保持不变。
+    #[test]
+    fn migrate_ids_replaces_legacy_and_duplicate_ids() {
+        let keep = "A657ED69-718A-4F1B-AE31-63ED6998DA49".to_string();
+        let mut items = vec![
+            PcPhrase {
+                id: keep.clone(),
+                text: "a".into(),
+                alias: None,
+            },
+            PcPhrase {
+                id: "phrase-1797833408515-2".into(),
+                text: "b".into(),
+                alias: None,
+            },
+            PcPhrase {
+                id: keep.clone(),
+                text: "c".into(),
+                alias: None,
+            },
+        ];
+        assert!(migrate_ids(&mut items, |p| &mut p.id));
+        assert_eq!(items[0].id, keep);
+        assert!(is_uuid_string(&items[1].id));
+        assert!(is_uuid_string(&items[2].id));
+        assert_ne!(items[2].id, keep);
+        assert_ne!(items[1].id, items[2].id);
+        // 旧版 `phrase-...` 走确定性映射，与 iOS `SyncEngine.legacyKeyUUID` 的基准值一致
+        assert_eq!(items[1].id, "63876945-27BF-54E5-83EF-EE44BA4CE158");
+        // 再次迁移应无改动（幂等）
+        assert!(!migrate_ids(&mut items, |p| &mut p.id));
+    }
+
+    /// 基准值：iOS `SyncEngine.legacyKeyUUID` 必须算出完全相同的 UUID（见 Swift 侧同名常量）。
+    #[test]
+    fn legacy_id_maps_to_stable_uuid() {
+        assert_eq!(
+            legacy_uuid("phrase-1797833408515-2"),
+            "63876945-27BF-54E5-83EF-EE44BA4CE158"
+        );
+        assert_eq!(
+            legacy_uuid("clip-1797834666556-4"),
+            "E6EBA210-1307-57DA-977B-B8F99D9B8F3F"
+        );
+        assert!(is_uuid_string(&legacy_uuid("clip-1797834666556-4")));
+    }
+
+    /// 回归：PC 旧数据（`phrase-...`）迁移后与 iOS 规范化后的远端条目对齐，既不丢也不重复。
+    #[test]
+    fn migrated_legacy_phrase_aligns_with_ios_normalized_remote() {
+        let old_id = "phrase-1797833408515-2";
+        let uuid = legacy_uuid(old_id);
+        let mut local_phrases = vec![PcPhrase {
+            id: old_id.to_string(),
+            text: "你好".into(),
+            alias: None,
+        }];
+        assert!(migrate_ids(&mut local_phrases, |p| &mut p.id));
+        assert_eq!(local_phrases[0].id, uuid);
+        let item = |key: &str, updated_at: i64| SyncItem {
+            key: key.to_string(),
+            updated_at,
+            deleted: false,
+            text: Some("你好".into()),
+            alias: None,
+            date: None,
+            pinned: None,
+            code: None,
+            source: None,
+        };
+        // PC 基线仍是旧 key，远端已被 iOS 规范化成 UUID
+        let base = vec![item(old_id, 100)];
+        let local = vec![item(&uuid, 0)];
+        let remote = vec![item(&uuid, 150)];
+        let merge = merge_collection(&base, &local, &remote, 200, Some(MAX_PHRASES), false);
+        let live: Vec<&SyncItem> = merge.items.iter().filter(|i| !i.deleted).collect();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].key, uuid);
+        assert_eq!(live[0].text.as_deref(), Some("你好"));
+        // 旧 key 只剩一条墓碑，不会再被其他设备当成正常条目
+        assert!(merge
+            .items
+            .iter()
+            .any(|i| i.key == old_id && i.deleted));
     }
 }

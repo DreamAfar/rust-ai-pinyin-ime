@@ -3,10 +3,10 @@
 #
 # 用法（任意目录）：
 #   powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1
-#   powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1 -Version 0.2.1 -SkipLexiconDownload
+#   powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1 -Version 0.2.52 -SkipLexiconDownload
 #
 # 参数：
-#   -Version              安装包版本号（默认 0.2.0）
+#   -Version              安装包版本号（默认，发版时改这里并同步 installer.iss 的 MyAppVersion）
 #   -TargetDir            cargo 构建目录（默认 C:\rust-build\rust-ai-pinyin-ime-dist，纯英文路径避免 MinGW 编码问题）
 #   -SkipLexiconDownload  跳过联网下载，仅用 data/seed 内置种子词库（离线可用）
 #   -RebuildLexicon       强制重新编译二进制词库
@@ -18,7 +18,7 @@
 # 没有装时会跳过并提示，zip 照常生成。
 
 param(
-    [string]$Version = "0.2.0",
+    [string]$Version = "0.2.52",
     [string]$TargetDir = "C:\rust-build\rust-ai-pinyin-ime-dist",
     [switch]$SkipLexiconDownload,
     [switch]$RebuildLexicon,
@@ -126,11 +126,28 @@ try {
     Write-Step "编译进程内 Nova Windows 垫片"
     & (Join-Path $PSScriptRoot "build_windows_nova_shim.ps1") -OutDir @($Bin)
     if (-not (Test-Path (Join-Path $Bin "ime_llm_shim.dll"))) { throw "Nova 垫片 DLL 未生成" }
-    # tree_lm 垫片为可选项：需要本机有星语 nova-lm 源码；缺失时不阻断 llama.cpp 安装包。
+    # tree_lm 垫片为可选项：缺失时不阻断 llama.cpp 安装包，但要明确告诉用户是否复用了旧产物。
+    $treeShim = Join-Path $Bin "nova_tree_shim.dll"
     try {
         & (Join-Path $PSScriptRoot "build_nova_tree_shim.ps1") -OutDir @($Bin)
     } catch {
-        Write-Warning "跳过 tree_lm 垫片（完整 156 张量模型支持）：$_"
+        $reason = "$_"
+        Write-Warning "跳过 tree_lm 垫片：$reason"
+        if (-not (Test-Path $treeShim)) {
+            Write-Warning "构建目录没有 nova_tree_shim.dll，本次安装包将缺少完整 GPT 支持（只有 llama/HTTP 回退）。请按 deps\README.md 准备依赖后重跑。"
+        } else {
+            $dllTime = (Get-Item $treeShim).LastWriteTime
+            $newestSrc = @(
+                (Join-Path $RootDir "crates\ime-llm\shim\nova_tree_shim.cpp"),
+                (Join-Path $RootDir "crates\ime-llm\shim\nova_tree_shim.def")
+            ) | Where-Object { Test-Path $_ } | ForEach-Object { (Get-Item $_).LastWriteTime } |
+                Sort-Object -Descending | Select-Object -First 1
+            if ($dllTime -lt $newestSrc) {
+                Write-Warning "现有 nova_tree_shim.dll（$dllTime）早于垫片源码（$newestSrc），复用会带上过期垫片。"
+                throw "tree_lm 垫片无法重新编译且已有产物过期，已中止打包。"
+            }
+            Write-Warning "复用已有 nova_tree_shim.dll（$dllTime）；垫片源码未变，本次可接受。"
+        }
     }
 
     # ---------- 3. 组装 ----------

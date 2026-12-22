@@ -247,10 +247,16 @@ fn load_api(model_path: &Path) -> Result<TreeApi, String> {
 
     let mut last = String::new();
     for path in shim_candidates(model_path) {
-        let lib = unsafe { Library::new(&path) }.map_err(|e| {
-            last = format!("{}: {e}", path.display());
-            last.clone()
-        })?;
+        // dlopen 失败只是"这个候选路径不对"，必须继续试下一个（例如模型目录没有 shim、
+        // 但 LOCALAPPDATA/local_llm 有）；早期版本在这里用 `?` 直接返回，导致第一个候选
+        // 不存在时整个加载失败，评测工具 / 非常规安装目录会踩到。
+        let lib = match unsafe { Library::new(&path) } {
+            Ok(lib) => lib,
+            Err(e) => {
+                last = format!("{}: {e}", path.display());
+                continue;
+            }
+        };
         match build_api(&lib, None) {
             Ok(mut api) => {
                 api._lib = Some(lib); // 持有句柄，防止符号函数指针悬空

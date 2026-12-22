@@ -3,7 +3,7 @@
 ; 编译：
 ;   1. 安装 Inno Setup 6：winget install JRSoftware.InnoSetup
 ;   2. 在仓库根目录运行 scripts\build_installer.ps1（会自动调用 ISCC）
-;   或直接：ISCC.exe /DMyAppVersion=0.2.5 scripts\installer.iss
+;   或直接：ISCC.exe /DMyAppVersion=0.2.52 scripts\installer.iss
 ;
 ; 与旧的「拷贝文件 + .cmd 卸载脚本」方式的区别：
 ;   - 装到 Program Files（{autopf}），需要管理员权限
@@ -24,7 +24,7 @@
 #define MyTipDir "RustAIPinyin"
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.13"
+  #define MyAppVersion "0.2.52"
 #endif
 
 ; build_installer.ps1 会把组装好的目录绝对路径传进来

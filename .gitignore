@@ -17,6 +17,10 @@
 # 第三方源码与构建产物（llama.cpp 静态库由 scripts/build_llama.sh 生成）
 /third_party/
 
+# 本机外部 C++ 依赖（布局见 deps/README.md，不入版本库）
+/deps/ggml/
+/deps/nova-lm/
+
 # Nova gguf 模型（GPL-3.0，不进版本库，CI 从星语 release 下载校验后内置）
 /.cache/nova-models/
 /platforms/ios/Resources/nova-1-lite.gguf
@@ -24,6 +28,8 @@
 /platforms/ios/Resources/*.gguf.part
 # Nova 评测临时输出
 /nova_eval_tree_out.tsv
+# 星语同题对比运行时产物（回放输出、日志、评分、干净用户目录副本）
+/data/eval/compare/
 
 # 体积较大的词库：原始词表由 scripts/sync_open_lexicons.ps1 下载，二进制词库由 lexicon-builder 生成
 /data/raw/

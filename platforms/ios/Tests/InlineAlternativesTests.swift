@@ -1,6 +1,7 @@
 import XCTest
 
-/// 短词常显备选的显示条件与宽度：只给 1-4 字、且备选 2-3 个时展开，避免长候选挤爆候选栏。
+/// 短词常显备选的显示条件与宽度：经典候选栏仍只给 1-4 字、备选 2-3 个时展开；
+/// 星语整句模式放宽为有备选即内联，按词长封顶（备选 9 / 7 / 4 / 3 个）。
 final class InlineAlternativesTests: XCTestCase {
     private func candidate(_ text: String) -> IMECandidate {
         IMECandidate(text: text, preedit: text, consumedLen: text.count, tag: "", aiBoosted: false)
@@ -70,20 +71,29 @@ final class InlineAlternativesTests: XCTestCase {
                                  uncertain: false, alternatives: alts)
     }
 
-    func testNovaShortBlockWithTwoOrThreeAlternativesShowsInline() {
-        // 单字 / 2 / 3 / 4 字词，备选 2-3 个，且整句只有一个词块 → 内联常显
-        XCTAssertTrue(NovaChipMetrics.showsInlineAlternatives(block: block("的", altCount: 2), blockCount: 1))
-        XCTAssertTrue(NovaChipMetrics.showsInlineAlternatives(block: block("你好", altCount: 3), blockCount: 1))
-        XCTAssertTrue(NovaChipMetrics.showsInlineAlternatives(block: block("房地产", altCount: 2), blockCount: 1))
+    func testNovaShortBlockWithAlternativesShowsInline() {
+        // 单字 / 2 / 3 / 4 字词：整句只有一个词块、至少 1 个备选即内联常显
+        XCTAssertTrue(NovaChipMetrics.showsInlineAlternatives(block: block("的", altCount: 1), blockCount: 1))
+        XCTAssertTrue(NovaChipMetrics.showsInlineAlternatives(block: block("你好", altCount: 1), blockCount: 1))
+        XCTAssertTrue(NovaChipMetrics.showsInlineAlternatives(block: block("房地产", altCount: 4), blockCount: 1))
         XCTAssertTrue(NovaChipMetrics.showsInlineAlternatives(block: block("春暖花开", altCount: 3), blockCount: 1))
     }
 
-    func testNovaInlineRejectsMultiBlockLongAndSparseDense() {
+    func testNovaInlineRejectsMultiBlockLongAndNoAlternatives() {
         // 多词块整句不内联（点词块展开浮层）
         XCTAssertFalse(NovaChipMetrics.showsInlineAlternatives(block: block("的", altCount: 2), blockCount: 2))
-        // 5 字以上、备选 1 个或 4 个都不内联
+        // 5 字以上、没有备选都不内联
         XCTAssertFalse(NovaChipMetrics.showsInlineAlternatives(block: block("五个字的词组", altCount: 2), blockCount: 1))
-        XCTAssertFalse(NovaChipMetrics.showsInlineAlternatives(block: block("的", altCount: 1), blockCount: 1))
-        XCTAssertFalse(NovaChipMetrics.showsInlineAlternatives(block: block("的", altCount: 4), blockCount: 1))
+        XCTAssertFalse(NovaChipMetrics.showsInlineAlternatives(block: block("的", altCount: 0), blockCount: 1))
+    }
+
+    func testNovaInlineAlternativeLimitByTextLength() {
+        // 首选 + 备选合计 10 / 8 / 5 / 4 个 → 备选上限 9 / 7 / 4 / 3 个
+        XCTAssertEqual(NovaChipMetrics.inlineAlternativeLimit(forTextLength: 1), 9)
+        XCTAssertEqual(NovaChipMetrics.inlineAlternativeLimit(forTextLength: 2), 7)
+        XCTAssertEqual(NovaChipMetrics.inlineAlternativeLimit(forTextLength: 3), 4)
+        XCTAssertEqual(NovaChipMetrics.inlineAlternativeLimit(forTextLength: 4), 3)
+        XCTAssertEqual(NovaChipMetrics.inlineAlternativeLimit(forTextLength: 0), 0)
+        XCTAssertEqual(NovaChipMetrics.inlineAlternativeLimit(forTextLength: 5), 0)
     }
 }

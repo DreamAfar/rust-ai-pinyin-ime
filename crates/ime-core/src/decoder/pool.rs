@@ -15,6 +15,52 @@ use ime_lexicon::CompiledLexicon;
 use std::collections::HashSet;
 use std::rc::Rc;
 
+/// 取词库条目的原始词频权重（未经多音节长度折扣），用于比较「长尾整词」与「高频词组合」。
+fn word_raw_weight(lexicon: &CompiledLexicon, text: &str, code_key: &str) -> Option<f64> {
+    let key = code_key.trim_matches('\'');
+    let syl_count = key.split('\'').count();
+    for id in lexicon.syllable_trie().exact_lookup(key).iter() {
+        let entry = lexicon.entry(id);
+        if entry.text() == text && entry.syllable_count() as usize == syl_count {
+            return Some(entry.raw_weight());
+        }
+    }
+    None
+}
+
+/// 高频二字词 + 动态助词（退款 + 了）组合出的完整候选，
+/// 若整串恰好有一个词库长尾整词（忒宽了，原始词频远低于该二字词），给组合一个温和加成，
+/// 避免长度折扣后的长尾整词靠单段优势压过明显更常用的写法。
+/// 只覆盖动态助词「了/着/过」：语气词「吧/呢/吗」结尾的组合（付了吧、夏侯吧）
+/// 本身就不该靠这条规则压过整词，会误伤既有的语法/专名回归。
+fn common_word_particle_bonus(
+    lexicon: &CompiledLexicon,
+    edges: &[Rc<LatticeEdge>],
+    whole_word_weight: Option<f64>,
+) -> f32 {
+    let Some(whole_weight) = whole_word_weight else {
+        return 0.0;
+    };
+    if edges.len() != 2 {
+        return 0.0;
+    }
+    let head = &edges[0];
+    let tail = &edges[1];
+    if head.is_fuzzy
+        || tail.is_fuzzy
+        || head.kind != EdgeKind::ChineseWord
+        || head.text.chars().count() != 2
+        || tail.text.chars().count() != 1
+        || !matches!(tail.text.as_str(), "了" | "着" | "过")
+    {
+        return 0.0;
+    }
+    match word_raw_weight(lexicon, &head.text, &head.code_key) {
+        Some(w) if w > whole_weight * 3.0 => 6.0,
+        _ => 0.0,
+    }
+}
+
 /// 收集到达句尾 N 的完整整句/整词候选路径并应用句尾支撑调整
 pub(super) fn collect_full_candidates(
     ctx: &DecodeContext<'_>,
@@ -40,6 +86,20 @@ pub(super) fn collect_full_candidates(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     let best_full_cost = full_states.first().map(|s| s.cost).unwrap_or(0.0);
+    // 整串单段词库词的原始词频：仅当它远低于多段组合里的首词时才给组合加成。
+    let whole_word_weight = full_states
+        .iter()
+        .find(|s| {
+            s.cost <= best_full_cost + 0.1
+                && s.edges.iter().filter(|e| !e.text.is_empty()).count() == 1
+                && s.edges.iter().any(|e| e.start == 0 && e.end == n)
+        })
+        .and_then(|s| {
+            s.edges
+                .iter()
+                .find(|e| !e.text.is_empty())
+                .and_then(|e| word_raw_weight(lexicon, &e.text, &e.code_key))
+        });
     let max_multi_seg_built = if is_t9 { 112usize } else { 80usize };
     let cost_window = if is_t9 { 15.5f32 } else { 14.0f32 };
     // T9 模式下，句尾 `full_states` 在应用 `clause_end_support` 前可能被少数高频读音的变体填满前 96 席；
@@ -77,7 +137,6 @@ pub(super) fn collect_full_candidates(
     }
     let mut multi_seg_built = 0usize;
     let active_context = ctx.active_context;
-    let mut end_adjusted = false;
 
     for st in full_states {
         let is_single_edge = st.edges.iter().filter(|e| !e.text.is_empty()).count() <= 1;
@@ -213,13 +272,17 @@ pub(super) fn collect_full_candidates(
         } else {
             (0.0, 0.0)
         };
-        end_adjusted |= relief > 0.0;
         let reading_penalty: f32 = non_empty_edges
             .iter()
             .filter(|e| !e.is_fuzzy)
             .map(|e| reading_emission_penalty(lexicon, &e.text, &e.code_key))
             .sum();
-        let cost = st.cost - relief;
+        let particle_bonus = if is_single_edge {
+            0.0
+        } else {
+            common_word_particle_bonus(lexicon, &effective_edges, whole_word_weight)
+        };
+        let cost = st.cost - relief - particle_bonus;
         candidates.push(Candidate {
             text: formatted,
             preedit,
@@ -238,9 +301,8 @@ pub(super) fn collect_full_candidates(
         });
     }
 
-    if end_adjusted {
-        candidates.sort_by(|a, b| a.l1_cost.total_cmp(&b.l1_cost));
-    }
+    // 组合加成可能改写相对次序，必须无条件按最终代价重排。
+    candidates.sort_by(|a, b| a.l1_cost.total_cmp(&b.l1_cost));
 
 
     (candidates, seen_surface)
@@ -1437,7 +1499,10 @@ pub(super) fn append_prefix_and_fallback_candidates(
         && word_edges
             .iter()
             .any(|e| !e.is_fuzzy && e.end < n && e.syllable_count < best_unpinned_syl_cnt);
+    // 双拼模式不延后整词：双拼整词按键数少（如小鹤 `bwzj` = 被赞），把完整整词压到首音节单字后面
+    // 会让 2 键前缀单字（被/备/北…）反超覆盖整串的整词，违背「整串整词优先于前缀单字」。
     let deferred_beam_full: Vec<Candidate> = if has_full_pinyin_at_start
+        && lattice.shuangpin == crate::pinyin::ShuangpinScheme::None
         && !has_strict_prefix_words
         && !char_edges.is_empty()
         && candidates.len() > 3
