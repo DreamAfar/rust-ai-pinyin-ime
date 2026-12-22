@@ -42,24 +42,34 @@ enum NovaChipMetrics {
         return max(minimum, ceil(max(textWidth, shareWidth)) + horizontalPadding)
     }
 
-    /// 星语整句模式下短词内联备选的显示条件：整句只有一个词块、1-4 字、至少 1 个备选即内联。
+    /// 星语整句模式下短词内联备选的显示条件：整句只有一个词块、1-4 字、该词长合计数量 > 1、至少 1 个备选即内联。
     /// 注意：经典候选栏 `CandidateCell.showsInlineAlternatives` 仍保持「2-3 个备选」口径，两者不再共用条件。
-    static func showsInlineAlternatives(block: IMECandidateBlock, blockCount: Int) -> Bool {
+    static func showsInlineAlternatives(block: IMECandidateBlock, blockCount: Int,
+                                        settings: IMESettings = IMESettings()) -> Bool {
         guard blockCount == 1 else { return false }
-        return inlineAlternativeLimit(forTextLength: block.text.count) > 0
+        return inlineAlternativeLimit(forTextLength: block.text.count, settings: settings) > 0
             && !block.alternatives.isEmpty
     }
 
-    /// 星语整句模式内联常显的备选上限（不含首选）：单字 9、双字 7、三字 4、四字 3。
-    /// 对应「首选 + 备选」合计 10 / 8 / 5 / 4 个；其它长度返回 0（不内联）。
-    static func inlineAlternativeLimit(forTextLength count: Int) -> Int {
+    /// 星语整句模式某词长的内联显示合计数量（首选 + 备选，默认单字 8 / 双字 7 / 三字 5 / 四字 4），
+    /// 可在快捷设置「内联数量」页调节；其它长度返回 0（不内联）。
+    static func inlineAlternativeTotal(forTextLength count: Int,
+                                       settings: IMESettings = IMESettings()) -> Int {
         switch count {
-        case 1: return 9
-        case 2: return 7
-        case 3: return 4
-        case 4: return 3
+        case 1: return settings.novaInlineSingleTotal
+        case 2: return settings.novaInlineDoubleTotal
+        case 3: return settings.novaInlineTripleTotal
+        case 4: return settings.novaInlineQuadTotal
         default: return 0
         }
+    }
+
+    /// 星语整句模式内联常显的备选上限（不含首选）= 合计数量 - 1。
+    /// 合计设为 1 时上限为 0（该词长不内联）；其它长度返回 0（不内联）。
+    static func inlineAlternativeLimit(forTextLength count: Int,
+                                       settings: IMESettings = IMESettings()) -> Int {
+        let total = inlineAlternativeTotal(forTextLength: count, settings: settings)
+        return max(0, total - 1)
     }
 }
 
@@ -149,7 +159,9 @@ private final class NovaChip: UIControl {
         }
         // 饱和底色不需要描边；focus 用同色边避免毛边
         layer.borderColor = backgroundColor?.cgColor
-        accessibilityLabel = "\(block.text)，置信度 \(novaPercent(block.confidence))"
+        accessibilityLabel = showsShare
+            ? "\(block.text)，置信度 \(novaPercent(block.confidence))"
+            : block.text
         setNeedsLayout()
     }
 
@@ -164,10 +176,13 @@ private final class NovaChip: UIControl {
     override func layoutSubviews() {
         super.layoutSubviews()
         let h = bounds.height
-        let showShare = showsShare && h >= 30
+        // 百分比区域高度跟着 share 字号走：基准 10pt 时约 13pt，字号放大后不裁切
+        let shareHeight = ceil(shareLabel.font.lineHeight) + 1
+        let textHeight = ceil(textLabel.font.lineHeight)
+        let showShare = showsShare && h >= textHeight + shareHeight
         textLabel.frame = CGRect(x: 3, y: showShare ? 1 : 0, width: bounds.width - 6,
-                                 height: showShare ? h - 13 : h)
-        shareLabel.frame = CGRect(x: 3, y: h - 13, width: bounds.width - 6, height: 12)
+                                 height: showShare ? h - shareHeight : h)
+        shareLabel.frame = CGRect(x: 3, y: h - shareHeight, width: bounds.width - 6, height: shareHeight - 1)
         shareLabel.isHidden = !showShare
     }
 }
@@ -187,6 +202,8 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
     private var localCandidateTexts: [String]?
     private var landscape = false
     private var fontScale: CGFloat = 1
+    /// 是否显示模型概率（置信度百分比），由设置 `showCandidateProbability` 控制
+    private var showsConfidence = true
     private var openedBlock: Int?
     /// 音节 ↔ 词块映射：词块宽度按覆盖的音节 chip 宽度对齐
     private var alignment = NovaBlockAlignment(blocks: [], syllableCount: 0)
@@ -202,13 +219,26 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
     /// 候选栏被用户横向拖动时通知控制器，同步编码行的滚动位置
     var onScroll: ((CGFloat) -> Void)?
     private var isSyncingOffset = false
+    /// 内容/列宽变化后需要重新计算滚动位置（长整句自动跟到末尾、焦点块居中）
+    private var pendingAutoFollow = false
+    private var hasLaidOut = false
 
     /// 由控制器把编码行的滚动位置同步过来，不反向再打回候选栏
     func setScrollOffset(_ x: CGFloat) {
         guard !isSyncingOffset else { return }
+        // 点音节改字时面板画的是该音节的候选表，与整句音节栅格无关，不跟随编码行滚动
+        guard localCandidateTexts == nil else { return }
         isSyncingOffset = true
         scroll.contentOffset.x = x
         isSyncingOffset = false
+    }
+
+    /// 程序设置滚动位置；`notify` 为 true 时把新位置同步给编码行（自动跟随/焦点滚动用）
+    private func applyScrollOffset(_ x: CGFloat, notify: Bool) {
+        isSyncingOffset = true
+        scroll.contentOffset.x = x
+        isSyncingOffset = false
+        if notify { onScroll?(x) }
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
@@ -239,9 +269,21 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    /// 候选词字号设置（竖屏 pt，基准 20）→ 星语词块比例：星语基准 17pt 按同比例缩放
+    static func fontScale(forCandidateFontSize size: Int) -> CGFloat {
+        CGFloat(size) / CGFloat(IMESettings.defaultCandidateFontSize)
+    }
+
     func setFontScale(_ scale: CGFloat) {
         guard scale != fontScale else { return }
         fontScale = scale
+        setNeedsLayout()
+    }
+
+    /// 候选概率显示开关：关掉后词块与备选只留文字、不再为百分比留宽
+    func setShowsConfidence(_ shows: Bool) {
+        guard shows != showsConfidence else { return }
+        showsConfidence = shows
         setNeedsLayout()
     }
 
@@ -256,6 +298,10 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
             || syllableWidths != newWidths
             || inlineAlternatives != inlineAlts
             || (previewBlock != nil && previewBlock != openedBlock)
+        // 整句内容变化（打字、换候选、旋转等）时重新跟随滚动；仅展开/收起某个词块的备选
+        // （openedBlock 单独变化）或编码列宽微调时保持当前滚动位置，不打断用户。
+        let follow = localCandidateTexts != nil || blocks != newBlocks || landscape != newLandscape
+            || inlineAlternatives != inlineAlts
         localCandidateTexts = nil
         blocks = newBlocks
         landscape = newLandscape
@@ -267,6 +313,7 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
             previewBlock = nil
             previewText = nil
         }
+        if follow { pendingAutoFollow = true }
         if changed { setNeedsLayout() }
     }
 
@@ -283,7 +330,10 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
         previewBlock = nil
         previewText = nil
         inlineAlternatives = []
-        if changed { setNeedsLayout() }
+        if changed {
+            pendingAutoFollow = true
+            setNeedsLayout()
+        }
     }
 
     /// 扇形候选态滑格预览：把某个词块临时显示成备选文字（只改显示，不落库）；nil 还原
@@ -308,9 +358,9 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
         layoutIfNeeded()
         let frame = chips[index].frame
         let visible = scroll.bounds.width
+        let maxOffset = max(0, scroll.contentSize.width - visible)
         let target = frame.midX - visible / 2
-        scroll.contentOffset.x = max(0, min(target,
-                                            max(0, scroll.contentSize.width - visible)))
+        applyScrollOffset(max(0, min(target, maxOffset)), notify: true)
     }
 
     func ensureVisibleBlock(forSyllable syllable: Int) {
@@ -346,11 +396,14 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
         let rowHeight = max(1, bounds.height - 4)
         let fontSize: CGFloat = landscape ? 15 : 17
         let font = UIFont.systemFont(ofSize: fontSize * fontScale, weight: .medium)
-        let shareFont = UIFont.monospacedDigitSystemFont(ofSize: landscape ? 9 : 10, weight: .regular)
+        let shareBase: CGFloat = landscape ? 9 : 10
+        let shareFont = UIFont.monospacedDigitSystemFont(ofSize: shareBase * fontScale, weight: .regular)
         // 短词内联备选时隐藏百分比（截图里首选"测试"只有文字），并走紧凑布局：
         // 备选按钮不对应任何音节，不能参与栅格对齐，否则编码行会被撑乱；短词一屏放得下。
-        let shareVisible = localCandidateTexts == nil && !inlineActive
-        let alignedMode = shareVisible && !syllableWidths.isEmpty
+        // 概率显示开关只影响百分比本身，不改变整句词块与编码行的栅格对齐。
+        let blockMode = localCandidateTexts == nil && !inlineActive
+        let shareVisible = showsConfidence && blockMode
+        let alignedMode = blockMode && !syllableWidths.isEmpty
         // 有音节宽度数据时整行按音节栅格对齐。关键：候选词宽度以「能显示下文字 + 百分比」为准，
         // 音节栅格反向补足到同样宽度——不能反过来把词块压成编码字母宽（双拼单音节仅约 25pt，
         // 汉字加百分比放不下，会被截成 ced... / …）。全拼字母多、双拼字母少，都由这个下限兜住。
@@ -431,7 +484,8 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
                 button.layer.cornerRadius = 6
                 button.layer.cornerCurve = .continuous
                 button.accessibilityLabel = "备选 \(i + 1)：\(alt.text)"
-                let w = max(40, ceil((alt.text as NSString).size(withAttributes: [.font: font]).width) + 20)
+                let minWidth = ceil(40 * fontScale)
+                let w = max(minWidth, ceil((alt.text as NSString).size(withAttributes: [.font: font]).width) + 20)
                 button.frame = CGRect(x: x, y: 2, width: w, height: rowHeight)
                 x += w + 3
             }
@@ -439,8 +493,43 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
             inlineSeparator.isHidden = true
             for button in inlineAltButtons { button.isHidden = true }
         }
-        scroll.contentSize = CGSize(width: max(scroll.bounds.width, x + 5),
+        // 与编码行末尾留白一致（8pt），两行滚到末尾时偏移完全相同，列对齐不会错开
+        scroll.contentSize = CGSize(width: max(scroll.bounds.width, x + 8),
                                     height: scroll.bounds.height)
+
+        // 滚动跟随：长整句超出屏幕时自动往左滚到末尾，让最后一批候选词块始终可见；
+        // 局部候选表 / 短词内联备选保持从最左侧开始显示（首选不被挤出屏幕）；
+        // 有焦点词块时让它居中，与编码行跟随焦点音节保持同一偏移。
+        // 首次布局也按当前内容摆到正确位置（初始即长句时直接显示末尾）
+        if !hasLaidOut {
+            hasLaidOut = true
+            pendingAutoFollow = true
+        }
+        let visible = scroll.bounds.width
+        let maxOffset = max(0, scroll.contentSize.width - visible)
+        let drivesStripScroll = blockMode
+        if pendingAutoFollow {
+            pendingAutoFollow = false
+            let focusIndex = blocks.firstIndex(where: { $0.focused }) ?? alignedFocusBlock
+            let target: CGFloat
+            if localCandidateTexts != nil || inlineActive {
+                target = 0
+            } else if openedBlock != nil {
+                // 备选浮层打开时保持用户点选时的位置，不抢滚动
+                target = scroll.contentOffset.x
+            } else if let focusIndex, chips.indices.contains(focusIndex),
+                      !chips[focusIndex].isHidden {
+                target = chips[focusIndex].frame.midX - visible / 2
+            } else {
+                target = maxOffset
+            }
+            applyScrollOffset(max(0, min(target, maxOffset)), notify: drivesStripScroll)
+        } else {
+            let clamped = max(0, min(scroll.contentOffset.x, maxOffset))
+            if clamped != scroll.contentOffset.x {
+                applyScrollOffset(clamped, notify: drivesStripScroll)
+            }
+        }
     }
 
     @objc private func inlineAltTapped(_ button: UIButton) {
@@ -488,6 +577,8 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
 private final class NovaChoiceButton: UIControl {
     let textLabel = UILabel()
     let shareLabel = UILabel()
+    /// 候选概率显示开关（关闭时隐藏百分比，只留文字）
+    var showsShare = true
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -515,24 +606,29 @@ private final class NovaChoiceButton: UIControl {
         shareLabel.textColor = fg.withAlphaComponent(0.8)
         backgroundColor = selected ? KeyboardTheme.novaFocusFill : KeyboardTheme.novaBlue
         layer.borderColor = backgroundColor?.cgColor
-        accessibilityLabel = "\(alternative.text)，置信度 \(novaPercent(alternative.confidence))"
+        accessibilityLabel = showsShare
+            ? "\(alternative.text)，置信度 \(novaPercent(alternative.confidence))"
+            : alternative.text
         setNeedsLayout()
     }
 
-    static func preferredWidth(for alternative: IMECandidateAlternative, font: UIFont, shareFont: UIFont) -> CGFloat {
+    static func preferredWidth(for alternative: IMECandidateAlternative, font: UIFont,
+                               shareFont: UIFont, showsShare: Bool = true) -> CGFloat {
         NovaChipMetrics.width(
             text: alternative.text,
-            share: novaPercent(alternative.confidence),
+            share: showsShare ? novaPercent(alternative.confidence) : "",
             font: font, shareFont: shareFont)
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         let h = bounds.height
-        let showShare = h >= 30
+        let shareHeight = ceil(shareLabel.font.lineHeight) + 1
+        let textHeight = ceil(textLabel.font.lineHeight)
+        let showShare = showsShare && h >= textHeight + shareHeight
         textLabel.frame = CGRect(x: 3, y: showShare ? 1 : 0, width: bounds.width - 6,
-                                 height: showShare ? h - 13 : h)
-        shareLabel.frame = CGRect(x: 3, y: h - 13, width: bounds.width - 6, height: 12)
+                                 height: showShare ? h - shareHeight : h)
+        shareLabel.frame = CGRect(x: 3, y: h - shareHeight, width: bounds.width - 6, height: shareHeight - 1)
         shareLabel.isHidden = !showShare
     }
 }
@@ -549,6 +645,8 @@ final class NovaChoiceOverlayView: UIView, UIScrollViewDelegate {
     private var highlightedIndex = 0
     private var landscape = false
     private var fontScale: CGFloat = 1
+    /// 候选概率显示开关（关闭后备选按钮隐藏百分比）
+    private var showsConfidence = true
 
     /// 候选行高度，由根视图同步；备选按钮只占这一行，不再铺满音节行 + 候选行。
     var rowHeight: CGFloat = 40 {
@@ -562,6 +660,12 @@ final class NovaChoiceOverlayView: UIView, UIScrollViewDelegate {
     func setFontScale(_ scale: CGFloat) {
         guard scale != fontScale else { return }
         fontScale = scale
+        setNeedsLayout()
+    }
+
+    func setShowsConfidence(_ shows: Bool) {
+        guard shows != showsConfidence else { return }
+        showsConfidence = shows
         setNeedsLayout()
     }
 
@@ -634,7 +738,8 @@ final class NovaChoiceOverlayView: UIView, UIScrollViewDelegate {
         }
         // 字号、内边距、间距全部对齐 NovaChip，保证一行能放下同样多的候选项。
         let font = UIFont.systemFont(ofSize: (landscape ? 15 : 17) * fontScale, weight: .medium)
-        let shareFont = UIFont.monospacedDigitSystemFont(ofSize: landscape ? 9 : 10, weight: .regular)
+        let shareBase: CGFloat = landscape ? 9 : 10
+        let shareFont = UIFont.monospacedDigitSystemFont(ofSize: shareBase * fontScale, weight: .regular)
         var x: CGFloat = 8
         for (i, button) in buttons.enumerated() {
             guard i < alternatives.count else {
@@ -642,9 +747,11 @@ final class NovaChoiceOverlayView: UIView, UIScrollViewDelegate {
                 continue
             }
             button.isHidden = false
+            button.showsShare = showsConfidence
             button.configure(alternatives[i], font: font, shareFont: shareFont,
                              selected: i == highlightedIndex)
-            let width = NovaChoiceButton.preferredWidth(for: alternatives[i], font: font, shareFont: shareFont)
+            let width = NovaChoiceButton.preferredWidth(
+                for: alternatives[i], font: font, shareFont: shareFont, showsShare: showsConfidence)
             button.frame = CGRect(x: x, y: buttonY, width: width, height: buttonHeight)
             x += width + 3
         }

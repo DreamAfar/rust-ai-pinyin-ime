@@ -354,8 +354,8 @@ final class AIPinyinInputController: IMKInputController {
             return apply(result: engine.handle(.backspace), client: client)
         case 117: // Forward Delete
             return apply(result: engine.handle(.deleteForward), client: client)
-        case 48: // Tab
-            return apply(result: engine.handle(.tab), client: client)
+        case 48: // Tab / Shift+Tab
+            return apply(result: engine.handle(hasShift ? .shiftTab : .tab), client: client)
         case 126: // Up
             return apply(result: engine.handle(.up), client: client)
         case 125: // Down

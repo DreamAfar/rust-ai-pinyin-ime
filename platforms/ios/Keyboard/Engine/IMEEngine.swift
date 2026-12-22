@@ -154,6 +154,9 @@ struct IMEView: Decodable, Equatable {
     var visibleCandidates: [IMECandidate] = []
     /// 与 visibleCandidates 一一对应的星语式词块；经典候选下每项为空数组
     var candidateBlocks: [[IMECandidateBlock]] = []
+    /// 星语整句短词内联备选完整池（单块短词、句尾总览态，不按浮层 6 个/页切片）；
+    /// 旧引擎可能缺省该字段，此时回退到首选词块自带的 alternatives。
+    var novaInlineAlts: [IMECandidateAlternative]?
     /// 当前页内的高亮下标
     var selectedCandidateIndex = 0
     /// 实时整句预览

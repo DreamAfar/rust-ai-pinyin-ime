@@ -345,11 +345,35 @@ struct IMESettings: Codable, Equatable {
         }
     }
 
+    /// 候选词字号可调范围（竖屏 pt）
+    static let candidateFontSizeRange = 16...24
+    /// 编码（音节栏）字号可调范围（竖屏 pt）
+    static let syllableFontSizeRange = 10...17
+    static let defaultCandidateFontSize = 20
+    static let defaultSyllableFontSize = 14
+    /// 星语整句短词内联显示数量（首选 + 备选合计）可调范围：1 表示只显示首选（该词长不内联）
+    static let novaInlineTotalRange = 1...10
+    static let defaultNovaInlineSingleTotal = 8
+    static let defaultNovaInlineDoubleTotal = 7
+    static let defaultNovaInlineTripleTotal = 5
+    static let defaultNovaInlineQuadTotal = 4
+
     var aiMode: AIMode = .apple
     /// 候选样式，默认经典候选栏
     var candidateStyle: CandidateStyle = .classic
+    /// 候选词字号（竖屏 pt，默认 20；经典候选基准 20pt，星语词块 17pt 按同比例缩放）
+    var candidateFontSize: Int = IMESettings.defaultCandidateFontSize
+    /// 编码（音节栏）字号（竖屏 pt，默认 14）
+    var syllableFontSize: Int = IMESettings.defaultSyllableFontSize
     /// 短词备选常显：1–4 字且候选/备选 2–3 个时用分隔符常显备选，点备选一次上屏
     var inlineAlternatives: Bool = true
+    /// 星语词块 / 备选是否显示模型概率（置信度百分比），默认开启
+    var showCandidateProbability: Bool = true
+    /// 星语整句短词内联显示数量（首选 + 备选合计）：单字 8 / 双字 7 / 三字 5 / 四字 4
+    var novaInlineSingleTotal: Int = IMESettings.defaultNovaInlineSingleTotal
+    var novaInlineDoubleTotal: Int = IMESettings.defaultNovaInlineDoubleTotal
+    var novaInlineTripleTotal: Int = IMESettings.defaultNovaInlineTripleTotal
+    var novaInlineQuadTotal: Int = IMESettings.defaultNovaInlineQuadTotal
     /// 选用的本地模型（ModelCatalog 里的 id）；nil 表示还没选
     var localModelID: String?
     /// 选用的星语 Nova 模型（NovaModel 里的 id）；nil 表示用默认 Lite
@@ -417,7 +441,18 @@ struct IMESettings: Codable, Equatable {
         let d = IMESettings()
         aiMode = c.value(.aiMode) ?? d.aiMode
         candidateStyle = c.value(.candidateStyle) ?? d.candidateStyle
+        candidateFontSize = Self.candidateFontSizeRange.clamped(c.value(.candidateFontSize) ?? d.candidateFontSize)
+        syllableFontSize = Self.syllableFontSizeRange.clamped(c.value(.syllableFontSize) ?? d.syllableFontSize)
         inlineAlternatives = c.value(.inlineAlternatives) ?? d.inlineAlternatives
+        showCandidateProbability = c.value(.showCandidateProbability) ?? d.showCandidateProbability
+        novaInlineSingleTotal = Self.novaInlineTotalRange.clamped(
+            c.value(.novaInlineSingleTotal) ?? d.novaInlineSingleTotal)
+        novaInlineDoubleTotal = Self.novaInlineTotalRange.clamped(
+            c.value(.novaInlineDoubleTotal) ?? d.novaInlineDoubleTotal)
+        novaInlineTripleTotal = Self.novaInlineTotalRange.clamped(
+            c.value(.novaInlineTripleTotal) ?? d.novaInlineTripleTotal)
+        novaInlineQuadTotal = Self.novaInlineTotalRange.clamped(
+            c.value(.novaInlineQuadTotal) ?? d.novaInlineQuadTotal)
         localModelID = c.value(.localModelID)
         novaModelID = c.value(.novaModelID)
         novaTreeCap = c.value(.novaTreeCap) ?? d.novaTreeCap
@@ -522,5 +557,12 @@ private extension KeyedDecodingContainer {
     /// 有这个键而且值读得懂就返回它，否则 nil（不抛错）
     func value<T: Decodable>(_ key: Key) -> T? {
         (try? decodeIfPresent(T.self, forKey: key)) ?? nil
+    }
+}
+
+extension ClosedRange where Bound == Int {
+    /// 把读到的值钳进合法范围（旧文件或手改坏值不至于让字号离谱）
+    func clamped(_ value: Int) -> Int {
+        Swift.min(upperBound, Swift.max(lowerBound, value))
     }
 }

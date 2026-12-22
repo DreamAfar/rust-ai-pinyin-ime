@@ -522,6 +522,12 @@ final class KeyboardViewController: UIInputViewController {
         hasLoadedSettings = true
         input.apply(settings)
         feedback.configure(settings: settings, hasFullAccess: hasFullAccess)
+        // 字号设置随设置一起生效：冷启动首帧就按已保存的字号算好顶部条与键盘高度
+        if isViewLoaded {
+            rootView.setFontSizes(candidate: settings.candidateFontSize,
+                                  encoding: settings.syllableFontSize)
+            rootView.setShowsCandidateProbability(settings.showCandidateProbability)
+        }
     }
 
     private func ensureSettingsLoaded() {
@@ -943,6 +949,11 @@ final class KeyboardViewController: UIInputViewController {
 
         // 候选样式由快捷设置切换：经典候选栏 / 星语整句词块行，两者同框不同时可见
         rootView.setCandidateStyle(settings.candidateStyle)
+        // 候选词 / 编码字号：下发到各候选视图，并按新字号重算顶部条与键盘高度
+        rootView.setFontSizes(candidate: settings.candidateFontSize,
+                              encoding: settings.syllableFontSize)
+        // 候选概率显示开关：控制星语词块与备选是否显示置信度百分比
+        rootView.setShowsCandidateProbability(settings.showCandidateProbability)
 
         rootView.isComposing = composing
         if composing {
@@ -1189,6 +1200,7 @@ final class KeyboardViewController: UIInputViewController {
         if expanded && !rootView.isSettingsExpanded {
             settingsOpenedAt = CACurrentMediaTime()
             rootView.settingsPanel.setLinksInteractive(false)
+            rootView.settingsPanel.resetToGrid()
             let generation = settingsOpenGeneration
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.panelTouchLockout) { [weak self] in
                 guard let self,
@@ -1197,6 +1209,7 @@ final class KeyboardViewController: UIInputViewController {
                 self.rootView.settingsPanel.setLinksInteractive(true)
             }
         } else if !expanded {
+            rootView.settingsPanelIfLoaded?.resetToGrid()
             rootView.settingsPanelIfLoaded?.setLinksInteractive(false)
         }
         rootView.isSettingsExpanded = expanded
@@ -2100,15 +2113,23 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
     }
 
     /// 星语整句模式下短词的内联备选：整句只有一个词块、1-4 字、至少 1 个备选就内联；
-    /// 显示数量按词长封顶（1 字 9、2 字 7、3 字 4、4 字 3 个备选，加首选即 10/8/5/4 个）。
-    /// 多词块整句仍需点词块展开，避免把整句挤成一屏。经典候选栏不走这里，口径不变。
+    /// 显示数量按词长封顶（合计默认单字 8、双字 7、三字 5、四字 4，即备选上限 7/6/4/3 个），
+    /// 可在快捷设置「内联数量」页按词长调节。多词块整句仍需点词块展开，避免把整句挤成一屏。
+    /// 备选优先取引擎给出的完整内联池 `novaInlineAlts`（浮层备选按 6 个/页切片，单字 7 个备选不够用）；
+    /// 旧引擎没有该字段时回退到首选词块自带的 alternatives。经典候选栏不走这里，口径不变。
     private func novaInlineAlternatives(for blocks: [IMECandidateBlock]) -> [IMECandidateAlternative] {
         guard settings.inlineAlternatives, let first = blocks.first,
-              NovaChipMetrics.showsInlineAlternatives(block: first, blockCount: blocks.count) else {
+              NovaChipMetrics.showsInlineAlternatives(block: first, blockCount: blocks.count,
+                                                      settings: settings) else {
             return []
         }
-        let limit = NovaChipMetrics.inlineAlternativeLimit(forTextLength: first.text.count)
-        return Array(first.alternatives.prefix(limit))
+        let limit = NovaChipMetrics.inlineAlternativeLimit(forTextLength: first.text.count,
+                                                           settings: settings)
+        guard limit > 0 else { return [] }
+        let pool = (input.view.novaInlineAlts?.isEmpty == false)
+            ? (input.view.novaInlineAlts ?? [])
+            : first.alternatives
+        return Array(pool.prefix(limit))
     }
 
     /// 音节 ↔ 词块对齐数据：音节 chip 的实际宽度 + 词块覆盖关系
@@ -2145,11 +2166,13 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
 
     /// 点短词内联备选：直接上屏该备选（和经典候选栏 didPickAlternative 同一路径）。
     /// 内联只在单块短词时出现，候选下标即首选整句下标 0。
+    /// 下标对应 `novaInlineAlternatives(for:)` 截断后的列表（可能来自完整内联池，超过词块自带的 6 个备选）。
     func novaPanel(_ panel: NovaCandidatePanelView, didPickInlineAlternative index: Int) {
         let blocks = novaBlocks()
-        guard blocks.count == 1, let block = blocks.first,
-              block.alternatives.indices.contains(index) else { return }
-        let alt = block.alternatives[index]
+        guard blocks.count == 1, let block = blocks.first else { return }
+        let inlineAlts = novaInlineAlternatives(for: blocks)
+        guard inlineAlts.indices.contains(index) else { return }
+        let alt = inlineAlts[index]
         guard let engineIndex = input.pager.engineIndex(at: 0) else { return }
         feedback.keyDown()
         input.pickNovaChoiceAndCommit(
@@ -2290,6 +2313,9 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
         case .inlineAlternatives:
             settings.inlineAlternatives.toggle()
             panelNotice = settings.inlineAlternatives ? "短词备选：常显" : "短词备选：关闭"
+        case .candidateProbability:
+            settings.showCandidateProbability.toggle()
+            panelNotice = settings.showCandidateProbability ? "候选概率：显示" : "候选概率：隐藏"
         case .syllablePinyin:
             settings.syllableDisplay = settings.syllableDisplay == .pinyin ? .keys : .pinyin
             panelNotice = settings.syllableDisplay == .pinyin
@@ -2424,6 +2450,75 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
         guard panelAcceptsTouches else { return }
         feedback.keyDown()
         enterSyncConfigMode()
+    }
+
+    // MARK: - 候选设置（候选词 / 编码字号）
+
+    func quickSettingsPanelDidOpenCandidateSettings(_ panel: QuickSettingsPanelView) {
+        guard panelAcceptsTouches else { return }
+        feedback.keyDown()
+    }
+
+    func quickSettingsPanelDidFinishCandidateSettings(_ panel: QuickSettingsPanelView) {
+        guard panelAcceptsTouches else { return }
+        feedback.keyDown()
+    }
+
+    /// 候选设置页里调字号：即时保存并刷新键盘（键盘整体向上长高，不压缩按键高度）
+    func quickSettingsPanel(_ panel: QuickSettingsPanelView,
+                            didChangeCandidateFontSize candidateFontSize: Int,
+                            syllableFontSize: Int) {
+        panelNotice = nil
+        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        let candidate = IMESettings.candidateFontSizeRange.clamped(candidateFontSize)
+        let syllable = IMESettings.syllableFontSizeRange.clamped(syllableFontSize)
+        guard settings.candidateFontSize != candidate || settings.syllableFontSize != syllable else { return }
+        settings.candidateFontSize = candidate
+        settings.syllableFontSize = syllable
+        settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        markAutoSyncDirty()
+        input.apply(settings)
+        render()
+        rootView.updateHeight(landscape: rootView.landscape,
+                              unfolded: rootView.unfolded,
+                              width: view.bounds.width)
+    }
+
+    // MARK: - 星语内联显示数量
+
+    func quickSettingsPanelDidOpenNovaInlineSettings(_ panel: QuickSettingsPanelView) {
+        guard panelAcceptsTouches else { return }
+        feedback.keyDown()
+    }
+
+    func quickSettingsPanelDidFinishNovaInlineSettings(_ panel: QuickSettingsPanelView) {
+        guard panelAcceptsTouches else { return }
+        feedback.keyDown()
+    }
+
+    /// 星语内联数量页调整数量：即时保存；下次组字 render 即按新数量截断内联备选
+    func quickSettingsPanel(_ panel: QuickSettingsPanelView,
+                            didChangeNovaInlineSingle single: Int,
+                            double: Int,
+                            triple: Int,
+                            quad: Int) {
+        panelNotice = nil
+        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        let range = IMESettings.novaInlineTotalRange
+        let s = range.clamped(single)
+        let d = range.clamped(double)
+        let t = range.clamped(triple)
+        let q = range.clamped(quad)
+        guard settings.novaInlineSingleTotal != s || settings.novaInlineDoubleTotal != d
+                || settings.novaInlineTripleTotal != t || settings.novaInlineQuadTotal != q else { return }
+        settings.novaInlineSingleTotal = s
+        settings.novaInlineDoubleTotal = d
+        settings.novaInlineTripleTotal = t
+        settings.novaInlineQuadTotal = q
+        settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        markAutoSyncDirty()
+        input.apply(settings)
+        render()
     }
 }
 

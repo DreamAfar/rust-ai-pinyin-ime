@@ -102,6 +102,9 @@ pub(crate) struct ViewOut<'a> {
     t9_syllables: &'a [T9SyllableOption],
     ai_semantic_hint: &'a str,
     ghost_text_preview: Option<&'a str>,
+    /// 星语整句短词内联备选完整池（未按浮层每页 6 个切片）；为空时不输出该字段。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    nova_inline_alts: Vec<BlockAlternativeOut<'a>>,
 }
 
 impl<'a> ViewOut<'a> {
@@ -130,6 +133,15 @@ impl<'a> ViewOut<'a> {
             t9_syllables: &vm.t9_syllables,
             ai_semantic_hint: &vm.ai_semantic_hint,
             ghost_text_preview: vm.ghost_text_preview.as_deref(),
+            nova_inline_alts: vm
+                .nova_inline_alts
+                .iter()
+                .map(|alt| BlockAlternativeOut {
+                    text: &alt.text,
+                    confidence: alt.confidence,
+                    from: alt.from,
+                })
+                .collect(),
         }
     }
 }

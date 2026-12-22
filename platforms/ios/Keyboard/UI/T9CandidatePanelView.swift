@@ -28,6 +28,8 @@ final class T9CandidatePanelView: UIView, UICollectionViewDataSource, UICollecti
     private var content: Content = .idle(words: [])
     private var landscape = false
     private var requestedMore = false
+    /// 候选词字号设置（竖屏 pt，基准 20）
+    private var fontSize = IMESettings.defaultCandidateFontSize
     private var cellWidths: [CGFloat] = []
     private var packedWidth: CGFloat = 0
 
@@ -74,6 +76,15 @@ final class T9CandidatePanelView: UIView, UICollectionViewDataSource, UICollecti
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    /// 候选词字号变化：重新打包列宽并按新行高刷新
+    func setFontSize(_ size: Int) {
+        guard size != fontSize else { return }
+        fontSize = size
+        pack()
+        collectionView.reloadData()
+        layout.invalidateLayout()
     }
 
     func apply(_ newContent: Content, landscape newLandscape: Bool) {
@@ -129,9 +140,10 @@ final class T9CandidatePanelView: UIView, UICollectionViewDataSource, UICollecti
     }
 
     private var rowHeight: CGFloat {
+        let minHeight = max(36, ceil(1.8 * CGFloat(fontSize)))
         let h = collectionView.bounds.height
-        guard h > 0 else { return landscape ? 38 : 48 }
-        return max(36, floor(h / 4.0))
+        guard h > 0 else { return max(minHeight, landscape ? 38 : 48) }
+        return max(minHeight, floor(h / 4.0))
     }
 
     private func pack() {
@@ -146,12 +158,15 @@ final class T9CandidatePanelView: UIView, UICollectionViewDataSource, UICollecti
         let needed: [CGFloat]
         switch content {
         case .idle(let words):
-            let font = UIFont.systemFont(ofSize: landscape ? 15 : 17, weight: .regular)
+            let base: CGFloat = landscape ? 15 : 17
+            let font = UIFont.systemFont(ofSize: CGFloat(fontSize) * base / 20, weight: .regular)
             needed = words.map { word in
                 ceil((word as NSString).size(withAttributes: [.font: font]).width) + 18
             }
         case .composing(let candidates, _, _):
-            needed = candidates.map { CandidateCell.width(for: $0, isFirst: true, landscape: landscape) }
+            needed = candidates.map {
+                CandidateCell.width(for: $0, isFirst: true, landscape: landscape, fontSize: fontSize)
+            }
         }
         let spans = GridPacking.spans(neededWidths: needed, unit: unit, columns: cols)
         cellWidths = spans.map { floor(CGFloat($0) * unit) }
@@ -176,11 +191,12 @@ final class T9CandidatePanelView: UIView, UICollectionViewDataSource, UICollecti
             switch content {
             case .idle(let words):
                 if indexPath.item < words.count {
-                    gridCell.configureWord(words[indexPath.item], landscape: landscape)
+                    gridCell.configureWord(words[indexPath.item], landscape: landscape, fontSize: fontSize)
                 }
             case .composing(let candidates, _, _):
                 if indexPath.item < candidates.count {
-                    gridCell.configure(candidates[indexPath.item], isFirst: indexPath.item == 0, landscape: landscape)
+                    gridCell.configure(candidates[indexPath.item], isFirst: indexPath.item == 0,
+                                       landscape: landscape, fontSize: fontSize)
                 }
             }
         }

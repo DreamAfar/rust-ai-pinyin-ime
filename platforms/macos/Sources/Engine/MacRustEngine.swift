@@ -199,6 +199,7 @@ final class MacRustEngine {
             case .deleteForward: return (Int32(IME_KEY_DELETE), 0)
             case .escape: return (Int32(IME_KEY_ESCAPE), 0)
             case .tab: return (Int32(IME_KEY_TAB), 0)
+            case .shiftTab: return (Int32(IME_KEY_SHIFT_TAB), 0)
             case .toggleEnglish: return (Int32(IME_KEY_TOGGLE_ENGLISH), 0)
             case .pageUp: return (Int32(IME_KEY_PAGE_UP), 0)
             case .pageDown: return (Int32(IME_KEY_PAGE_DOWN), 0)

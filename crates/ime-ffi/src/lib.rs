@@ -86,6 +86,7 @@ pub const IME_KEY_HOME: i32 = 15;
 pub const IME_KEY_END: i32 = 16;
 pub const IME_KEY_CURSOR_RIGHT_CHAR: i32 = 17;
 pub const IME_KEY_SPACE_SELECTED: i32 = 18;
+pub const IME_KEY_SHIFT_TAB: i32 = 19;
 
 /// 触屏键盘的候选栏可以横向滚动，一页多给一些
 pub const DEFAULT_PAGE_SIZE: usize = 30;
@@ -562,6 +563,7 @@ impl ImeEngine {
             }
             IME_KEY_DELETE => session.process_key(VirtualKey::Delete),
             IME_KEY_TAB => session.process_key(VirtualKey::Tab),
+            IME_KEY_SHIFT_TAB => session.process_key(VirtualKey::ShiftTab),
             IME_KEY_HOME => Self::move_cursor(&mut session, VirtualKey::Home),
             IME_KEY_END => Self::move_cursor(&mut session, VirtualKey::End),
             IME_KEY_CURSOR_RIGHT_CHAR => Self::move_cursor(&mut session, VirtualKey::Right),

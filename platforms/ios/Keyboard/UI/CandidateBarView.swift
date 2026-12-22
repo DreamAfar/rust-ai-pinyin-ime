@@ -32,6 +32,8 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
     private var hasMore = false
     private var landscape = false
     private var requestedMore = false
+    /// 候选词字号设置（竖屏 pt，基准 20）
+    private var fontSize = IMESettings.defaultCandidateFontSize
 
     /// 长按候选后弹出的「删除」确认按钮（盖在候选栏下方）。系统词库词不弹。
     private let deleteButton = UIButton(type: .system)
@@ -96,6 +98,13 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
         summaryLabel.isHidden = !expanded
     }
 
+    /// 候选词字号变化：重算每格宽度并重排（字号已由根视图按设置钳制过）
+    func setFontSize(_ size: Int) {
+        guard size != fontSize else { return }
+        fontSize = size
+        layoutCells()
+    }
+
     /// 显示候选。列表没变就什么都不做；第一项变了（新输入）就滚回开头
     func show(_ newCandidates: [IMECandidate],
               alternatives newAlternatives: [[IMECandidateAlternative]] = [],
@@ -153,7 +162,8 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
             let isFirst = i == 0
             let alts = alternatives.indices.contains(i) ? alternatives[i] : []
             let width = CandidateCell.width(
-                for: candidates[i], isFirst: isFirst, landscape: landscape, alternatives: alts)
+                for: candidates[i], isFirst: isFirst, landscape: landscape, alternatives: alts,
+                fontSize: fontSize)
             cell.isHidden = false
             cell.configure(
                 candidates[i], index: i, isFirst: isFirst, landscape: landscape,
@@ -162,7 +172,8 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
                     guard let self else { return }
                     self.delegate?.candidateBar(
                         self, didPickAlternative: altIndex, forCandidate: i)
-                })
+                },
+                fontSize: fontSize)
             cell.frame = CGRect(x: x, y: 0, width: width, height: height)
             x += width
         }

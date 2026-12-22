@@ -15,6 +15,8 @@ final class CompositionStripView: UIView, UIScrollViewDelegate {
     private var model: CompositionModel?
     private var landscape = false
     private var prominent = false
+    /// 编码字号设置（竖屏 pt，默认 14）
+    private var fontSize = IMESettings.defaultSyllableFontSize
     private var alignedHighlight: Set<Int> = []
     /// 候选栏算好的音节栅格宽度：非空时用它替代字母自然宽，保证与词块行逐列对齐
     private var widthOverride: [CGFloat] = []
@@ -67,6 +69,15 @@ final class CompositionStripView: UIView, UIScrollViewDelegate {
         fatalError("init(coder:) has not been implemented")
     }
 
+    /// 编码字号变化：清掉旧的列宽覆盖并按新字号重排（列宽会重新回写给词块行）
+    func setFontSize(_ size: Int) {
+        guard size != fontSize else { return }
+        fontSize = size
+        widthOverride = []
+        layoutContent()
+        setNeedsLayout()
+    }
+
     func show(_ newModel: CompositionModel, landscape newLandscape: Bool, prominent newProminent: Bool = false) {
         let modelChanged = newModel != model
         guard modelChanged || newLandscape != landscape || newProminent != prominent else { return }
@@ -98,9 +109,10 @@ final class CompositionStripView: UIView, UIScrollViewDelegate {
         guard chips.indices.contains(index), !chips[index].isHidden else { return }
         let frame = chips[index].frame
         let visible = scrollView.bounds.width
-        let target = frame.midX - visible / 2
-        scrollView.contentOffset.x = max(0, min(target,
-                                                max(0, scrollView.contentSize.width - visible)))
+        let maxOffset = max(0, scrollView.contentSize.width - visible)
+        let target = max(0, min(frame.midX - visible / 2, maxOffset))
+        scrollView.contentOffset.x = target
+        onScroll?(target)
     }
 
     override func layoutSubviews() {
@@ -112,11 +124,17 @@ final class CompositionStripView: UIView, UIScrollViewDelegate {
         }
     }
 
-    private var font: UIFont {
+    /// 实际编码字号：竖屏直接用设置值，横屏沿用 0.85 比例；九宫格展开态保持原有放大比例
+    private var resolvedFontSize: CGFloat {
+        let base = CGFloat(fontSize)
         if prominent {
-            return .systemFont(ofSize: landscape ? 14 : 16.5, weight: .regular)
+            return base * (landscape ? 1.0 : 16.5 / 14.0)
         }
-        return .systemFont(ofSize: landscape ? 12 : 14, weight: .regular)
+        return base * (landscape ? 0.85 : 1.0)
+    }
+
+    private var font: UIFont {
+        .systemFont(ofSize: resolvedFontSize, weight: .regular)
     }
 
     private func layoutContent() {
@@ -132,7 +150,8 @@ final class CompositionStripView: UIView, UIScrollViewDelegate {
         var x: CGFloat = 8
         var focusFrame: CGRect?
         // 九宫格展开时音节条放大居中；普通模式保持与候选词块行等高，便于逐列对齐
-        let chipHeight = prominent ? min(32, max(1, height - 10)) : max(1, height - 2)
+        let prominentCap = ceil(resolvedFontSize * 1.9)
+        let chipHeight = prominent ? min(prominentCap, max(1, height - 10)) : max(1, height - 2)
         let chipY = prominent ? floor((height - chipHeight) / 2) : 1
         for (i, chip) in chips.enumerated() {
             guard i < syllables.count else {
@@ -174,7 +193,10 @@ final class CompositionStripView: UIView, UIScrollViewDelegate {
         // 让当前选中或正在句中改写的音节露出来；在句尾正常输入时停在末尾（刚打的字母处）
         let visible = scrollView.bounds.width
         let target = focusFrame.map { $0.midX - visible / 2 } ?? (x - visible + 8)
-        scrollView.contentOffset.x = max(0, min(target, max(0, contentWidth - visible)))
+        let offset = max(0, min(target, max(0, contentWidth - visible)))
+        scrollView.contentOffset.x = offset
+        // 程序滚动（新输入跟到末尾 / 焦点音节居中）同样同步给候选词块行，两行保持逐列对齐
+        onScroll?(offset)
     }
 
     @objc private func chipTapped(_ chip: SyllableChip) {

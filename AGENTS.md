@@ -66,12 +66,14 @@
   - 复用 `Keyboard/UI/SwipeRevealHelper.swift` 与 `RevealAction`，不要各面板各写一套；VoiceOver 自定义动作仍可直接执行（读屏本身已是两步）。
 - **短词常显备选**：候选为 1–4 字、且候选数/备选数为 2–3 时，候选栏一屏放得下，直接常显备选并用分隔符 `｜` 隔开；点备选一次上屏（`InputController.pickNovaChoiceAndCommit`）。首选文字用 `keyText`，分隔符号用 `secondaryText`，备选文字用 `keyText` 配浅色卡片底，和电脑端「正文主色、编号/背景灰」一致。快捷设置「短词备选」磁贴（`IMESettings.inlineAlternatives`，默认开）可整体关闭，关闭后回到原候选栏。
 - **星语词块宽度**：词块与备选按钮统一走 `NovaChipMetrics.width`，宽度由文字/百分比的实际宽度 + 左右各 5pt 决定，最小宽只用于防空文本塌缩。不要给单字再套一个大的最小宽度，否则单字会比两字词组显出明显更宽的左右留白。
-- **星语整句候选的短词备选**：候选样式为「星语整句」时，短词备选也走内联常显，但样式与经典候选栏不同，按 `NovaChipMetrics.showsInlineAlternatives(block:blockCount:)` 判定（整句只有一个词块、1–4 字、**至少 1 个备选**）；显示数量按词长封顶（`NovaChipMetrics.inlineAlternativeLimit`）：单字 9 个备选、双字 7 个、三字 4 个、四字 3 个，加首选即共 10 / 8 / 5 / 4 个。经典候选栏的 `CandidateCell.showsInlineAlternatives` 仍是「候选数/备选数 2–3」口径，不随星语放宽：
+- **星语整句候选的短词备选**：候选样式为「星语整句」时，短词备选也走内联常显，但样式与经典候选栏不同，按 `NovaChipMetrics.showsInlineAlternatives(block:blockCount:settings:)` 判定（整句只有一个词块、1–4 字、该词长合计数量 > 1、**至少 1 个备选**）；显示数量按词长可调（`IMESettings.novaInlineSingleTotal / novaInlineDoubleTotal / novaInlineTripleTotal / novaInlineQuadTotal`，默认首选 + 备选合计 8 / 7 / 5 / 4 个，即 `inlineAlternativeLimit` 备选上限 7 / 6 / 4 / 3；范围 `novaInlineTotalRange = 1...10`，设为 1 表示仅首选、该词长不内联），在快捷设置「内联数量」磁贴进入 `NovaInlineSettingsView` 子页面手动调节。引擎 `CandidateWindowViewModel.nova_inline_alts` 为单块短词额外提供未按页切片的完整内联池（浮层/焦点备选仍按 6 个/页切片），iOS 优先用它按设置数量截断，旧引擎或多词块时回退词块自带的 `alternatives`；点内联备选上屏（`didPickInlineAlternative`）按同一份截断后的列表取 `alt.from`，不能用词块自带的 6 个备选下标。经典候选栏的 `CandidateCell.showsInlineAlternatives` 仍是「候选数/备选数 2–3」口径，不随星语放宽：
   - 首选词块保留语义色（普通蓝底白字），内联时**隐藏百分比**（`shareVisible = false`），宽度只按文字算；
   - 首选与备选之间是 3pt 宽的**灰色竖条**（`novaShareText`，非全角字符）；
   - 备选是**灰底白字圆角块**（`novaAltFill` + `novaChipText`，cornerRadius 6），与首选同高、字号一致；点一下走 `novaPanel(_:didPickInlineAlternative:)` → `pickNovaChoiceAndCommit` 一次上屏；
   - 内联态退出音节栅格对齐（`alignedMode = false`），备选不参与编码行宽度回写；
   - **不要自动弹备选浮层**：旧实现短词自动 `openNovaAlternatives` 会盖住编码行、导致无法接着打字，已删除。浮层只在用户**手动点词块**时展开；收起/扇形菜单打断后要恢复内联备选（各处 `show(...)` 都要传 `inlineAlts`）。
+- **候选字号设置**：`IMESettings.candidateFontSize`（16–24pt，默认 20）与 `syllableFontSize`（10–17pt，默认 14）由快捷设置「候选设置」磁贴进入子页面调节（`CandidateSettingsView`，在 `QuickSettingsPanelView` 内原位切换，键盘高度不变）。经典候选字号竖屏=设置值、横屏 ×0.85；星语词块按 `NovaCandidatePanelView.fontScale(forCandidateFontSize:)`（设置值/20）等比缩放基准 17/15pt，百分比、正音提示、常显备选同步缩放；编码字号作用于 `CompositionStripView`（横屏 ×0.85，九宫格展开态保持放大比例）。字号变大时 `KeyboardRootView.topHeight/stripHeight/candidateRowHeight/preferredHeight` 自动增高（调小不低于基准），键盘整体向上长高、不压缩按键高度；新增字号相关换算请走这些静态函数，不要在视图里另写常量。
+- **候选概率显示开关**：`IMESettings.showCandidateProbability`（默认开）控制星语词块与展开备选浮层是否显示置信度百分比。关闭后 `NovaChip` / `NovaChoiceButton` 隐藏 `shareLabel`、宽度只按文字算、无障碍文案不再报置信度；`NovaCandidatePanelView` 的词块与编码行栅格对齐只看 `blockMode`（`localCandidateTexts == nil && !inlineActive`），不要因隐藏百分比而退出对齐。快捷设置「候选概率」磁贴（`QuickSettingsToggle.candidateProbability`）一键切换并即时保存；`KeyboardRootView.setShowsCandidateProbability` 下发到已加载/之后懒加载的星语面板与浮层，候选设置页预览也同步隐藏百分比。
 
 ### 3.2 Windows（`crates/ime-tsf-win`）
 - TSF COM 外壳（`tsf_com.rs`）、overlay 协议（`inproc_ui.rs`、`WM_APP_TSF_OVERLAY_*`、`UI_PROTOCOL_VERSION`）。

@@ -179,6 +179,7 @@ enum MacIMEKey: Equatable {
     case deleteForward
     case escape
     case tab
+    case shiftTab
     case toggleEnglish
     case pageUp
     case pageDown

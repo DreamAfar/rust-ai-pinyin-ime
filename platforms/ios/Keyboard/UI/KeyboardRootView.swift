@@ -30,6 +30,11 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     private(set) var novaOverlayIfLoaded: NovaChoiceOverlayView?
     /// 当前是否处于星语候选样式（决定组字态加载哪条候选视图）
     private var novaStyleActive = false
+    /// 候选词 / 编码字号设置（竖屏 pt）：决定候选栏、音节栏高度与视图字号
+    private(set) var candidateFontSize = IMESettings.defaultCandidateFontSize
+    private(set) var syllableFontSize = IMESettings.defaultSyllableFontSize
+    /// 星语词块 / 备选是否显示模型概率（置信度百分比）
+    private(set) var showCandidateProbability = true
     private(set) var gridIfLoaded: CandidateGridView?
     private(set) var symbolPanelIfLoaded: SymbolPanelView?
     private(set) var settingsPanelIfLoaded: QuickSettingsPanelView?
@@ -65,6 +70,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     var strip: CompositionStripView {
         if let existing = stripIfLoaded { return existing }
         let created = CompositionStripView()
+        created.setFontSize(syllableFontSize)
         stripIfLoaded = created
         insertSubview(created, belowSubview: preview)
         onCreateStrip?(created)
@@ -75,6 +81,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     var bar: CandidateBarView {
         if let existing = barIfLoaded { return existing }
         let created = CandidateBarView()
+        created.setFontSize(candidateFontSize)
         barIfLoaded = created
         created.setExpanded(isGridExpanded)
         insertSubview(created, belowSubview: preview)
@@ -86,6 +93,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     var novaBar: NovaCandidatePanelView {
         if let existing = novaBarIfLoaded { return existing }
         let created = NovaCandidatePanelView()
+        created.setFontScale(NovaCandidatePanelView.fontScale(forCandidateFontSize: candidateFontSize))
+        created.setShowsConfidence(showCandidateProbability)
         novaBarIfLoaded = created
         insertSubview(created, belowSubview: preview)
         setNeedsLayout()
@@ -95,10 +104,38 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     var novaOverlay: NovaChoiceOverlayView {
         if let existing = novaOverlayIfLoaded { return existing }
         let created = NovaChoiceOverlayView()
+        created.setFontScale(NovaCandidatePanelView.fontScale(forCandidateFontSize: candidateFontSize))
+        created.setShowsConfidence(showCandidateProbability)
         novaOverlayIfLoaded = created
         insertSubview(created, belowSubview: preview)
         setNeedsLayout()
         return created
+    }
+
+    /// 候选词 / 编码字号变更：下发到已加载的各候选视图，并按新字号重算键盘高度
+    func setFontSizes(candidate: Int, encoding: Int) {
+        let newCandidate = IMESettings.candidateFontSizeRange.clamped(candidate)
+        let newEncoding = IMESettings.syllableFontSizeRange.clamped(encoding)
+        guard newCandidate != candidateFontSize || newEncoding != syllableFontSize else { return }
+        candidateFontSize = newCandidate
+        syllableFontSize = newEncoding
+        let scale = NovaCandidatePanelView.fontScale(forCandidateFontSize: newCandidate)
+        stripIfLoaded?.setFontSize(newEncoding)
+        barIfLoaded?.setFontSize(newCandidate)
+        gridIfLoaded?.setFontSize(newCandidate)
+        t9CandidatePanelIfLoaded?.setFontSize(newCandidate)
+        novaBarIfLoaded?.setFontScale(scale)
+        novaOverlayIfLoaded?.setFontScale(scale)
+        updateHeightIfNeeded()
+        setNeedsLayout()
+    }
+
+    /// 候选概率显示开关：下发到已加载的星语词块行与备选浮层
+    func setShowsCandidateProbability(_ shows: Bool) {
+        guard shows != showCandidateProbability else { return }
+        showCandidateProbability = shows
+        novaBarIfLoaded?.setShowsConfidence(shows)
+        novaOverlayIfLoaded?.setShowsConfidence(shows)
     }
 
     /// 候选样式切换：经典候选栏与星语词块行互斥。
@@ -116,6 +153,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     var grid: CandidateGridView {
         if let existing = gridIfLoaded { return existing }
         let created = CandidateGridView()
+        created.setFontSize(candidateFontSize)
         gridIfLoaded = created
         insertSubview(created, belowSubview: preview)
         onCreateGrid?(created)
@@ -156,6 +194,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     var t9CandidatePanel: T9CandidatePanelView {
         if let existing = t9CandidatePanelIfLoaded { return existing }
         let created = T9CandidatePanelView()
+        created.setFontSize(candidateFontSize)
         t9CandidatePanelIfLoaded = created
         insertSubview(created, belowSubview: preview)
         onCreateT9CandidatePanel?(created)
@@ -365,9 +404,40 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
 
     // MARK: - 尺寸
 
-    /// 顶部（空闲时的工具栏，打字时的拼音条 + 候选栏）高度固定，按键区拿剩下的全部高度
-    static func topHeight(landscape: Bool) -> CGFloat { landscape ? 40 : 50 }
-    static func stripHeight(landscape: Bool) -> CGFloat { landscape ? 15 : 18 }
+    /// 顶部（空闲时的工具栏，打字时的拼音条 + 候选栏）高度：随候选词 / 编码字号自动增高（默认 50 / 40）。
+    /// 字号调小时不低于基准，避免默认外观变化。
+    static func topHeight(landscape: Bool,
+                          candidateFontSize: Int = IMESettings.defaultCandidateFontSize,
+                          syllableFontSize: Int = IMESettings.defaultSyllableFontSize) -> CGFloat {
+        stripHeight(landscape: landscape, syllableFontSize: syllableFontSize) + 1
+            + candidateRowHeight(landscape: landscape, candidateFontSize: candidateFontSize)
+    }
+
+    /// 音节栏高度：基准 18 / 15，编码字号增大时按「字号 + 上下留白」增高
+    static func stripHeight(landscape: Bool,
+                            syllableFontSize: Int = IMESettings.defaultSyllableFontSize) -> CGFloat {
+        let base: CGFloat = landscape ? 15 : 18
+        let fontSize = CGFloat(syllableFontSize) * (landscape ? 0.85 : 1)
+        return max(base, ceil(fontSize + (landscape ? 3 : 4)))
+    }
+
+    /// 候选行高度：基准竖屏 31 / 横屏 24，随候选词字号等比增高（不压缩按键高度）
+    static func candidateRowHeight(landscape: Bool,
+                                   candidateFontSize: Int = IMESettings.defaultCandidateFontSize) -> CGFloat {
+        let base: CGFloat = landscape ? 24 : 31
+        return max(base, ceil(base * CGFloat(candidateFontSize) / CGFloat(IMESettings.defaultCandidateFontSize)))
+    }
+
+    /// 当前字号下的顶部高度（不含编辑栏 / 同步页）
+    private var currentTopHeight: CGFloat {
+        Self.topHeight(landscape: landscape,
+                       candidateFontSize: candidateFontSize,
+                       syllableFontSize: syllableFontSize)
+    }
+
+    private var currentStripHeight: CGFloat {
+        Self.stripHeight(landscape: landscape, syllableFontSize: syllableFontSize)
+    }
 
     /// 一行键的高度（含上下行距），和系统键盘一样：竖屏 54，宽 414 以上的大屏手机（Plus、Max）56，横屏 40；
     /// iPhone Duo 展开内屏（951×669 / 669×951）取 52（键高 42pt，总高 258pt，兼顾双手敲击高度与内屏视野）。
@@ -377,9 +447,16 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         return width >= 414 ? 56 : 54
     }
 
-    /// 键盘总高度：顶部加四行键。竖屏 266（大屏 274，展开内屏 258），比系统键盘高 8pt 左右，多出来的是拼音条
-    static func preferredHeight(landscape: Bool, unfolded: Bool = false, width: CGFloat, editorHeight: CGFloat = 0) -> CGFloat {
-        editorHeight + topHeight(landscape: landscape) + 4 * rowPitch(landscape: landscape, unfolded: unfolded, width: width)
+    /// 键盘总高度：顶部加四行键。竖屏 266（大屏 274，展开内屏 258），比系统键盘高 8pt 左右，多出来的是拼音条；
+    /// 候选词 / 编码字号调大时顶部条增高，键盘整体向上长高，按键行高度不变
+    static func preferredHeight(landscape: Bool, unfolded: Bool = false, width: CGFloat,
+                                editorHeight: CGFloat = 0,
+                                candidateFontSize: Int = IMESettings.defaultCandidateFontSize,
+                                syllableFontSize: Int = IMESettings.defaultSyllableFontSize) -> CGFloat {
+        editorHeight + topHeight(landscape: landscape,
+                                 candidateFontSize: candidateFontSize,
+                                 syllableFontSize: syllableFontSize)
+            + 4 * rowPitch(landscape: landscape, unfolded: unfolded, width: width)
     }
 
     /// 当前长在工具栏上方的编辑栏高度（常用语编辑栏 / 添加词条录入栏）
@@ -442,7 +519,9 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
                 + 4 * Self.rowPitch(landscape: landscape, unfolded: unfolded, width: width)
         } else {
             height = Self.preferredHeight(landscape: landscape, unfolded: unfolded, width: width,
-                                          editorHeight: activeEditorHeight)
+                                          editorHeight: activeEditorHeight,
+                                          candidateFontSize: candidateFontSize,
+                                          syllableFontSize: syllableFontSize)
         }
         if heightConstraint.constant != height { heightConstraint.constant = height }
     }
@@ -460,8 +539,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         // 编辑栏长在工具栏上方：顶部条整体下移让位，按键区高度不变（键盘高度已跟着长高）
         let syncHeight = showsSyncConfig ? SyncConfigView.height(landscape: landscape) : 0
         let editorHeight = activeEditorHeight
-        let top = syncHeight > 0 ? syncHeight : editorHeight + Self.topHeight(landscape: landscape)
-        let stripHeight = Self.stripHeight(landscape: landscape)
+        let top = syncHeight > 0 ? syncHeight : editorHeight + currentTopHeight
+        let stripHeight = currentStripHeight
         let width = bounds.width
 
         if syncHeight > 0 {
@@ -479,7 +558,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         if syncHeight > 0 {
             toolbar.frame = .zero
         } else {
-            toolbar.frame = CGRect(x: 0, y: editorHeight, width: width, height: Self.topHeight(landscape: landscape))
+            toolbar.frame = CGRect(x: 0, y: editorHeight, width: width, height: currentTopHeight)
         }
         if unfoldedNineKey {
             // 展开态双区九宫格下左侧常驻多行候选网格，顶栏专注展示宽敞的拼音音节条 + 实时整句预览
@@ -500,7 +579,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         let keysFrame = CGRect(x: 0, y: top, width: width, height: max(0, bounds.height - top))
         // 扇形菜单的外半径 = 按键区高度 + 顶部工具栏高度，扇面扫到键盘顶边（含候选栏）。
         // 用不含编辑栏的 topHeight：编辑常用语时不会有扇形菜单，且编辑栏会额外长高键盘。
-        keyboard.overlayTopInset = Self.topHeight(landscape: landscape)
+        keyboard.overlayTopInset = currentTopHeight
         if unfoldedNineKey {
             let splitFrames = KeyboardGeometry.layoutUnfoldedNineKey(
                 in: keysFrame,
@@ -569,7 +648,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     /// 组合态下仍浮在音节栏 / 候选行之上，不被候选文字盖住。
     private func layoutArcFanStatus(editorHeight: CGFloat, width: CGFloat, barInset: CGFloat) {
         guard let content = arcFanStatusContent else { return }
-        let band = Self.topHeight(landscape: landscape)
+        let band = currentTopHeight
         let centerX = width / 2
         let centerY = editorHeight + band / 2
         // 顶部条左侧是齿轮（42pt）、右侧是收起键盘（48pt），两侧各留一点安全边距；

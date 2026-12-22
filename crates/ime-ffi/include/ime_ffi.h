@@ -63,11 +63,12 @@ enum {
     IME_KEY_DOWN = 11,          // 桌面端：下一个候选（位于「整句」行时回到首项）
     IME_KEY_DIGIT = 12,         // 桌面端：value 为 1..=9，提交当前页第 value 个候选
     IME_KEY_DELETE = 13,        // 桌面端：前向删除光标右侧字母
-    IME_KEY_TAB = 14,           // 桌面端：空闲时采纳 Ghost Text，输入中途选第一个英文候选
+    IME_KEY_TAB = 14,           // 桌面端：整句模式切到下一个候选词块；空闲时采纳 Ghost Text，经典模式选第一个英文候选
     IME_KEY_HOME = 15,          // 桌面端：拼音光标跳至首个音节
     IME_KEY_END = 16,           // 桌面端：拼音光标回到句尾整句模式
     IME_KEY_CURSOR_RIGHT_CHAR = 17, // 桌面端：拼音光标逐字母右移（便于音节内部改错）
     IME_KEY_SPACE_SELECTED = 18,    // 桌面端：提交当前页高亮候选（或已选中的整句行），不强制回第 0 页
+    IME_KEY_SHIFT_TAB = 19,     // 桌面端：整句模式切到下一个单字音节的编码（显示该字备选）
 };
 
 int32_t ime_ffi_abi_version(void);

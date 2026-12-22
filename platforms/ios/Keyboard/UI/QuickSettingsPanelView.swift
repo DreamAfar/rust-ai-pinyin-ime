@@ -14,6 +14,8 @@ enum QuickSettingsToggle: CaseIterable {
     case candidateStyle
     /// 短词备选常显：关掉后恢复原来的候选栏，点候选再按空格
     case inlineAlternatives
+    /// 星语词块 / 备选是否显示模型概率（置信度百分比）
+    case candidateProbability
     /// 音节栏显示拼音编码（关掉是显示输入编码）。只在双拼下显示，全拼下两者相同
     case syllablePinyin
     /// 空格弧形上滑扇形菜单
@@ -51,6 +53,24 @@ protocol QuickSettingsPanelDelegate: AnyObject {
     func quickSettingsPanelDidTapLetterSwipe(_ panel: QuickSettingsPanelView)
     /// 进入「同步数据」页面（WebDAV 同步设置 / 常用语 / 剪贴板 / 用户词）
     func quickSettingsPanelDidTapSync(_ panel: QuickSettingsPanelView)
+    /// 候选设置页里调整了候选词 / 编码字号（调用方负责保存并刷新键盘）
+    func quickSettingsPanel(_ panel: QuickSettingsPanelView,
+                            didChangeCandidateFontSize candidateFontSize: Int,
+                            syllableFontSize: Int)
+    /// 打开候选设置子页面
+    func quickSettingsPanelDidOpenCandidateSettings(_ panel: QuickSettingsPanelView)
+    /// 候选设置子页面点「完成」返回网格
+    func quickSettingsPanelDidFinishCandidateSettings(_ panel: QuickSettingsPanelView)
+    /// 星语内联数量页里调整了单字 / 双字 / 三字 / 四字词的首选 + 备选合计数量
+    func quickSettingsPanel(_ panel: QuickSettingsPanelView,
+                            didChangeNovaInlineSingle single: Int,
+                            double: Int,
+                            triple: Int,
+                            quad: Int)
+    /// 打开星语内联数量子页面
+    func quickSettingsPanelDidOpenNovaInlineSettings(_ panel: QuickSettingsPanelView)
+    /// 星语内联数量子页面点「完成」返回网格
+    func quickSettingsPanelDidFinishNovaInlineSettings(_ panel: QuickSettingsPanelView)
 }
 
 extension QuickSettingsPanelDelegate {
@@ -60,6 +80,18 @@ extension QuickSettingsPanelDelegate {
     func quickSettingsPanelDidTapManageUserWords(_ panel: QuickSettingsPanelView) {}
     func quickSettingsPanelDidTapLetterSwipe(_ panel: QuickSettingsPanelView) {}
     func quickSettingsPanelDidTapSync(_ panel: QuickSettingsPanelView) {}
+    func quickSettingsPanel(_ panel: QuickSettingsPanelView,
+                            didChangeCandidateFontSize candidateFontSize: Int,
+                            syllableFontSize: Int) {}
+    func quickSettingsPanelDidOpenCandidateSettings(_ panel: QuickSettingsPanelView) {}
+    func quickSettingsPanelDidFinishCandidateSettings(_ panel: QuickSettingsPanelView) {}
+    func quickSettingsPanel(_ panel: QuickSettingsPanelView,
+                            didChangeNovaInlineSingle single: Int,
+                            double: Int,
+                            triple: Int,
+                            quad: Int) {}
+    func quickSettingsPanelDidOpenNovaInlineSettings(_ panel: QuickSettingsPanelView) {}
+    func quickSettingsPanelDidFinishNovaInlineSettings(_ panel: QuickSettingsPanelView) {}
 }
 
 /// 点击工具栏齿轮后，在按键区原位展开的快捷配置面板（不改变键盘高度、不跳出宿主应用）。
@@ -70,7 +102,8 @@ extension QuickSettingsPanelDelegate {
 /// 为什么去掉副标题：原来每格是「图标 + 标题 + 一行说明」，格子高到一屏只排得下两行，
 /// 而说明里大半是「已开启 / 已关闭」这种颜色已经说清楚的话。去掉之后三行排得下，
 /// 一格只回答「这是什么、开没开」。
-final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
+final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
+                                    CandidateSettingsViewDelegate, NovaInlineSettingsViewDelegate {
     struct State: Equatable {
         var settings = IMESettings()
         var hasFullAccess = false
@@ -92,6 +125,8 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         case restartModel
         case novaTreeCap
         case letterSwipe
+        case candidateSettings
+        case novaInlineSettings
         case addUserWord
         case manageUserWords
         case syncData
@@ -112,6 +147,14 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
     private var pageViews: [UIView] = []
     private let pageControl = UIPageControl()
     private var tiles: [String: ToggleTileButton] = [:]
+    /// 面板内的子页面：点「候选设置」/「内联数量」磁贴后在原面板范围内切换显示，键盘高度不变
+    private enum Subpage: Equatable {
+        case candidateSettings
+        case novaInlineSettings
+    }
+    private let candidateSettingsView = CandidateSettingsView()
+    private let novaInlineSettingsView = NovaInlineSettingsView()
+    private var activeSubpage: Subpage?
 
     /// 第一次点「清空记忆」的时刻；3 秒内再点一次才真的清空
     private var clearMemoryArmedAt: CFTimeInterval = 0
@@ -155,6 +198,13 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
             self.scrollToPage(self.pageControl.currentPage)
         }, for: .valueChanged)
         addSubview(pageControl)
+
+        candidateSettingsView.isHidden = true
+        candidateSettingsView.delegate = self
+        addSubview(candidateSettingsView)
+        novaInlineSettingsView.isHidden = true
+        novaInlineSettingsView.delegate = self
+        addSubview(novaInlineSettingsView)
 
         apply(state)
     }
@@ -256,6 +306,10 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
             accessibilityValue: localParams.value,
             onPressChanged: localParams.onPressChanged
         )
+        if activeSubpage != nil {
+            openAppLinkHost?.viewController.view.isHidden = true
+            localModelLinkHost?.viewController.view.isHidden = true
+        }
     }
 
     private func makeLocalModelLinkParams(for state: State) -> (label: String, value: String, onPressChanged: (Bool) -> Void) {
@@ -322,6 +376,15 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         configure(.scheme, icon: "keyboard", title: s.shuangpin.title,
                   isOn: s.shuangpin != .none, dimmed: false, compact: compact)
 
+        // 候选设置：候选词 / 编码字号调节（进入子页面）
+        configure(.candidateSettings, icon: "textformat.size", title: "候选设置",
+                  isOn: false, dimmed: false, compact: compact, emphasized: true,
+                  showsNewBadge: true)
+
+        // 星语内联数量：单字 / 双字 / 三字 / 四字词的首选 + 备选合计显示数量（进入子页面）
+        configure(.novaInlineSettings, icon: "list.number", title: "内联数量",
+                  isOn: false, dimmed: false, compact: compact)
+
         // 字母滑动设置：键盘侧配置每个字母的上/下滑动作，写键盘容器持久化，不依赖共享目录
         configure(.letterSwipe, icon: "hand.draw", title: "滑动设置",
                   isOn: false, dimmed: false, compact: compact)
@@ -363,6 +426,8 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
                   isOn: s.candidateStyle == .nova, dimmed: false, compact: compact)
         configure(.toggle(.inlineAlternatives), icon: "list.bullet", title: "短词备选",
                   isOn: s.inlineAlternatives, dimmed: false, compact: compact)
+        configure(.toggle(.candidateProbability), icon: "percent", title: "候选概率",
+                  isOn: s.showCandidateProbability, dimmed: false, compact: compact)
         // 音节栏显示：标题直接写当前显示的是「输入编码」还是「拼音编码」。
         // 全拼下两者内容一样，这一格由 currentItems() 直接不显示；
         // 双拼下才会看到 `li ua xb qu` ↔ `li sha xin qu` 的区别。
@@ -405,6 +470,14 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
                   isOn: false, dimmed: !newState.hasFullAccess, compact: compact)
 
         syncLinkHost()
+        switch activeSubpage {
+        case .candidateSettings:
+            candidateSettingsView.apply(s, landscape: compact)
+        case .novaInlineSettings:
+            novaInlineSettingsView.apply(s, landscape: compact)
+        case nil:
+            break
+        }
         if layoutChanged { setNeedsLayout() }
         // 项的显隐变化会改页数
         setNeedsLayout()
@@ -430,6 +503,8 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         case .restartModel: return "restartModel"
         case .novaTreeCap: return "novaTreeCap"
         case .letterSwipe: return "letterSwipe"
+        case .candidateSettings: return "candidateSettings"
+        case .novaInlineSettings: return "novaInlineSettings"
         case .addUserWord: return "addUserWord"
         case .manageUserWords: return "manageUserWords"
         case .syncData: return "syncData"
@@ -454,7 +529,8 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         isOn: Bool,
         dimmed: Bool,
         compact: Bool,
-        emphasized: Bool = false
+        emphasized: Bool = false,
+        showsNewBadge: Bool = false
     ) {
         tile(for: item).configure(
             icon: icon,
@@ -462,7 +538,8 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
             isOn: isOn,
             dimmed: dimmed,
             compact: compact,
-            emphasized: emphasized
+            emphasized: emphasized,
+            showsNewBadge: showsNewBadge
         )
     }
 
@@ -483,6 +560,10 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
             delegate?.quickSettingsPanelDidTapNovaTreeCap(self)
         case .letterSwipe:
             delegate?.quickSettingsPanelDidTapLetterSwipe(self)
+        case .candidateSettings:
+            showSubpage(.candidateSettings)
+        case .novaInlineSettings:
+            showSubpage(.novaInlineSettings)
         case .addUserWord:
             delegate?.quickSettingsPanelDidTapAddUserWord(self)
         case .manageUserWords:
@@ -542,7 +623,9 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
         }
         // 候选样式紧跟方案：打字时最常想切的就是它，别埋到第二页去
         items.append(contentsOf: [.scheme, .letterSwipe, .keyboardLayout,
-                                  .toggle(.candidateStyle), .toggle(.inlineAlternatives),
+                                  .toggle(.candidateStyle), .candidateSettings,
+                                  .toggle(.inlineAlternatives), .novaInlineSettings,
+                                  .toggle(.candidateProbability),
                                   .toggle(.splitKeyboard)])
         // 「输入编码 / 拼音编码」只在双拼下有区别：全拼本来敲的就是完整拼音，放这格只会误导。
         if state.settings.shuangpin != .none {
@@ -638,12 +721,88 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
             width: bounds.width, height: Self.pageControlHeight)
         let pageWidth = max(1, scrollView.bounds.width)
         pageControl.currentPage = min(pages - 1, Int((scrollView.contentOffset.x / pageWidth).rounded()))
+        let subpageActive = activeSubpage != nil
+        pageControl.isHidden = subpageActive || pages <= 1
+        scrollView.isHidden = subpageActive
 
+        candidateSettingsView.frame = bounds
+        candidateSettingsView.isHidden = activeSubpage != .candidateSettings
+        novaInlineSettingsView.frame = bounds
+        novaInlineSettingsView.isHidden = activeSubpage != .novaInlineSettings
         layoutLinkHost()
+    }
+
+    // MARK: - 子页面（候选设置 / 星语内联数量）
+
+    /// 点磁贴：在当前面板范围内切换为对应子页面（键盘高度不变）
+    private func showSubpage(_ subpage: Subpage) {
+        guard activeSubpage != subpage else { return }
+        activeSubpage = subpage
+        switch subpage {
+        case .candidateSettings:
+            candidateSettingsView.apply(state.settings, landscape: state.landscape)
+        case .novaInlineSettings:
+            novaInlineSettingsView.apply(state.settings, landscape: state.landscape)
+        }
+        scrollView.isHidden = true
+        pageControl.isHidden = true
+        layoutLinkHost()
+        switch subpage {
+        case .candidateSettings:
+            delegate?.quickSettingsPanelDidOpenCandidateSettings(self)
+        case .novaInlineSettings:
+            delegate?.quickSettingsPanelDidOpenNovaInlineSettings(self)
+        }
+        setNeedsLayout()
+    }
+
+    /// 从子页面返回快捷设置网格（收起面板时由控制器调用，保证下次打开回到第一页网格）
+    func resetToGrid() {
+        guard activeSubpage != nil else { return }
+        activeSubpage = nil
+        scrollView.isHidden = false
+        setNeedsLayout()
+    }
+
+    func candidateSettingsView(_ view: CandidateSettingsView,
+                               didChangeCandidateFontSize candidateFontSize: Int,
+                               syllableFontSize: Int) {
+        state.settings.candidateFontSize = candidateFontSize
+        state.settings.syllableFontSize = syllableFontSize
+        delegate?.quickSettingsPanel(self, didChangeCandidateFontSize: candidateFontSize,
+                                     syllableFontSize: syllableFontSize)
+    }
+
+    func candidateSettingsViewDidFinish(_ view: CandidateSettingsView) {
+        delegate?.quickSettingsPanelDidFinishCandidateSettings(self)
+        resetToGrid()
+    }
+
+    func novaInlineSettingsView(_ view: NovaInlineSettingsView,
+                                didChangeSingle single: Int,
+                                double: Int,
+                                triple: Int,
+                                quad: Int) {
+        state.settings.novaInlineSingleTotal = single
+        state.settings.novaInlineDoubleTotal = double
+        state.settings.novaInlineTripleTotal = triple
+        state.settings.novaInlineQuadTotal = quad
+        delegate?.quickSettingsPanel(self, didChangeNovaInlineSingle: single,
+                                     double: double, triple: triple, quad: quad)
+    }
+
+    func novaInlineSettingsViewDidFinish(_ view: NovaInlineSettingsView) {
+        delegate?.quickSettingsPanelDidFinishNovaInlineSettings(self)
+        resetToGrid()
     }
 
     /// 打开 App 那颗磁贴上的 SwiftUI Link 浮层：跟着磁贴走，翻到别的页就藏起来
     private func layoutLinkHost() {
+        if activeSubpage != nil {
+            openAppLinkHost?.viewController.view.isHidden = true
+            localModelLinkHost?.viewController.view.isHidden = true
+            return
+        }
         if let host = openAppLinkHost {
             let tile = tiles[itemKey(.openApp)]
             guard let tile, !tile.isHidden, let page = tile.superview else {
@@ -710,10 +869,12 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate {
 private final class ToggleTileButton: UIControl {
     private let iconView = UIImageView()
     private let titleLabel = UILabel()
+    private let newDot = UIView()
     private var isOn = false
     private var dimmed = false
     private var compact = false
     private var emphasized = false
+    private var showsNewBadge = false
 
     override var isHighlighted: Bool {
         didSet { updateColors() }
@@ -739,6 +900,12 @@ private final class ToggleTileButton: UIControl {
         titleLabel.minimumScaleFactor = 0.75
         titleLabel.numberOfLines = 1
         addSubview(titleLabel)
+
+        newDot.backgroundColor = KeyboardTheme.accent
+        newDot.layer.cornerRadius = 3
+        newDot.isHidden = true
+        newDot.isUserInteractionEnabled = false
+        addSubview(newDot)
     }
 
     required init?(coder: NSCoder) {
@@ -751,12 +918,15 @@ private final class ToggleTileButton: UIControl {
         isOn: Bool,
         dimmed: Bool,
         compact: Bool,
-        emphasized: Bool = false
+        emphasized: Bool = false,
+        showsNewBadge: Bool = false
     ) {
         self.isOn = isOn
         self.dimmed = dimmed
         self.compact = compact
         self.emphasized = emphasized
+        self.showsNewBadge = showsNewBadge
+        newDot.isHidden = !showsNewBadge
 
         let iconPt: CGFloat = compact ? 15 : 18
         iconView.image = UIImage(
@@ -805,5 +975,7 @@ private final class ToggleTileButton: UIControl {
             x: floor((bounds.width - iconSize) / 2), y: top, width: iconSize, height: iconSize)
         titleLabel.frame = CGRect(
             x: 4, y: iconView.frame.maxY + gap, width: max(0, bounds.width - 8), height: titleH)
+        // 新功能提示小圆点：贴在磁贴右上角
+        newDot.frame = CGRect(x: max(4, bounds.width - 13), y: 7, width: 6, height: 6)
     }
 }

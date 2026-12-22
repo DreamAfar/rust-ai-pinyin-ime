@@ -4861,6 +4861,9 @@ unsafe extern "system" fn low_level_keyboard_proc(
                         st.eaten_vks[vk as usize] = true;
                         eat_key = true;
                     } else {
+                        // 星语快速替换列在继续按键时收起（与 TSF IPC 路径一致），
+                        // 否则旧的焦点范围会盖住 Tab/Shift+Tab 新选中的词块高亮。
+                        st.nova_alt_menu = None;
                         let vkey = VirtualKey::from_win32_vk_ex(vk, shift, ctrl);
                         match st.session.process_key(vkey) {
                             KeyAction::EatAndUpdateUi(_) => {
