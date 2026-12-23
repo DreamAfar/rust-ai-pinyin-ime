@@ -14,8 +14,12 @@ use ime_ai::{
 };
 
 pub mod emoji;
+pub mod paired_punctuation;
 pub mod punctuation;
 pub mod typing_log;
+pub use paired_punctuation::{
+    paired_closing, resolve_paired_action, PairedAction, PairedPunctuationStack,
+};
 pub use punctuation::{
     smart_chinese_punctuation, win32_vk_to_ascii, win32_vk_to_punct_ascii, SmartPunctuationContext,
 };
@@ -219,6 +223,14 @@ pub struct ImePersistentConfig {
     /// （`None` 时用默认初始位置）。平台特有，其它平台不写这个字段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_bar_pos: Option<(i32, i32)>,
+    /// 成对符号自动补全（中文标点模式输入单边引号/括号补出一对、光标居中；
+    /// 选中文本时输入符号包裹选区）。默认开启，仅 Windows 设置页持久化。
+    #[serde(default = "default_true")]
+    pub paired_symbols: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl ImePersistentConfig {
@@ -779,13 +791,18 @@ fn candidate_input_segment_spans(cand: &Candidate, input_len: usize) -> Vec<Segm
 /// 非 Nova 候选的兜底词块：直接取词库解码给出的分词结果，转成与 Nova 词块同型的
 /// 视图数据（蓝色普通块、无 share、无备选），让整句面板在异步结果到达前也有稳定样式。
 fn fallback_blocks_from_candidate(cand: &Candidate) -> Vec<CandidateBlockView> {
-    let char_len = cand.text.chars().count();
+    // 中英混输的候选文本带显示用空格（如「使用 Google 输入法」），而 `segment_spans` /
+    // `segments` 的文本是不带空格的（「使用」「Google」「输入法」）。词块坐标统一按**去空白
+    // 后的字符下标**计（与 Nova 的 `segment_nova_sentence` 一致），后面再由
+    // `remap_blocks_to_syllable_spans` 换算成音节坐标。
+    let bare: String = cand.text.chars().filter(|c| !c.is_whitespace()).collect();
+    let char_len = bare.chars().count();
     if char_len == 0 {
         return Vec::new();
     }
     let mut blocks = Vec::new();
     let spans_text: String = cand.segment_spans.iter().map(|s| s.text.as_str()).collect();
-    if !cand.segment_spans.is_empty() && spans_text == cand.text {
+    if !cand.segment_spans.is_empty() && spans_text == bare {
         // 词库候选的 `segment_spans.start/end` 是**输入串按键偏移**（不是候选文本的字节偏移），
         // 不能拿去 `byte_to_char` 换算；各段文本按顺序拼起来就是候选文本，直接按字数累加下标。
         let mut idx = 0usize;
@@ -806,7 +823,7 @@ fn fallback_blocks_from_candidate(cand: &Candidate) -> Vec<CandidateBlockView> {
             idx = end;
         }
     }
-    if blocks.is_empty() && !cand.segments.is_empty() && cand.segments.concat() == cand.text {
+    if blocks.is_empty() && !cand.segments.is_empty() && cand.segments.concat() == bare {
         let mut idx = 0usize;
         for seg in &cand.segments {
             if seg.is_empty() {
@@ -835,6 +852,65 @@ fn fallback_blocks_from_candidate(cand: &Candidate) -> Vec<CandidateBlockView> {
         });
     }
     blocks
+}
+
+/// 备选文本占几个音节：非 ASCII 字符逐字算一个音节，连续 ASCII 字母/数字整段算一个音节
+/// （对应中英混输里的英文词，如 `Google` 只占 `google` 一个音节），空白不计。
+/// 纯中文时等于字数；用它代替 `chars().count()` 才能在混输句子里正确定位备选覆盖区间。
+fn alt_syllable_len(text: &str) -> usize {
+    let mut count = 0usize;
+    let mut in_ascii_run = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            in_ascii_run = false;
+        } else if ch.is_ascii() {
+            if !in_ascii_run {
+                count += 1;
+                in_ascii_run = true;
+            }
+        } else {
+            in_ascii_run = false;
+            count += 1;
+        }
+    }
+    count
+}
+
+/// 把词块的字符下标区间换算成音节下标区间（就地修改）。
+///
+/// 混输时一个英文词在候选文本里占多个字符（如 `Google` 6 个字符），但在编码行
+/// `syllable_spans` 里只算一个音节（`code_key="google"`）；中文仍是一字一音节。
+/// 词块坐标来自 Nova 的字符切分（`segment_nova_sentence` 按无空格文本字符下标），
+/// 而 Tab / 方向键焦点、备选、iOS 词块栅格对齐都按音节坐标索引；不换算的话
+/// `syl_idx >= block.start && syl_idx < block.end` 会整体错位，表现为切到某段编码
+/// 却显示另一段的候选。纯中文一字一音节时换算结果是恒等变换。
+fn remap_blocks_to_syllable_spans(
+    blocks: &mut [CandidateBlockView],
+    syllable_spans: &[SegmentSpan],
+) {
+    if blocks.is_empty() || syllable_spans.is_empty() {
+        return;
+    }
+    // 字符下标 → 音节下标：按各音节在候选文本中占的字数展开（中文 1，英文词为词长）。
+    let mut char_to_syl: Vec<usize> = Vec::new();
+    for (si, sp) in syllable_spans.iter().enumerate() {
+        let n = sp.text.chars().count().max(1);
+        for _ in 0..n {
+            char_to_syl.push(si);
+        }
+    }
+    let max_char = char_to_syl.len();
+    if max_char == 0 {
+        return;
+    }
+    for b in blocks.iter_mut() {
+        let start = b.start.min(max_char - 1);
+        let end_char = b.end.saturating_sub(1).min(max_char - 1);
+        let new_start = char_to_syl[start];
+        let new_end = char_to_syl[end_char] + 1;
+        b.start = new_start;
+        b.end = new_end.max(new_start + 1);
+    }
 }
 
 /// 从候选表里移除文本命中 `texts` 的项，用于把词库候选让位给 Nova 的同文本版本。
@@ -932,6 +1008,142 @@ fn to_candidate_block_views(
         .collect()
 }
 
+/// 按用户词把 Nova 切出的相邻词块合并成整块。
+///
+/// 星语 `split_blocks` 查 `dicts.has_word` 与 `learned.has`（用户学习词），用户词整词成块；
+/// 本引擎 `NovaGenerator` 只持有编译词库、不含用户词，于是用户词（如专名「星语」）在规则阶段
+/// 能成整块，Nova 结果回来后却被重新拆成单字/二字词，造成「先成块又被拆开」的跳变。
+/// 这里在转视图块前按用户词贪心合并：从每个块起点尝试最长 2..=6 个连续块，若拼接文本与
+/// 音节码同时命中同一条用户词（`syllable_code` 或 `code_key`），就合并成一个块。只改词块切分，
+/// 不改整句文本，因此不影响 beam 与准确率。
+/// 用户词合并成整块时的最大字数：星语 `split_blocks` 普通词块最多 3 音节，只有词库里
+/// 真实存在的 4~6 字整词才允许整块显示。用户词放宽到 4 字（专名、四字短语），更长的用户词
+/// （如「星语输入法」）仍按其内部更短的词（「星语」）与词库（「输入法」）切块，
+/// 避免整个候选吞成一大块（块太长就没有东西可选，编码行也会跟着并成一块）。
+const USER_WORD_MERGE_MAX_CHARS: usize = 4;
+
+fn merge_user_word_blocks(
+    blocks: &[NovaBlock],
+    user_dict: &ime_core::user_dict::UserDict,
+    spans: &[SegmentSpan],
+) -> Vec<NovaBlock> {
+    if blocks.is_empty() || user_dict.records.is_empty() || spans.is_empty() {
+        return blocks.to_vec();
+    }
+    // 用户词索引：text -> 允许的音节码集合（带边界 syllable_code 与无边界 code_key）
+    let mut user_words: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+    for rec in user_dict.records.values() {
+        if rec.text.chars().count() < 2 {
+            continue;
+        }
+        let codes = user_words.entry(rec.text.as_str()).or_default();
+        if let Some(sc) = rec.syllable_code.as_deref() {
+            codes.push(sc);
+        }
+        if !rec.code_key.is_empty() {
+            codes.push(rec.code_key.as_str());
+        }
+    }
+    if user_words.is_empty() {
+        return blocks.to_vec();
+    }
+    let matches_user_word = |from: usize, to: usize| -> bool {
+        let start = blocks[from].start;
+        let end_char = blocks[to - 1].end;
+        if start >= end_char || end_char > spans.len() {
+            return false;
+        }
+        let text: String = blocks[from..to].iter().map(|b| b.text.as_str()).collect();
+        let Some(codes) = user_words.get(text.as_str()) else {
+            return false;
+        };
+        let syllables = &spans[start..end_char];
+        let flat: String = syllables.iter().map(|s| s.pinyin.as_str()).collect();
+        let bounded: String = syllables
+            .iter()
+            .map(|s| s.pinyin.as_str())
+            .collect::<Vec<_>>()
+            .join("'");
+        codes.iter().any(|c| *c == flat || *c == bounded)
+    };
+    // 所有命中用户词的字符区间：用于清掉模型按编译词库词频打的「纠错」标记（紫块）。
+    // 用户词是用户自己选定/上屏过的写法，不应被当成模型改错的字而永远显示紫色。
+    let mut user_ranges: Vec<(usize, usize)> = Vec::new();
+    for i in 0..blocks.len() {
+        for j in (i + 1..=blocks.len().min(i + 6)).rev() {
+            if matches_user_word(i, j) {
+                user_ranges.push((blocks[i].start, blocks[j - 1].end));
+                break;
+            }
+        }
+    }
+    let in_user_word = |b: &NovaBlock| {
+        user_ranges
+            .iter()
+            .any(|&(s, e)| b.start >= s && b.end <= e)
+    };
+
+    let mut out = Vec::with_capacity(blocks.len());
+    let mut i = 0;
+    while i < blocks.len() {
+        let mut end = i + 1;
+        // 已锁定（pinned）的块必须保持独立：用户手动选的字/词单独成块，既不能被相邻用户词
+        // 吞并，也不能跨过锁定边界合并，否则整个候选会并成一块、编码行跟着合成一整块。
+        if !blocks[i].pinned {
+            for j in (i + 2..=blocks.len().min(i + 6)).rev() {
+                if blocks[i..j].iter().any(|b| b.pinned) {
+                    continue;
+                }
+                let chars: usize = blocks[i..j].iter().map(|b| b.text.chars().count()).sum();
+                if chars > USER_WORD_MERGE_MAX_CHARS {
+                    continue;
+                }
+                if matches_user_word(i, j) {
+                    end = j;
+                    break;
+                }
+            }
+        }
+        if end == i + 1 {
+            let mut b = blocks[i].clone();
+            if in_user_word(&b) {
+                b.corrected = false;
+            }
+            out.push(b);
+        } else {
+            let merged = &blocks[i..end];
+            let text: String = merged.iter().map(|b| b.text.as_str()).collect();
+            let confidence = merged
+                .iter()
+                .map(|b| b.confidence)
+                .fold(f64::INFINITY, f64::min);
+            let mut alternatives = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for b in merged {
+                for alt in &b.alternatives {
+                    if seen.insert(alt.text.clone()) {
+                        alternatives.push(alt.clone());
+                    }
+                }
+            }
+            alternatives.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
+            out.push(NovaBlock {
+                text,
+                start: merged[0].start,
+                end: merged[merged.len() - 1].end,
+                confidence,
+                alternatives,
+                pinned: merged.iter().any(|b| b.pinned),
+                focused: merged.iter().any(|b| b.focused),
+                corrected: false,
+                uncertain: merged.iter().any(|b| b.uncertain),
+            });
+        }
+        i = end;
+    }
+    out
+}
+
 /// 把用户锁定的词块覆盖到 Nova 生成的整句上：返回「替换后的整句文本」与「替换后的词块」。
 ///
 /// `pinned` 的键是输入串的字节起点，值是 (字节终点, 用户选的字)。`spans` 是规则首选的音节
@@ -942,16 +1154,55 @@ fn apply_pins_to_nova_candidate(
     generated: &NovaCandidate,
     spans: &[SegmentSpan],
     pinned: &std::collections::HashMap<usize, (usize, String)>,
+    rule_text: Option<&str>,
+    lexicon: &ime_lexicon::CompiledLexicon,
+    user_dict: &ime_core::user_dict::UserDict,
 ) -> NovaCandidate {
     if pinned.is_empty() || generated.text.chars().count() != spans.len() {
         return generated.clone();
     }
     let gen_chars: Vec<char> = generated.text.chars().collect();
+    let rule_chars: Vec<char> = rule_text.unwrap_or("").chars().collect();
+    let rule_aligned = rule_chars.len() == spans.len();
+
+    // 规则重解（decode_with_pins）的尾部只有落在「多字词」里时才可信（用户词/词库词）。
+    // 否则规则引擎丢掉整词上下文后常退化成高频散字（选「星」后把「语输入法」解成「与输入法」），
+    // 此时应保留 Nova 模型给出的尾部，而不是用更差的规则散字覆盖。
+    let mut rule_trusted = vec![false; spans.len()];
+    if rule_aligned {
+        for i in 0..spans.len() {
+            let mut key = spans[i].pinyin.clone();
+            for j in (i + 1)..spans.len() {
+                key.push('\'');
+                key.push_str(&spans[j].pinyin);
+                let text: String = rule_chars[i..=j].iter().collect();
+                let len = j - i + 1;
+                let in_lexicon = lexicon
+                    .syllable_trie()
+                    .exact_lookup(&key)
+                    .iter()
+                    .filter_map(|id| lexicon.get_entry(id))
+                    .any(|e| e.text() == text && e.text().chars().count() == len);
+                let in_user_dict = user_dict
+                    .top_user_records(&key)
+                    .iter()
+                    .any(|r| r.text == text && r.text.chars().count() == len);
+                if in_lexicon || in_user_dict {
+                    for slot in rule_trusted.iter_mut().take(j + 1).skip(i) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+    }
 
     // 先为每个音节解析出它所属的 pin（字节区间覆盖该音节）。一个 pin 只在其覆盖的
     // 第一个音节上输出用户选字，其余被覆盖音节输出空串，避免选字重复。
     // pin 的字数按星语 choose 语义等于覆盖音节数；不足/超出时截补到音节数，保证
     // 替换后「一字一音节」，下游 build_nova_candidate_spans 的 zip 不变形。
+    // 未锁定音节优先取规则引擎 `decode_with_pins` 的结果：它已把 pin 段冻结为上文并重解
+    // 后续编码（对齐星语 nova_pins + nova_open_from 的「选词后重新解码一遍」）。否则沿用
+    // Nova 对整句的旧生成，选「像」后 xk yu 仍显示旧字、不会刷新成「星语」。
     let mut syllable_text: Vec<String> = Vec::with_capacity(spans.len());
     let mut syllable_pin: Vec<Option<(usize, String)>> = Vec::with_capacity(spans.len());
     let mut seen_pin_starts: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -981,7 +1232,12 @@ fn apply_pins_to_nova_candidate(
                 }
             }
             None => {
-                syllable_text.push(gen_chars.get(i).map(|c| c.to_string()).unwrap_or_default());
+                let ch = if rule_aligned && rule_trusted[i] {
+                    rule_chars[i]
+                } else {
+                    gen_chars.get(i).copied().unwrap_or_else(|| rule_chars.get(i).copied().unwrap_or(' '))
+                };
+                syllable_text.push(ch.to_string());
                 syllable_pin.push(None);
             }
         }
@@ -998,33 +1254,78 @@ fn apply_pins_to_nova_candidate(
     syl_char_start.push(cursor);
     let chars: Vec<char> = new_text.chars().collect();
 
+    // 按 pin 边界 + 词库真实词重切块（不再沿用 Nova 原块边界）。星语选单字备选后，
+    // 选中的编码会收缩成独立单字块（如 xl xk yu 选「像」→「像 / 星语」），若沿用原
+    // 2 音节块边界，「像」会和 xk 的字并成一块，后续刷新也看不出来。
+    let syl_keys: Vec<String> = spans.iter().map(|s| s.pinyin.clone()).collect();
+    let word_spans = ime_ai::nova::segment_nova_sentence(lexicon, &syl_keys, &chars);
+    let mut cuts = std::collections::BTreeSet::new();
+    cuts.insert(0usize);
+    cuts.insert(spans.len());
+    for (a, b) in word_spans {
+        cuts.insert(a);
+        cuts.insert(b);
+    }
+    for i in 0..spans.len() {
+        if syllable_pin[i].is_some() {
+            if i == 0 || syllable_pin[i - 1].is_none() {
+                cuts.insert(i);
+            }
+            if i + 1 == spans.len() || syllable_pin[i + 1].is_none() {
+                cuts.insert(i + 1);
+            }
+        }
+    }
+    let cuts: Vec<usize> = cuts.into_iter().collect();
+    let mut out_blocks = Vec::new();
+    for win in cuts.windows(2) {
+        let (bs, be) = (win[0], win[1]);
+        if be <= bs {
+            continue;
+        }
+        let new_start = syl_char_start[bs];
+        let new_end = syl_char_start[be].min(chars.len());
+        if new_start >= chars.len() || new_end <= new_start {
+            continue;
+        }
+        let text: String = chars[new_start..new_end].iter().collect();
+        let pinned_flag = (bs..be).any(|i| syllable_pin[i].is_some());
+        // 置信度、备选与 uncertain 从与新块重叠的原 Nova 块继承，模型打分不因锁词而失效。
+        let mut confidence = f64::INFINITY;
+        let mut uncertain = false;
+        let mut alternatives = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for b in &generated.blocks {
+            let (oa, ob) = (b.start.min(spans.len()), b.end.min(spans.len()));
+            if oa < be && ob > bs {
+                confidence = confidence.min(b.confidence);
+                uncertain |= b.uncertain;
+                for a in &b.alternatives {
+                    if seen.insert(a.text.clone()) {
+                        alternatives.push(a.clone());
+                    }
+                }
+            }
+        }
+        if !confidence.is_finite() {
+            confidence = 0.0;
+        }
+        alternatives.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
+        out_blocks.push(NovaBlock {
+            text,
+            start: new_start,
+            end: new_end,
+            confidence,
+            alternatives,
+            pinned: pinned_flag,
+            focused: false,
+            corrected: false,
+            uncertain,
+        });
+    }
     let mut out = generated.clone();
     out.text = new_text;
-    out.blocks = generated
-        .blocks
-        .iter()
-        .filter_map(|b| {
-            let bs = b.start.min(spans.len());
-            let be = b.end.min(spans.len());
-            let new_start = syl_char_start[bs];
-            let new_end = syl_char_start[be].max(new_start + 1).min(chars.len());
-            if new_start >= chars.len() || new_end <= new_start {
-                return None;
-            }
-            let mut block = b.clone();
-            block.start = new_start;
-            block.end = new_end;
-            block.text = chars[new_start..new_end].iter().collect();
-            // 块里只要含被 pin 的音节就标 pinned（颜色/语义照星语）
-            block.pinned = (bs..be).any(|i| syllable_pin[i].is_some())
-                || (bs..be).any(|i| {
-                    spans.get(i).is_some_and(|sp| {
-                        pinned.keys().any(|s| *s <= sp.start && sp.end <= pinned.get(s).map(|(e, _)| *e).unwrap_or(0))
-                    })
-                });
-            Some(block)
-        })
-        .collect();
+    out.blocks = out_blocks;
     out
 }
 
@@ -1815,16 +2116,32 @@ impl KeySession {
         self.recompute_candidates();
     }
 
+    /// 按候选文本取 Nova 词块。中英混输的规则候选文本带显示用空格（如「我再使用 Rust 的语言」），
+    /// 而 Nova 生成文本不带空格，精确 key 会漏掉、退回「整句一整块」的兜底块；这里再按去空白
+    /// 文本查一次，让混输候选也能拿到按英文词 / 中文词切好的真实词块。
+    fn nova_blocks_for_text(&self, text: &str) -> Option<Vec<CandidateBlockView>> {
+        self.nova_blocks_by_text
+            .get(text)
+            .or_else(|| {
+                let bare = strip_whitespace(text);
+                (bare != text)
+                    .then(|| self.nova_blocks_by_text.get(&bare))
+                    .flatten()
+            })
+            .cloned()
+            .filter(|blocks| !blocks.is_empty())
+    }
+
     /// 整句面板当前首选整句的词块（与 `recompute_candidates` 的焦点块来源一致）。
     fn nova_focus_blocks(&self) -> Vec<CandidateBlockView> {
         let Some(first) = self.current_candidates.first() else {
             return Vec::new();
         };
-        self.nova_blocks_by_text
-            .get(&first.text)
-            .cloned()
-            .filter(|blocks| !blocks.is_empty())
-            .unwrap_or_else(|| fallback_blocks_from_candidate(first))
+        let mut blocks = self
+            .nova_blocks_for_text(&first.text)
+            .unwrap_or_else(|| fallback_blocks_from_candidate(first));
+        remap_blocks_to_syllable_spans(&mut blocks, &first.syllable_spans);
+        blocks
     }
 
     /// 把整句焦点落到第 `syl_idx` 个音节末尾（光标在编码后面）。
@@ -1926,16 +2243,19 @@ impl KeySession {
         let Some(cand) = self.current_candidates.get(global).cloned() else {
             return false;
         };
-        let char_len = cand.text.chars().count();
-        if start >= end || end > char_len || cand.syllable_spans.len() != char_len {
+        // `start/end/from` 都是音节坐标（与词块 remap 后一致），不能拿候选文本字数校验：
+        // 中英混输时「使用 Google 输入法」13 字符（含空格）却只有 6 个音节，旧校验会直接
+        // 判失败，导致混输句子里选任何备选都没反应。
+        let total_syls = cand.syllable_spans.len();
+        if start >= end || end > total_syls || total_syls == 0 {
             return false;
         }
-        let alt_len = alt_text.chars().count();
-        if alt_len == 0 || alt_len > 8 {
+        let alt_syls = alt_syllable_len(alt_text);
+        if alt_syls == 0 || alt_syls > 8 {
             return false;
         }
         let from = if from >= start && from < end { from } else { start };
-        let eff_end = (from + alt_len).min(char_len);
+        let eff_end = (from + alt_syls).min(total_syls);
         if eff_end <= from {
             return false;
         }
@@ -1984,10 +2304,19 @@ impl KeySession {
         if alt_len == 0 {
             return KeyAction::EatAndUpdateUi(self.build_view_model());
         }
+        let total_syls = cand.syllable_spans.len();
+        let alt_syls = alt_syllable_len(alt_text);
         let from = if from >= start && from < end { from } else { start };
         // 星语：备选从整段输入开头起、正好覆盖整段输入（alt.from == 0 且 alt.to == #input）
         // 时直接上屏该备选；否则只固定它覆盖的那一段继续组句。
-        if from == 0 && alt_len == char_len {
+        // 混输候选的文本带空格、英文词占多个字符却只有一个音节，所以按音节数比，
+        // 不能按文本字数比（否则整句备选永远走不到直接上屏分支）。
+        let covers_whole = if total_syls > 0 {
+            from == 0 && alt_syls == total_syls
+        } else {
+            from == 0 && alt_len == char_len
+        };
+        if covers_whole {
             let code = self.input_buffer.clone();
             let record_code = self.memory_code_for(&code, &cand.syllable_spans);
             let text = alt_text.to_string();
@@ -3170,7 +3499,6 @@ impl KeySession {
     fn append_block_first_char_alts(
         &self,
         alts: &mut Vec<CandidateBlockAlternative>,
-        first_text: &str,
         block_start: usize,
         alt_conf: &std::collections::HashMap<String, f32>,
     ) {
@@ -3184,9 +3512,12 @@ impl KeySession {
             None,
             None,
         );
-        let block_chars: Vec<char> = first_text.chars().collect();
-        let current = block_chars
-            .get(block_start)
+        // 当前字取块首音节自己的文本：混输句子的整句文本带空格、英文词占多字符，
+        // 按 `block_start` 去索引整句字符会取到空格/错位字符。
+        let current = first_span
+            .text
+            .chars()
+            .next()
             .map(|c| c.to_string())
             .unwrap_or_default();
         for c in &first_cands {
@@ -3287,7 +3618,15 @@ impl KeySession {
             self.input_buffer.clone()
         };
         let code = top_pinyin_owned.as_str();
+        // 规则首选（已按 pinned_segments 冻结并重解后续编码）留作锁词后未 pin 段的文本来源。
+        let rule_top_text: Option<String> = l1.candidates.first().map(|c| c.text.clone());
         let mut l1_candidates = l1.candidates;
+        // L1 首选是个人记忆/用户词（`[记忆·X次]`、`[记忆·上文]`）时，用户已经用上屏/改选
+        // 明确教过这个词：模型整句不能把它顶掉，否则同一个编码在不同窗口（有无上文 → 模型
+        // 输出不同）会给出不同首选，用户词看起来完全没生效。
+        let rule_top_is_user_memory = l1_candidates
+            .first()
+            .is_some_and(|c| c.tag.starts_with("[记忆"));
         // 词库对整串输入本身就有「可信整词」时（完整覆盖 + 单段 + 非纠错 + 多字），用户打的很可能
         // 就是这个确定的词（地名、术语如「翻页键」）。判据与评测工具的 `first_is_exact_word` 一致。
         // 星语 beam 主路径的真正价值在多词长句的选字纠正，那些句子 L1 首选是多段整句、不会命中这里，
@@ -3306,6 +3645,13 @@ impl KeySession {
             // base_cost 取去重前的 L1 首选，保持 Nova 提权幅度与旧逻辑一致。
             let rule_top = l1_candidates.first().cloned();
             let base_cost = rule_top.as_ref().map(|c| c.l1_cost).unwrap_or(0.0);
+            // 受保护的个人记忆/用户词首选文本：模型输出与它不同时不能抢首选；与它相同时
+            // 保留带 `[记忆·X次]` 标签的原候选（词块另挂），不被无记忆标签的 Nova 副本替换。
+            let protected_memory_text: Option<String> = if rule_top_is_user_memory {
+                rule_top.as_ref().map(|c| c.text.clone())
+            } else {
+                None
+            };
             // 模型整句是长尾整词、规则首选是高频词组合时，记下要保护的首选文本。
             let weak_rival_text = rule_top.as_ref().and_then(|top| {
                 hits.first().and_then(|g| {
@@ -3338,7 +3684,11 @@ impl KeySession {
             let nova_texts: std::collections::HashSet<String> = hits
                 .iter()
                 .take(4)
-                .filter(|g| g.text.chars().count() == spans.len() && g.score.is_finite())
+                .filter(|g| {
+                    g.text.chars().count() == spans.len()
+                        && g.score.is_finite()
+                        && protected_memory_text.as_deref() != Some(g.text.as_str())
+                })
                 .map(|g| g.text.clone())
                 .collect();
             if nova_can_repick {
@@ -3368,13 +3718,16 @@ impl KeySession {
                 })
                 .collect();
             let mut inserted_texts: std::collections::HashSet<String> = std::collections::HashSet::new();
-            // 词库可信整词与模型生造句不一致时，模型候选不占用提权位（base_cost - 1.0），
-            // 否则即便 l2 首位不顶它，它也会在 l1 池里排在整词之前。给一个略高于整词的代价，
-            // 让它留在整词之后、其它候选之前。
+            // 词库可信整词 / 个人记忆首选与模型生造句不一致时，模型候选不占用提权位
+            // （base_cost - 1.0），否则即便 l2 首位不顶它，它也会在 l1 池里排在整词/用户词之前。
+            // 给一个略高于首选的代价，让它留在首选之后、其它候选之前。
             let generated_is_rival = |text: &str| {
-                lexicon_exact_word
-                    .as_ref()
-                    .is_some_and(|word| word.as_str() != text)
+                protected_memory_text
+                    .as_deref()
+                    .is_some_and(|word| word != text)
+                    || lexicon_exact_word
+                        .as_ref()
+                        .is_some_and(|word| word.as_str() != text)
                     || weak_rival_text.as_deref() == Some(text)
             };
             for (rank, hit) in hits.into_iter().take(4).enumerate() {
@@ -3383,21 +3736,39 @@ impl KeySession {
                 }
                 // 用户锁定词块后，把生成结果按 pin 覆盖成「用户选字 + 模型其余推荐」：
                 // 模型继续打分/推荐，用户改选的字也不会被模型整句改回去。
-                let generated = apply_pins_to_nova_candidate(&hit, spans, &self.pinned_segments);
+                let generated = apply_pins_to_nova_candidate(
+                    &hit,
+                    spans,
+                    &self.pinned_segments,
+                    rule_top_text.as_deref(),
+                    &self.core.lexicon,
+                    &self.core.user_dict,
+                );
                 // 束搜索 + 词库候选可能给出同一文本（如两个 侧），同一文本只保留排位靠前的一份。
                 if !inserted_texts.insert(generated.text.clone()) {
                     continue;
                 }
                 // 词块先按文本登记：即使候选本体沿用词库版本（短词无上文不替换），
                 // UI 也能拿到模型的词块、置信度与备选列（如「测试」→ 侧视/侧室/策士）。
+                // 用户词（含专名）按用户词库合并成整块，避免 Nova 回来后把规则阶段成块的用户词拆散
+                let user_merged_blocks =
+                    merge_user_word_blocks(&generated.blocks, &self.core.user_dict, spans);
                 let block_views = to_candidate_block_views(
-                    &generated.blocks,
+                    &user_merged_blocks,
                     &generated.text,
                     active_syllable,
                     &pinned_char_ranges,
                 );
                 self.nova_blocks_by_text
                     .insert(generated.text.clone(), block_views);
+                // 模型整句与受保护的个人记忆/用户词同文本：保留带 `[记忆·X次]` 标签的原候选
+                // （final_score 高、rerank 不会让模型压过它），只把模型词块挂到同文本上。
+                if protected_memory_text.as_deref() == Some(generated.text.as_str()) {
+                    if nova_gpt2_mode && nova_promoted.is_none() {
+                        nova_promoted = Some(generated.text.clone());
+                    }
+                    continue;
+                }
                 if !nova_can_repick {
                     // 短词无上文：模型不抢首选、也不替换词库候选。
                     // 同文本的词库候选已保留在原位（词块刚挂上），直接跳过；
@@ -3445,10 +3816,14 @@ impl KeySession {
                         .as_ref()
                         .and_then(|_| rule_top.as_ref().map(|top| top.text.clone()));
                     nova_promoted = Some(
-                        lexicon_exact_word
-                            .as_ref()
-                            .filter(|word| word.as_str() != generated.text.as_str())
-                            .cloned()
+                        protected_memory_text
+                            .clone()
+                            .or_else(|| {
+                                lexicon_exact_word
+                                    .as_ref()
+                                    .filter(|word| word.as_str() != generated.text.as_str())
+                                    .cloned()
+                            })
                             .or(protected_rule_text)
                             .unwrap_or_else(|| generated.text.clone()),
                     );
@@ -3854,11 +4229,11 @@ impl KeySession {
                     let first_cand = l2.candidates.first();
                     let first_text = first_cand.map(|c| c.text.clone()).unwrap_or_default();
                     let first_blocks = first_cand.map(|c| {
-                        self.nova_blocks_by_text
-                            .get(&c.text)
-                            .cloned()
-                            .filter(|b| !b.is_empty())
-                            .unwrap_or_else(|| fallback_blocks_from_candidate(c))
+                        let mut blocks = self
+                            .nova_blocks_for_text(&c.text)
+                            .unwrap_or_else(|| fallback_blocks_from_candidate(c));
+                        remap_blocks_to_syllable_spans(&mut blocks, &c.syllable_spans);
+                        blocks
                     });
                     let focus_block = first_blocks.as_ref().and_then(|bs| {
                         bs.iter()
@@ -4001,7 +4376,6 @@ impl KeySession {
                     if whole && block_len > 1 {
                         self.append_block_first_char_alts(
                             &mut alts,
-                            &first_text,
                             block_start,
                             &alt_conf,
                         );
@@ -4041,12 +4415,10 @@ impl KeySession {
         if sentence_mode && cursor_focus_syllable.is_none() && self.nova_focus_alts.is_empty() {
             if let Some(first) = l2.candidates.first() {
                 let first_text = first.text.clone();
-                let blocks = self
-                    .nova_blocks_by_text
-                    .get(&first_text)
-                    .cloned()
-                    .filter(|b| !b.is_empty())
+                let mut blocks = self
+                    .nova_blocks_for_text(&first_text)
                     .unwrap_or_else(|| fallback_blocks_from_candidate(first));
+                remap_blocks_to_syllable_spans(&mut blocks, &first.syllable_spans);
                 let overview_idx = if blocks.len() == 1 {
                     Some(0)
                 } else {
@@ -4805,12 +5177,7 @@ impl KeySession {
         });
         let mut candidate_blocks: Vec<Vec<CandidateBlockView>> = visible_candidates
             .iter()
-            .map(|c| {
-                self.nova_blocks_by_text
-                    .get(&c.text)
-                    .cloned()
-                    .unwrap_or_default()
-            })
+            .map(|c| self.nova_blocks_for_text(&c.text).unwrap_or_default())
             .collect();
         // 整句模式下 Nova 是异步生成的：结果回来之前如果没有词块，UI 只能回退到传统
         // 候选列表，打字时就会在「星语面板 ↔ 传统列表」之间来回跳。这里先用词库
@@ -4879,7 +5246,8 @@ impl KeySession {
                 continue;
             }
             let cand = &visible_candidates[i];
-            let text_chars = cand.text.chars().count();
+            // 混输候选文本带显示空格，词块坐标与音节文本都是去空白后的字符下标，按去空白字数比。
+            let text_chars = cand.text.chars().filter(|c| !c.is_whitespace()).count();
             if text_chars < 2 || cand.text.is_ascii() {
                 continue;
             }
@@ -4963,6 +5331,13 @@ impl KeySession {
                 if !alts.is_empty() {
                     block.alternatives = alts;
                 }
+            }
+        }
+        // 混输时词块字符坐标 → 音节坐标（与编码行 `syllable_spans` / Tab 焦点一致）；
+        // 必须放在上面的字符坐标兜底备选之后，否则多字词兜底按块下标查音节会错位。
+        for (i, blocks) in candidate_blocks.iter_mut().enumerate() {
+            if let Some(cand) = visible_candidates.get(i) {
+                remap_blocks_to_syllable_spans(blocks, &cand.syllable_spans);
             }
         }
         // 整句模式：按星语 focused_index 语义标记焦点块（光标左侧音节所在词块），
@@ -9994,6 +10369,493 @@ mod tests {
         assert_eq!(s3, vec!["C", "P", "U"]);
         assert_eq!(m3, vec![true, true, true]);
         assert_eq!(a3.len(), 3);
+    }
+
+    /// 用户词（如专名「星语」）在规则阶段能成整块，Nova 回来后却只按编译词库切成单字/二字词；
+    /// merge_user_word_blocks 应按用户词把相邻块合并回整块，不改文本、不改其它未命中用户词的块。
+    #[test]
+    fn merge_user_word_blocks_keeps_user_word_as_one_block() {
+        use ime_ai::NovaAlternative;
+        let mut user_dict = ime_core::user_dict::UserDict::new();
+        // 用户学习/添加过「星语」(xing yu)
+        user_dict.record_commit("xing'yu", "星语", None);
+        user_dict.rebuild_derived_indexes();
+
+        let mk_block = |text: &str, start: usize, end: usize, conf: f64| NovaBlock {
+            text: text.to_string(),
+            start,
+            end,
+            confidence: conf,
+            alternatives: vec![NovaAlternative { text: format!("{text}备"), confidence: 0.1 }],
+            pinned: false,
+            focused: false,
+            corrected: false,
+            uncertain: false,
+        };
+        // Nova 把「星语输入法」切成「星 / 语 / 输入法」
+        let blocks = vec![
+            mk_block("星", 0, 1, 0.89),
+            mk_block("语", 1, 2, 0.67),
+            mk_block("输入法", 2, 5, 1.0),
+        ];
+        let spans = vec![
+            SegmentSpan::plain(0, 2, "星", "xing"),
+            SegmentSpan::plain(2, 4, "语", "yu"),
+            SegmentSpan::plain(4, 10, "输", "shu"),
+            SegmentSpan::plain(10, 13, "入", "ru"),
+            SegmentSpan::plain(13, 16, "法", "fa"),
+        ];
+        let merged = merge_user_word_blocks(&blocks, &user_dict, &spans);
+        let texts: Vec<&str> = merged.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(texts, vec!["星语", "输入法"], "用户词「星语」应合并成整块: {texts:?}");
+        assert_eq!(merged[0].start, 0);
+        assert_eq!(merged[0].end, 2);
+        assert_eq!(merged[0].confidence, 0.67, "合并块置信度取块内最小值");
+        assert_eq!(merged[0].alternatives.len(), 2, "合并块备选应去重合并");
+
+        // 无用户词时不改变任何切分
+        let empty_dict = ime_core::user_dict::UserDict::new();
+        let unchanged = merge_user_word_blocks(&blocks, &empty_dict, &spans);
+        assert_eq!(unchanged.len(), 3);
+
+        // 命中用户词的块要清掉模型按编译词库词频打的 corrected（否则用户词永远显示紫块）
+        let corrected_blocks: Vec<NovaBlock> = blocks
+            .iter()
+            .map(|b| NovaBlock { corrected: true, ..b.clone() })
+            .collect();
+        let merged = merge_user_word_blocks(&corrected_blocks, &user_dict, &spans);
+        assert!(!merged[0].corrected, "用户词块不应保留 corrected: {:?}", merged[0]);
+
+        // 锁定（pinned）的块必须独立成块，不能和相邻块合并成整块
+        let mut pinned_blocks = blocks.clone();
+        pinned_blocks[0].pinned = true;
+        let merged = merge_user_word_blocks(&pinned_blocks, &user_dict, &spans);
+        let texts: Vec<&str> = merged.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(texts, vec!["星", "语", "输入法"], "锁定块不应被用户词吞并: {texts:?}");
+        assert!(merged[0].pinned);
+
+        // 5 字用户词（星语输入法）不应把整句吞成一整块，仍按更短的「星语」+「输入法」切
+        user_dict.record_commit("xing'yu'shu'ru'fa", "星语输入法", None);
+        user_dict.rebuild_derived_indexes();
+        let merged = merge_user_word_blocks(&blocks, &user_dict, &spans);
+        let texts: Vec<&str> = merged.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(texts, vec!["星语", "输入法"], "长用户词不应吞成一整块: {texts:?}");
+    }
+
+    /// 星语选词后刷新：光标移到 xl 选单字「像」，xl 应收缩成独立单字块，
+    /// 后续 xk yu 用规则引擎冻结 pin 后的重解结果刷新（如「星语」），
+    /// 不再沿用 Nova 对整句的旧生成「相性 / 与」。
+    #[test]
+    fn apply_pins_shrinks_picked_syllable_to_single_char_block_and_refreshes_tail() {
+        use ime_ai::{NovaAlternative, NovaCandidate};
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = ime_lexicon::CompiledLexicon::load_or_build_default(&root).unwrap();
+        let mut user_dict = ime_core::user_dict::UserDict::new();
+        user_dict.record_commit("xing'yu", "星语", None);
+        user_dict.rebuild_derived_indexes();
+
+        let mk_block = |text: &str, start: usize, end: usize, conf: f64| NovaBlock {
+            text: text.to_string(),
+            start,
+            end,
+            confidence: conf,
+            alternatives: vec![NovaAlternative {
+                text: format!("{text}备"),
+                confidence: 0.1,
+            }],
+            pinned: false,
+            focused: false,
+            corrected: false,
+            uncertain: false,
+        };
+        let generated = NovaCandidate {
+            text: "相性与".to_string(),
+            score: -1.0,
+            full_score: -3.0,
+            syllables: vec!["xiang".into(), "xing".into(), "yu".into()],
+            blocks: vec![mk_block("相性", 0, 2, 0.21), mk_block("与", 2, 3, 0.34)],
+        };
+        let spans = vec![
+            SegmentSpan::with_pinyin(0, 2, "相", "xl", "xiang"),
+            SegmentSpan::with_pinyin(2, 4, "性", "xk", "xing"),
+            SegmentSpan::with_pinyin(4, 6, "与", "yu", "yu"),
+        ];
+        let mut pinned = std::collections::HashMap::new();
+        pinned.insert(0usize, (2usize, "像".to_string()));
+
+        let out = apply_pins_to_nova_candidate(
+            &generated,
+            &spans,
+            &pinned,
+            Some("像星语"),
+            &lexicon,
+            &user_dict,
+        );
+        assert_eq!(out.text, "像星语");
+        assert_eq!(out.blocks.first().unwrap().text, "像", "选中的 xl 应收缩为单字块");
+        assert!(out.blocks.first().unwrap().pinned, "选中的块应标 pinned");
+
+        let merged = merge_user_word_blocks(&out.blocks, &user_dict, &spans);
+        let texts: Vec<&str> = merged.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(texts, vec!["像", "星语"], "后续 xk yu 应刷新成「星语」: {texts:?}");
+    }
+
+    /// 中英混输：词块 `start/end` 必须换算成音节坐标（英文词占一个音节，而不是多个字符），
+    /// 否则 Tab / Shift+Tab / 方向键按音节下标匹配块时整体错位，切到 `google` 却显示别的音节候选。
+    #[test]
+    fn mixed_input_tab_focus_uses_syllable_coordinates() {
+        let mut s = new_test_session();
+        s.set_shuangpin(ShuangpinScheme::Ziranma);
+        s.candidate_mode = CandidateMode::Sentence;
+        type_str(&mut s, &["ui", "ys", "google", "uu", "ru", "fa"].concat());
+        let cand = s.current_candidates.first().cloned().unwrap();
+        assert_eq!(cand.text, "使用 Google 输入法");
+        assert_eq!(cand.syllable_spans.len(), 6, "英文词 Google 只算一个音节");
+
+        // 1) 词库兜底分词（无 Nova 时）：字符坐标 使用 0..2 / Google 2..8 / 输入法 8..11
+        //    必须换算成音节坐标 使用 0..2 / Google 2..3 / 输入法 3..6。
+        let vm = s.build_view_model();
+        let spans = vm.syllable_spans.clone();
+        let ranges: Vec<(&str, usize, usize)> = vm.candidate_blocks[0]
+            .iter()
+            .map(|b| (b.text.as_str(), b.start, b.end))
+            .collect();
+        assert_eq!(
+            ranges,
+            vec![("使用", 0, 2), ("Google", 2, 3), ("输入法", 3, 6)],
+            "混输词块应换算成音节坐标"
+        );
+
+        // 2) Nova 返回的词块同样是字符坐标（无空格文本 11 字符），换算结果必须一致。
+        let mk = |text: &str, start: usize, end: usize| CandidateBlockView {
+            text: text.to_string(),
+            start,
+            end,
+            confidence: 1.0,
+            alternatives: Vec::new(),
+            pinned: false,
+            focused: false,
+            corrected: false,
+            uncertain: false,
+        };
+        let mut nova_blocks = vec![
+            mk("使用", 0, 2),
+            mk("Google", 2, 8),
+            mk("输入法", 8, 11),
+        ];
+        remap_blocks_to_syllable_spans(&mut nova_blocks, &cand.syllable_spans);
+        let nova_ranges: Vec<(&str, usize, usize)> = nova_blocks
+            .iter()
+            .map(|b| (b.text.as_str(), b.start, b.end))
+            .collect();
+        assert_eq!(nova_ranges, ranges, "Nova 字符坐标词块换算结果应与兜底一致");
+
+        // 3) Tab 依次聚焦三个词块，光标落在该块最后一个音节末尾。
+        for (i, (expected, last_syl)) in
+            [("使用", 1usize), ("Google", 2), ("输入法", 5)].iter().enumerate()
+        {
+            s.process_key(VirtualKey::Tab);
+            let vm = s.build_view_model();
+            let focused: Vec<_> = vm.candidate_blocks[0]
+                .iter()
+                .filter(|b| b.focused)
+                .collect();
+            assert_eq!(focused.len(), 1, "Tab 第 {} 下应只高亮一个词块", i + 1);
+            assert_eq!(focused[0].text, *expected, "Tab 第 {} 下焦点块", i + 1);
+            assert_eq!(
+                (focused[0].start, focused[0].end),
+                (ranges[i].1, ranges[i].2),
+                "Tab 第 {} 下焦点块音节区间",
+                i + 1
+            );
+            assert_eq!(
+                s.cursor_pos, spans[*last_syl].end,
+                "Tab 第 {} 下光标应停在「{}」编码末尾",
+                i + 1,
+                expected
+            );
+        }
+
+        // 4) Shift+Tab 按单字粒度逐音节前进：每个音节高亮的词块必须真的覆盖该音节
+        //    （Google 占一个音节，不能因为字符长度 6 就把后面几个音节算进 Google 块）。
+        let mut s2 = new_test_session();
+        s2.set_shuangpin(ShuangpinScheme::Ziranma);
+        s2.candidate_mode = CandidateMode::Sentence;
+        type_str(&mut s2, &["ui", "ys", "google", "uu", "ru", "fa"].concat());
+        let spans2 = s2.build_view_model().syllable_spans.clone();
+        let expected_blocks = ["使用", "使用", "Google", "输入法", "输入法", "输入法"];
+        for (idx, expected) in expected_blocks.iter().enumerate() {
+            s2.process_key(VirtualKey::ShiftTab);
+            let vm = s2.build_view_model();
+            let focused: Vec<_> = vm.candidate_blocks[0]
+                .iter()
+                .filter(|b| b.focused)
+                .collect();
+            assert_eq!(focused.len(), 1, "Shift+Tab 第 {} 下应只高亮一个词块", idx + 1);
+            assert_eq!(
+                focused[0].text, *expected,
+                "Shift+Tab 第 {} 下焦点块（音节 {}）",
+                idx + 1,
+                idx
+            );
+            assert!(
+                focused[0].start <= idx && idx < focused[0].end,
+                "Shift+Tab 第 {} 下焦点块应覆盖音节 {}: {:?}",
+                idx + 1,
+                idx,
+                focused[0]
+            );
+            assert_eq!(
+                s2.cursor_pos, spans2[idx].end,
+                "Shift+Tab 第 {} 下光标应停在音节 {} 编码末尾",
+                idx + 1,
+                idx
+            );
+        }
+
+        // 5) 方向键（←）逐字母左移焦点：焦点块始终是当前光标左侧音节所在的词块。
+        let mut s3 = new_test_session();
+        s3.set_shuangpin(ShuangpinScheme::Ziranma);
+        s3.candidate_mode = CandidateMode::Sentence;
+        type_str(&mut s3, &["ui", "ys", "google", "uu", "ru", "fa"].concat());
+        let spans3 = s3.build_view_model().syllable_spans.clone();
+        let total_len = s3.input_buffer.len();
+        let mut seen_syls = std::collections::HashSet::new();
+        for _ in 0..total_len {
+            s3.process_key(VirtualKey::Left);
+            let vm = s3.build_view_model();
+            let Some(active) = s3.sentence_focus_syllable() else {
+                continue;
+            };
+            seen_syls.insert(active);
+            let focused = vm.candidate_blocks[0]
+                .iter()
+                .find(|b| b.focused)
+                .unwrap_or_else(|| panic!("← 后应有焦点块（音节 {active}）"));
+            assert!(
+                focused.start <= active && active < focused.end,
+                "← 焦点块应覆盖当前音节 {active}: {:?}",
+                focused
+            );
+            let expected = match active {
+                0 | 1 => "使用",
+                2 => "Google",
+                _ => "输入法",
+            };
+            assert_eq!(focused.text, expected, "音节 {active} 的焦点块");
+        }
+        assert_eq!(
+            seen_syls.len(),
+            spans3.len(),
+            "← 逐字母左移应覆盖全部 {} 个音节（含 Google 一个音节）: {seen_syls:?}",
+            spans3.len()
+        );
+    }
+
+    /// 混输句子在焦点音节上选备选：备选按音节坐标定位（不能用候选文本字数校验），
+    /// 中文备选替换对应汉字，英文词备选只占一个音节。
+    #[test]
+    fn mixed_input_pick_alternative_uses_syllable_coordinates() {
+        let mut s = new_test_session();
+        s.set_shuangpin(ShuangpinScheme::Ziranma);
+        s.candidate_mode = CandidateMode::Sentence;
+        type_str(&mut s, &["ui", "ys", "google", "uu", "ru", "fa"].concat());
+        let cand = s.current_candidates.first().cloned().unwrap();
+        assert_eq!(cand.text, "使用 Google 输入法");
+
+        // 选「使用」块（音节 0..2）的备选：应成功锁定并刷新整句。
+        assert!(
+            s.replace_nova_block(0, 0, 2, 0, "适用"),
+            "混输句子选多字备选不应被字数校验拒绝"
+        );
+        let text = s.current_candidates.first().unwrap().text.clone();
+        assert!(text.starts_with("适用"), "选完备选后整句应刷新为「适用 …」: {text}");
+
+        // 在 Google 音节上选英文备选：只覆盖 google 这一个音节。
+        let mut s2 = new_test_session();
+        s2.set_shuangpin(ShuangpinScheme::Ziranma);
+        s2.candidate_mode = CandidateMode::Sentence;
+        type_str(&mut s2, &["ui", "ys", "google", "uu", "ru", "fa"].concat());
+        assert!(
+            s2.replace_nova_block(0, 2, 3, 2, "Gmail"),
+            "英文词备选只占一个音节，应能替换 google"
+        );
+        let text2 = s2.current_candidates.first().unwrap().text.clone();
+        assert!(text2.contains("Gmail"), "google 应替换为 Gmail: {text2}");
+        assert!(text2.starts_with("使用") && text2.ends_with("输入法"), "前后文应保持不变: {text2}");
+    }
+
+    /// 固定输出指定 token 序列的假 Nova 打分后端（按已生成字数依次取 `target` 里的 token id），
+    /// 用于验证用户词 / 锁定词块与模型整句的交互，不依赖真实 GGUF。
+    struct TargetNovaScorer(Vec<i64>);
+
+    struct TargetNovaSession {
+        next_node: usize,
+        depths: HashMap<usize, usize>,
+        target: Vec<i64>,
+    }
+
+    impl ime_ai::NovaScoreSession for TargetNovaSession {
+        fn append(&mut self, items: &[(usize, i64)]) -> Result<Vec<usize>, ime_ai::ScoreError> {
+            let mut out = Vec::with_capacity(items.len());
+            for (parent, _token) in items {
+                let depth = self.depths.get(parent).copied().unwrap_or(0) + 1;
+                let node = self.next_node;
+                self.next_node += 1;
+                self.depths.insert(node, depth);
+                out.push(node);
+            }
+            Ok(out)
+        }
+        fn logprob(&mut self, node: usize, targets: &[i64]) -> Result<Vec<f64>, ime_ai::ScoreError> {
+            let depth = self.depths.get(&node).copied().unwrap_or(0);
+            let preferred = self.target.get(depth).copied().unwrap_or(-1);
+            Ok(targets.iter().map(|&t| if t == preferred { 0.0 } else { -10.0 }).collect())
+        }
+        fn release(&mut self, _node: usize) {}
+    }
+
+    impl ime_ai::NovaScorer for TargetNovaScorer {
+        fn model_id(&self) -> String { "target-nova".to_string() }
+        fn short_tag(&self) -> String { "Nova test".to_string() }
+        fn begin(&self, _base_tokens: &[i64]) -> Result<Box<dyn ime_ai::NovaScoreSession>, ime_ai::ScoreError> {
+            let mut depths = HashMap::new();
+            depths.insert(0, 0);
+            Ok(Box::new(TargetNovaSession { next_node: 1, depths, target: self.0.clone() }))
+        }
+    }
+
+    /// 造一个整句模式会话：写入 `user_words` 作为个人词库，模型固定输出 `target` token 序列。
+    fn target_nova_session(
+        lexicon: &CompiledLexicon,
+        tag: &str,
+        pairs: &[(&str, char)],
+        target: Vec<i64>,
+        user_words: &[(&str, &str)],
+    ) -> KeySession {
+        use ime_ai::{NovaConfig, NovaEngine, NovaGenerator};
+        use std::time::{Duration, Instant};
+        let (model_path, charmap_path) = write_fixed_nova_model(tag, pairs);
+        let cfg = NovaConfig {
+            enabled: true,
+            engine: NovaEngine::Gpt2Charmap,
+            model_path: model_path.to_string_lossy().to_string(),
+            charmap_path: charmap_path.to_string_lossy().to_string(),
+            prompt_prefix: String::new(),
+            ..NovaConfig::default()
+        };
+        let generator = NovaGenerator::new(cfg, lexicon)
+            .unwrap()
+            .with_scorer(Arc::new(TargetNovaScorer(target)));
+        let _ = std::fs::remove_file(&model_path);
+        let _ = std::fs::remove_file(&charmap_path);
+
+        let mut s = strict_session(lexicon, ShuangpinScheme::None);
+        for (code, text) in user_words {
+            s.core.user_dict.record_commit(code, text, None);
+        }
+        s.core.user_dict.rebuild_derived_indexes();
+        s.candidate_mode = CandidateMode::Sentence;
+        s.set_nova_generator(Some(generator));
+        type_str(&mut s, "xingyushurufa");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while s.nova_result_pending() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!s.nova_result_pending(), "Nova 后台计算超时");
+        s.refresh_candidates_after_ai();
+        s
+    }
+
+    /// 双拼下纯英文用户词（如 `nova` / `PC`）的编码必须是词本身的小写形式，
+    /// 且敲同样按键时能按原始按键召回（不能被解成 `nuo'zha` / `pao` 后查不到）。
+    #[test]
+    fn shuangpin_english_user_word_uses_word_code_and_recalls() {
+        let mut s = session_with(ShuangpinScheme::Ziranma);
+        s.core.user_dict.record_commit_ex("nuo'zha", "nova", None, true);
+        s.core.user_dict.record_commit_ex("pao", "PC", None, true);
+        s.core.user_dict.rebuild_derived_indexes();
+        assert!(s.core.user_dict.records.contains_key("nova\tnova"));
+        assert!(s.core.user_dict.records.contains_key("pc\tPC"));
+        assert!(!s.core.user_dict.records.contains_key("nuozha\tnova"));
+        assert!(!s.core.user_dict.records.contains_key("pao\tPC"));
+
+        type_keys(&mut s, "nova");
+        let nova = s
+            .current_candidates
+            .iter()
+            .find(|c| c.text == "nova")
+            .unwrap_or_else(|| {
+                panic!(
+                    "双拼敲 nova 应召回英文用户词，实际候选: {:?}",
+                    s.current_candidates.iter().take(8).map(|c| c.text.as_str()).collect::<Vec<_>>()
+                )
+            });
+        assert!(nova.tag.starts_with("[记忆"), "应带个人记忆标签: {}", nova.tag);
+
+        s.reset_input_state();
+        type_keys(&mut s, "pc");
+        assert!(
+            s.current_candidates.iter().any(|c| c.text == "PC"),
+            "双拼敲 pc 应召回 PC，实际候选: {:?}",
+            s.current_candidates.iter().take(8).map(|c| c.text.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    /// 回归用户反馈：
+    /// 1) 个人词库里已有「星语 / 星语输入法」，模型输出「行与输入法」时不能靠 Nova 提权把用户词顶掉
+    ///    （否则同一编码在不同窗口因上文不同给出不同候选）；
+    /// 2) 模型输出与用户词一致时，5 字用户词不能吞成一整块，也不能被打上模型「纠错」标记（永远紫块）；
+    /// 3) 手动选单字「星」后，锁定块独立成块，编码行仍逐音节，不再整块并成一块。
+    #[test]
+    fn nova_respects_user_word_and_keeps_blocks_split_after_pick() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent().unwrap().parent().unwrap().to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(root).unwrap();
+        let pairs = [
+            ("xing", '星'), ("xing", '行'), ("yu", '语'), ("yu", '与'),
+            ("shu", '输'), ("shu", '书'), ("ru", '入'), ("ru", '如'), ("fa", '法'), ("fa", '发'),
+        ];
+        let user_words = [("xing'yu'shu'ru'fa", "星语输入法"), ("xing'yu", "星语")];
+
+        // 1) 模型输出「行与输入法」（token 2/4/5/7/9）：用户词仍为首选并保留记忆标签。
+        let s = target_nova_session(&lexicon, "uw-rival", &pairs, vec![2, 4, 5, 7, 9], &user_words);
+        let top = s.current_candidates.first().expect("应有候选");
+        assert_eq!(top.text, "星语输入法", "模型整句不应顶掉用户词: {:?}",
+            s.current_candidates.iter().take(4).map(|c| c.text.as_str()).collect::<Vec<_>>());
+        assert!(top.tag.starts_with("[记忆"), "用户词应保留个人记忆标签: {}", top.tag);
+
+        // 2) 模型输出与用户词一致（token 1/3/5/7/9）：词块拆成「星语 / 输入法」，且不是紫块。
+        let mut s = target_nova_session(&lexicon, "uw-same", &pairs, vec![1, 3, 5, 7, 9], &user_words);
+        let vm = s.build_view_model();
+        let top = vm.visible_candidates.first().expect("应有候选");
+        assert_eq!(top.text, "星语输入法");
+        assert!(top.tag.starts_with("[记忆"), "同文本时也应保留记忆标签: {}", top.tag);
+        let blocks = vm.candidate_blocks.first().cloned().unwrap_or_default();
+        let texts: Vec<&str> = blocks.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(texts, vec!["星语", "输入法"], "5 字用户词不应吞成一整块: {texts:?}");
+        assert!(blocks.iter().all(|b| !b.corrected), "用户词块不应标成模型纠错: {blocks:?}");
+
+        // 3) 手动选单字「星」：锁定块独立成块，编码行仍逐音节。
+        let pos = s
+            .current_candidates
+            .iter()
+            .position(|c| c.text == "星")
+            .expect("候选里应有单字「星」");
+        s.select_candidate(pos);
+        let vm = s.build_view_model();
+        assert_eq!(vm.syllable_spans.len(), 5, "编码行应保持逐音节: {:?}",
+            vm.syllable_spans.iter().map(|sp| sp.code_key.clone()).collect::<Vec<_>>());
+        let blocks = vm.candidate_blocks.first().cloned().unwrap_or_default();
+        let texts: Vec<&str> = blocks.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(texts, vec!["星", "语", "输入法"], "锁定块应独立成块: {texts:?}");
+        assert!(blocks[0].pinned, "选中的「星」应标 pinned: {blocks:?}");
+        assert!(blocks[1..].iter().all(|b| !b.pinned), "其余块不应被标 pinned: {blocks:?}");
     }
 
 }

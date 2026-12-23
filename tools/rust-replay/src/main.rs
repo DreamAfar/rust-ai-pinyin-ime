@@ -149,7 +149,11 @@ fn main() {
             // 旧的 NovaLlmScorer(llama.cpp) 仅作显式回退（NOVA_EVAL_NOVA_BACKEND=llama）。
             let backend = env::var("NOVA_EVAL_NOVA_BACKEND").unwrap_or_default().to_ascii_lowercase();
             let tree_scorer = if backend != "llama" {
-                match NovaTreeScorer::load(&model_path, 0, 4096) {
+                let threads: i32 = env::var("NOVA_EVAL_NOVA_THREADS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                match NovaTreeScorer::load(&model_path, threads, 4096) {
                     Ok(s) => Some(s),
                     Err(e) => {
                         eprintln!("[nova] tree_lm 加载失败: {e}");

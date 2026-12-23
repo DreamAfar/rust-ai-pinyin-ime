@@ -476,6 +476,7 @@ final class KeyboardView: UIView {
             case .candidateStyle: return "候选"
             case .inlineAlternatives: return "备选"
             case .candidateProbability: return "概率"
+            case .pairedSymbols: return "成对"
             case .syllablePinyin: return "音节"
             case .spaceArcFan: return "扇形"
             case .memoryReadout: return "内存"

@@ -20,7 +20,8 @@ use ime_llm::{NovaLlmScorer, NovaTreeScorer};
 use ime_core::{AppScene, ImeCoreEngine, ShuangpinScheme};
 use ime_lexicon::CompiledLexicon;
 use ime_session::{
-    smart_chinese_punctuation, win32_vk_to_punct_ascii, SmartPunctuationContext,
+    resolve_paired_action, smart_chinese_punctuation, win32_vk_to_punct_ascii, PairedAction,
+    PairedPunctuationStack, SmartPunctuationContext,
 };
 use ime_tsf_win::{
     activate_tsf_profile_for_current_user, cand_ui, ensure_appcontainer_dir_acl,
@@ -989,6 +990,9 @@ extern "system" {
         lp_param: *const u8,
     ) -> isize;
     fn ShowWindow(h_wnd: isize, n_cmd_show: i32) -> i32;
+    fn GetParent(h_wnd: isize) -> isize;
+    fn IsChild(h_wnd_parent: isize, h_wnd: isize) -> i32;
+    fn UpdateWindow(h_wnd: isize) -> i32;
     fn DestroyWindow(h_wnd: isize) -> i32;
     fn GetDlgItem(h_dlg: isize, n_id_control: i32) -> isize;
     fn MessageBoxW(h_wnd: isize, lp_text: *const u16, lp_caption: *const u16, u_type: u32) -> i32;
@@ -1108,6 +1112,11 @@ extern "system" {
     ) -> i32;
     fn GlobalLock(h_mem: isize) -> *mut std::ffi::c_void;
     fn GlobalUnlock(h_mem: isize) -> i32;
+    fn GetLogicalProcessorInformationEx(
+        relationship_type: u32,
+        buffer: *mut std::ffi::c_void,
+        returned_length: *mut u32,
+    ) -> i32;
 }
 
 #[link(name = "advapi32")]
@@ -2100,6 +2109,8 @@ const ID_CHK_AN_ANG: isize = 1021;
 const ID_CHK_TYPO: isize = 1022;
 const ID_CHK_N_L: isize = 1023;
 const ID_CHK_F_H: isize = 1024;
+/// 成对符号自动补全（中文标点模式输入单边引号/括号补出一对、光标居中，选中文本时包裹选区）
+const ID_CHK_PAIRED_SYMBOLS: isize = 1027;
 /// 输入方案分段按钮：全拼 / 双拼（选双拼后下方方案栏可选）
 const ID_BTN_SCHEME_FULL: isize = 1025;
 const ID_BTN_SCHEME_SP: isize = 1026;
@@ -2259,6 +2270,7 @@ struct SettingsControls {
     chk_typo: isize,
     chk_n_l: isize,
     chk_f_h: isize,
+    chk_paired_symbols: isize,
     btn_scheme_full: isize,
     btn_scheme_sp: isize,
     /// 7 个双拼方案按钮，顺序同 `ShuangpinScheme::ALL`
@@ -2360,9 +2372,12 @@ struct GlobalImeState {
     status_drag_moved: bool,
     dragging_cand: Option<(i32, i32)>,
     last_fg_exe: String,
-    pending_tsf_commits: Vec<String>,
+    /// 待由主线程注入上屏的文本及上屏后的光标位移量（成对符号补全后回退居中需要）。
+    pending_tsf_commits: Vec<(String, i32)>,
     /// 滚动标点上下文（最近上屏/直通文本），供智能标点判断全角/半角、引号与括号配对
     punct_context: SmartPunctuationContext,
+    /// 自动补出右半的栈（成对符号跨过用，带前台窗口焦点标识）
+    paired_stack: PairedPunctuationStack,
     /// 最近一次已处理的全局鼠标点击时间戳，用户点击宿主其他位置后清空标点上下文避免跨位置误配
     last_seen_mouse_click_ms: u64,
 }
@@ -2376,6 +2391,8 @@ impl GlobalImeState {
             let own_ms = LAST_OWN_UI_CLICK_MS.load(Ordering::Relaxed);
             if global_ms.abs_diff(own_ms) > 100 {
                 self.punct_context.clear();
+                // 鼠标点到宿主其他位置会移动光标，自动补出的右半可能已不在原位
+                self.paired_stack.clear();
             }
         }
     }
@@ -2393,6 +2410,66 @@ impl GlobalImeState {
 
     fn use_chinese_punct_now(&self) -> bool {
         self.chinese_punct_mode && self.session.active_scene != AppScene::CodeEditor
+    }
+
+    fn paired_symbols_enabled(&self) -> bool {
+        self.persistent_cfg.paired_symbols
+            && self.chinese_punct_mode
+            && self.session.active_scene != AppScene::CodeEditor
+    }
+}
+
+/// 成对标点决策结果，供 TSF IPC 与低级键盘钩子两条上屏路径共用。
+struct PairedOutcome {
+    /// 应上屏的文本；`StepOver` 时为空
+    text: String,
+    /// 上屏后光标相对移动量（-1 居中 / +1 跨过 / 0 不动）
+    caret_delta: i32,
+    /// 只移动光标、不写文本（跨过自动补出的右半）
+    caret_move_only: bool,
+}
+
+/// 对一次中文标点按键跑成对符号决策。`editor` 用前台窗口句柄标识宿主，
+/// 焦点切换后栈自动失效；`after` 为光标右侧文本（`None` 表示钩子模式拿不到）。
+fn decide_paired_for_key(
+    st: &mut GlobalImeState,
+    key: char,
+    resolved: &str,
+    selected_text: &str,
+    after: Option<&str>,
+) -> PairedOutcome {
+    let editor = unsafe { GetForegroundWindow() as u64 };
+    let enabled = st.paired_symbols_enabled();
+    let action = resolve_paired_action(
+        key,
+        resolved,
+        selected_text,
+        after,
+        editor,
+        enabled,
+        &mut st.paired_stack,
+    );
+    match action {
+        PairedAction::Plain(text) => PairedOutcome {
+            text,
+            caret_delta: 0,
+            caret_move_only: false,
+        },
+        PairedAction::WrapSelection(text) => PairedOutcome {
+            text,
+            caret_delta: 0,
+            caret_move_only: false,
+        },
+        PairedAction::AutoPair(text) => PairedOutcome {
+            text,
+            caret_delta: -1,
+            caret_move_only: false,
+        },
+        PairedAction::StepOver => PairedOutcome {
+            text: String::new(),
+            caret_delta: 1,
+            caret_move_only: true,
+        },
     }
 }
 
@@ -2429,11 +2506,13 @@ unsafe fn draw_text(hdc: isize, x: i32, y: i32, text: &str, color: u32) {
 }
 
 unsafe fn fill_rect_color(hdc: isize, left: i32, top: i32, right: i32, bottom: i32, color: u32) {
+    let dx = SETTINGS_PAINT_DX.load(Ordering::Relaxed);
+    let dy = SETTINGS_PAINT_DY.load(Ordering::Relaxed);
     let rc = RECT {
-        left: sc(left),
-        top: sc(top),
-        right: sc(right),
-        bottom: sc(bottom),
+        left: sc(left + dx),
+        top: sc(top + dy),
+        right: sc(right + dx),
+        bottom: sc(bottom + dy),
     };
     let brush = CreateSolidBrush(color);
     FillRect(hdc, &rc, brush);
@@ -2507,6 +2586,40 @@ unsafe fn send_unicode_text(text: &str) {
             q.push(text.to_string());
         }
     }
+}
+
+/// 注入一次虚拟键单击（用于钩子模式下成对符号的光标居中 / 跨过右半）。
+/// 注入事件带 `LLKHF_INJECTED`，本输入法的低级钩子会直接放行，不会被当成一次新按键。
+unsafe fn send_vk_tap(vk: u16) {
+    let inputs = [
+        INPUT {
+            input_type: 1,
+            _pad0: 0,
+            w_vk: vk,
+            w_scan: 0,
+            dw_flags: 0,
+            time: 0,
+            _pad1: 0,
+            dw_extra_info: 0,
+            _pad_union: 0,
+        },
+        INPUT {
+            input_type: 1,
+            _pad0: 0,
+            w_vk: vk,
+            w_scan: 0,
+            dw_flags: 0x0002, // KEYEVENTF_KEYUP
+            time: 0,
+            _pad1: 0,
+            dw_extra_info: 0,
+            _pad_union: 0,
+        },
+    ];
+    SendInput(
+        2,
+        inputs.as_ptr(),
+        std::mem::size_of::<INPUT>() as i32,
+    );
 }
 
 /// 跨进程模块与 `ACTIVE_TIP_COUNT` 符号地址缓存：
@@ -4300,9 +4413,27 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                                     true,
                                     st.punct_context.as_str(),
                                 ) {
+                                    let key = win32_vk_to_punct_ascii(vk, req.shift, false)
+                                        .unwrap_or('\0');
+                                    let after = if req.text_after.is_empty() {
+                                        None
+                                    } else {
+                                        Some(req.text_after.as_str())
+                                    };
+                                    let outcome = decide_paired_for_key(
+                                        st,
+                                        key,
+                                        punct,
+                                        &req.selected_text,
+                                        after,
+                                    );
                                     st.session.pending_ghost_text = None;
-                                    st.punct_context.push_text(punct);
-                                    resp.commit_text = punct.to_string();
+                                    if !outcome.caret_move_only {
+                                        st.punct_context.push_text(punct);
+                                    }
+                                    resp.commit_text = outcome.text;
+                                    resp.caret_delta = outcome.caret_delta;
+                                    resp.caret_move_only = outcome.caret_move_only;
                                     resp.eaten = true;
                                     need_ui_sync = true;
                                 }
@@ -4456,7 +4587,11 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                     resp.use_tsf_commit = true;
                 } else if !caller_elevated {
                     let txt = std::mem::take(&mut resp.commit_text);
-                    st.pending_tsf_commits.push(txt);
+                    let delta = resp.caret_delta;
+                    // 光标位移随文本一起入队：常规桌面窗口不走 TSF 提交，DLL 侧看不到 commit_text，
+                    // 若不把 caret_delta 带过去，成对符号补全后光标会停在右半之后而不是两半中间。
+                    resp.caret_delta = 0;
+                    st.pending_tsf_commits.push((txt, delta));
                     need_ui_sync = true;
                 }
             }
@@ -4738,6 +4873,8 @@ unsafe extern "system" fn low_level_keyboard_proc(
     let mut need_activate_win_search = false;
     let mut need_cancel_sync = false;
     let mut text_to_send: Option<String> = None;
+    // 成对符号在钩子模式下需要的光标移动量（-1 居中 / +1 跨过 / 0 不动）
+    let mut caret_delta_send: i32 = 0;
 
     if let Ok(mut guard) = GLOBAL_STATE.lock() {
         if let Some(st) = guard.as_mut() {
@@ -4829,9 +4966,19 @@ unsafe extern "system" fn low_level_keyboard_proc(
                             true,
                             st.punct_context.as_str(),
                         ) {
+                            let key = win32_vk_to_punct_ascii(vk, shift, false).unwrap_or('\0');
+                            // 钩子模式读不到宿主选区/光标后文本，仅按栈判定跨过（选区包裹走 TSF 路径）
+                            let outcome = decide_paired_for_key(st, key, punct, "", None);
                             st.session.pending_ghost_text = None;
-                            st.punct_context.push_text(punct);
-                            text_to_send = Some(punct.to_string());
+                            if !outcome.caret_move_only {
+                                st.punct_context.push_text(punct);
+                            }
+                            text_to_send = if outcome.text.is_empty() {
+                                None
+                            } else {
+                                Some(outcome.text)
+                            };
+                            caret_delta_send = outcome.caret_delta;
                             st.eaten_vks[vk as usize] = true;
                             eat_key = true;
                         } else {
@@ -4907,6 +5054,10 @@ unsafe extern "system" fn low_level_keyboard_proc(
     }
     if let Some(txt) = text_to_send {
         send_unicode_text(&txt);
+    }
+    if caret_delta_send != 0 {
+        // 上屏后光标回退 1 居中（VK_LEFT）或右移 1 跨过右半（VK_RIGHT）
+        send_vk_tap(if caret_delta_send < 0 { 0x25 } else { 0x27 });
     }
     if eat_key {
         sync_ui_windows();
@@ -5207,8 +5358,11 @@ unsafe extern "system" fn wnd_proc_cand(
                     }
                 }
             }
-            for txt in commits {
+            for (txt, delta) in commits {
                 send_unicode_text(&txt);
+                if delta != 0 {
+                    send_vk_tap(if delta < 0 { 0x25 } else { 0x27 });
+                }
             }
             sync_ui_windows();
             0
@@ -7129,8 +7283,11 @@ unsafe extern "system" fn wnd_proc_status(
                     }
                 }
             }
-            for txt in commits {
+            for (txt, delta) in commits {
                 send_unicode_text(&txt);
+                if delta != 0 {
+                    send_vk_tap(if delta < 0 { 0x25 } else { 0x27 });
+                }
             }
             sync_ui_windows();
             0
@@ -7739,6 +7896,7 @@ const T_LINE: u32 = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
 const T_CENTER: u32 = DT_SINGLELINE | DT_VCENTER | DT_CENTER;
 const WS_MINIMIZEBOX: u32 = 0x0002_0000;
 const WS_CLIPCHILDREN: u32 = 0x0200_0000;
+const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
 
 // 配色（浅色 Fluent 风格）
 const C_BG: u32 = rgb(245, 246, 248);
@@ -7877,8 +8035,32 @@ static AUTO_SYNC_DIRTY_AT_MS: AtomicU64 = AtomicU64::new(0);
 static AUTO_SYNC_LAST_FAIL_MS: AtomicU64 = AtomicU64::new(0);
 static AUTO_SYNC_FAIL_COUNT: AtomicU64 = AtomicU64::new(0);
 static LEXICON_ENTRY_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// 设置页内容滚动区的顶部（页头下方）与底栏之间的可视区域。
+const CONTENT_TOP: i32 = 70;
+/// 设置页可滚动内容子窗口句柄（页头/底栏/侧栏固定，内容区独立绘制并可上下滚动）。
+static SETTINGS_CONTENT_HWND: AtomicIsize = AtomicIsize::new(0);
+/// 设置页内容当前纵向滚动偏移（逻辑像素，>= 0 表示内容向上滚动）。
+static SETTINGS_SCROLL_Y: AtomicI32 = AtomicI32::new(0);
+/// 设置页内容绘制时的坐标平移（把绝对页面坐标换算到内容窗口本地坐标并应用滚动）。
+static SETTINGS_PAINT_DX: AtomicI32 = AtomicI32::new(0);
+static SETTINGS_PAINT_DY: AtomicI32 = AtomicI32::new(0);
+/// 是否正在拖动设置页滚动条滑块。
+static SETTINGS_SCROLL_DRAGGING: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy)]
+struct SettingsCtrlEntry {
+    hwnd: isize,
+    page: u8,
+    tab: u8,
+    /// 相对设置窗客户区的逻辑坐标（未滚动时的绝对位置）
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
 /// (控件句柄, 所属页, 所属子页签)。子页签 `TAB_ANY` 表示该控件在本页所有子页签下都显示
-static SETTINGS_PAGE_CTRLS: Mutex<Vec<(isize, u8, u8)>> = Mutex::new(Vec::new());
+static SETTINGS_PAGE_CTRLS: Mutex<Vec<SettingsCtrlEntry>> = Mutex::new(Vec::new());
 /// 子页签通配值
 const TAB_ANY: u8 = 255;
 /// 「候选与界面」当前选中的子页签
@@ -7968,10 +8150,6 @@ unsafe fn layout_model_tiles(mode: LocalModelMode) {
     // 这些卡片是独立子窗口，保存设置时 refresh_builtin_tier_state 会调用本函数重排。
     // 若当前不在「智能选词」页，必须隐藏：否则 SW_SHOW 会把卡片叠在同步数据/数据隐私页上。
     let on_ai_page = SETTINGS_PAGE.load(Ordering::Relaxed) == PAGE_AI as usize;
-    // 设置窗是 PER_MONITOR_AWARE_V2 窗口，而主线程默认未感知 DPI：直接 SetWindowPos 会把
-    // sc_settings 算好的物理坐标再按系统缩放乘一遍（200% 下整组卡片跑到下方并错位）。
-    // 与创建子控件时一致，临时切到 PER_MONITOR_AWARE_V2 上下文再摆位。
-    let prev_dpi_ctx = set_thread_dpi_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     for (slot, atom) in MODEL_TILE_HWNDS.iter().enumerate() {
         let h = atom.load(Ordering::Relaxed);
         if h == 0 {
@@ -7980,22 +8158,12 @@ unsafe fn layout_model_tiles(mode: LocalModelMode) {
         if on_ai_page && slot >= first_slot && slot < first_slot + count {
             let idx = (slot - first_slot) as i32;
             let x = IN_L + idx * (tile_w + TILE_GAP);
-            SetWindowPos(
-                h,
-                0,
-                sc_settings(x),
-                sc_settings(TILE_Y),
-                sc_settings(tile_w),
-                sc_settings(TILE_H),
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            // 卡片挂在可滚动内容子窗口下：统一走 settings_place_ctrl 记录原始坐标并应用滚动/DPI 换算
+            settings_place_ctrl(h, x, TILE_Y, tile_w, TILE_H);
             ShowWindow(h, SW_SHOW);
         } else {
             ShowWindow(h, SW_HIDE);
         }
-    }
-    if prev_dpi_ctx != 0 {
-        set_thread_dpi_context(prev_dpi_ctx);
     }
 }
 
@@ -8033,6 +8201,62 @@ unsafe fn apply_local_mode_ui(ctrls: &SettingsControls, mode: LocalModelMode) {
     invalidate_model_tiles();
 }
 
+/// 物理核心数（Windows `GetLogicalProcessorInformationEx(RelationProcessorCore)`）。
+/// 返回 `None` 时由调用方退回逻辑核数的一半。
+unsafe fn physical_core_count() -> Option<i32> {
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    let mut len: u32 = 0;
+    // 第一次调用只为拿所需缓冲区长度（预期返回 0 且 ERROR_INSUFFICIENT_BUFFER）。
+    let _ = GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len);
+    if len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    if GetLogicalProcessorInformationEx(
+        RELATION_PROCESSOR_CORE,
+        buf.as_mut_ptr() as *mut std::ffi::c_void,
+        &mut len,
+    ) == 0
+    {
+        return None;
+    }
+    // 每条记录头 8 字节：Relationship(u32) + Size(u32)；按 Size 逐条前进计数。
+    let mut count = 0i32;
+    let mut off = 0usize;
+    while off + 8 <= len as usize {
+        let size = u32::from_ne_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]) as usize;
+        if size < 8 || off + size > len as usize {
+            break;
+        }
+        count += 1;
+        off += size;
+    }
+    (count > 0).then_some(count)
+}
+
+/// ggml 推理线程数：按物理核设置（上限 8），避免 8 核 16 线程机器上按 16 线程过订阅。
+/// 实测（lite 冷启动 5 句）：16 线程 p50=982ms / p95=12238ms；8 线程 p50=277ms / p95=366ms。
+/// `IME_NOVA_THREADS` 可强制覆盖（>0 生效），便于线上调优。
+fn nova_worker_threads() -> i32 {
+    if let Ok(v) = std::env::var("IME_NOVA_THREADS") {
+        if let Ok(n) = v.trim().parse::<i32>() {
+            if n > 0 {
+                return n;
+            }
+        }
+    }
+    let logical = std::thread::available_parallelism()
+        .map(|n| n.get() as i32)
+        .unwrap_or(1);
+    let physical = unsafe { physical_core_count() }.unwrap_or(0);
+    let cores = if physical > 0 {
+        physical.min(logical)
+    } else {
+        (logical / 2).max(1)
+    };
+    cores.clamp(1, 8)
+}
+
 /// 构造 Nova 生成器：GPT-2 charmap 路线优先安装进程内前缀树打分器。
 /// 本地垫片 / DLL 不可用时保留原 HTTP 回退，不让输入法整体失效。
 fn build_nova_generator(config: &NovaConfig, lexicon: &CompiledLexicon) -> Result<NovaGenerator, String> {
@@ -8052,15 +8276,18 @@ fn build_nova_generator(config: &NovaConfig, lexicon: &CompiledLexicon) -> Resul
 
     // 星语完整 156 张量模型优先走 tree_lm；没装 nova_tree_shim.dll 时自动回退 llama.cpp。
     if requested != "llama" {
+        // 线程数按物理核（上限 8），不能传 0 让 shim 用逻辑核数（SMT 下会严重过订阅）。
         // 4096 兼顾一句内跨击键复用与跨句子不频繁清空。
-        match NovaTreeScorer::load(&model_path, 0, 4096) {
+        let threads = nova_worker_threads();
+        match NovaTreeScorer::load(&model_path, threads, 4096) {
             Ok(scorer) => {
                 eprintln!(
-                    "[nova] in-process backend=tree_lm model={} vocab={} ent={} seg={}",
+                    "[nova] in-process backend=tree_lm model={} vocab={} ent={} seg={} threads={}",
                     model_path.display(),
                     scorer.vocab_size(),
                     scorer.has_ent(),
-                    scorer.has_seg()
+                    scorer.has_seg(),
+                    threads
                 );
                 generator.set_scorer(Some(Arc::new(scorer) as Arc<dyn ime_ai::NovaScorer>));
                 NOVA_INPROC_ACTIVE.store(true, Ordering::Relaxed);
@@ -8382,7 +8609,9 @@ unsafe fn gp_round_rect_path(
 }
 
 unsafe fn s_round(hdc: isize, l: i32, t: i32, r: i32, b: i32, radius: i32, fill: u32, border: u32) {
-    let (l, t, r, b, radius) = (sc(l), sc(t), sc(r), sc(b), sc(radius));
+    let dx = SETTINGS_PAINT_DX.load(Ordering::Relaxed);
+    let dy = SETTINGS_PAINT_DY.load(Ordering::Relaxed);
+    let (l, t, r, b, radius) = (sc(l + dx), sc(t + dy), sc(r + dx), sc(b + dy), sc(radius));
     if let Some(api) = gdiplus() {
         if let Some(g) = gp_graphics(api, hdc) {
             let path = gp_round_rect_path(api, l as f32, t as f32, r as f32, b as f32, radius as f32);
@@ -8421,7 +8650,9 @@ unsafe fn s_round(hdc: isize, l: i32, t: i32, r: i32, b: i32, radius: i32, fill:
 }
 
 unsafe fn s_ellipse(hdc: isize, l: i32, t: i32, r: i32, b: i32, fill: u32) {
-    let (l, t, r, b) = (sc(l), sc(t), sc(r), sc(b));
+    let dx = SETTINGS_PAINT_DX.load(Ordering::Relaxed);
+    let dy = SETTINGS_PAINT_DY.load(Ordering::Relaxed);
+    let (l, t, r, b) = (sc(l + dx), sc(t + dy), sc(r + dx), sc(b + dy));
     if let Some(api) = gdiplus() {
         if let Some(g) = gp_graphics(api, hdc) {
             let mut br: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -8455,12 +8686,14 @@ unsafe fn s_ellipse(hdc: isize, l: i32, t: i32, r: i32, b: i32, fill: u32) {
 unsafe fn s_text(hdc: isize, font: isize, color: u32, l: i32, t: i32, r: i32, b: i32, s: &str, flags: u32) {
     let old = SelectObject(hdc, font);
     SetTextColor(hdc, color);
+    let dx = SETTINGS_PAINT_DX.load(Ordering::Relaxed);
+    let dy = SETTINGS_PAINT_DY.load(Ordering::Relaxed);
     let w: Vec<u16> = s.encode_utf16().collect();
     let mut rc = RECT {
-        left: sc(l),
-        top: sc(t),
-        right: sc(r),
-        bottom: sc(b),
+        left: sc(l + dx),
+        top: sc(t + dy),
+        right: sc(r + dx),
+        bottom: sc(b + dy),
     };
     DrawTextW(hdc, w.as_ptr(), w.len() as i32, &mut rc, flags | DT_NOPREFIX);
     SelectObject(hdc, old);
@@ -8503,6 +8736,8 @@ unsafe fn paint_settings(hwnd: isize) {
     // 这一整段按设置窗的 DPI 缩放绘制；退出前复位，别影响同一线程上候选框与状态栏的绘制
     let prev_scale = ui_scale();
     set_ui_scale(settings_scale());
+    SETTINGS_PAINT_DX.store(0, Ordering::Relaxed);
+    SETTINGS_PAINT_DY.store(0, Ordering::Relaxed);
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let hdc_screen = BeginPaint(hwnd, &mut ps);
     let hdc = CreateCompatibleDC(hdc_screen);
@@ -8579,6 +8814,46 @@ unsafe fn paint_settings(hwnd: isize) {
     s_text(hdc, r.f_title, C_TEXT, CARD_L, 16, CARD_R, 48, title, T_LINE);
     s_text(hdc, r.f_small, C_TEXT2, CARD_L, 50, CARD_R, 70, sub, T_LINE);
 
+    // 页内容由独立的内容子窗口绘制（见 paint_settings_content），这里只画固定不动的页头/侧栏/底栏
+
+    // ---- 底栏 ----
+    fill_rect_color(hdc, SIDEBAR_W, FOOTER_Y, SET_CW, SET_CH, C_CARD);
+    fill_rect_color(hdc, SIDEBAR_W, FOOTER_Y, SET_CW, FOOTER_Y + 1, C_BORDER);
+
+    BitBlt(hdc_screen, 0, 0, sc(SET_CW), sc(SET_CH), hdc, 0, 0, SRCCOPY);
+    SelectObject(hdc, old_bm);
+    DeleteObject(hbm);
+    DeleteDC(hdc);
+    EndPaint(hwnd, &ps);
+    SETTINGS_PAINT_DX.store(0, Ordering::Relaxed);
+    SETTINGS_PAINT_DY.store(0, Ordering::Relaxed);
+    set_ui_scale(prev_scale);
+}
+
+/// 设置页可滚动内容区（页头与底栏之间）的绘制。
+unsafe fn paint_settings_content(hwnd: isize) {
+    let prev_scale = ui_scale();
+    set_ui_scale(settings_scale());
+    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+    let hdc_screen = BeginPaint(hwnd, &mut ps);
+    let cw = SET_CW - SIDEBAR_W;
+    let ch = FOOTER_Y - CONTENT_TOP;
+    let hdc = CreateCompatibleDC(hdc_screen);
+    let hbm = CreateCompatibleBitmap(hdc_screen, sc(cw), sc(ch));
+    let old_bm = SelectObject(hdc, hbm);
+    SetBkMode(hdc, TRANSPARENT);
+    let r = sres();
+    let page = SETTINGS_PAGE.load(Ordering::Relaxed).min(NAV_ITEMS.len() - 1);
+    let reg = TSF_REGISTERED.load(Ordering::Relaxed);
+    let scroll = SETTINGS_SCROLL_Y.load(Ordering::Relaxed);
+
+    SETTINGS_PAINT_DX.store(0, Ordering::Relaxed);
+    SETTINGS_PAINT_DY.store(0, Ordering::Relaxed);
+    fill_rect_color(hdc, 0, 0, cw, ch, C_BG);
+
+    // 页面绘制函数使用设置窗客户区绝对坐标；平移到内容窗口本地坐标并减去滚动偏移。
+    SETTINGS_PAINT_DX.store(-SIDEBAR_W, Ordering::Relaxed);
+    SETTINGS_PAINT_DY.store(-CONTENT_TOP - scroll, Ordering::Relaxed);
     match page as u8 {
         PAGE_INPUT => paint_page_input(hdc, &r),
         PAGE_CAND => paint_page_cand(hdc, &r, reg),
@@ -8589,12 +8864,26 @@ unsafe fn paint_settings(hwnd: isize) {
         PAGE_ABOUT => paint_page_about(hdc, &r),
         _ => paint_page_about(hdc, &r),
     }
+    SETTINGS_PAINT_DX.store(0, Ordering::Relaxed);
+    SETTINGS_PAINT_DY.store(0, Ordering::Relaxed);
 
-    // ---- 底栏 ----
-    fill_rect_color(hdc, SIDEBAR_W, FOOTER_Y, SET_CW, SET_CH, C_CARD);
-    fill_rect_color(hdc, SIDEBAR_W, FOOTER_Y, SET_CW, FOOTER_Y + 1, C_BORDER);
+    // 滚动条：内容超出可视区时在右侧画一条细滚动条（滑块位置反映当前偏移）
+    let content_h = settings_content_height(page, CAND_TAB.load(Ordering::Relaxed));
+    let viewport_h = ch;
+    if content_h > viewport_h {
+        let max_scroll = (content_h - viewport_h).max(1);
+        let track_l = cw - 9;
+        let track_r = cw - 4;
+        s_round(hdc, track_l, 4, track_r, viewport_h - 4, 5, rgb(235, 238, 242), rgb(235, 238, 242));
+        let thumb_h = ((viewport_h - 8) as f64 * viewport_h as f64 / content_h as f64)
+            .round()
+            .max(36.0) as i32;
+        let thumb_y = 4 + (((viewport_h - 8 - thumb_h) as f64 * scroll as f64 / max_scroll as f64)
+            .round() as i32);
+        s_round(hdc, track_l, thumb_y, track_r, thumb_y + thumb_h, 5, rgb(190, 196, 206), rgb(190, 196, 206));
+    }
 
-    BitBlt(hdc_screen, 0, 0, sc(SET_CW), sc(SET_CH), hdc, 0, 0, SRCCOPY);
+    BitBlt(hdc_screen, 0, 0, sc(cw), sc(ch), hdc, 0, 0, SRCCOPY);
     SelectObject(hdc, old_bm);
     DeleteObject(hbm);
     DeleteDC(hdc);
@@ -8728,9 +9017,11 @@ unsafe fn paint_page_input(hdc: isize, r: &SettingsRes) {
         fill_rect_color(hdc, IN_L, y, IN_R, y + 1, C_BORDER);
     }
 
-    // 栏 4：按键纠错（1 个开关）
-    s_card(hdc, 502, 590);
+    // 栏 4：按键纠错 + 成对符号（2 个开关）
+    s_card(hdc, 502, 646);
     s_text(hdc, r.f_heading, C_TEXT, IN_L, 512, IN_R, 532, "按键纠错", T_LINE);
+    // 两个开关之间的分隔线（对齐上方模糊音卡片的分隔样式）
+    fill_rect_color(hdc, IN_L, 584, IN_R, 585, C_BORDER);
 }
 
 unsafe fn paint_page_cand(hdc: isize, r: &SettingsRes, reg: bool) {
@@ -8827,10 +9118,12 @@ unsafe fn paint_page_cand(hdc: isize, r: &SettingsRes, reg: bool) {
             let theme = cand_theme();
             let app = cand_app();
             let scale_pct = (settings_scale() * 100.0).round().max(100.0) as i32;
+            let dx = SETTINGS_PAINT_DX.load(Ordering::Relaxed);
+            let dy = SETTINGS_PAINT_DY.load(Ordering::Relaxed);
             cand_ui::paint_nova_theme_preview(
                 hdc,
-                sc(IN_L + 12),
-                sc(216),
+                sc(IN_L + 12 + dx),
+                sc(216 + dy),
                 &theme,
                 scale_pct,
                 app.font_size,
@@ -9143,6 +9436,7 @@ fn is_toggle_id(id: isize) -> bool {
             | ID_CHK_TYPO
             | ID_CHK_N_L
             | ID_CHK_F_H
+            | ID_CHK_PAIRED_SYMBOLS
             | ID_CHK_SHOW_PREEDIT
             | ID_CHK_NOVA_SHOW_SHARE
             | ID_CHK_SYNC_SETTINGS
@@ -9600,6 +9894,7 @@ unsafe fn populate_settings_controls(ctrls: &SettingsControls, cfg: &ImePersiste
     set_toggle(ctrls.chk_typo, f.typo_correction);
     set_toggle(ctrls.chk_n_l, f.n_l);
     set_toggle(ctrls.chk_f_h, f.f_h);
+    set_toggle(ctrls.chk_paired_symbols, cfg.paired_symbols);
     apply_scheme_ui(ctrls, cfg.shuangpin);
     // 候选与界面：外观暂存 + 控件回填
     let app = cfg.candidate_appearance.clone();
@@ -9854,6 +10149,7 @@ unsafe fn read_settings_controls_into_cfg(ctrls: &SettingsControls, cfg: &mut Im
     cfg.fuzzy_config.typo_correction = get_toggle(ctrls.chk_typo);
     cfg.fuzzy_config.n_l = get_toggle(ctrls.chk_n_l);
     cfg.fuzzy_config.f_h = get_toggle(ctrls.chk_f_h);
+    cfg.paired_symbols = get_toggle(ctrls.chk_paired_symbols);
     cfg.shuangpin = get_scheme_from_ctrls(ctrls);
     cfg.candidate_layout = if get_toggle(ctrls.cand.layout_v) {
         CandidateLayout::Vertical
@@ -10253,6 +10549,135 @@ fn open_folder(path: &std::path::Path) {
     let _ = std::process::Command::new("explorer").arg(path).spawn();
 }
 
+/// 当前页/子页签下可滚动内容的总高度（逻辑像素，含底部留白）。
+unsafe fn settings_content_height(page: usize, tab: usize) -> i32 {
+    let mut bottom = 0i32;
+    if let Ok(g) = SETTINGS_PAGE_CTRLS.lock() {
+        for e in g.iter() {
+            if e.page == PAGE_ALWAYS {
+                continue;
+            }
+            if e.page as usize == page && (e.tab == TAB_ANY || e.tab as usize == tab) {
+                bottom = bottom.max(e.y + e.h);
+            }
+        }
+    }
+    let painted = match page as u8 {
+        PAGE_INPUT => 646,
+        PAGE_CAND => {
+            if tab == CAND_TAB_NOVA as usize {
+                558
+            } else {
+                500
+            }
+        }
+        PAGE_LIB => 474,
+        PAGE_AI => 526,
+        PAGE_DATA => 470,
+        PAGE_SYNC => 590,
+        PAGE_ABOUT => 556,
+        _ => 0,
+    };
+    let content_bottom = bottom.max(painted) + 10;
+    (content_bottom - CONTENT_TOP).max(FOOTER_Y - CONTENT_TOP)
+}
+
+/// 应用纵向滚动偏移：同步所有页内子控件的位置并重绘内容区。
+unsafe fn settings_apply_scroll(y: i32) {
+    let content = SETTINGS_CONTENT_HWND.load(Ordering::Relaxed);
+    if content == 0 {
+        return;
+    }
+    let page = SETTINGS_PAGE.load(Ordering::Relaxed).min(NAV_ITEMS.len() - 1);
+    let tab = CAND_TAB.load(Ordering::Relaxed);
+    let viewport_h = FOOTER_Y - CONTENT_TOP;
+    let content_h = settings_content_height(page, tab);
+    let max_scroll = (content_h - viewport_h).max(0);
+    let y = y.clamp(0, max_scroll);
+    SETTINGS_SCROLL_Y.store(y, Ordering::Relaxed);
+    let list = SETTINGS_PAGE_CTRLS
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    // 设置窗是 PER_MONITOR_AWARE_V2 窗口而主线程默认未感知 DPI：SetWindowPos 前必须切上下文，
+    // 否则 sc_settings 算好的物理坐标会被系统再按缩放乘一遍（与 layout_model_tiles 同理）。
+    let prev_dpi = set_thread_dpi_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    for e in list {
+        if e.page == PAGE_ALWAYS {
+            continue;
+        }
+        SetWindowPos(
+            e.hwnd,
+            0,
+            sc_settings(e.x - SIDEBAR_W),
+            sc_settings(e.y - CONTENT_TOP - y),
+            sc_settings(e.w),
+            sc_settings(e.h),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    if prev_dpi != 0 {
+        set_thread_dpi_context(prev_dpi);
+    }
+    InvalidateRect(content, null(), 0);
+    UpdateWindow(content);
+}
+
+unsafe fn settings_scroll_by(delta: i32) {
+    let cur = SETTINGS_SCROLL_Y.load(Ordering::Relaxed);
+    settings_apply_scroll(cur + delta);
+}
+
+/// 设置窗内按控件 ID 查找子控件（页内控件挂在可滚动内容子窗口下，不再直属设置窗）。
+unsafe fn settings_dlg_item(hwnd: isize, id: i32) -> isize {
+    let content = SETTINGS_CONTENT_HWND.load(Ordering::Relaxed);
+    if content != 0 {
+        let h = GetDlgItem(content, id);
+        if h != 0 {
+            return h;
+        }
+    }
+    GetDlgItem(hwnd, id)
+}
+
+/// 重绘设置窗固定区域与可滚动内容区。
+unsafe fn settings_redraw_all(hwnd: isize) {
+    InvalidateRect(hwnd, null(), 0);
+    let content = SETTINGS_CONTENT_HWND.load(Ordering::Relaxed);
+    if content != 0 {
+        InvalidateRect(content, null(), 0);
+    }
+}
+
+/// 以未滚动的绝对逻辑坐标摆放页内控件（记录原始位置，滚动时按偏移重排）。
+unsafe fn settings_place_ctrl(h: isize, x: i32, y: i32, w: i32, hgt: i32) {
+    if h == 0 {
+        return;
+    }
+    if let Ok(mut g) = SETTINGS_PAGE_CTRLS.lock() {
+        if let Some(e) = g.iter_mut().find(|e| e.hwnd == h) {
+            e.x = x;
+            e.y = y;
+            e.w = w;
+            e.h = hgt;
+        }
+    }
+    let scroll = SETTINGS_SCROLL_Y.load(Ordering::Relaxed);
+    let prev_dpi = set_thread_dpi_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    SetWindowPos(
+        h,
+        0,
+        sc_settings(x - SIDEBAR_W),
+        sc_settings(y - CONTENT_TOP - scroll),
+        sc_settings(w),
+        sc_settings(hgt),
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    if prev_dpi != 0 {
+        set_thread_dpi_context(prev_dpi);
+    }
+}
+
 /// 切换设置页：只显示属于当前页（以及当前子页签）的子控件，并按 TSF 注册状态显示对应的模式按钮
 unsafe fn set_settings_page(hwnd: isize, page: usize) {
     let page = page.min(NAV_ITEMS.len() - 1);
@@ -10264,7 +10689,10 @@ unsafe fn set_settings_page(hwnd: isize, page: usize) {
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
-    for (h, p, t) in list {
+    for e in list {
+        let h = e.hwnd;
+        let p = e.page;
+        let t = e.tab;
         let mut visible = p == PAGE_ALWAYS || (p as usize == page && (t == TAB_ANY || t as usize == tab));
         if h == ctrls.btn_reg_tsf {
             visible &= !reg;
@@ -10287,7 +10715,10 @@ unsafe fn set_settings_page(hwnd: isize, page: usize) {
     if page == PAGE_INPUT as usize {
         sync_scheme_enabled(&ctrls);
     }
-    InvalidateRect(hwnd, null(), 0);
+    // 切页/切子页签回到顶部，并同步内容区控件位置与绘制
+    SETTINGS_SCROLL_Y.store(0, Ordering::Relaxed);
+    settings_apply_scroll(0);
+    settings_redraw_all(hwnd);
 }
 
 unsafe fn show_settings_window() {
@@ -10392,6 +10823,124 @@ unsafe fn run_tsf_registration(hwnd: isize, ctrls: SettingsControls, register: b
     });
 }
 
+/// 根据光标在内容区内的逻辑 y 坐标把滚动条拖到对应偏移（以滑块中心跟随光标）。
+unsafe fn settings_scroll_from_thumb_y(ly: i32) {
+    let viewport_h = FOOTER_Y - CONTENT_TOP;
+    let page = SETTINGS_PAGE.load(Ordering::Relaxed).min(NAV_ITEMS.len() - 1);
+    let content_h = settings_content_height(page, CAND_TAB.load(Ordering::Relaxed));
+    let max_scroll = (content_h - viewport_h).max(0);
+    if max_scroll == 0 {
+        return;
+    }
+    let thumb_h = (((viewport_h - 8) as f64 * viewport_h as f64 / content_h as f64)
+        .round()
+        .max(36.0) as i32)
+        .min(viewport_h - 8);
+    let track_span = (viewport_h - 8 - thumb_h).max(1);
+    let ratio = ((ly - 4 - thumb_h / 2) as f64 / track_span as f64).clamp(0.0, 1.0);
+    settings_apply_scroll((ratio * max_scroll as f64).round() as i32);
+}
+
+/// 可滚动内容子窗口的窗口过程：负责页内容绘制、滚动条拖动/滚轮，并把子控件的
+/// WM_COMMAND / WM_DRAWITEM / 颜色消息转发给设置窗统一处理。
+unsafe extern "system" fn wnd_proc_settings_content(
+    hwnd: isize,
+    msg: u32,
+    w_param: usize,
+    l_param: isize,
+) -> isize {
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            paint_settings_content(hwnd);
+            0
+        }
+        0x0111 /* WM_COMMAND */
+        | 0x002B /* WM_DRAWITEM */
+        | 0x0138 /* WM_CTLCOLORSTATIC */
+        | 0x0133 /* WM_CTLCOLOREDIT */ => {
+            let parent = GetParent(hwnd);
+            if parent != 0 {
+                SendMessageW(parent, msg, w_param, l_param)
+            } else {
+                DefWindowProcW(hwnd, msg, w_param, l_param)
+            }
+        }
+        0x0020 /* WM_SETCURSOR */ => {
+            let child = w_param as isize;
+            if child != hwnd {
+                // 子控件（按钮等）的鼠标指针交给设置窗统一判定（手型光标）
+                let parent = GetParent(hwnd);
+                if parent != 0 {
+                    return SendMessageW(parent, msg, w_param, l_param);
+                }
+            } else {
+                let viewport_h = FOOTER_Y - CONTENT_TOP;
+                let cw = SET_CW - SIDEBAR_W;
+                let page = SETTINGS_PAGE.load(Ordering::Relaxed).min(NAV_ITEMS.len() - 1);
+                let content_h = settings_content_height(page, CAND_TAB.load(Ordering::Relaxed));
+                if content_h > viewport_h {
+                    let prev = set_thread_dpi_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                    let mut pt = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut pt);
+                    ScreenToClient(hwnd, &mut pt);
+                    if prev != 0 {
+                        set_thread_dpi_context(prev);
+                    }
+                    let lx = to_logical(pt.x);
+                    let ly = to_logical(pt.y);
+                    if lx >= cw - 16 && ly >= 0 && ly <= viewport_h {
+                        SetCursor(LoadCursorW(0, IDC_HAND as *const u16));
+                        return 1;
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, w_param, l_param)
+        }
+        0x0201 /* WM_LBUTTONDOWN */ => {
+            let lx = to_logical((l_param & 0xFFFF) as i16 as i32);
+            let ly = to_logical(((l_param >> 16) & 0xFFFF) as i16 as i32);
+            let viewport_h = FOOTER_Y - CONTENT_TOP;
+            let cw = SET_CW - SIDEBAR_W;
+            let page = SETTINGS_PAGE.load(Ordering::Relaxed).min(NAV_ITEMS.len() - 1);
+            let content_h = settings_content_height(page, CAND_TAB.load(Ordering::Relaxed));
+            if content_h > viewport_h && lx >= cw - 16 && ly >= 0 && ly <= viewport_h {
+                SETTINGS_SCROLL_DRAGGING.store(true, Ordering::Relaxed);
+                SetCapture(hwnd);
+                settings_scroll_from_thumb_y(ly);
+                return 0;
+            }
+            0
+        }
+        0x0200 /* WM_MOUSEMOVE */ => {
+            if SETTINGS_SCROLL_DRAGGING.load(Ordering::Relaxed) {
+                let ly = to_logical(((l_param >> 16) & 0xFFFF) as i16 as i32);
+                settings_scroll_from_thumb_y(ly);
+            }
+            0
+        }
+        0x0202 /* WM_LBUTTONUP */ => {
+            if SETTINGS_SCROLL_DRAGGING.swap(false, Ordering::Relaxed) {
+                ReleaseCapture();
+            }
+            0
+        }
+        0x0215 /* WM_CAPTURECHANGED */ => {
+            SETTINGS_SCROLL_DRAGGING.store(false, Ordering::Relaxed);
+            0
+        }
+        0x020A /* WM_MOUSEWHEEL */ => {
+            let delta = (((w_param >> 16) & 0xFFFF) as i16) as i32;
+            if delta != 0 {
+                let notches = if delta.abs() >= 120 { delta / 120 } else if delta > 0 { 1 } else { -1 };
+                settings_scroll_by(-notches * 48);
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+    }
+}
+
 /// 设置窗口过程
 unsafe extern "system" fn wnd_proc_settings(
     hwnd: isize,
@@ -10405,13 +10954,41 @@ unsafe extern "system" fn wnd_proc_settings(
             let r = sres();
             let h_inst = GetModuleHandleW(null());
 
+            // 可滚动内容子窗口：覆盖页头下方到底栏上方，页内控件都是它的子窗口（超出部分被裁剪）。
+            let content_class = to_wide("RustAiGlobalImeSettingsContentV1");
+            let content = CreateWindowExW(
+                0x0001_0000, /* WS_EX_CONTROLPARENT：让 IsDialogMessage 的 Tab 顺序进入嵌套控件 */
+                content_class.as_ptr(),
+                to_wide("").as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                sc_settings(SIDEBAR_W),
+                sc_settings(CONTENT_TOP),
+                sc_settings(SET_CW - SIDEBAR_W),
+                sc_settings(FOOTER_Y - CONTENT_TOP),
+                hwnd,
+                0,
+                h_inst,
+                null(),
+            );
+            SETTINGS_CONTENT_HWND.store(content, Ordering::Relaxed);
+            SETTINGS_SCROLL_Y.store(0, Ordering::Relaxed);
+            if let Ok(mut g) = SETTINGS_PAGE_CTRLS.lock() {
+                g.clear();
+            }
+
             let mk = |cls: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: isize, page: u8, font: isize| -> isize {
                 let c_w = to_wide(cls);
                 let t_w = to_wide(text);
-                let hc = CreateWindowExW(0, c_w.as_ptr(), t_w.as_ptr(), WS_CHILD | style, sc_settings(x), sc_settings(y), sc_settings(w), sc_settings(h), hwnd, id, h_inst, null());
+                // 页内控件挂在可滚动内容窗口下（坐标换算为内容窗口本地坐标）；底栏等常驻控件仍直属设置窗。
+                let (parent, px, py) = if page == PAGE_ALWAYS {
+                    (hwnd, x, y)
+                } else {
+                    (content, x - SIDEBAR_W, y - CONTENT_TOP)
+                };
+                let hc = CreateWindowExW(0, c_w.as_ptr(), t_w.as_ptr(), WS_CHILD | style, sc_settings(px), sc_settings(py), sc_settings(w), sc_settings(h), parent, id, h_inst, null());
                 SendMessageW(hc, WM_SETFONT, font as usize, 0);
                 if let Ok(mut g) = SETTINGS_PAGE_CTRLS.lock() {
-                    g.push((hc, page, TAB_ANY));
+                    g.push(SettingsCtrlEntry { hwnd: hc, page, tab: TAB_ANY, x, y, w, h });
                 }
                 if cls == "BUTTON" {
                     if let Ok(mut g) = SETTINGS_HAND_CTRLS.lock() {
@@ -10485,6 +11062,16 @@ unsafe extern "system" fn wnd_proc_settings(
                 ID_CHK_TYPO,
                 PAGE_INPUT,
             );
+            // 成对符号：1 个开关
+            let chk_paired_symbols = btn(
+                "成对符号自动补全\n中文标点输入单边引号/括号时补出一对、光标居中；选中文本时输入符号包裹选区",
+                IN_L,
+                590,
+                IN_R - IN_L,
+                44,
+                ID_CHK_PAIRED_SYMBOLS,
+                PAGE_INPUT,
+            );
 
             // ---- 第 2 页：候选与界面（5 个子页签） ----
             // 子页签条：控件本身永远显示，组内控件按当前页签显隐
@@ -10508,8 +11095,8 @@ unsafe extern "system" fn wnd_proc_settings(
             let tag_tab = |h: isize, tab: u8| {
                 if let Ok(mut g) = SETTINGS_PAGE_CTRLS.lock() {
                     if let Some(last) = g.last_mut() {
-                        if last.0 == h {
-                            last.2 = tab;
+                        if last.hwnd == h {
+                            last.tab = tab;
                         }
                     }
                 }
@@ -10932,6 +11519,7 @@ unsafe extern "system" fn wnd_proc_settings(
                 chk_an_ang: fuzzy_hwnds[1],
                 chk_n_l: fuzzy_hwnds[2],
                 chk_f_h: fuzzy_hwnds[3],
+                chk_paired_symbols,
                 chk_typo,
                 btn_scheme_full,
                 btn_scheme_sp,
@@ -11077,10 +11665,10 @@ unsafe extern "system" fn wnd_proc_settings(
             ) {
                 if notify_code == EN_SETFOCUS {
                     FOCUSED_EDIT.store(id, Ordering::Relaxed);
-                    InvalidateRect(hwnd, null(), 0);
+                    settings_redraw_all(hwnd);
                 } else if notify_code == EN_KILLFOCUS {
                     let _ = FOCUSED_EDIT.compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed);
-                    InvalidateRect(hwnd, null(), 0);
+                    settings_redraw_all(hwnd);
                 }
                 return 0;
             }
@@ -11096,7 +11684,7 @@ unsafe extern "system" fn wnd_proc_settings(
                     };
                     let now_visible = !flag.load(Ordering::Relaxed);
                     flag.store(now_visible, Ordering::Relaxed);
-                    let he = GetDlgItem(hwnd, edit_id as i32);
+                    let he = settings_dlg_item(hwnd, edit_id as i32);
                     if he != 0 {
                         // 明文时掩码字符设为 0，隐藏时设为 '*'
                         SendMessageW(he, EM_SETPASSWORDCHAR, if now_visible { 0 } else { '*' as usize }, 0);
@@ -11138,7 +11726,7 @@ unsafe extern "system" fn wnd_proc_settings(
                                 "整句面板概率显示已关闭，面板更紧凑。"
                             },
                         );
-                        InvalidateRect(hwnd, null(), 0);
+                        settings_redraw_all(hwnd);
                     }
                 }
                 return 0;
@@ -11155,7 +11743,7 @@ unsafe extern "system" fn wnd_proc_settings(
                         ctrls.lbl_status,
                         "输入方案已切换为全拼，点击「保存设置」后生效。",
                     );
-                    InvalidateRect(hwnd, null(), 0);
+                    settings_redraw_all(hwnd);
                 }
                 ID_BTN_SCHEME_SP => {
                     // 切回双拼时沿用上次选的方案（`ALL` 里的下标），没选过就用第一个
@@ -11169,7 +11757,7 @@ unsafe extern "system" fn wnd_proc_settings(
                         ctrls.lbl_status,
                         &format!("输入方案已选择{}，点击「保存设置」后生效。", next.label()),
                     );
-                    InvalidateRect(hwnd, null(), 0);
+                    settings_redraw_all(hwnd);
                 }
                 id if (ID_BTN_SCHEME_BASE..ID_BTN_SCHEME_BASE + 7).contains(&id) => {
                     let idx = (id - ID_BTN_SCHEME_BASE) as usize;
@@ -11182,7 +11770,7 @@ unsafe extern "system" fn wnd_proc_settings(
                         ctrls.lbl_status,
                         &format!("{} · {}，点击「保存设置」后生效。", next.label(), next.note()),
                     );
-                    InvalidateRect(hwnd, null(), 0);
+                    settings_redraw_all(hwnd);
                 }
                 // ---- 候选与界面：子页签切换 ----
                 id if (ID_BTN_CANDTAB_BASE..ID_BTN_CANDTAB_BASE + CAND_TAB_COUNT as isize)
@@ -11315,7 +11903,7 @@ unsafe extern "system" fn wnd_proc_settings(
                 ID_BTN_RESET_NOVA_THEME => {
                     let ok = reset_cand_theme_file();
                     sync_ui_windows();
-                    InvalidateRect(hwnd, null(), 0);
+                    settings_redraw_all(hwnd);
                     set_ctrl_text(
                         ctrls.lbl_status,
                         if ok {
@@ -11327,7 +11915,7 @@ unsafe extern "system" fn wnd_proc_settings(
                 }
                 ID_BTN_LOCAL_OFF => {
                     apply_local_mode_ui(&ctrls, LocalModelMode::Off);
-                    InvalidateRect(hwnd, null(), 0);
+                    settings_redraw_all(hwnd);
                 }
                 ID_BTN_LOCAL_QWEN => {
                     apply_local_mode_ui(&ctrls, LocalModelMode::QwenRerank);
@@ -11339,7 +11927,7 @@ unsafe extern "system" fn wnd_proc_settings(
                     if !model.trim().is_empty() {
                         set_ctrl_text(ctrls.edt_model, &model);
                     }
-                    InvalidateRect(hwnd, null(), 0);
+                    settings_redraw_all(hwnd);
                 }
                 ID_BTN_LOCAL_GPT2 => {
                     apply_local_mode_ui(&ctrls, LocalModelMode::NovaGpt2);
@@ -11353,7 +11941,7 @@ unsafe extern "system" fn wnd_proc_settings(
                         .unwrap_or(NovaModelTier::Gpt2V1);
                     set_ctrl_text(ctrls.edt_api_base, MANAGED_LLM_BASE_URL);
                     set_ctrl_text(ctrls.edt_model, tier.model_id());
-                    InvalidateRect(hwnd, null(), 0);
+                    settings_redraw_all(hwnd);
                 }
                 ID_BTN_PRESET_NOVA_V1
                 | ID_BTN_PRESET_NOVA_GPT2
@@ -12396,6 +12984,7 @@ const LBS_OWNERDRAWFIXED: u32 = 0x0010;
 const LBS_NOINTEGRALHEIGHT: u32 = 0x0100;
 const LBS_EXTENDEDSEL: u32 = 0x0800;
 const WS_VSCROLL: u32 = 0x0020_0000;
+const WS_BORDER: u32 = 0x0080_0000;
 const WM_CTLCOLORLISTBOX: u32 = 0x0134;
 const EN_CHANGE: usize = 0x0300;
 const EM_SETCUEBANNER: u32 = 0x1501;
@@ -12737,7 +13326,7 @@ unsafe fn create_user_words_controls(hwnd: isize) {
     let edt = mk(
         "EDIT",
         "",
-        ES_AUTOHSCROLL | WS_TABSTOP,
+        ES_AUTOHSCROLL | WS_TABSTOP | WS_BORDER,
         66,
         88,
         260,
@@ -13043,6 +13632,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         exe_name: String::new(),
                         pid: std::process::id(),
                         text_before: String::new(),
+                        selected_text: String::new(),
+                        text_after: String::new(),
                     });
                     for _ in 0..30 {
                         std::thread::sleep(Duration::from_millis(50));
@@ -13065,6 +13656,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             caret_x: 0,
                             caret_y: 0,
                             exe_name: String::new(),
+                            selected_text: String::new(),
+                            text_after: String::new(),
                             pid: std::process::id(),
                             text_before: String::new(),
                         });
@@ -13202,6 +13795,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             last_fg_exe: String::new(),
             pending_tsf_commits: Vec::new(),
             punct_context: SmartPunctuationContext::new(),
+            paired_stack: PairedPunctuationStack::default(),
             last_seen_mouse_click_ms: 0,
         });
 
@@ -13260,6 +13854,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             h_icon_sm,
         };
         RegisterClassExW(&wc_settings);
+
+        let settings_content_class = to_wide("RustAiGlobalImeSettingsContentV1");
+        let wc_settings_content = WNDCLASSEXW {
+            cb_size: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 3,
+            lpfn_wnd_proc: wnd_proc_settings_content,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance,
+            h_icon: 0,
+            h_cursor,
+            hbr_background: 0,
+            lpsz_menu_name: null(),
+            lpsz_class_name: settings_content_class.as_ptr(),
+            h_icon_sm: 0,
+        };
+        RegisterClassExW(&wc_settings_content);
 
         let editor_class = to_wide("RustAiGlobalImeNovaEditorV1");
         let wc_editor = WNDCLASSEXW {
@@ -13498,6 +14109,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 && IsDialogMessageW(editor_hwnd, &mut msg) != 0
             {
                 continue;
+            }
+            // 设置窗内容区滚轮：无论光标停在页内容、子控件还是底栏上，都统一滚动内容区
+            if msg.message == 0x020A /* WM_MOUSEWHEEL */ {
+                let content_hwnd = SETTINGS_CONTENT_HWND.load(Ordering::Relaxed);
+                if content_hwnd != 0 && IsWindow(content_hwnd) != 0 {
+                    let settings_hwnd = GetParent(content_hwnd);
+                    if msg.hwnd == settings_hwnd || IsChild(settings_hwnd, msg.hwnd) != 0 {
+                        let delta = (((msg.w_param >> 16) & 0xFFFF) as i16) as i32;
+                        if delta != 0 {
+                            let notches = if delta.abs() >= 120 {
+                                delta / 120
+                            } else if delta > 0 {
+                                1
+                            } else {
+                                -1
+                            };
+                            settings_scroll_by(-notches * 48);
+                            continue;
+                        }
+                    }
+                }
             }
             // 让设置窗口支持 Tab 切换焦点、Esc 关闭等标准对话框键盘行为
             if hwnd_settings != 0 && IsDialogMessageW(hwnd_settings, &mut msg) != 0 {

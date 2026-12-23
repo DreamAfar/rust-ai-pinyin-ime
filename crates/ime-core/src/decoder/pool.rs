@@ -1896,6 +1896,14 @@ pub(super) fn apply_post_ranking_policies(
         };
         let norm_input = crate::user_dict::UserDict::normalize_key(&decoded_input);
         let mut user_recs = user_dict.top_user_records(&decoded_input);
+        // 纯英文用户词按原始按键记（`nova` / `pc`），双拼下还要按未解码的按键查一次
+        if is_shuangpin && decoded_input != lattice.input {
+            for rec in user_dict.top_user_records(&lattice.input) {
+                if rec.text.is_ascii() && !user_recs.iter().any(|r| r.text == rec.text) {
+                    user_recs.push(rec);
+                }
+            }
+        }
         let mut jianpin_set = HashSet::new();
         let mut assoc_jp_recs = Vec::new();
         if !is_shuangpin {
@@ -1933,25 +1941,42 @@ pub(super) fn apply_post_ranking_policies(
                     item.final_score = 135.0 + urec.dynamic_score;
                     candidates.insert(0, item);
                 } else {
-                    let split_syls =
-                        split_raw_pinyin_to_char_spans(&lattice.input, 0, n, &urec.text);
-                    let fallback_syls = split_syls.unwrap_or_else(|| {
-                        candidates
-                            .first()
-                            .map(|c| c.syllable_spans.clone())
-                            .unwrap_or_else(|| {
-                                vec![SegmentSpan {
-                                    start: 0,
-                                    end: n,
-                                    text: urec.text.clone(),
-                                    code_key: lattice.input.clone(),
+                    let fallback_syls = if urec.text.is_ascii() {
+                        vec![SegmentSpan {
+                            start: 0,
+                            end: n,
+                            text: urec.text.clone(),
+                            code_key: lattice.input.clone(),
+                            ..Default::default()
+                        }]
+                    } else {
+                        let split_syls =
+                            split_raw_pinyin_to_char_spans(&lattice.input, 0, n, &urec.text);
+                        split_syls.unwrap_or_else(|| {
+                            candidates
+                                .first()
+                                .map(|c| c.syllable_spans.clone())
+                                .unwrap_or_else(|| {
+                                    vec![SegmentSpan {
+                                        start: 0,
+                                        end: n,
+                                        text: urec.text.clone(),
+                                        code_key: lattice.input.clone(),
     ..Default::default()
 
-                                }]
-                            })
-                    });
-                    let mem_hint = crate::corrector::lookup_hint_flat(&decoded_input, &urec.text)
-                        .map(str::to_string);
+                                    }]
+                                })
+                        })
+                    };
+                    let mem_hint = crate::corrector::lookup_hint_flat(
+                        if urec.text.is_ascii() {
+                            &lattice.input
+                        } else {
+                            &decoded_input
+                        },
+                        &urec.text,
+                    )
+                    .map(str::to_string);
                     candidates.insert(
                         0,
                         Candidate {

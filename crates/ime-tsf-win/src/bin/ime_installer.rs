@@ -375,6 +375,8 @@ mod win32_installer {
                 exe_name: String::new(),
                 pid: std::process::id(),
                 text_before: String::new(),
+                selected_text: String::new(),
+                text_after: String::new(),
             });
             // 新旧两个进程名都要杀：用户机器上可能还跑着旧版 exe 的实例。
             for image in [

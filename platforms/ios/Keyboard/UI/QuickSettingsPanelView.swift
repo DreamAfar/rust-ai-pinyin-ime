@@ -16,6 +16,8 @@ enum QuickSettingsToggle: CaseIterable {
     case inlineAlternatives
     /// 星语词块 / 备选是否显示模型概率（置信度百分比）
     case candidateProbability
+    /// 中文标点成对符号自动补全（引号/括号补出一对、光标居中；选中文本时包裹选区）
+    case pairedSymbols
     /// 音节栏显示拼音编码（关掉是显示输入编码）。只在双拼下显示，全拼下两者相同
     case syllablePinyin
     /// 空格弧形上滑扇形菜单
@@ -448,6 +450,8 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
                   isOn: s.inlineAlternatives, dimmed: false, compact: compact)
         configure(.toggle(.candidateProbability), icon: "percent", title: "候选概率",
                   isOn: s.showCandidateProbability, dimmed: false, compact: compact)
+        configure(.toggle(.pairedSymbols), icon: "parentheses", title: "成对符号",
+                  isOn: s.pairedSymbols, dimmed: false, compact: compact)
         // 音节栏显示：标题直接写当前显示的是「输入编码」还是「拼音编码」。
         // 全拼下两者内容一样，这一格由 currentItems() 直接不显示；
         // 双拼下才会看到 `li ua xb qu` ↔ `li sha xin qu` 的区别。
@@ -654,6 +658,7 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
                                   .toggle(.candidateStyle), .candidateSettings,
                                   .toggle(.inlineAlternatives), .novaInlineSettings,
                                   .toggle(.candidateProbability),
+                                  .toggle(.pairedSymbols),
                                   .toggle(.splitKeyboard)])
         // 「输入编码 / 拼音编码」只在双拼下有区别：全拼本来敲的就是完整拼音，放这格只会误导。
         if state.settings.shuangpin != .none {

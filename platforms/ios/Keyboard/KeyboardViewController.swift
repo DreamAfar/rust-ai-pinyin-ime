@@ -2317,6 +2317,9 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
         case .candidateProbability:
             settings.showCandidateProbability.toggle()
             panelNotice = settings.showCandidateProbability ? "候选概率：显示" : "候选概率：隐藏"
+        case .pairedSymbols:
+            settings.pairedSymbols.toggle()
+            panelNotice = settings.pairedSymbols ? "成对符号：开启" : "成对符号：关闭"
         case .syllablePinyin:
             settings.syllableDisplay = settings.syllableDisplay == .pinyin ? .keys : .pinyin
             panelNotice = settings.syllableDisplay == .pinyin

@@ -1257,7 +1257,7 @@ impl ImeCoreEngine {
             return false;
         }
         self.user_dict.record_commit_ex(input_code, text, None, true);
-        let key = format!("{}\t{}", UserDict::normalize_key(input_code), text);
+        let key = format!("{}\t{}", UserDict::canonical_code_key(input_code, text), text);
         if let Some(rec) = self.user_dict.records.get_mut(&key) {
             rec.manual = true;
         }

@@ -617,23 +617,40 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
         if !is_t9 && !user_dict.records.is_empty() {
             for end_pos in (i + 1)..=n.min(i + 24) {
                 let raw_slice = &lattice.input[i..end_pos];
-                // 双拼按键串先解成全拼音节串再查个人记忆（词库里的 code_key 按全拼存）
-                let lookup_owned: Option<String> = if lattice.shuangpin != crate::pinyin::ShuangpinScheme::None {
+                // 双拼按键串先解成全拼音节串再查个人记忆（词库里的 code_key 按全拼存）；
+                // 纯英文用户词按原始按键记（`nova` / `pc`），双拼下不能用解码后的全拼去查。
+                let shuangpin_active =
+                    lattice.shuangpin != crate::pinyin::ShuangpinScheme::None;
+                let lookup_owned: Option<String> = if shuangpin_active {
                     crate::pinyin::decode_shuangpin_key(raw_slice, lattice.shuangpin)
                 } else {
                     None
                 };
                 let lookup_key: &str = lookup_owned.as_deref().unwrap_or(raw_slice);
-                if lattice.shuangpin != crate::pinyin::ShuangpinScheme::None && lookup_owned.is_none() {
-                    continue;
-                }
+                let decoded_ok = !shuangpin_active || lookup_owned.is_some();
                 // 单音节记忆（如曾在某句中把 `de` 选成「得」）只在用户单独输入该音节时生效，
                 // 绝不注入到长句中间，否则会把所有句子里的「的」都替换成「得」
                 let is_whole_input = i == 0 && end_pos == n;
-                if !is_whole_input && (crate::pinyin::is_valid_syllable(lookup_key) || raw_slice.len() <= 1) {
+                if !is_whole_input
+                    && decoded_ok
+                    && (crate::pinyin::is_valid_syllable(lookup_key) || raw_slice.len() <= 1)
+                {
                     continue;
                 }
-                let mut user_recs = user_dict.top_user_records(lookup_key);
+                let mut user_recs = if decoded_ok {
+                    user_dict.top_user_records(lookup_key)
+                } else {
+                    Vec::new()
+                };
+                if shuangpin_active && lookup_key != raw_slice {
+                    for rec in user_dict.top_user_records(raw_slice) {
+                        if rec.text.is_ascii()
+                            && !user_recs.iter().any(|r| r.text == rec.text)
+                        {
+                            user_recs.push(rec);
+                        }
+                    }
+                }
                 if is_whole_input && lattice.shuangpin == crate::pinyin::ShuangpinScheme::None {
                     let norm_slice = crate::user_dict::UserDict::normalize_key(lookup_key);
                     for jrec in user_dict
@@ -654,19 +671,21 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                 }
                 for urec in user_recs.into_iter().take(4) {
                     let char_cnt = urec.text.chars().count();
-                    let matched_code_key = (!urec.text.is_ascii() && char_cnt >= 2)
-                        .then(|| {
-                            edges_at_i
-                                .iter()
-                                .find(|e| {
-                                    e.end == end_pos
-                                        && e.code_key.contains('\'')
-                                        && e.syllable_count == char_cnt
-                                })
-                                .map(|e| e.code_key.clone())
-                        })
-                        .flatten()
-                        .unwrap_or_else(|| lookup_key.to_string());
+                    let matched_code_key = if urec.text.is_ascii() {
+                        raw_slice.to_string()
+                    } else if char_cnt >= 2 {
+                        edges_at_i
+                            .iter()
+                            .find(|e| {
+                                e.end == end_pos
+                                    && e.code_key.contains('\'')
+                                    && e.syllable_count == char_cnt
+                            })
+                            .map(|e| e.code_key.clone())
+                            .unwrap_or_else(|| lookup_key.to_string())
+                    } else {
+                        lookup_key.to_string()
+                    };
                     // 晶格图内部仅注入 <= 4 字的词汇级用户记忆（如人名「武增吉」、专有名词「文摘集」），
                     // 5 字及以上的长短语/整句交由末尾 User Memory Top Promotion 处理，避免将多段整句坍缩成单段而丢失递进前缀候选
                     if char_cnt > 4 && !urec.text.is_ascii() {
@@ -691,7 +710,10 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                             continue;
                         }
                         let is_ascii = urec.text.is_ascii();
-                        let hint = crate::corrector::lookup_hint_flat(lookup_key, &urec.text);
+                        let hint = crate::corrector::lookup_hint_flat(
+                            if is_ascii { raw_slice } else { lookup_key },
+                            &urec.text,
+                        );
                         edges_at_i.push(LatticeEdge {
                             start: i,
                             end: end_pos,

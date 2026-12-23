@@ -421,6 +421,10 @@ const CHAR_PRIOR_WEIGHT: f64 = 0.12;
 const CONTEXT_CHARS: usize = 30;
 /// 星语 `nova_lm/tau`：词块认同度低于该值标橙（解码器拿不准）。
 const NOVA_TAU: f64 = 0.075;
+/// 模型 beam 备选的读音份额下限：低于该值的读音视为冷僻读音。
+/// 例：「宁」在 `vu`(zhù) 下的份额只有 0.00516，lite 模型会拼出「安宁」当作 `an'zhu`
+/// 的同音写法；这种冷僻读音拼出来的写法不应进入词块备选。
+const NOVA_ALT_RARE_SHARE: f64 = 0.02;
 
 /// 星语 `PROT_SLOTS = 4`：字级 beam 剪枝时，除了按分数取 beam_width 个，
 /// 额外为「词库词首字」保留的保护名额。让词库整词不会因为首字单字分数低被剪掉。
@@ -470,19 +474,46 @@ fn nova_norm(text: &str) -> String {
         .collect()
 }
 
-/// 用词库把整句切成词块。星语 `split_blocks` 是「从当前位置取最长词」（最多 3 音节），
-/// 会为了局部最长把整句切歪：`服务人民` 的 `fu'wu'ren` 在词库里是个低频三字词「服务人」，
-/// 贪心就会切成「服务人 / 民」，而不是更自然的「服务 / 人民」。
+/// 词库里「真实长词」的权重区间。雾凇 rime-ice 把大量 4~6 字的自由组合短语（如「你在干吗」
+/// 「服务人民」「显示画面」）以最低占位权重 50 收进词库；而真成语/固定词（胸有成竹 17685、
+/// 不上不下 2240、开开心心 23245）权重远高于此。下限滤掉占位短语，上限滤掉项目为演示混输
+/// 手工塞进 seed 的超高频词条（「中英文混输」82000，折算 raw_weight=820000），避免它们冒充
+/// 成语被整块显示。
+const REAL_LONG_WORD_MIN_WEIGHT: f64 = 200.0;
+const REAL_LONG_WORD_MAX_WEIGHT: f64 = 200_000.0;
+
+/// 真词后面接一个结构助词/语气词构成的短语（如「开开心心的」「妈妈的话」）不是独立整词，
+/// 星语词库里也没有这类条目；按「真词 + 助词」拆开，才不会把尾字吞进长块、导致无法逐块换词。
+/// 只收纯虚词，不收「不 / 有 / 在 / 和 / 与」这类兼类实词，避免误伤「不上不下」「与世长辞」。
+const PHRASE_TAIL_PARTICLES: &[char] = &[
+    '的', '地', '得', '了', '着', '过', '们', '之', '乎', '者', '也', '矣', '焉', '哉',
+    '吧', '呢', '吗', '啊', '呀', '哦', '嘛', '呗', '咯', '啦', '喽', '喔', '嗯',
+];
+
+fn is_real_long_word(word: &str, raw_weight: f64) -> bool {
+    if !(REAL_LONG_WORD_MIN_WEIGHT..=REAL_LONG_WORD_MAX_WEIGHT).contains(&raw_weight) {
+        return false;
+    }
+    !word
+        .chars()
+        .last()
+        .is_some_and(|c| PHRASE_TAIL_PARTICLES.contains(&c))
+}
+
+/// 用词库把整句切成词块。对齐星语 `split_blocks`：普通词块最多 3 音节（`MAX_BLOCK_SYLLABLES=3`，
+/// 块太长就没有东西可选），只有词库里真实存在的整词（4~6 音节成语/固定词）才允许整块显示。
+/// 本引擎雾凇词库含大量低权重合成短语，因此长块额外用 `is_real_long_word` 校验，避免
+/// 「开开心心的」「你在干吗」「中英文混输」被吞成一大块。
 ///
-/// 这里改成按词库代价做全局最优 DP：每个词块取该写法在词库里的最低代价（越常用越低），
-/// 单字额外加一笔拆分惩罚，整句总代价最小的切法胜出。这样常用二字词优先于低频长词，
-/// 也不会把「测试 / 打字」拆成「测 / 试 / 打字」。
-fn segment_nova_sentence(
+/// 切分本身按词库代价做全局最优 DP：保留「测试 / 打字」「服务 / 人民」这类自然切法，
+/// 不会被低频三字词「服务人」贪心切歪；单字加一笔拆分惩罚，避免拆开常用词。
+pub fn segment_nova_sentence(
     lexicon: &CompiledLexicon,
     syllables: &[String],
     chars: &[char],
 ) -> Vec<(usize, usize)> {
     const MAX_BLOCK_SYLLABLES: usize = 3;
+    const MAX_WORD_SYLLABLES: usize = 6;
     /// 单字块额外代价：避免两个常用单字合起来的词库代价低于一个常用词时把词拆开。
     const SINGLE_CHAR_PENALTY: f32 = 4.0;
     /// 词库查不到单字时给一个偏高的默认代价。
@@ -491,16 +522,33 @@ fn segment_nova_sentence(
     if n == 0 {
         return Vec::new();
     }
+    // 中英混输时，英文/数字段在 mixed_nova_input 里被展开成逐字符字面步，对应的输出字符
+    // 也是 ASCII（而拼音步的输出一定是汉字）。把连续 ASCII 字面步先合并成原子段，DP 里
+    // 整段成块，避免出现「G / o / o / g / l / e」逐字母打散、看起来像没分词的块。
+    let mut literal_run_end = vec![0usize; n + 1];
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        let is_literal = chars[i].is_ascii()
+            && syllables[i].len() == 1
+            && syllables[i].as_bytes()[0].is_ascii();
+        literal_run_end[i] = if is_literal {
+            literal_run_end[i + 1].max(i + 1)
+        } else {
+            i
+        };
+    }
     let trie = lexicon.syllable_trie();
-    let word_cost = |i: usize, len: usize| -> Option<f32> {
+    let word_info = |i: usize, len: usize| -> Option<(f32, f64)> {
         let word: String = chars[i..i + len].iter().collect();
-        let mut best: Option<f32> = None;
+        let mut best: Option<(f32, f64)> = None;
         if len == 1 {
             for id in trie.exact_lookup(&syllables[i]).iter() {
                 let e = lexicon.entry(id);
                 if e.text() == word && e.syllable_count() == 1 {
                     let c = e.cost();
-                    best = Some(best.map_or(c, |m: f32| m.min(c)));
+                    let w = e.raw_weight();
+                    best = Some(best.map_or((c, w), |m| if c < m.0 { (c, w) } else { m }));
                 }
             }
         } else {
@@ -509,7 +557,8 @@ fn segment_nova_sentence(
                 let e = lexicon.entry(id);
                 if e.text() == word && e.syllable_count() as usize == len {
                     let c = e.cost();
-                    best = Some(best.map_or(c, |m: f32| m.min(c)));
+                    let w = e.raw_weight();
+                    best = Some(best.map_or((c, w), |m| if c < m.0 { (c, w) } else { m }));
                 }
             }
         }
@@ -523,10 +572,34 @@ fn segment_nova_sentence(
         if !best[i].is_finite() {
             continue;
         }
-        for len in (1..=MAX_BLOCK_SYLLABLES.min(n - i)).rev() {
-            let cost = match word_cost(i, len) {
-                Some(c) if len >= 2 => c,
-                Some(c) => c + SINGLE_CHAR_PENALTY,
+        // 连续 ASCII 字面段（英文/数字词）整段成块，不逐字符拆、也不和相邻汉字拼块。
+        if literal_run_end[i] > i {
+            let len = literal_run_end[i] - i;
+            let total = best[i] + len as f32 * 0.1;
+            if total + 1e-4 < best[i + len] {
+                best[i + len] = total;
+                prev[i + len] = i;
+            }
+            continue;
+        }
+        let max_len = MAX_WORD_SYLLABLES.min(n - i);
+        for len in (1..=max_len).rev() {
+            if chars[i..i + len].iter().any(|c| c.is_ascii()) {
+                continue;
+            }
+            // 超过 3 音节的长块只允许真实整词，合成短语退回 1~3 音节切分。
+            if len > MAX_BLOCK_SYLLABLES {
+                let Some((_, weight)) = word_info(i, len) else {
+                    continue;
+                };
+                let word: String = chars[i..i + len].iter().collect();
+                if !is_real_long_word(&word, weight) {
+                    continue;
+                }
+            }
+            let cost = match word_info(i, len) {
+                Some((c, _)) if len >= 2 => c,
+                Some((c, _)) => c + SINGLE_CHAR_PENALTY,
                 None if len == 1 => UNKNOWN_CHAR_COST + SINGLE_CHAR_PENALTY,
                 None => continue,
             };
@@ -592,12 +665,54 @@ fn lexicon_span_shares(
     out
 }
 
+/// 判断一个模型写法是否用到了冷僻读音（`reading` 存的是 `ln(share)`）。
+/// 没有记录的字视为单读音（份额 1），不算冷僻。
+fn alt_uses_rare_reading(
+    reading: &HashMap<(String, char), f64>,
+    syllables: &[String],
+    text: &str,
+) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() != syllables.len() {
+        return false;
+    }
+    let Some(zrm) = ShuangpinScheme::Ziranma.scheme() else {
+        return false;
+    };
+    syllables.iter().zip(chars.iter()).any(|(syl, ch)| {
+        let Some(code) = zrm
+            .encode(syl)
+            .map(|[a, b]| String::from_utf8_lossy(&[a, b]).to_string())
+        else {
+            return false;
+        };
+        reading
+            .get(&(code, *ch))
+            .is_some_and(|ln_share| ln_share.exp() < NOVA_ALT_RARE_SHARE)
+    })
+}
+
+/// 词库在该音节跨度下是否有 `text` 这个整词条目（保留「目的」这类含多音字但确实成词的写法）。
+fn lexicon_supports_span(lexicon: &CompiledLexicon, syllables: &[String], text: &str) -> bool {
+    let key = syllables.join("'");
+    let len = text.chars().count();
+    lexicon
+        .syllable_trie()
+        .exact_lookup(&key)
+        .iter()
+        .any(|id| {
+            let entry = lexicon.entry(id);
+            entry.text().chars().count() == len && entry.text() == text
+        })
+}
+
 /// 照搬星语的颜色来源：GPT-2 对整句解码结果 + beam 句做 softmax，
 /// 每个词块得到「认同该写法的句子份额」；低于 `tau` 标橙，词频首选被推翻标紫。
 fn attach_nova_blocks(
     candidates: &mut [NovaCandidate],
     lexicon: &CompiledLexicon,
     syllables: &[String],
+    reading: &HashMap<(String, char), f64>,
 ) {
     if candidates.is_empty() || syllables.is_empty() {
         return;
@@ -662,7 +777,15 @@ fn attach_nova_blocks(
                         *v,
                     )
                 })
-                .filter(|(text, _)| !text.is_empty() && text != &cur)
+                .filter(|(text, _)| {
+                    if text.is_empty() || text == &cur {
+                        return false;
+                    }
+                    let span_syllables = &syllables[start..end];
+                    // 冷僻读音拼出的模型写法不是真正的同音词；除非词库确实有该编码下的这个词。
+                    !alt_uses_rare_reading(reading, span_syllables, text)
+                        || lexicon_supports_span(lexicon, span_syllables, text)
+                })
                 .collect();
             alt_writings.sort_by(|a, b| b.1.total_cmp(&a.1));
             alt_writings.truncate(NOVA_MODEL_ALTERNATIVES);
@@ -1534,7 +1657,7 @@ impl NovaGenerator {
         for item in &mut candidates {
             item.syllables = syllables.to_vec();
         }
-        attach_nova_blocks(&mut candidates, &self.lexicon, syllables);
+        attach_nova_blocks(&mut candidates, &self.lexicon, syllables, &self.reading);
         candidates
     }
 
@@ -2352,9 +2475,33 @@ impl NovaScheduler {
                         }
                     }
                 }
-                if !worker_inner.persistent
-                    && worker_inner.generation.load(Ordering::SeqCst) != job.gen_id
-                {
+                // 启动前把已排队的消息折叠到最新一帧：旧帧的结果必然被 generation 丢弃，
+                // 逐帧跑完只会让末键结果排队延后（长句体感「打完 1~2 秒后才刷新替换」）。
+                // 队列空闲时仍逐键计算，保留前缀树逐帧预热；worker 落后时才合并。
+                // Reset 必须按队列顺序立即执行，不能被合并掉。
+                let mut newest_job = Some(job);
+                loop {
+                    match rx.try_recv() {
+                        Ok(NovaMessage::Job(next)) => newest_job = Some(next),
+                        Ok(NovaMessage::Cancel) => {
+                            if let Ok(mut pending) = worker_inner.pending.lock() {
+                                pending.take();
+                            }
+                        }
+                        Ok(NovaMessage::Reset(reply)) => {
+                            reset_prefix_tree(&worker_inner);
+                            let _ = reply.send(());
+                            newest_job = None;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => return,
+                    }
+                }
+                let job = match newest_job {
+                    Some(job) => job,
+                    None => continue,
+                };
+                if worker_inner.generation.load(Ordering::SeqCst) != job.gen_id {
                     continue;
                 }
                 let cancelled = || {
@@ -2775,7 +2922,7 @@ mod tests {
                 }
             })
             .collect();
-        attach_nova_blocks(&mut candidates, &lexicon, &syllables);
+        attach_nova_blocks(&mut candidates, &lexicon, &syllables, &load_reading_prior());
         let top = &candidates[0];
         assert!(!top.blocks.is_empty(), "应按词库切出至少一个词块");
         assert!(
@@ -2823,7 +2970,7 @@ mod tests {
                 blocks: Vec::new(),
             })
             .collect();
-        attach_nova_blocks(&mut candidates, &lexicon, &syllables);
+        attach_nova_blocks(&mut candidates, &lexicon, &syllables, &load_reading_prior());
         let top = &candidates[0];
         assert_eq!(
             top.blocks.len(),
@@ -2842,6 +2989,52 @@ mod tests {
                 "模型 beam 的多个同音写法都应成为备选，缺 {expected}: {alts:?}"
             );
         }
+    }
+
+    /// 回归「lite 模型 anvu 备选出现安宁」：宁的 zhù 读音份额只有 0.005（冷僻读音），
+    /// 模型 beam 里用它拼出的「安宁」不能作为 an'zhu 词块「按住」的备选。
+    #[test]
+    fn attach_nova_blocks_skips_rare_reading_alternatives() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(&root).unwrap();
+        let syllables: Vec<String> = ["an", "zhu"].iter().map(|s| s.to_string()).collect();
+        let cases = [("按住", -1.0), ("庵主", -1.2), ("安宁", -1.4)];
+        let mut candidates: Vec<NovaCandidate> = cases
+            .iter()
+            .map(|(text, score)| NovaCandidate {
+                text: (*text).to_string(),
+                score: *score,
+                full_score: *score,
+                syllables: syllables.clone(),
+                blocks: Vec::new(),
+            })
+            .collect();
+        attach_nova_blocks(&mut candidates, &lexicon, &syllables, &load_reading_prior());
+        let top = &candidates[0];
+        assert_eq!(
+            top.blocks.len(),
+            1,
+            "按住应切成单个词块: {:?}",
+            top.blocks.iter().map(|b| &b.text).collect::<Vec<_>>()
+        );
+        let alts: Vec<&str> = top.blocks[0]
+            .alternatives
+            .iter()
+            .map(|a| a.text.as_str())
+            .collect();
+        assert!(
+            !alts.contains(&"安宁"),
+            "冷僻读音拼出的写法不能进备选: {alts:?}"
+        );
+        assert!(
+            alts.contains(&"庵主"),
+            "正常同音词应保留在备选里: {alts:?}"
+        );
     }
 
     /// 单字内联备选需要首选 + 9 个同音字，词块备选池必须能给出 9 个（不能被截到 8 个）。
@@ -2867,7 +3060,7 @@ mod tests {
                 blocks: Vec::new(),
             })
             .collect();
-        attach_nova_blocks(&mut candidates, &lexicon, &syllables);
+        attach_nova_blocks(&mut candidates, &lexicon, &syllables, &load_reading_prior());
         let alts: Vec<&str> = candidates[0].blocks[0]
             .alternatives
             .iter()
@@ -2903,6 +3096,97 @@ mod tests {
             let s: Vec<String> = syls.iter().map(|s| s.to_string()).collect();
             let spans = segment_nova_sentence(&lexicon, &s, &chars);
             assert_eq!(spans, expected, "{text} 词块切分不对");
+        }
+    }
+
+    /// 雾凇词库中以最低占位权重收录的 4~6 字合成短语不是星语意义上的整词，
+    /// 不能吞成长块；「真词 + 结构助词」也要拆开，才便于逐块换词。
+    #[test]
+    fn segment_nova_sentence_avoids_synthetic_long_blocks() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(&root).unwrap();
+        for (text, syls, expected) in [
+            (
+                "开开心心的出去玩",
+                vec!["kai", "kai", "xin", "xin", "de", "chu", "qu", "wan"],
+                vec!["开开心心", "的", "出去玩"],
+            ),
+            ("你在干吗", vec!["ni", "zai", "gan", "ma"], vec!["你在", "干吗"]),
+            (
+                "中英文混输",
+                vec!["zhong", "ying", "wen", "hun", "shu"],
+                vec!["中英文", "混输"],
+            ),
+        ] {
+            let chars: Vec<char> = text.chars().collect();
+            let s: Vec<String> = syls.iter().map(|x| x.to_string()).collect();
+            let spans = segment_nova_sentence(&lexicon, &s, &chars);
+            let pieces: Vec<String> = spans
+                .iter()
+                .map(|&(a, b)| chars[a..b].iter().collect())
+                .collect();
+            assert_eq!(pieces, expected, "{text} 不应把合成短语吞成长块");
+        }
+    }
+
+    /// 中英混输的连续 ASCII 字面步应整段成块（如 Google / Rust），不逐字母打散。
+    #[test]
+    fn segment_nova_sentence_keeps_ascii_literal_runs_as_one_block() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(&root).unwrap();
+        for (text, syls, expected) in [
+            (
+                "使用Google输入法",
+                vec!["shi", "yong", "G", "o", "o", "g", "l", "e", "shu", "ru", "fa"],
+                vec!["使用", "Google", "输入法"],
+            ),
+            (
+                "我再使用Rust的语言",
+                vec!["wo", "zai", "shi", "yong", "R", "u", "s", "t", "de", "yu", "yan"],
+                vec!["我再", "使用", "Rust", "的", "语言"],
+            ),
+        ] {
+            let chars: Vec<char> = text.chars().collect();
+            let s: Vec<String> = syls.iter().map(|x| x.to_string()).collect();
+            let spans = segment_nova_sentence(&lexicon, &s, &chars);
+            let pieces: Vec<String> = spans
+                .iter()
+                .map(|&(a, b)| chars[a..b].iter().collect())
+                .collect();
+            assert_eq!(pieces, expected, "{text} 的英文段应整段成块");
+        }
+    }
+
+    /// 对齐星语：词库里真实存在的 4 字成语（如「胸有成竹」「不上不下」）应整块显示，
+    /// 而不是被 3 音节上限拆成「胸 / 有成 / 竹」或「不上 / 不下」。
+    /// 同时词库里没有整词的 4 字串（如「测试打字」「服务人民」）仍按词块切分，不吞成一大块。
+    #[test]
+    fn segment_nova_sentence_keeps_four_char_idioms_as_one_block() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(&root).unwrap();
+        for (text, syls) in [
+            ("胸有成竹", vec!["xiong", "you", "cheng", "zhu"]),
+            ("不上不下", vec!["bu", "shang", "bu", "xia"]),
+        ] {
+            let chars: Vec<char> = text.chars().collect();
+            let s: Vec<String> = syls.iter().map(|s| s.to_string()).collect();
+            let spans = segment_nova_sentence(&lexicon, &s, &chars);
+            assert_eq!(spans, vec![(0usize, 4usize)], "{text} 应整块显示，实际 {spans:?}");
         }
     }
 

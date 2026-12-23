@@ -24,6 +24,12 @@ final class ProxyTextOutput: TextOutput {
         }
     }
 
+    var documentContextAfterInput: String? {
+        MainActor.assumeIsolated { controller?.textDocumentProxy.documentContextAfterInput }
+    }
+
+    var supportsCaretMovement: Bool { true }
+
     func insertText(_ text: String) {
         MainActor.assumeIsolated {
             controller?.textDocumentProxy.insertText(text)

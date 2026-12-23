@@ -372,6 +372,8 @@ struct IMESettings: Codable, Equatable {
     var inlineAlternatives: Bool = true
     /// 星语词块 / 备选是否显示模型概率（置信度百分比），默认开启
     var showCandidateProbability: Bool = true
+    /// 中文标点成对符号自动补全（输入单边引号/括号时补出一对、光标居中；选中文本时包裹选区），默认开启
+    var pairedSymbols: Bool = true
     /// 星语整句短词内联显示数量（首选 + 备选合计）：单字 8 / 双字 7 / 三字 5 / 四字 4
     var novaInlineSingleTotal: Int = IMESettings.defaultNovaInlineSingleTotal
     var novaInlineDoubleTotal: Int = IMESettings.defaultNovaInlineDoubleTotal
@@ -448,6 +450,7 @@ struct IMESettings: Codable, Equatable {
         syllableFontSize = Self.syllableFontSizeRange.clamped(c.value(.syllableFontSize) ?? d.syllableFontSize)
         inlineAlternatives = c.value(.inlineAlternatives) ?? d.inlineAlternatives
         showCandidateProbability = c.value(.showCandidateProbability) ?? d.showCandidateProbability
+        pairedSymbols = c.value(.pairedSymbols) ?? d.pairedSymbols
         novaInlineSingleTotal = Self.novaInlineTotalRange.clamped(
             c.value(.novaInlineSingleTotal) ?? d.novaInlineSingleTotal)
         novaInlineDoubleTotal = Self.novaInlineTotalRange.clamped(

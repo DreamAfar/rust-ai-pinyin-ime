@@ -34,7 +34,7 @@ pub const WM_APP_TSF_OVERLAY_ANCHOR: u32 = 0x8000 + 0x80;
 pub const WM_APP_TSF_CANCEL_COMPOSITION: u32 = 0x8000 + 0x81;
 
 /// TSF 客户端与中央守护服务之间的 IPC 请求包
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TsfIpcRequest {
     /// `"test_key_down"` | `"key_down"` | `"key_up"` | `"activate"` | `"deactivate"`
     pub op: String,
@@ -53,6 +53,13 @@ pub struct TsfIpcRequest {
     /// 旧版 DLL / 非 key_down 请求不带此字段，serde default 保持兼容。
     #[serde(default)]
     pub text_before: String,
+    /// 宿主当前选中的文本（成对符号包裹选区用）。DLL 在只读 edit session 内读取，
+    /// 旧版 DLL 不带此字段时为空串，退化为「无选区」。
+    #[serde(default)]
+    pub selected_text: String,
+    /// 光标右侧的文本（跨过自动补出的右半时校验宿主未删改）。同上，缺省空串表示不提供。
+    #[serde(default)]
+    pub text_after: String,
 }
 
 /// 星语式候选词块（跨进程 IPC 用轻量子集）。
@@ -212,6 +219,13 @@ pub struct TsfIpcResponse {
     /// 进程内候选窗数据。老版本 DLL 没有这个字段，serde default 保持向后兼容。
     #[serde(default)]
     pub overlay: Option<TsfCandidateOverlay>,
+    /// 上屏后光标相对移动的字符数：负值向左（成对符号居中 = -1）、正值向右（跨过右半 = +1）。
+    /// 0 表示不移动。由 DLL 在宿主进程内用 TSF `ITfRange::ShiftStart` 完成，不注入按键。
+    #[serde(default)]
+    pub caret_delta: i32,
+    /// 只移动光标、不写任何文本（`caret_delta != 0` 时用于「跨过」自动补出的右半）。
+    #[serde(default)]
+    pub caret_move_only: bool,
 }
 
 #[repr(C)]
@@ -552,7 +566,8 @@ pub struct ITfRangeVtbl {
     pub insert_embedded: *const c_void,
     /// `ITfRange::ShiftStart(ec, cchReq, pcch, pHalt)`：cchReq 为负时向左移动起点。
     pub shift_start: unsafe extern "system" fn(*mut ITfRange, u32, i32, *mut i32, *const c_void) -> HRESULT,
-    pub shift_end: *const c_void,
+    /// `ITfRange::ShiftEnd(ec, cchReq, pcch, pHalt)`：cchReq 为正时向右移动终点。
+    pub shift_end: unsafe extern "system" fn(*mut ITfRange, u32, i32, *mut i32, *const c_void) -> HRESULT,
     pub shift_start_to_range: *const c_void,
     pub shift_end_to_range: *const c_void,
     pub shift_start_region: *const c_void,
@@ -881,6 +896,10 @@ static LAST_CARET_RECT: Mutex<(i32, i32)> = Mutex::new((0, 0));
 /// 最近一次在宿主只读 edit session 内读到的「光标前文本」，随 key_down 上报给中央服务
 /// 作为 AI 整句打分的上文。只在宿主 GUI 线程的 edit session 内写入，读取时取快照。
 static LAST_TEXT_BEFORE: Mutex<String> = Mutex::new(String::new());
+/// 宿主当前选区文本（成对符号包裹选区用），随光标前文本同一次只读 edit session 读出
+static LAST_SELECTED_TEXT: Mutex<String> = Mutex::new(String::new());
+/// 光标右侧一小段文本（跨过自动补出的右半时校验宿主未删改）
+static LAST_TEXT_AFTER: Mutex<String> = Mutex::new(String::new());
 /// 最近一次光标坐标是否来自真实插入符测量，而不是窗口兜底（win_fallback）。
 /// 兜底坐标只是「窗口左+24, 底-60」，开始菜单/WorkBuddy 拿它当真实光标会让
 /// 候选栏钉死在窗口角上，并且服务侧探到的真实坐标永远被宿主锚点压住。
@@ -1182,6 +1201,10 @@ struct TsfEditSessionCom {
     context: *mut ITfContext,
     commit_text: String,
     query_caret_only: bool,
+    /// 上屏后（或仅移动光标时）光标相对移动的字符数，负值向左、正值向右。
+    caret_delta: i32,
+    /// 为 true 时不写文本，只按 caret_delta 移动光标（跨过自动补出的右半）。
+    caret_move_only: bool,
     committed_via_tsf: AtomicBool,
 }
 
@@ -1205,6 +1228,8 @@ impl TsfEditSessionCom {
             context,
             commit_text,
             query_caret_only,
+            caret_delta: 0,
+            caret_move_only: false,
             committed_via_tsf: AtomicBool::new(false),
         });
         Box::into_raw(b)
@@ -1637,6 +1662,8 @@ unsafe fn read_text_before_cursor(ctx: *mut ITfContext, ec: u32) {
         const ES_PASSWORD: i32 = 0x0020;
         if (GetWindowLongW(gti.hwnd_focus, GWL_STYLE) & ES_PASSWORD) != 0 {
             set_last_text_before("");
+            set_last_selected_text("");
+            set_last_text_after("");
             return;
         }
     }
@@ -1652,8 +1679,29 @@ unsafe fn read_text_before_cursor(ctx: *mut ITfContext, ec: u32) {
         || sel.range.is_null()
     {
         set_last_text_before("");
+        set_last_selected_text("");
+        set_last_text_after("");
         return;
     }
+    const SEL_CAP: usize = 512;
+    let mut sbuf = vec![0u16; SEL_CAP + 4];
+    let mut scopies = 0i32;
+    // 折叠前先读完整选区（成对标点包裹选区用）；折叠后这段会变成空。
+    let _ = ((*(*sel.range).lp_vtbl).get_text)(
+        sel.range,
+        ec,
+        TF_STRING_COPY,
+        sbuf.as_mut_ptr(),
+        (SEL_CAP + 4) as i32,
+        &mut scopies,
+    );
+    let selected = if scopies > 0 {
+        String::from_utf16_lossy(&sbuf[..scopies as usize])
+    } else {
+        String::new()
+    };
+    set_last_selected_text(&selected);
+
     // 折叠到起点（插入点），再把起点向左移动 CAP 个字符，得到光标前一小段。
     ((*(*sel.range).lp_vtbl).collapse)(sel.range, ec, TF_ANCHOR_START);
     let mut moved = 0i32;
@@ -1674,15 +1722,42 @@ unsafe fn read_text_before_cursor(ctx: *mut ITfContext, ec: u32) {
         (CAP + 4) as i32,
         &mut copied,
     );
-    ((*(*sel.range).lp_vtbl).base.release)(sel.range as *mut c_void);
-    if hr != S_OK || copied <= 0 {
+    if hr == S_OK && copied > 0 {
+        let text = String::from_utf16_lossy(&buf[..copied as usize]);
+        // 只保留末尾 64 个字符（按Unicode 标量），与引擎历史窗口一致。
+        let tail: String = text.chars().rev().take(CAP).collect::<Vec<_>>().into_iter().rev().collect();
+        set_last_text_before(&tail);
+    } else {
         set_last_text_before("");
-        return;
     }
-    let text = String::from_utf16_lossy(&buf[..copied as usize]);
-    // 只保留末尾 64 个字符（按Unicode 标量），与引擎历史窗口一致。
-    let tail: String = text.chars().rev().take(CAP).collect::<Vec<_>>().into_iter().rev().collect();
-    set_last_text_before(&tail);
+
+    // 折叠到终点（插入点），再把终点向右移动 CAP 个字符，得到光标后一小段（跨过右半时校验）。
+    ((*(*sel.range).lp_vtbl).collapse)(sel.range, ec, TF_ANCHOR_END);
+    let mut moved_after = 0i32;
+    let _ = ((*(*sel.range).lp_vtbl).shift_end)(
+        sel.range,
+        ec,
+        CAP as i32,
+        &mut moved_after,
+        null(),
+    );
+    let mut abuf = vec![0u16; CAP + 4];
+    let mut acopied = 0i32;
+    let ahr = ((*(*sel.range).lp_vtbl).get_text)(
+        sel.range,
+        ec,
+        TF_STRING_COPY,
+        abuf.as_mut_ptr(),
+        (CAP + 4) as i32,
+        &mut acopied,
+    );
+    ((*(*sel.range).lp_vtbl).base.release)(sel.range as *mut c_void);
+    let after = if ahr == S_OK && acopied > 0 {
+        String::from_utf16_lossy(&abuf[..acopied as usize])
+    } else {
+        String::new()
+    };
+    set_last_text_after(&after);
 }
 
 fn set_last_text_before(text: &str) {
@@ -1690,6 +1765,87 @@ fn set_last_text_before(text: &str) {
         guard.clear();
         guard.push_str(text);
     }
+}
+
+fn set_last_selected_text(text: &str) {
+    if let Ok(mut guard) = LAST_SELECTED_TEXT.lock() {
+        guard.clear();
+        guard.push_str(text);
+    }
+}
+
+fn set_last_text_after(text: &str) {
+    if let Ok(mut guard) = LAST_TEXT_AFTER.lock() {
+        guard.clear();
+        guard.push_str(text);
+    }
+}
+
+/// 在宿主 edit session 内把插入点相对移动 `delta` 个 UTF-16 码元（负值向左、正值向右）。
+/// 用于成对符号的「光标居中」（写入 `opening+closing` 后回退 1）与「跨过右半」（右移 1）。
+/// 全程走 TSF `ITfRange::ShiftStart` / `ShiftEnd` + `Collapse` + `SetSelection`，
+/// 不注入方向键，避免被本输入法的键盘钩子/TSF sink 再次当成一次按键处理。
+unsafe fn shift_caret_in_edit_session(ctx: *mut ITfContext, ec: u32, delta: i32) {
+    if delta == 0 || ctx.is_null() {
+        return;
+    }
+    let mut sel = TF_SELECTION {
+        range: null_mut(),
+        style_ase: 0,
+        style_interim_char: 0,
+    };
+    let mut fetched = 0u32;
+    if ((*(*ctx).lp_vtbl).get_selection)(ctx, ec, TF_DEFAULT_SELECTION, 1, &mut sel, &mut fetched)
+        != S_OK
+        || sel.range.is_null()
+    {
+        return;
+    }
+    let range = sel.range;
+    let mut moved = 0i32;
+    if delta < 0 {
+        ((*(*range).lp_vtbl).collapse)(range, ec, TF_ANCHOR_START);
+        let _ = ((*(*range).lp_vtbl).shift_start)(range, ec, delta, &mut moved, null());
+        if moved != 0 {
+            ((*(*range).lp_vtbl).collapse)(range, ec, TF_ANCHOR_START);
+        }
+    } else {
+        ((*(*range).lp_vtbl).collapse)(range, ec, TF_ANCHOR_END);
+        let _ = ((*(*range).lp_vtbl).shift_end)(range, ec, delta, &mut moved, null());
+        if moved != 0 {
+            ((*(*range).lp_vtbl).collapse)(range, ec, TF_ANCHOR_END);
+        }
+    }
+    if moved != 0 {
+        let new_sel = TF_SELECTION {
+            range,
+            style_ase: TF_AE_NONE,
+            style_interim_char: 0,
+        };
+        let _ = ((*(*ctx).lp_vtbl).set_selection)(ctx, ec, 1, &new_sel);
+    }
+    ((*(*range).lp_vtbl).base.release)(range as *mut c_void);
+}
+
+/// 只移动光标、不写文本的 edit session（服务返回 `caret_move_only` 时使用）。
+unsafe fn move_caret_in_context(obj: &TsfTextServiceCom, pic: *mut ITfContext, delta: i32) {
+    if delta == 0 || pic.is_null() {
+        return;
+    }
+    let tid = obj.client_id.load(Ordering::SeqCst);
+    let es = TsfEditSessionCom::new_boxed(pic, String::new(), false);
+    (*es).caret_move_only = true;
+    (*es).caret_delta = delta;
+    let mut hr_session: HRESULT = S_OK;
+    let hr = ((*(*pic).lp_vtbl).request_edit_session)(
+        pic,
+        tid,
+        es as *mut c_void,
+        TF_ES_SYNC | TF_ES_READWRITE,
+        &mut hr_session,
+    );
+    let _ = hr;
+    edit_session_release(es as *mut c_void);
 }
 
 unsafe extern "system" fn edit_session_do(this: *mut TsfEditSessionCom, ec: u32) -> HRESULT {
@@ -1722,6 +1878,10 @@ unsafe extern "system" fn edit_session_do(this: *mut TsfEditSessionCom, ec: u32)
         }
     }
 
+    if obj.caret_move_only {
+        shift_caret_in_edit_session(ctx, ec, obj.caret_delta);
+        return S_OK;
+    }
     if obj.query_caret_only || obj.commit_text.is_empty() {
         return S_OK;
     }
@@ -1852,6 +2012,11 @@ unsafe extern "system" fn edit_session_do(this: *mut TsfEditSessionCom, ec: u32)
 
     if has_insert_sel {
         ((*(*insert_sel).lp_vtbl).base.release)(insert_sel as *mut c_void);
+    }
+    // 成对符号「光标居中」：TSF 原生提交成功后，在同一个 edit session 内把插入点回退 1 字符，
+    // 落在自动补出的左右两半之间（不注入方向键）。
+    if committed && obj.caret_delta != 0 {
+        shift_caret_in_edit_session(ctx, ec, obj.caret_delta);
     }
     obj.committed_via_tsf.store(committed, Ordering::SeqCst);
 
@@ -2357,6 +2522,8 @@ unsafe extern "system" fn tip_activate_ex(
                         exe_name: String::new(),
                         pid: my_pid,
                         text_before: String::new(),
+                        selected_text: String::new(),
+                        text_after: String::new(),
                     }) {
                         if !resp.commit_text.is_empty() {
                             let _ = send_unicode_from_tsf(&resp.commit_text);
@@ -2379,6 +2546,8 @@ unsafe extern "system" fn tip_activate_ex(
         exe_name,
         pid: std::process::id(),
         text_before: String::new(),
+        selected_text: String::new(),
+        text_after: String::new(),
     })
     .is_none()
     {
@@ -2478,6 +2647,8 @@ unsafe extern "system" fn tip_deactivate(this: *mut c_void) -> HRESULT {
             exe_name,
             pid: std::process::id(),
             text_before: String::new(),
+            selected_text: String::new(),
+            text_after: String::new(),
         });
     }
 
@@ -2540,6 +2711,8 @@ unsafe extern "system" fn focus_sink_on_set_thread_focus(this: *mut c_void) -> H
                 exe_name,
                 pid: std::process::id(),
                 text_before: String::new(),
+                selected_text: String::new(),
+                text_after: String::new(),
             });
         }
     }
@@ -2578,6 +2751,8 @@ unsafe extern "system" fn sink_on_set_focus(this: *mut c_void, f_foreground: i32
                 exe_name,
                 pid: std::process::id(),
                 text_before: String::new(),
+                selected_text: String::new(),
+                text_after: String::new(),
             });
         }
     }
@@ -2661,16 +2836,19 @@ unsafe fn commit_text_to_context(
     pic: *mut ITfContext,
     text: String,
     use_tsf_commit: bool,
+    caret_delta: i32,
 ) {
     if text.is_empty() {
         return;
     }
-    // 全屏 / 无边框游戏场景优先尝试原生 TSF 组合会话提交 (`StartComposition` -> `SetText` -> `EndComposition`)：
+    // 全屏 / 无边框游戏场景，以及成对符号（需要精确把光标回退到两半之间）优先走原生 TSF
+    // 组合会话提交 (`StartComposition` -> `SetText` -> `EndComposition`)：
     // Windows CUAS 会自动将其转译为标准 `WM_IME_COMPOSITION(GCS_RESULTSTR)`，彻底绕开部分游戏对 `SendInput` 的过滤；
     // 若当前上下文不支持写锁或提交失败，再无缝回退到宿主进程内 `SendInput(KEYEVENTF_UNICODE)`。
-    if use_tsf_commit && !pic.is_null() {
+    if (use_tsf_commit || caret_delta != 0) && !pic.is_null() {
         let tid = obj.client_id.load(Ordering::SeqCst);
         let es = TsfEditSessionCom::new_boxed(pic, text.clone(), false);
+        (*es).caret_delta = caret_delta;
         let mut hr_session: HRESULT = S_OK;
         let hr = ((*(*pic).lp_vtbl).request_edit_session)(
             pic,
@@ -2759,6 +2937,8 @@ unsafe extern "system" fn sink_on_test_key_down(
         exe_name,
         pid: std::process::id(),
         text_before: String::new(),
+        selected_text: String::new(),
+        text_after: String::new(),
     }, 1000) {
         *pf_eaten = if resp.eaten { 1 } else { 0 };
     } else {
@@ -2802,9 +2982,11 @@ unsafe extern "system" fn sink_on_test_key_up(
             exe_name,
             pid: std::process::id(),
             text_before: String::new(),
+            selected_text: String::new(),
+            text_after: String::new(),
         }) {
             if !resp.commit_text.is_empty() {
-                commit_text_to_context(obj, pic, resp.commit_text, resp.use_tsf_commit);
+                commit_text_to_context(obj, pic, resp.commit_text, resp.use_tsf_commit, resp.caret_delta);
             }
         }
     }
@@ -2932,8 +3114,10 @@ unsafe extern "system" fn sink_on_key_down(
         caret_y,
         exe_name: exe_name.clone(),
         pid: std::process::id(),
-        // 光标前文本由本次 update_caret_from_context 的只读 edit session 顺便读出。
+        // 光标前文本 / 选区 / 光标后文本由本次 update_caret_from_context 的只读 edit session 顺便读出。
         text_before: LAST_TEXT_BEFORE.lock().map(|g| g.clone()).unwrap_or_default(),
+        selected_text: LAST_SELECTED_TEXT.lock().map(|g| g.clone()).unwrap_or_default(),
+        text_after: LAST_TEXT_AFTER.lock().map(|g| g.clone()).unwrap_or_default(),
     }, 1000) {
         *pf_eaten = if resp.eaten { 1 } else { 0 };
         // 照抄星语 in-process UI：候选窗在宿主进程内创建，owner 为当前 active view，
@@ -2957,8 +3141,16 @@ unsafe extern "system" fn sink_on_key_down(
                 crate::inproc_ui::hide_if_visible("key_down:no_overlay");
             }
         }
-        if !resp.commit_text.is_empty() {
-            commit_text_to_context(obj, pic, resp.commit_text, resp.use_tsf_commit);
+        if resp.caret_move_only {
+            move_caret_in_context(obj, pic, resp.caret_delta);
+        } else if !resp.commit_text.is_empty() {
+            commit_text_to_context(
+                obj,
+                pic,
+                resp.commit_text,
+                resp.use_tsf_commit,
+                resp.caret_delta,
+            );
         }
     } else {
         // IPC 失败/超时：OnTestKeyDown 已经认领（eaten=1）的键仍需继续吃掉，

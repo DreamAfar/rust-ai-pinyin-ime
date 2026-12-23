@@ -429,16 +429,39 @@ impl UserDict {
         })
     }
 
+    /// 纯英文词条（如 `nova`、`PC`、`GitHub`）的标准编码：统一取词本身的小写字母数字。
+    /// 双拼下按键串会被解成另一串全拼（`nova` -> `nuozha`、`pc` -> `pao`），不能拿解码后的
+    /// 拼音当英文词的编码，否则下次再敲同样的按键召回不到这个词。
+    fn ascii_word_code(text: &str) -> Option<String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty()
+            || !trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c.is_whitespace())
+            || !trimmed.chars().any(|c| c.is_ascii_alphanumeric())
+        {
+            return None;
+        }
+        Some(Self::normalize_key(trimmed))
+    }
+
+    /// 词条的规范编码：纯英文词条统一取词本身的小写字母数字（`PC` -> `pc`、`nova` -> `nova`），
+    /// 其余按输入编码规范化（去掉分隔符、转小写）。
+    pub fn canonical_code_key(code_key: &str, text: &str) -> String {
+        Self::ascii_word_code(text).unwrap_or_else(|| Self::normalize_key(code_key))
+    }
+
     /// 判断候选词条是否为未完成拼音兜底碎片（如 `"可以优化的地 f"`、`"切换的 w 时候"`、`"z 也不对"`）
-    /// 或原样小写回显（如 `"p" -> "p"`），此类碎片绝不能写入或召回自个人记忆词库
+    /// 或原样单字母回显（如 `"p" -> "p"`），此类碎片绝不能写入或召回自个人记忆词库
     pub fn is_polluted_entry(code_key: &str, text: &str) -> bool {
         let norm = Self::normalize_key(code_key);
         let trimmed = text.trim();
         if norm.is_empty() || trimmed.is_empty() {
             return true;
         }
-        // 原样纯小写字母（如敲 p 直接上屏 p）不应记入用户词频，防止压过正常汉字候选
-        if trimmed.bytes().all(|b| b.is_ascii_lowercase()) && trimmed == norm {
+        // 原样单个小写字母（如敲 p 直接上屏 p）不应记入用户词频，防止压过正常汉字候选；
+        // 多字母英文单词（`nova`、`github` 等）是正常词条，编码统一为词本身的小写形式。
+        if trimmed.bytes().all(|b| b.is_ascii_lowercase()) && trimmed == norm && trimmed.len() <= 1 {
             return true;
         }
         // 若包含中文（非 ASCII 字符），同时夹杂全小写 ASCII 字母片段（如「可以优化的地 f」「切换的 w 时候」），
@@ -489,11 +512,44 @@ impl UserDict {
         false
     }
 
-    /// 清理词库中历史遗留的残片/污染词条，返回清理的条目数
+    /// 清理词库中历史遗留的残片/污染词条，并把旧版本按双拼解码全拼记错编码的英文词条
+    /// 归位到词本身的小写编码（如 `nuozha -> nova`、`pao -> PC`）。返回清理/修正的条目数
     pub fn sanitize(&mut self) -> usize {
-        let before = self.records.len();
-        self.records
-            .retain(|_, rec| !Self::is_polluted_entry(&rec.code_key, &rec.text));
+        let mut changed = 0usize;
+        let old_records = std::mem::take(&mut self.records);
+        for (_old_map_key, mut rec) in old_records {
+            if Self::is_polluted_entry(&rec.code_key, &rec.text) {
+                changed += 1;
+                continue;
+            }
+            if let Some(ascii_code) = Self::ascii_word_code(&rec.text) {
+                if rec.code_key != ascii_code {
+                    let old_code = rec.code_key.clone();
+                    rec.code_key = ascii_code.clone();
+                    rec.syllable_code = None;
+                    if let Some(list) = self.custom_words.get_mut(&old_code) {
+                        list.retain(|w| w != &rec.text);
+                    }
+                    let list = self.custom_words.entry(ascii_code.clone()).or_default();
+                    if !list.iter().any(|w| w == &rec.text) {
+                        list.insert(0, rec.text.clone());
+                    }
+                    changed += 1;
+                }
+            }
+            let new_map_key = format!("{}\t{}", rec.code_key, rec.text);
+            if let Some(existing) = self.records.get_mut(&new_map_key) {
+                existing.commit_count = existing.commit_count.saturating_add(rec.commit_count);
+                existing.explicit_count = existing.explicit_count.saturating_add(rec.explicit_count);
+                existing.dynamic_score = existing.dynamic_score.max(rec.dynamic_score);
+                existing.last_updated_secs = existing.last_updated_secs.max(rec.last_updated_secs);
+                existing.last_seq = existing.last_seq.max(rec.last_seq);
+                existing.manual |= rec.manual;
+                changed += 1;
+            } else {
+                self.records.insert(new_map_key, rec);
+            }
+        }
         for (key, words) in self.custom_words.iter_mut() {
             words.retain(|w| {
                 !Self::is_polluted_entry(key, w)
@@ -502,7 +558,7 @@ impl UserDict {
         }
         self.custom_words.retain(|_, v| !v.is_empty());
         self.rebuild_derived_indexes();
-        before.saturating_sub(self.records.len())
+        changed
     }
 
     /// 记录一次用户选词上屏，实时提升该词及前驱 Bigram 的动态权重
@@ -572,10 +628,10 @@ impl UserDict {
         now_secs: u64,
         is_explicit_override: bool,
     ) {
-        if Self::is_polluted_entry(code_key, text) {
+        let normalized_key = Self::canonical_code_key(code_key, text);
+        if Self::is_polluted_entry(&normalized_key, text) {
             return;
         }
-        let normalized_key = Self::normalize_key(code_key);
         let explicit_syl_code = Self::parse_explicit_syllable_code(code_key, text);
         self.next_seq = self.next_seq.wrapping_add(1);
         let cur_seq = self.next_seq;
@@ -1468,6 +1524,54 @@ mod tests {
         assert!(!cleaned.records.contains_key("shishenm\t是什么印章"));
         assert!(cleaned.top_user_records("shishenm").is_empty());
         assert!(cleaned.records.contains_key("shishenmeyz\t是什么印章"));
+    }
+
+    #[test]
+    fn test_ascii_word_records_use_word_code_and_migrate_wrong_codes() {
+        // 多字母小写英文词是正常词条；单字母原样回显仍算污染
+        assert!(!UserDict::is_polluted_entry("nova", "nova"));
+        assert!(UserDict::is_polluted_entry("p", "p"));
+
+        // 双拼按键解出的全拼不能当英文词编码：统一落成词本身的小写编码
+        let mut d = UserDict::new();
+        d.record_commit_ex("nuo'zha", "nova", None, true);
+        assert!(d.records.contains_key("nova\tnova"), "{:?}", d.records.keys().collect::<Vec<_>>());
+        assert!(!d.records.contains_key("nuozha\tnova"));
+        assert_eq!(d.top_user_records("nova").len(), 1);
+        d.record_commit_ex("pao", "PC", None, true);
+        assert!(d.records.contains_key("pc\tPC"));
+        assert_eq!(d.top_user_records("pc").len(), 1);
+
+        // 旧版本写出的错编码记录在 sanitize / 加载时自动归位并迁移 custom_words
+        let mut old = UserDict::new();
+        for (code, text) in [("nuozha", "nova"), ("pao", "PC")] {
+            old.records.insert(
+                format!("{code}\t{text}"),
+                UserWordRecord {
+                    text: text.to_string(),
+                    code_key: code.to_string(),
+                    dynamic_score: 6.5,
+                    last_updated_secs: 1_700_000_000,
+                    commit_count: 2,
+                    last_seq: 1,
+                    explicit_count: 1,
+                    syllable_code: Some(code.to_string()),
+                    manual: false,
+                },
+            );
+            old.custom_words
+                .insert(code.to_string(), vec![text.to_string()]);
+        }
+        let changed = old.sanitize();
+        assert!(changed >= 2, "迁移条目应计入变更数: {changed}");
+        assert!(old.records.contains_key("nova\tnova"));
+        assert!(old.records.contains_key("pc\tPC"));
+        assert!(!old.records.contains_key("nuozha\tnova"));
+        assert!(!old.records.contains_key("pao\tPC"));
+        assert_eq!(old.top_user_records("nova").len(), 1);
+        assert_eq!(old.top_user_records("pc").len(), 1);
+        assert!(old.custom_words.get("nuozha").is_none());
+        assert!(old.custom_words.get("pao").is_none());
     }
 
     #[test]

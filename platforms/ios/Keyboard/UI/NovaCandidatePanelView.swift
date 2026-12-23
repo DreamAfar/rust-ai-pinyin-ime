@@ -175,13 +175,20 @@ final class NovaChip: UIControl {
     override func layoutSubviews() {
         super.layoutSubviews()
         let h = bounds.height
-        // 概率固定占下方第二行：词块高度由 KeyboardRootView 在开启概率时加高，
-        // 不再用 h >= textHeight + shareHeight 把概率悄悄隐藏（那样开了开关也没用）。
-        let shareHeight = ceil(shareLabel.font.lineHeight) + 1
-        let showShare = showsShare && h >= shareHeight + 14
-        textLabel.frame = CGRect(x: 3, y: showShare ? 1 : 0, width: bounds.width - 6,
-                                 height: showShare ? h - shareHeight : h)
-        shareLabel.frame = CGRect(x: 3, y: h - shareHeight, width: bounds.width - 6, height: shareHeight - 1)
+        // 概率固定占下方第二行，与候选文字之间只留 1pt 间距；整组垂直居中。
+        // 之前文字标签占满剩余高度再垂直居中，行高留白全落在文字与概率之间，视觉间隙偏大。
+        let textHeight = ceil(textLabel.font.lineHeight)
+        let shareHeight = ceil(shareLabel.font.lineHeight)
+        let gap: CGFloat = 1
+        let showShare = showsShare && h >= textHeight + gap + shareHeight
+        if showShare {
+            let top = max(0, (h - (textHeight + gap + shareHeight)) / 2)
+            textLabel.frame = CGRect(x: 3, y: top, width: bounds.width - 6, height: textHeight)
+            shareLabel.frame = CGRect(x: 3, y: top + textHeight + gap,
+                                      width: bounds.width - 6, height: shareHeight)
+        } else {
+            textLabel.frame = CGRect(x: 3, y: 0, width: bounds.width - 6, height: h)
+        }
         shareLabel.isHidden = !showShare
     }
 }
@@ -401,9 +408,12 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
         // 短词内联备选时隐藏百分比（截图里首选"测试"只有文字），并走紧凑布局：
         // 备选按钮不对应任何音节，不能参与栅格对齐，否则编码行会被撑乱；短词一屏放得下。
         // 概率显示开关只影响百分比本身，不改变整句词块与编码行的栅格对齐。
-        let blockMode = localCandidateTexts == nil && !inlineActive
+        let isSentenceBlocks = localCandidateTexts == nil
+        let blockMode = isSentenceBlocks && !inlineActive
         let shareVisible = showsConfidence && blockMode
-        let alignedMode = blockMode && !syllableWidths.isEmpty
+        // 首选块（含内联备选态）始终按音节栅格对齐，与编码行逐列对齐；
+        // 仅「竖条 + 备选排」排在栅格外、不参与对齐，避免三字短词内联时编码与候选错位。
+        let alignedMode = isSentenceBlocks && !syllableWidths.isEmpty
         // 有音节宽度数据时整行按音节栅格对齐。关键：候选词宽度以「能显示下文字 + 百分比」为准，
         // 音节栅格反向补足到同样宽度——不能反过来把词块压成编码字母宽（双拼单音节仅约 25pt，
         // 汉字加百分比放不下，会被截成 ced... / …）。全拼字母多、双拼字母少，都由这个下限兜住。
@@ -621,11 +631,19 @@ final class NovaChoiceButton: UIControl {
     override func layoutSubviews() {
         super.layoutSubviews()
         let h = bounds.height
-        let shareHeight = ceil(shareLabel.font.lineHeight) + 1
-        let showShare = showsShare && h >= shareHeight + 14
-        textLabel.frame = CGRect(x: 3, y: showShare ? 1 : 0, width: bounds.width - 6,
-                                 height: showShare ? h - shareHeight : h)
-        shareLabel.frame = CGRect(x: 3, y: h - shareHeight, width: bounds.width - 6, height: shareHeight - 1)
+        // 与主词块一致：概率在文字下方第二行，间距固定 1pt，整组垂直居中。
+        let textHeight = ceil(textLabel.font.lineHeight)
+        let shareHeight = ceil(shareLabel.font.lineHeight)
+        let gap: CGFloat = 1
+        let showShare = showsShare && h >= textHeight + gap + shareHeight
+        if showShare {
+            let top = max(0, (h - (textHeight + gap + shareHeight)) / 2)
+            textLabel.frame = CGRect(x: 3, y: top, width: bounds.width - 6, height: textHeight)
+            shareLabel.frame = CGRect(x: 3, y: top + textHeight + gap,
+                                      width: bounds.width - 6, height: shareHeight)
+        } else {
+            textLabel.frame = CGRect(x: 3, y: 0, width: bounds.width - 6, height: h)
+        }
         shareLabel.isHidden = !showShare
     }
 }

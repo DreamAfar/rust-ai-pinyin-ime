@@ -57,6 +57,8 @@ final class InputController {
     private var aiRequestedAt: TimeInterval?
     /// 删除撤销日志：删除键右滑逐步还原、下滑整批撤销都靠它
     private var journal = DeletionJournal()
+    /// 成对符号：记录键盘自动补出的右半，用于按闭合键时跨过而非重复插入
+    private var pairedStack = PairedPunctuation.Stack()
     /// 批量删除 / 还原期间先压着界面重画，结束后统一刷一次
     private var isBatchingChanges = false
     /// 还原写回文字时不让 insert 把撤销日志清掉
@@ -129,6 +131,7 @@ final class InputController {
     func apply(_ newSettings: IMESettings) {
         let layoutChanged = settings.keyboardLayout != newSettings.keyboardLayout
         settings = newSettings
+        if !newSettings.pairedSymbols { pairedStack.clear() }
         if layoutChanged, isComposing {
             resetComposition()
         }
@@ -379,11 +382,17 @@ final class InputController {
             && ascii == "."
             && out == "。"
             && PunctuationMap.canRetroactivelyConvertDot(contextBefore: contextBefore)
-        insert(out)
+
         pendingRetroactiveDot = armRetroactiveDot
+        if chinese, canUsePairedPunctuation, ascii.count == 1, let key = ascii.first {
+            commitPairedPunctuation(key: key, resolved: out)
+            return
+        }
+        insert(out)
     }
 
-    /// 原样上屏的字符（中英文模式都不经全角转换，如 x 上划输入半角小数点 `.`）
+    /// 原样上屏的字符（中英文模式都不经全角转换，如 x 上划输入半角小数点 `.`）；
+    /// 单个字面成对标点（符号面板 / T9 标点）在中文成对模式下同样补出右半、包裹选区或跨过
     func typeLiteral(_ text: String) {
         if insertsRawText {
             insert(text)
@@ -393,7 +402,42 @@ final class InputController {
         if let engine, engine.isComposing {
             apply(engine.commitFullSentence())
         }
+        if isChineseMode, canUsePairedPunctuation, text.count == 1, let key = text.first {
+            commitPairedPunctuation(key: key, resolved: text)
+            return
+        }
         insert(text)
+    }
+
+    private var canUsePairedPunctuation: Bool {
+        settings.pairedSymbols && (output?.supportsCaretMovement ?? false)
+    }
+
+    /// 成对符号统一落点：补齐右半并居中光标 / 一次替换选区 / 跨过已补出的右半 / 原样上屏
+    private func commitPairedPunctuation(key: Character, resolved: String) {
+        let selected = output?.selectedText ?? ""
+        let after = selected.isEmpty ? output?.documentContextAfterInput : nil
+        let action = PairedPunctuation.resolve(
+            key: key,
+            resolved: resolved,
+            selectedText: selected,
+            after: after,
+            editor: 1,
+            enabled: true,
+            stack: pairedStack
+        )
+        switch action {
+        case .plain(let text), .wrapSelection(let text):
+            // insertText 一次替换选区，光标自然落在右半之后；本地上文同步为「原上文 + 包裹结果」
+            insert(text)
+        case .autoPair(let text):
+            insert(text)
+            output?.adjustTextPosition(byCharacterOffset: -1)
+            context.didDeleteBackward()
+        case .stepOver:
+            output?.adjustTextPosition(byCharacterOffset: 1)
+            context.didInsert(resolved)
+        }
     }
 
     /// 语音识别结果上屏（不触发上一句句号 `。` 的半角回溯升级）
