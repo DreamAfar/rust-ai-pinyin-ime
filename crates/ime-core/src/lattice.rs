@@ -731,6 +731,7 @@ impl BilingualLattice {
                 .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'v'))
             && !edges_from[0].iter().any(|e| e.end == n)
             && !can_cover_with_full_pinyin(&lower_input, &spans_at, Some(&edges_from), lexicon, true)
+            && !has_reliable_chinese_prefix_with_short_tail(&lower_input, &edges_from, n)
             && !min_abbrev_letters_to_cover(&has_base_syl_at, &spans_at, &edges_from, n)
                 .is_some_and(|k| 2 * k <= n)
             && (matches!(lower_input.as_bytes()[0], b'i' | b'u' | b'v')
@@ -2549,6 +2550,77 @@ pub(crate) fn rescue_start_edges_with_context(
     if !to_add.is_empty() {
         edges_at_0.extend(to_add);
     }
+}
+
+/// 判断输入是否已由「可靠中文/中英混输前缀 + 末尾少量未成型编码」构成。
+///
+/// 打字过程中，当前几个词块已经能稳定解码（如 `telegramdeappfw` →「Telegram 的 App 服务」），
+/// 用户继续敲下尚未成型的尾码（如再敲 `i`）时，不应把整串推翻成裸字母 `telegramdeappfwi`：
+/// 应保留前缀中文候选，尾部未识别编码交给单字符推进边原样显示（「Telegram 的 App 服务 i」）。
+///
+/// 判据：只沿「可靠边」（多字中文词、合法全拼音节单字、词典英文词、≥2 字节词库简拼词）从 0 做
+/// 最小累计代价 DP，排除整串 EnglishRaw 兜底边与第 5 段的单字符未识别推进边。若存在 `pos < n`
+/// 使得：
+///   1) 到 `pos` 的最小代价路径含中文输出；
+///   2) 尾部残留 1~4 字节纯小写未成型编码；
+///   3) 该路径单位字节代价低于阈值（真实高频词句子 ≈1.5~2.5，而 `asdfghjkl` / `qwertyuiop`
+///      这类随机串只能靠简拼词硬凑 ≈4.6~5.2）；
+/// 就认为是「中文为主 + 尾部未成型」，不生成覆盖整串的 EnglishRaw 边。
+fn has_reliable_chinese_prefix_with_short_tail(
+    lower_input: &str,
+    edges_from: &[Vec<LatticeEdge>],
+    n: usize,
+) -> bool {
+    const MAX_COST_PER_BYTE: f32 = 3.4;
+    let mut best_cost = vec![f32::INFINITY; n + 1];
+    let mut has_chinese = vec![false; n + 1];
+    best_cost[0] = 0.0;
+    for pos in 0..n {
+        if !best_cost[pos].is_finite() {
+            continue;
+        }
+        for e in &edges_from[pos] {
+            if e.end <= pos || e.end > n {
+                continue;
+            }
+            let reliable = match e.kind {
+                EdgeKind::ChineseWord | EdgeKind::EnglishWord => true,
+                // 仅认可 ≥2 字节的多字简拼词，排除单字母简拼碎片
+                EdgeKind::AbbrevPinyin => e.syllable_count >= 2 && (e.end - e.start) >= 2,
+                // 单字只认完整合法全拼音节（如 `de` → 的），排除靠简拼硬凑的碎片
+                EdgeKind::ChineseChar => {
+                    lower_input
+                        .get(pos..e.end)
+                        .is_some_and(|s| crate::pinyin::is_valid_syllable(s))
+                }
+                _ => false,
+            };
+            if !reliable {
+                continue;
+            }
+            let cost = best_cost[pos] + e.base_cost;
+            let chinese = has_chinese[pos]
+                || matches!(
+                    e.kind,
+                    EdgeKind::ChineseWord | EdgeKind::ChineseChar | EdgeKind::AbbrevPinyin
+                );
+            if cost < best_cost[e.end] {
+                best_cost[e.end] = cost;
+                has_chinese[e.end] = chinese;
+            }
+        }
+    }
+    (6..n).any(|pos| {
+        if !best_cost[pos].is_finite() || !has_chinese[pos] {
+            return false;
+        }
+        let tail_len = n - pos;
+        (1..=4).contains(&tail_len)
+            && lower_input
+                .get(pos..n)
+                .is_some_and(|tail| tail.bytes().all(|b| b.is_ascii_lowercase()))
+            && best_cost[pos] <= pos as f32 * MAX_COST_PER_BYTE
+    })
 }
 
 /// 判断小写输入串是否能由合法非简拼拼音音节（含模糊音/手误纠错）与可选词典英文词组合覆盖，允许末尾残留尚未敲完的声母前缀

@@ -1573,8 +1573,32 @@ impl NovaGenerator {
         syllables: &[String],
         cancelled: &dyn Fn() -> bool,
     ) -> Vec<NovaCandidate> {
+        self.generate_mixed_with_cancel(context, syllables, &[], cancelled)
+    }
+
+    /// 中英混输的分段混合解码：`syllables` 与 `literal_mask` 等长。
+    /// `literal_mask[i] == true` 时 `syllables[i]` 是单个 ASCII 字面字符（英文/数字），
+    /// 作为固定单候选步注入 charmap beam，原样输出且参与 GPT-2 上下文打分；
+    /// 其余位置仍是拼音音节，走 charmap 约束逐字 beam。纯中文传空 `literal_mask`，
+    /// 与 [`Self::generate`] 完全等价。
+    pub fn generate_mixed(
+        &self,
+        context: &str,
+        syllables: &[String],
+        literal_mask: &[bool],
+    ) -> Vec<NovaCandidate> {
+        self.generate_mixed_with_cancel(context, syllables, literal_mask, &|| false)
+    }
+
+    pub fn generate_mixed_with_cancel(
+        &self,
+        context: &str,
+        syllables: &[String],
+        literal_mask: &[bool],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Vec<NovaCandidate> {
         if self.config.engine == NovaEngine::Gpt2Charmap {
-            return self.generate_gpt2_charmap(context, syllables, cancelled);
+            return self.generate_gpt2_charmap_mixed(context, syllables, literal_mask, cancelled);
         }
         self.generate_llm_sentences(context, syllables)
     }
@@ -1629,16 +1653,24 @@ impl NovaGenerator {
     }
 
     /// 星语式 GPT-2 路线：charmap 约束的逐字 beam 为主路径，词库整句候选作为补充，统一按整句 logprob 重选。
-    fn generate_gpt2_charmap(
+    /// 混输时 `literal_mask` 标记英文/数字字面字符，作为固定单候选步注入 beam。
+    fn generate_gpt2_charmap_mixed(
         &self,
         context: &str,
         syllables: &[String],
+        literal_mask: &[bool],
         cancelled: &dyn Fn() -> bool,
     ) -> Vec<NovaCandidate> {
         if syllables.len() < self.config.min_syllables || syllables.len() > self.config.max_syllables {
             return Vec::new();
         }
-        let word_candidates = self.word_sentence_candidates(syllables);
+        // 混输时词库整句候选会跳过英文段、产生不完整的中文串，直接让位给字面步 beam。
+        let has_literal = literal_mask.iter().any(|&b| b);
+        let word_candidates = if has_literal {
+            Vec::new()
+        } else {
+            self.word_sentence_candidates(syllables)
+        };
         // 进程内前缀树路径（星语式）：不依赖 llama-server，整句 beam 一次会话内完成。
         // 与 HTTP 回退路径一样合并词库整句候选，只在打分后端上有别，候选池结构完全一致。
         if let Some(scorer) = &self.scorer {
@@ -1650,7 +1682,8 @@ impl NovaGenerator {
             let timing = std::env::var_os("NOVA_DEBUG_TIMING").is_some();
             let t0 = std::time::Instant::now();
             let word_candidate_count = word_candidates.len();
-            let mut char_out = self.char_beam_inprocess(scorer, context, syllables, cancelled);
+            let mut char_out =
+                self.char_beam_inprocess_mixed(scorer, context, syllables, literal_mask, cancelled);
             let t1 = std::time::Instant::now();
             let mut word_out = self.rank_word_candidates_inprocess(
                 scorer,
@@ -1674,7 +1707,13 @@ impl NovaGenerator {
                 );
                 scorer.reset();
                 self.clear_beam_reuse();
-                char_out = self.char_beam_inprocess(scorer, context, syllables, cancelled);
+                char_out = self.char_beam_inprocess_mixed(
+                    scorer,
+                    context,
+                    syllables,
+                    literal_mask,
+                    cancelled,
+                );
                 word_out = self.rank_word_candidates_inprocess(
                     scorer,
                     context,
@@ -1693,6 +1732,10 @@ impl NovaGenerator {
                 );
             }
             return self.merge_gpt2_candidates(char_out, word_out, syllables);
+        }
+        // 旧 HTTP 后端不支持字面步 beam；混输时安全回退给规则引擎，避免把英文当拼音解。
+        if has_literal {
+            return Vec::new();
         }
         let prefix = self.gpt2_prefix_tokens(context);
         // 词级候选与字级 beam 共用同一份 Top-256 前缀缓存，避免重复 HTTP 请求。
@@ -1853,11 +1896,14 @@ impl NovaGenerator {
     ///   beam 节点，长句只算新增的尾部。
     ///
     /// 这是 PC 原型 eval1 全量 v1 81.67% / Lite 78.68% 的直接产品化实现。
-    fn char_beam_inprocess(
+    /// 星语式字对齐束搜索（进程内前缀树）：charmap 决定每个双拼码能选哪些字，GPT-2 的 logprob 决定句子概率。
+    /// `literal_mask[i]` 为真时把 `syllables[i]` 当作固定的单个 ASCII 字面字符（单候选步），而不是拼音音节。
+    fn char_beam_inprocess_mixed(
         &self,
         scorer: &Arc<dyn NovaScorer>,
         context: &str,
         syllables: &[String],
+        literal_mask: &[bool],
         cancelled: &dyn Fn() -> bool,
     ) -> Vec<NovaCandidate> {
         if syllables.is_empty() {
@@ -1900,9 +1946,25 @@ impl NovaGenerator {
 
         let zrm = ShuangpinScheme::Ziranma.scheme();
         // 每个音节的允许字：token id + 字；读音先验按双拼码查表。
+        // 字面段（英文/数字）用单候选步：原样输出该 ASCII 字符，不查 charmap、不增加分支，
+        // 但它的 GPT-2 token 会正常参与打分，使中文段能根据英文上下文选字。
         let steps: Vec<(String, Vec<(i64, char, f64)>)> = syllables
             .iter()
-            .map(|syllable| {
+            .enumerate()
+            .map(|(i, syllable)| {
+                if literal_mask.get(i).copied().unwrap_or(false) {
+                    let ch = syllable.chars().next().unwrap_or(' ');
+                    // 中文 BERT 词表只有小写 ASCII 单字符 token；用小写查 token id 供 GPT-2 打分，
+                    // 但输出字符 `ch` 保留规范大小写（如 Rust/API），按原样拼回候选文本。
+                    let token_ch = ch.to_ascii_lowercase();
+                    let opts: Vec<(i64, char, f64)> = self
+                        .char_tokens
+                        .get(&token_ch)
+                        .and_then(|ids| ids.first())
+                        .map(|&id| vec![(id, ch, 0.0)])
+                        .unwrap_or_default();
+                    return (format!("L{ch}"), opts);
+                }
                 let code = zrm
                     .and_then(|sc| sc.encode(syllable))
                     .map(|[a, b]| String::from_utf8_lossy(&[a, b]).to_string())
@@ -2180,6 +2242,8 @@ struct NovaJob {
     cache_key: String,
     context: String,
     syllables: Vec<String>,
+    /// 与 syllables 等长；true 表示该位是英文/数字字面字符（分段混合解码）。
+    literal_mask: Vec<bool>,
 }
 
 enum NovaMessage {
@@ -2297,9 +2361,12 @@ impl NovaScheduler {
                     !worker_inner.persistent
                         && worker_inner.generation.load(Ordering::SeqCst) != job.gen_id
                 };
-                let result = worker_inner
-                    .generator
-                    .generate_with_cancel(&job.context, &job.syllables, &cancelled);
+                let result = worker_inner.generator.generate_mixed_with_cancel(
+                    &job.context,
+                    &job.syllables,
+                    &job.literal_mask,
+                    &cancelled,
+                );
                 if worker_inner.generation.load(Ordering::SeqCst) != job.gen_id {
                     continue;
                 }
@@ -2413,7 +2480,19 @@ impl NovaScheduler {
 
     /// 提交一次整句生成；命中缓存时直接返回结果，否则返回 `None` 并在后台计算。
     pub fn request(&self, context: &str, syllables: &[String]) -> Option<Vec<NovaCandidate>> {
-        let cache_key = format!("{}\t{}", context, syllables.join("'"));
+        self.request_mixed(context, syllables, &[])
+    }
+
+    /// 分段混合解码版 [`Self::request`]：`literal_mask` 与 `syllables` 等长，
+    /// true 表示该位是英文/数字字面字符。纯中文时传空 mask，与 `request` 完全等价。
+    pub fn request_mixed(
+        &self,
+        context: &str,
+        syllables: &[String],
+        literal_mask: &[bool],
+    ) -> Option<Vec<NovaCandidate>> {
+        let mask_sig: String = literal_mask.iter().map(|&b| if b { '1' } else { '0' }).collect();
+        let cache_key = format!("{}\t{}\t{}", context, syllables.join("'"), mask_sig);
         if let Some(hit) = self
             .inner
             .cache
@@ -2442,6 +2521,7 @@ impl NovaScheduler {
             cache_key,
             context: context.to_string(),
             syllables: syllables.to_vec(),
+            literal_mask: literal_mask.to_vec(),
         }));
         None
     }

@@ -3205,4 +3205,68 @@ mod tests {
         // 再删一次不应再报告删除成功
         assert!(!engine.forget_user_word("beizan", "被赞"));
     }
+
+    /// 打字过程中，已能稳定识别的前缀不应因尾部敲下尚未成型的编码而整串塌成裸字母：
+    /// 输入 `telegramdeappfwi` 时应保留「Telegram 的 App 服务」前缀，尾部 `i` 原样显示，
+    /// 而不是把整个候选替换成 `telegramdeappfwi`。继续敲尾部字母也不能塌回裸字母。
+    #[test]
+    fn test_unformed_tail_keeps_chinese_prefix_instead_of_raw_letters() {
+        let engine = build_test_engine();
+        for (code, prefix, tail) in [
+            ("telegramdeappfwi", "Telegram 的 App 服务", "i"),
+            ("telegramdeappfwiw", "Telegram 的 App 服务", "i"),
+            ("telegramdeappfwiwk", "Telegram 的 App 服务", "i"),
+            ("telegramdeappfwiwkn", "Telegram 的 App 服务", "i"),
+        ] {
+            let out = engine.decode(code, AppScene::Chat, "");
+            let top = out.candidates.first().expect("has candidate");
+            assert!(
+                !top.text.eq_ignore_ascii_case(code),
+                "`{code}` 不应整串塌成裸字母: {:?}",
+                top.text
+            );
+            assert!(
+                top.text.starts_with(prefix) && top.text.contains(tail),
+                "`{code}` 应保留前缀 `{prefix}` 且尾部 `{tail}` 原样显示，实际 {:?}",
+                top.text
+            );
+        }
+    }
+
+    /// 整串未知英文 / 变量名 / 乱码串不应被误判为「中文前缀 + 尾部未成型」而拆成简拼乱码，
+    /// 必须保持原样英文或规范大小写英文词。
+    #[test]
+    fn test_unknown_english_strings_not_misread_as_chinese_prefix() {
+        let engine = build_test_engine();
+        for code in [
+            "asdfghjkl",
+            "qwertyuiop",
+            "zxcvbnm",
+            "qazwsx",
+            "asdfghjklzxcv",
+            "abcdefghijklmnop",
+            "myVariableName",
+            "localhost8080",
+            "someRandomToken",
+        ] {
+            let out = engine.decode(code, AppScene::Chat, "");
+            let top = out.candidates.first().expect("has candidate");
+            assert!(
+                top.text.chars().all(|c| c.is_ascii()),
+                "`{code}` 应保持英文原样而非拆成中文简拼，实际 {:?}",
+                top.text
+            );
+        }
+        for (code, expected) in [
+            ("github", "GitHub"),
+            ("rust", "Rust"),
+            ("telegram", "Telegram"),
+            ("api", "API"),
+            ("python", "Python"),
+            ("cpu", "CPU"),
+        ] {
+            let out = engine.decode(code, AppScene::Chat, "");
+            assert_eq!(out.candidates.first().map(|c| c.text.as_str()), Some(expected));
+        }
+    }
 }

@@ -664,6 +664,51 @@ fn strip_whitespace(text: &str) -> String {
 ///   显示文本换成生成汉字。若误用汉字坐标，Nova 候选成为首选后
 ///   `build_view_model` 会按超出 input_buffer 长度的偏移截断音节，
 ///   表现为「编码显示对不上」「打字过程中编码时长时短」。
+/// 把规则首选的 `syllable_spans` 拆成 Nova 分段混合解码所需的逐字符对齐输入。
+///
+/// - 中文 span：用其全拼 `pinyin` 作为拼音步（`literal_mask=false`），span 原样保留；
+/// - 英文/数字 span：逐字符展开为字面步（`literal_mask=true`），保留规范大小写（如 `Rust`/`API`），
+///   每个字面字符共享该英文 span 的输入串字节区间。
+///
+/// 返回值 `(steps, literal_mask, aligned_spans, has_pinyin)` 三者等长，恰好对应输出文本的每个字符。
+/// 纯中文输入时 `aligned_spans` 与原 `spans` 完全一致，行为与旧路径零差异；
+/// 纯英文输入 `has_pinyin=false`，调用方据此跳过 Nova，保留规则引擎的规范大小写。
+fn mixed_nova_input(
+    spans: &[SegmentSpan],
+) -> Option<(Vec<String>, Vec<bool>, Vec<SegmentSpan>, bool)> {
+    let mut steps: Vec<String> = Vec::with_capacity(spans.len());
+    let mut mask: Vec<bool> = Vec::with_capacity(spans.len());
+    let mut aligned: Vec<SegmentSpan> = Vec::with_capacity(spans.len());
+    let mut has_pinyin = false;
+    for s in spans {
+        if s.text.is_ascii() {
+            for ch in s.text.chars() {
+                steps.push(ch.to_string());
+                mask.push(true);
+                aligned.push(SegmentSpan::with_pinyin(
+                    s.start,
+                    s.end,
+                    ch.to_string(),
+                    s.code_key.clone(),
+                    s.pinyin.clone(),
+                ));
+            }
+        } else {
+            if s.pinyin.is_empty() {
+                return None;
+            }
+            steps.push(s.pinyin.clone());
+            mask.push(false);
+            aligned.push(s.clone());
+            has_pinyin = true;
+        }
+    }
+    if steps.is_empty() {
+        return None;
+    }
+    Some((steps, mask, aligned, has_pinyin))
+}
+
 fn build_nova_candidate_spans(
     generated_text: &str,
     src_spans: &[SegmentSpan],
@@ -3202,24 +3247,27 @@ impl KeySession {
         // 但同时让模型彻底失效——改一个字后所有词块置信度变 0%、后续音节也不再按模型推荐。
         // 现在改为照常请求 Nova，再把每个生成结果按 pinned_segments 覆盖成「用户选字 + 模型其余推荐」，
         // 既不吞掉改选，也让模型继续参与打分与推荐（见下方 apply_pins_to_nova_candidate）。
-        let nova_spans = self.nova.as_ref().and_then(|_| {
+        // 中英混输分段：中文 span 走 charmap beam，英文/数字 span 逐字符作为固定字面步注入。
+        // 纯中文时 aligned_spans 与原 syllable_spans 完全一致；纯英文（has_pinyin=false）跳过 Nova。
+        let nova_mixed = self.nova.as_ref().and_then(|_| {
             l1.candidates.first().and_then(|c| {
-                if c.consumed_len != self.input_buffer.len()
-                    || c.syllable_spans.is_empty()
-                    || c.syllable_spans.iter().any(|s| s.pinyin.is_empty())
-                {
+                if c.consumed_len != self.input_buffer.len() || c.syllable_spans.is_empty() {
                     return None;
                 }
-                Some(c.syllable_spans.clone())
+                let (steps, mask, aligned, has_pinyin) = mixed_nova_input(&c.syllable_spans)?;
+                if !has_pinyin {
+                    return None;
+                }
+                Some((steps, mask, aligned))
             })
         });
+        let nova_spans = nova_mixed.as_ref().map(|(_, _, aligned)| aligned.clone());
         // 缓存命中时把 Nova 候选并入 L1 池，让后续 Qwen 重排一起裁决；未命中时只提交后台请求。
         let nova_hit = self.nova.as_ref().and_then(|nova| {
-            nova_spans.as_ref().and_then(|spans| {
-                let syllables: Vec<String> = spans.iter().map(|s| s.pinyin.clone()).collect();
+            nova_mixed.as_ref().and_then(|(steps, mask, _)| {
                 // 打字时间线诊断：记录 Nova 请求投递时刻（用于算请求→结果耗时）。
                 typing_log::nova_requested();
-                nova.request(context, &syllables)
+                nova.request_mixed(context, steps, mask)
             })
         });
         let user_dict = &self.core.user_dict;
@@ -3275,7 +3323,12 @@ impl KeySession {
             // 否则表现就是「先显示词库首选『是』，模型结果回来又被改成别的」的跳变。
             // 有上文（host_context / 已上屏历史）或已达 3 音节时照常让模型参与首选。
             let has_left_context = !context.trim().is_empty();
-            let nova_can_repick = nova_can_repick(spans.len(), has_left_context);
+            // 中英混输时规则引擎（英文词库 + 音系学 + 中文词图联合解码）比纯中文 GPT-2 更可靠：
+            // 字母段已按规范大小写定稿，字级 beam 只覆盖中文段，缺英文语义会误改相邻汉字
+            // （如「我在用Rust写API」→「我在咏Rust谢API」）。因此混输句照常请求 Nova 出候选、
+            // 标词块置信度与备选，但不让模型抢规则首选（对齐 can_repick 的保护语义）。
+            let has_literal = spans.iter().any(|s| s.text.chars().all(|c| c.is_ascii()));
+            let nova_can_repick = !has_literal && nova_can_repick(spans.len(), has_left_context);
             // 去重：Nova 生成的整句很可能与词库候选同文本（如「你在干嘛」）。
             // 先把这些文本从 L1 池移除，再用 Nova 版本插入，避免「输入法一份 + 模型一份」
             // 的重复候选；Nova 版本携带字级词块与提权后的 l1_cost，是更该展示的那一份。
@@ -9898,6 +9951,49 @@ mod tests {
         session.process_key(VirtualKey::Left);
         let vm_focus = session.refresh_candidates();
         assert_eq!(vm_focus.nova_alt_page, 0, "焦点变化后备选页码应回到第 1 页");
+    }
+
+    /// 中英混输分段映射：中文 span 走拼音步、英文 span 逐字符展开为字面步并保留大小写；
+    /// 三者等长且与输出字符一一对应；纯中文时 aligned_spans 与原 spans 完全一致。
+    #[test]
+    fn mixed_nova_input_splits_pinyin_and_literal_chars() {
+        let spans = vec![
+            SegmentSpan::with_pinyin(0, 2, "我", "wo", "wo"),
+            SegmentSpan::with_pinyin(2, 4, "在", "zl", "zai"),
+            SegmentSpan::with_pinyin(4, 8, "Rust", "rust", "rust"),
+            SegmentSpan::with_pinyin(8, 10, "写", "xw", "xie"),
+        ];
+        let (steps, mask, aligned, has_pinyin) = mixed_nova_input(&spans).unwrap();
+        assert!(has_pinyin);
+        assert_eq!(steps, vec!["wo", "zai", "R", "u", "s", "t", "xie"]);
+        assert_eq!(mask, vec![false, false, true, true, true, true, false]);
+        assert_eq!(aligned.len(), steps.len());
+        assert_eq!(aligned.len(), mask.len());
+        // 字面步保留规范大小写，中文步保留全拼；输入区间沿用规则 span
+        assert_eq!(aligned[2].text, "R");
+        assert_eq!(aligned[2].start, 4);
+        assert_eq!(aligned[2].end, 8);
+        assert_eq!(aligned[6].text, "写");
+        assert_eq!(aligned[6].pinyin, "xie");
+
+        // 纯中文：aligned 与原 spans 逐字段一致，mask 全 false
+        let cn = vec![
+            SegmentSpan::with_pinyin(0, 2, "你", "ni", "ni"),
+            SegmentSpan::with_pinyin(2, 5, "好", "hk", "hao"),
+        ];
+        let (s2, m2, a2, hp2) = mixed_nova_input(&cn).unwrap();
+        assert!(hp2);
+        assert_eq!(s2, vec!["ni", "hao"]);
+        assert_eq!(m2, vec![false, false]);
+        assert_eq!(a2, cn);
+
+        // 纯英文：has_pinyin=false，调用方据此跳过 Nova
+        let en = vec![SegmentSpan::with_pinyin(0, 3, "CPU", "cpu", "cpu")];
+        let (s3, m3, a3, hp3) = mixed_nova_input(&en).unwrap();
+        assert!(!hp3);
+        assert_eq!(s3, vec!["C", "P", "U"]);
+        assert_eq!(m3, vec![true, true, true]);
+        assert_eq!(a3.len(), 3);
     }
 
 }
