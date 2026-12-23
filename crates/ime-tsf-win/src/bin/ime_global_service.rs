@@ -2590,33 +2590,51 @@ unsafe fn send_unicode_text(text: &str) {
 
 /// 注入一次虚拟键单击（用于钩子模式下成对符号的光标居中 / 跨过右半）。
 /// 注入事件带 `LLKHF_INJECTED`，本输入法的低级钩子会直接放行，不会被当成一次新按键。
+///
+/// 成对符号里 `(`、`"`、`*` 等本身要按住 Shift 才能输入：按键被吃掉时用户手里的 Shift
+/// 还没松开，直接注入 VK_LEFT 会被宿主当成 Shift+←（把刚补出的右半符号选中）。所以注入
+/// 方向键前后临时松开/按回当前按下的修饰键，保证这次方向键不带任何修饰。
+fn vk_tap_key_event(vk: u16, key_up: bool) -> INPUT {
+    INPUT {
+        input_type: 1,
+        _pad0: 0,
+        w_vk: vk,
+        w_scan: 0,
+        dw_flags: if key_up { 0x0002 } else { 0 },
+        time: 0,
+        _pad1: 0,
+        dw_extra_info: 0,
+        _pad_union: 0,
+    }
+}
+
+/// 构造一次「不带修饰键」的虚拟键点击输入序列（纯函数，便于单测）：
+/// 先松开 `held` 里的修饰键 → 单击 `vk` → 按相反顺序把修饰键按回。
+fn build_vk_tap_inputs(vk: u16, held: &[u16]) -> Vec<INPUT> {
+    let mut inputs: Vec<INPUT> = Vec::with_capacity(held.len() * 2 + 2);
+    for &m in held {
+        inputs.push(vk_tap_key_event(m, true));
+    }
+    inputs.push(vk_tap_key_event(vk, false));
+    inputs.push(vk_tap_key_event(vk, true));
+    for &m in held.iter().rev() {
+        inputs.push(vk_tap_key_event(m, false));
+    }
+    inputs
+}
+
 unsafe fn send_vk_tap(vk: u16) {
-    let inputs = [
-        INPUT {
-            input_type: 1,
-            _pad0: 0,
-            w_vk: vk,
-            w_scan: 0,
-            dw_flags: 0,
-            time: 0,
-            _pad1: 0,
-            dw_extra_info: 0,
-            _pad_union: 0,
-        },
-        INPUT {
-            input_type: 1,
-            _pad0: 0,
-            w_vk: vk,
-            w_scan: 0,
-            dw_flags: 0x0002, // KEYEVENTF_KEYUP
-            time: 0,
-            _pad1: 0,
-            dw_extra_info: 0,
-            _pad_union: 0,
-        },
-    ];
+    // 当前按下的左右修饰键（Shift / Ctrl / Alt）。只释放真实按下的那几颗，注入完按原顺序按回，
+    // 避免 OS 的修饰键状态与用户物理按键脱节（否则接着按 Shift+符号 会失效）。
+    let modifiers: [u16; 6] = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5];
+    let held: Vec<u16> = modifiers
+        .iter()
+        .copied()
+        .filter(|&m| (GetAsyncKeyState(m as i32) as u16 & 0x8000) != 0)
+        .collect();
+    let inputs = build_vk_tap_inputs(vk, &held);
     SendInput(
-        2,
+        inputs.len() as u32,
         inputs.as_ptr(),
         std::mem::size_of::<INPUT>() as i32,
     );
@@ -14187,6 +14205,42 @@ mod tests {
         is_sentinel_caret_point, overlay_page_flags, panel_hit_at, CandidateWindowViewModel,
         PanelHit, PanelState, PhraseEditState, PANEL_FOOTER_H, PANEL_H, PANEL_W,
     };
+
+    /// 回归：成对符号自动补全后注入 VK_LEFT/VK_RIGHT 居中或跨过右半时，
+    /// 必须先把用户仍按着的 Shift（等修饰键）松开，注入完再按回，
+    /// 否则宿主会把方向键识别成 Shift+←，把刚补出的右半符号选中。
+    #[test]
+    fn vk_tap_releases_held_modifiers_around_arrow() {
+        use super::build_vk_tap_inputs;
+        const KEYUP: u32 = 0x0002;
+        let vk_left = 0x25;
+        let lshift = 0xA0;
+        let rshift = 0xA1;
+
+        // 没按修饰键：只有方向键 down/up 两个事件
+        let plain = build_vk_tap_inputs(vk_left, &[]);
+        assert_eq!(plain.len(), 2);
+        assert_eq!((plain[0].w_vk, plain[0].dw_flags), (vk_left, 0));
+        assert_eq!((plain[1].w_vk, plain[1].dw_flags), (vk_left, KEYUP));
+
+        // 按住 Shift：松开 Shift → VK_LEFT down → VK_LEFT up → 按回 Shift
+        let with_shift = build_vk_tap_inputs(vk_left, &[lshift, rshift]);
+        let seq: Vec<(u16, bool)> = with_shift
+            .iter()
+            .map(|i| (i.w_vk, i.dw_flags & KEYUP != 0))
+            .collect();
+        assert_eq!(
+            seq,
+            vec![
+                (lshift, true),
+                (rshift, true),
+                (vk_left, false),
+                (vk_left, true),
+                (rshift, false),
+                (lshift, false),
+            ]
+        );
+    }
 
     /// 回归：常用语新增/修改改为面板内联表单后，编辑态只响应底栏「保存 / 取消」，
     /// 页签与列表区域不再命中（避免误触把正在输入的内容弄丢）。

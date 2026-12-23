@@ -1113,6 +1113,7 @@ fn merge_user_word_blocks(
         } else {
             let merged = &blocks[i..end];
             let text: String = merged.iter().map(|b| b.text.as_str()).collect();
+            let merged_chars = text.chars().count();
             let confidence = merged
                 .iter()
                 .map(|b| b.confidence)
@@ -1121,6 +1122,13 @@ fn merge_user_word_blocks(
             let mut seen = std::collections::HashSet::new();
             for b in merged {
                 for alt in &b.alternatives {
+                    // 合并前各子块（常是单字块）自带的备选只对应它覆盖的那一小段
+                    // （如「星语」两字合并后残留「性 / 欲 / 与」等单字备选），不能当成
+                    // 整个用户词的备选；只保留与合并后整词等长的备选，避免把单字备选
+                    // 顶掉词库里真正的同音词（性欲 / 星雨 / 幸运）。
+                    if alt.text.chars().count() != merged_chars {
+                        continue;
+                    }
                     if seen.insert(alt.text.clone()) {
                         alternatives.push(alt.clone());
                     }
@@ -2269,15 +2277,50 @@ impl KeySession {
         if self.sentence_before_pins.is_empty() {
             self.sentence_before_pins = cand.text.clone();
         }
+        // 照搬星语 nova_tree_keys.choose 的焦点推进：聚焦在整块上选了整块（或更长的词）、
+        // 或光标就在块尾时，选完焦点挪到右边下一块（下一块的黄色焦点），刚锁定的块只留
+        // pinned（绿）；在块中间选单字时焦点留在原块继续改同一个词。
+        let was_focused_on_block = self
+            .sentence_focus_syllable()
+            .is_some_and(|syl| syl >= start && syl < end);
+        let cursor_at_block_end = self
+            .last_syllable_spans
+            .get(end.saturating_sub(1))
+            .is_some_and(|sp| self.cursor_pos >= sp.end);
+        let advance_focus = was_focused_on_block
+            && (eff_end > end
+                || (from == start && (eff_end == end || cursor_at_block_end)));
         self.pinned_segments
             .retain(|&ps, value| value.0 <= s || ps >= e);
         self.pinned_segments.insert(s, (e, alt_text.to_string()));
         self.current_page = 0;
         self.selected_candidate_index = 0;
-        // 照搬星语 choose：焦点在句中时选完备选留在原位，继续改后续音节；
-        // 光标本来就在句尾（无焦点，如总览块/点击备选）时保持无焦点。
-        if self.cursor_pos >= self.input_buffer.len() {
+        if advance_focus {
+            let next_pos = self.next_unpinned_offset_from(e);
+            if next_pos < self.input_buffer.len() {
+                self.cursor_pos = next_pos;
+                self.cursor_syllable_mode = true;
+                self.cursor_auto_advanced = true;
+                self.explicit_focus_syllable = self
+                    .last_syllable_spans
+                    .iter()
+                    .position(|sp| sp.start <= next_pos && next_pos < sp.end)
+                    .or_else(|| {
+                        self.last_syllable_spans
+                            .iter()
+                            .position(|sp| sp.start >= next_pos)
+                    });
+            } else {
+                self.cursor_pos = self.input_buffer.len();
+                self.cursor_syllable_mode = false;
+                self.cursor_auto_advanced = false;
+                self.explicit_focus_syllable = None;
+            }
+            self.last_op_was_pinyin_edit = false;
+        } else if self.cursor_pos >= self.input_buffer.len() {
+            // 光标本来就在句尾（无焦点，如总览块/点击备选）时保持无焦点。
             self.cursor_syllable_mode = false;
+            self.explicit_focus_syllable = None;
         }
         self.full_sentence_selected = false;
         self.recompute_candidates();
@@ -4916,6 +4959,20 @@ impl KeySession {
             self.cursor_syllable_mode = true;
             self.cursor_auto_advanced = true;
             self.last_op_was_pinyin_edit = false;
+            // 照搬星语 nova_focus_next：选完一块后焦点挪到右边下一块（光标放到下一个未锁定音节），
+            // 刚锁定的块只留 pinned（绿），不再被「光标左侧音节」算成 focused 而显示成黄色。
+            self.explicit_focus_syllable = self
+                .last_syllable_spans
+                .iter()
+                .position(|sp| sp.start <= next_pos && next_pos < sp.end)
+                .or_else(|| {
+                    self.last_syllable_spans
+                        .iter()
+                        .position(|sp| sp.start >= next_pos)
+                });
+            if self.explicit_focus_syllable.is_none() && next_pos >= n {
+                self.cursor_syllable_mode = false;
+            }
             self.full_sentence_selected = false;
             self.current_page = 0;
             self.selected_candidate_index = 0;
@@ -5338,6 +5395,42 @@ impl KeySession {
         for (i, blocks) in candidate_blocks.iter_mut().enumerate() {
             if let Some(cand) = visible_candidates.get(i) {
                 remap_blocks_to_syllable_spans(blocks, &cand.syllable_spans);
+            }
+        }
+        // Nova 结果未就绪（刚锁定词块会作废缓存，异步重算要等模型回来）或未启用模型时，
+        // 面板用词库兜底词块；兜底块同样要带上用户锁定的 pinned 语义，否则手动选词后
+        // 词块会先变回蓝色、等异步结果回来才变绿，看起来像「手动选词不变绿」。
+        if !self.pinned_segments.is_empty() {
+            for (i, blocks) in candidate_blocks.iter_mut().enumerate() {
+                if !fallback_block_flags.get(i).copied().unwrap_or(false) {
+                    continue;
+                }
+                let Some(cand) = visible_candidates.get(i) else {
+                    continue;
+                };
+                let ranges: Vec<(usize, usize)> = self
+                    .pinned_segments
+                    .iter()
+                    .filter_map(|(&s, &(e, _))| {
+                        let covered: Vec<usize> = cand
+                            .syllable_spans
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, sp)| sp.start >= s && sp.end <= e)
+                            .map(|(idx, _)| idx)
+                            .collect();
+                        covered
+                            .first()
+                            .zip(covered.last())
+                            .map(|(&a, &b)| (a, b + 1))
+                    })
+                    .collect();
+                if ranges.is_empty() {
+                    continue;
+                }
+                for b in blocks.iter_mut() {
+                    b.pinned = ranges.iter().any(|&(s, e)| b.start < e && b.end > s);
+                }
             }
         }
         // 整句模式：按星语 focused_index 语义标记焦点块（光标左侧音节所在词块），
@@ -10738,6 +10831,27 @@ mod tests {
         target: Vec<i64>,
         user_words: &[(&str, &str)],
     ) -> KeySession {
+        target_nova_session_typed(
+            lexicon,
+            tag,
+            ShuangpinScheme::None,
+            pairs,
+            target,
+            user_words,
+            "xingyushurufa",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn target_nova_session_typed(
+        lexicon: &CompiledLexicon,
+        tag: &str,
+        scheme: ShuangpinScheme,
+        pairs: &[(&str, char)],
+        target: Vec<i64>,
+        user_words: &[(&str, &str)],
+        typed: &str,
+    ) -> KeySession {
         use ime_ai::{NovaConfig, NovaEngine, NovaGenerator};
         use std::time::{Duration, Instant};
         let (model_path, charmap_path) = write_fixed_nova_model(tag, pairs);
@@ -10755,14 +10869,14 @@ mod tests {
         let _ = std::fs::remove_file(&model_path);
         let _ = std::fs::remove_file(&charmap_path);
 
-        let mut s = strict_session(lexicon, ShuangpinScheme::None);
+        let mut s = strict_session(lexicon, scheme);
         for (code, text) in user_words {
             s.core.user_dict.record_commit(code, text, None);
         }
         s.core.user_dict.rebuild_derived_indexes();
         s.candidate_mode = CandidateMode::Sentence;
         s.set_nova_generator(Some(generator));
-        type_str(&mut s, "xingyushurufa");
+        type_str(&mut s, typed);
         let deadline = Instant::now() + Duration::from_secs(10);
         while s.nova_result_pending() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(2));
@@ -10855,7 +10969,107 @@ mod tests {
         let texts: Vec<&str> = blocks.iter().map(|b| b.text.as_str()).collect();
         assert_eq!(texts, vec!["星", "语", "输入法"], "锁定块应独立成块: {texts:?}");
         assert!(blocks[0].pinned, "选中的「星」应标 pinned: {blocks:?}");
+        assert!(!blocks[0].focused, "选中的「星」不应同时是焦点块（否则显示成黄色）: {blocks:?}");
         assert!(blocks[1..].iter().all(|b| !b.pinned), "其余块不应被标 pinned: {blocks:?}");
+    }
+
+    /// 手动选词后词块应显示绿色（pinned 且不再被 focused 覆盖成黄色），焦点照搬星语
+    /// `nova_focus_next` 挪到右边下一块；Nova 异步结果未回来时的兜底词块也要保留 pinned。
+    #[test]
+    fn picked_block_turns_green_and_focus_advances_to_next_block() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent().unwrap().parent().unwrap().to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(root).unwrap();
+        let pairs = [
+            ("xing", '星'), ("xing", '行'), ("yu", '语'), ("yu", '与'),
+            ("shu", '输'), ("shu", '书'), ("ru", '入'), ("ru", '如'), ("fa", '法'), ("fa", '发'),
+        ];
+        let user_words = [("xing'yu'shu'ru'fa", "星语输入法"), ("xing'yu", "星语")];
+        let mut s = target_nova_session(&lexicon, "uw-green", &pairs, vec![1, 3, 5, 7, 9], &user_words);
+
+        // 1) 候选表手动选单字「星」：锁定的块变绿（pinned 且不 focused），焦点挪到下一块「语」。
+        let pos = s
+            .current_candidates
+            .iter()
+            .position(|c| c.text == "星")
+            .expect("候选里应有单字「星」");
+        s.select_candidate(pos);
+        let vm = s.build_view_model();
+        let blocks = vm.candidate_blocks.first().cloned().unwrap_or_default();
+        assert!(blocks[0].pinned, "选中的「星」应标 pinned: {blocks:?}");
+        assert!(!blocks[0].focused, "选中的「星」不应同时是焦点块（否则显示成黄色）: {blocks:?}");
+        let focused: Vec<&str> = blocks
+            .iter()
+            .filter(|b| b.focused)
+            .map(|b| b.text.as_str())
+            .collect();
+        assert_eq!(focused, vec!["语"], "焦点应挪到下一块「语」: {blocks:?}");
+
+        // 2) 聚焦在「语」上选整块备选：选完「语」变绿，焦点继续挪到下一块「输入法」。
+        assert!(s.replace_nova_block(0, 1, 2, 1, "语"));
+        let vm = s.build_view_model();
+        let blocks = vm.candidate_blocks.first().cloned().unwrap_or_default();
+        let yu = blocks.iter().find(|b| b.text == "语").expect("应有「语」块");
+        assert!(yu.pinned && !yu.focused, "选完的「语」应只标 pinned 变绿: {blocks:?}");
+        let focused: Vec<&str> = blocks
+            .iter()
+            .filter(|b| b.focused)
+            .map(|b| b.text.as_str())
+            .collect();
+        assert_eq!(focused, vec!["输入法"], "焦点应继续挪到下一块: {blocks:?}");
+
+        // 3) 没有 Nova 词块（异步未就绪 / 未启用模型）时的兜底词块也要带 pinned，
+        //    否则手动选词后先显示蓝色，等异步结果回来才变绿。
+        let mut plain = new_test_session();
+        plain.candidate_mode = CandidateMode::Sentence;
+        type_str(&mut plain, "xingyu");
+        plain.pinned_segments.insert(0, (4, "星".to_string()));
+        plain.recompute_candidates();
+        let vm = plain.build_view_model();
+        let blocks = vm.candidate_blocks.first().cloned().unwrap_or_default();
+        assert!(
+            blocks.iter().any(|b| b.pinned && b.start == 0),
+            "兜底词块应带 pinned: {blocks:?}"
+        );
+        assert!(blocks.iter().all(|b| !b.focused), "句尾无焦点: {blocks:?}");
+    }
+
+    /// 回归用户反馈：双拼 `xkyu`（星语）展开备选时，不能把合并前的单字备选
+    /// （「性 / 欲 / 与 / 于」）当成整个用户词的备选，应给出词库里等长的同音词（性欲 / 星雨 / 幸运）。
+    #[test]
+    fn merged_user_word_block_drops_subblock_single_char_alternatives() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent().unwrap().parent().unwrap().to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(root).unwrap();
+        let pairs = [
+            ("xing", '星'), ("xing", '行'), ("yu", '语'), ("yu", '与'),
+        ];
+        let s = target_nova_session_typed(
+            &lexicon,
+            "xkyu-alts",
+            ShuangpinScheme::Xiaohe,
+            &pairs,
+            vec![1, 3],
+            &[("xing'yu", "星语")],
+            "xkyu",
+        );
+        let vm = s.build_view_model();
+        let top = vm.visible_candidates.first().expect("应有候选");
+        assert_eq!(top.text, "星语");
+        let blocks = vm.candidate_blocks.first().cloned().unwrap_or_default();
+        let block = blocks
+            .iter()
+            .find(|b| b.text == "星语")
+            .unwrap_or_else(|| panic!("首选词块应为「星语」: {blocks:?}"));
+        let alts: Vec<&str> = block.alternatives.iter().map(|a| a.text.as_str()).collect();
+        assert!(
+            alts.iter().all(|t| t.chars().count() == 2),
+            "合并后的用户词备选不应混入单字备选: {alts:?}"
+        );
+        assert!(
+            alts.contains(&"性欲"),
+            "应给出词库等长同音词（如 性欲）: {alts:?}"
+        );
     }
 
 }
