@@ -463,9 +463,39 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertTrue(endHold.triggered.isEmpty)
         XCTAssertFalse(tracker.isTrackpadActive)
 
-        // 3. 长按等待期间手指滑动超过容错半径（横向 > 18pt 或纵向 > 14pt）取消触控板
+        // 3. 空格上左右快速滑动直接进入触控板（无需长按），首帧位移立刻换算成光标步数；
+        //    竖向超过容错阈值才取消长按触控板
+        _ = tracker.begin(id: "swipeRight", at: spaceCenter)
+        let swipedRight = tracker.move(id: "swipeRight", to: CGPoint(x: spaceCenter.x + 25, y: spaceCenter.y))
+        XCTAssertTrue(swipedRight.cancelSpaceTrackpad)
+        XCTAssertTrue(swipedRight.trackpadActivated)
+        XCTAssertTrue(tracker.isTrackpadActive)
+        XCTAssertEqual(swipedRight.trackpadCursorDelta, 2)
+        let endSwipeRight = tracker.end(id: "swipeRight")
+        XCTAssertTrue(endSwipeRight.trackpadEnded)
+        XCTAssertTrue(endSwipeRight.triggered.isEmpty)
+        XCTAssertFalse(tracker.isTrackpadActive)
+
+        // 向左快速滑动同样进入触控板并立即左移
+        _ = tracker.begin(id: "swipeLeft", at: spaceCenter)
+        let swipedLeft = tracker.move(id: "swipeLeft", to: CGPoint(x: spaceCenter.x - 16, y: spaceCenter.y))
+        XCTAssertTrue(swipedLeft.trackpadActivated)
+        XCTAssertEqual(swipedLeft.trackpadCursorDelta, -1)
+        let endSwipeLeft = tracker.end(id: "swipeLeft")
+        XCTAssertTrue(endSwipeLeft.trackpadEnded)
+        XCTAssertTrue(endSwipeLeft.triggered.isEmpty)
+
+        // 开启弧滑菜单时，纯横向滑动仍优先进入触控板，不会被判成弧滑
+        tracker.arcFanEnabled = true
+        _ = tracker.begin(id: "swipeWithFan", at: spaceCenter)
+        let fanSwipe = tracker.move(id: "swipeWithFan", to: CGPoint(x: spaceCenter.x + 15, y: spaceCenter.y))
+        XCTAssertTrue(fanSwipe.trackpadActivated)
+        XCTAssertNil(fanSwipe.arcFanActivatedSide)
+        _ = tracker.end(id: "swipeWithFan")
+        tracker.arcFanEnabled = false
+
         _ = tracker.begin(id: "drift", at: spaceCenter)
-        let drifted = tracker.move(id: "drift", to: CGPoint(x: spaceCenter.x + 25, y: spaceCenter.y))
+        let drifted = tracker.move(id: "drift", to: CGPoint(x: spaceCenter.x, y: spaceCenter.y + 20))
         XCTAssertTrue(drifted.cancelSpaceTrackpad)
         XCTAssertFalse(tracker.activateSpaceTrackpad().trackpadActivated)
         _ = tracker.end(id: "drift")

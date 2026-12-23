@@ -170,6 +170,28 @@ final class KeyboardViewController: UIInputViewController {
         render()
     }
 
+    /// 状态行文字显示 2 秒后自动收起（不再常驻显示中文/英文）。
+    private func showTransientStatus(_ text: String) {
+        statusTextVisible = true
+        lastShownStatus = text
+        statusNoticeHideWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.lastShownStatus == text else { return }
+            self.statusTextVisible = false
+            self.render()
+        }
+        statusNoticeHideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
+    }
+
+    /// 立即收起状态行文字（从语音 / 添加词条 / 触控板等临时态回到常态时用，避免补弹模式名）。
+    private func hideTransientStatus() {
+        statusNoticeHideWork?.cancel()
+        statusNoticeHideWork = nil
+        statusTextVisible = false
+        lastShownStatus = nil
+    }
+
     private let pendingCompositions = PendingCompositionStore(fileURL: EngineFactory.pendingCompositionsURL)
     private var lifecycleObservers: [NSObjectProtocol] = []
     /// 宿主曾失活或收起过：下一次重连即使用新 documentIdentifier 也允许回退恢复原输入框的组合
@@ -188,10 +210,12 @@ final class KeyboardViewController: UIInputViewController {
     private var aiStatus = ""
     /// 顶栏只显示需要注意的 AI 状态；正常加载完成留空，模型名和内存都看空格键
     private var aiNotice = ""
-    /// 状态行里的临时提示（词库 / AI 状态）：出现后只显示 2 秒就收起，只留模式名。
-    /// 内容没变时不重置计时，避免打字反复 render 让它一直挂着。
-    private var statusNoticeVisible = false
-    private var lastStatusNotice: String?
+    /// 状态行文字只在状态变化时显示 2 秒就自动收起（不再常驻显示「中文 / 英文」）。
+    /// 内容没变时不重置计时，避免打字反复 render 把它一直挂住。
+    private var statusTextVisible = false
+    private var lastStatusText: String?
+    private var lastStatusWasOverride = false
+    private var lastShownStatus: String?
     private var statusNoticeHideWork: DispatchWorkItem?
     private var panelNotice: String?
     /// 滑动 / 扇形菜单里的「清空记忆」二次确认时间戳（快捷设置面板自己另有一套）
@@ -679,8 +703,10 @@ final class KeyboardViewController: UIInputViewController {
         // 状态行的 2 秒提示：撤掉定时器并复位，下次呼出键盘时提示能重新显示一轮
         statusNoticeHideWork?.cancel()
         statusNoticeHideWork = nil
-        statusNoticeVisible = false
-        lastStatusNotice = nil
+        statusTextVisible = false
+        lastShownStatus = nil
+        lastStatusText = nil
+        lastStatusWasOverride = false
         memoryTicker?.invalidate()
         memoryTicker = nil
         stopAutoSyncTimer()
@@ -1015,33 +1041,28 @@ final class KeyboardViewController: UIInputViewController {
             setGridExpanded(false)
         }
         let mode = chinese ? (nineKey ? "九宫格" : "中文") : "英文"
-        // 状态行里的临时提示（词库 / AI 状态）只显示 2 秒就自动收起，只留模式名。
-        // 内容不变时不重置计时，免得打字反复 render 把它一直挂住；内容变了（含清空）才重新走一轮。
         let notice: String? = lexiconNote ?? (aiNotice.isEmpty ? nil : aiNotice)
-        if notice != lastStatusNotice {
-            lastStatusNotice = notice
-            statusNoticeHideWork?.cancel()
-            if let note = notice {
-                statusNoticeVisible = true
-                let work = DispatchWorkItem { [weak self] in
-                    guard let self, self.lastStatusNotice == note else { return }
-                    self.statusNoticeVisible = false
-                    self.render()
-                }
-                statusNoticeHideWork = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
-            } else {
-                statusNoticeVisible = false
-                statusNoticeHideWork = nil
-            }
+        let voiceActive = voiceStorage?.isActive == true && !composing
+        // 状态行不再常驻显示「中文 / 英文」：只在状态变化时出现，2 秒后自动收起。
+        // 语音 / 添加词条 / 触控板等临时态也按 2 秒消失；从临时态回到常态时直接收起，不补弹模式名。
+        var status = notice.map { "\(mode) · \($0)" } ?? mode
+        var statusIsOverride = false
+        if let vNote = voiceNotice, !composing {
+            status = vNote
+            statusIsOverride = true
         }
-        var status = (statusNoticeVisible && notice != nil) ? "\(mode) · \(notice!)" : mode
-        if let vNote = voiceNotice, !composing { status = vNote }
-        if rootView.isEditingUserWord && !composing { status = "添加词条" }
+        if rootView.isEditingUserWord && !composing {
+            status = "添加词条"
+            statusIsOverride = true
+        }
         if rootView.keyboard.isTrackpadActive {
             status = "左右滑动移动光标"
+            statusIsOverride = true
         }
-        let voiceActive = voiceStorage?.isActive == true && !composing
+        if voiceActive {
+            status = "语音输入中"
+            statusIsOverride = true
+        }
         rootView.isVoiceActive = voiceActive
         // 语音面板占的也是按键区：开语音就把工具面板收掉（编辑中的常用语 / 词条一并作废）
         if voiceActive {
@@ -1050,7 +1071,6 @@ final class KeyboardViewController: UIInputViewController {
             if rootView.toolPanel != nil { rootView.toolPanel = nil }
         }
         if voiceActive, let vc = voiceStorage {
-            status = "语音输入中"
             let panel = rootView.voicePanel
             panel.apply(.init(
                 phase: vc.phase,
@@ -1066,7 +1086,20 @@ final class KeyboardViewController: UIInputViewController {
                 rootView.layoutIfNeeded()
             }
         }
-        rootView.toolbar.setStatus(status)
+        let statusChanged = status != lastStatusText
+        let cameFromOverride = lastStatusWasOverride
+        lastStatusText = status
+        lastStatusWasOverride = statusIsOverride
+        if statusIsOverride {
+            if statusChanged { showTransientStatus(status) }
+        } else if statusChanged {
+            if cameFromOverride {
+                hideTransientStatus()
+            } else {
+                showTransientStatus(status)
+            }
+        }
+        rootView.toolbar.setStatus(statusTextVisible ? status : "")
         rootView.toolbar.setClipboardControl(
             visible: settings.toolbarClipboard && !composing && !voiceActive,
             active: rootView.toolPanel == .clipboard)

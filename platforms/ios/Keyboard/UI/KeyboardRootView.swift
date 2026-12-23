@@ -612,9 +612,11 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         gridIfLoaded?.frame = keysFrame
         symbolPanelIfLoaded?.frame = isComposing ? keysFrame : bounds
         settingsPanelIfLoaded?.frame = keysFrame
-        clipboardPanelIfLoaded?.frame = keysFrame
-        phrasePanelIfLoaded?.frame = keysFrame
-        userWordPanelIfLoaded?.frame = keysFrame
+        // 剪贴板 / 常用语 / 词条管理页隐藏工具栏后占满整个键盘高度，内容区顶到键盘顶边
+        let fullPanelFrame = CGRect(x: 0, y: 0, width: width, height: bounds.height)
+        clipboardPanelIfLoaded?.frame = fullPanelFrame
+        phrasePanelIfLoaded?.frame = fullPanelFrame
+        userWordPanelIfLoaded?.frame = fullPanelFrame
         // 语音输入以整块毛玻璃悬浮层覆盖整个键盘区（含顶栏与键区），底层实时键盘透出柔和虚化背景
         voicePanelIfLoaded?.frame = bounds
         letterSwipeConfigIfLoaded?.frame = bounds
@@ -750,7 +752,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             && !showSettings && !showGrid && !showSymbols && !showEditor && !showUserWordEditor
         let showUserWords = toolPanel == .userWords && !isComposing && !showVoice
             && !showSettings && !showGrid && !showSymbols && !showUserWordEditor
-        toolbar.isHidden = isComposing || showSymbols
+        // 剪贴板 / 常用语 / 词条管理页占满整个键盘：隐藏工具栏，面板内容顶到键盘顶边显示更多内容
+        toolbar.isHidden = isComposing || showSymbols || showClipboard || showPhrase || showUserWords
         if isComposing {
             _ = strip
             if !unfoldedNineKey {

@@ -465,15 +465,17 @@ enum KeyboardGeometry {
     }
 }
 
-/// 按键区的纯触摸状态机：支持多指连打提前提交、上划选数字/标点、滑回取消上划、横向滑向邻键换键、长按空格触控板移动光标。
+/// 按键区的纯触摸状态机：支持多指连打提前提交、上划选数字/标点、滑回取消上划、横向滑向邻键换键、长按或左右滑动空格触控板移动光标。
 /// 不依赖 UIKit，方便直接对坐标序列做单元测试。
 struct KeyboardTouchTracker {
     /// 落在所有 touchFrame 之外（如分离键盘中间的空白折痕区）时的最大吸附距离（pt）：
     /// 保留键帽边缘微偏容错，同时避免手指误碰宽幅中缝空白区时触发远处的按键
     static let maxFallbackSnapDistance: CGFloat = 28
-    /// 长按空格尚未激活触控板前允许的微移阈值（pt）：横向宽容拇指肚自然滚动（18pt），纵向严控跨行误滑（14pt）
-    static let trackpadCancelDistanceX: CGFloat = 18
+    /// 长按空格尚未激活触控板前允许的微移阈值（pt）：纵向严控跨行误滑（14pt）；
+    /// 横向滑够 `trackpadSwipeActivateDistance` 直接进入触控板，不再走长按等待。
     static let trackpadCancelDistanceY: CGFloat = 14
+    /// 空格上横向滑动多少 pt 直接进入「左右滑动移动光标」触控板模式（无需长按）
+    static let trackpadSwipeActivateDistance: CGFloat = 12
     /// 触控板模式下横向每滑动多少 pt 移动一格光标（空闲态逐字，组合态由 KeyboardView 放宽为按音节步进）
     static let defaultTrackpadStepWidth: CGFloat = 10
 
@@ -755,6 +757,23 @@ struct KeyboardTouchTracker {
         if id == pendingSpaceTrackpadID {
             let rawDx = point.x - state.anchorPoint.x
             let rawDy = point.y - state.anchorPoint.y
+            // 空格左右快速滑动：不等待长按，横向位移够且以横向为主就直接进入触控板模式，
+            // 并把这第一段位移立刻换算成光标步数（用户「一滑就动」而不是白滑一截）。
+            if abs(rawDx) >= Self.trackpadSwipeActivateDistance, abs(rawDx) > abs(rawDy) {
+                pendingSpaceTrackpadID = nil
+                state.consumed = true
+                tracked[id] = state
+                activeTrackpadTouchID = id
+                trackpadLastX = point.x
+                let step = max(1, trackpadStepWidth)
+                let steps = Int((rawDx / step).rounded(.towardZero))
+                trackpadRemainderX = rawDx - CGFloat(steps) * step
+                out.cancelSpaceTrackpad = true
+                out.trackpadActivated = true
+                out.trackpadCursorDelta = steps
+                out.hidePreview = true
+                return out
+            }
             // 空格弧滑：按住空格往上带弧度划弹扇形菜单。
             // 判向交给 resolver：滑够 0.2h、弦横向偏离连续三帧同号才认。
             // 方向没定之前不弹菜单，也不能被下面「上滑过大就取消」拦掉。
@@ -794,9 +813,8 @@ struct KeyboardTouchTracker {
                 out.arcFanStart = state.anchorPoint
                 return out
             }
-            let dx = abs(rawDx)
             let dy = abs(rawDy)
-            if dx > Self.trackpadCancelDistanceX || dy > Self.trackpadCancelDistanceY {
+            if dy > Self.trackpadCancelDistanceY {
                 pendingSpaceTrackpadID = nil
                 out.cancelSpaceTrackpad = true
             }

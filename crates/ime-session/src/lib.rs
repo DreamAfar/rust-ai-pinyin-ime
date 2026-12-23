@@ -5254,8 +5254,10 @@ impl KeySession {
         // 单字兜底：星语单字内联备选上限是首选 + 9 个备选（共 10 个）。
         // 不能只看同页其它单字候选——一页只有 5 个候选时只凑得出 4 个备选；
         // 直接从词库按当前音节查全部同音单字，取前 9 个。
+        // 不只兜底块：Nova 词块（以及合并后的用户词单字块）没有备选时同样要补，
+        // 否则 iOS 星语面板 / 经典候选栏内联备选只剩首选一个（传统候选模式不走整句备选池）。
         for i in 0..candidate_blocks.len() {
-            if !fallback_block_flags[i] || candidate_blocks[i].len() != 1 {
+            if candidate_blocks[i].len() != 1 || !candidate_blocks[i][0].alternatives.is_empty() {
                 continue;
             }
             let current = visible_candidates[i].text.clone();
@@ -5298,10 +5300,9 @@ impl KeySession {
         }
         // 多字词兜底备选：模型词块未到达（或 HTTP 路径不带词块）时，用词库同长度同音词补齐，
         // 否则整词（如「测试」「文件」）在面板上完全没有备选列可展示。
+        // 同样覆盖 Nova 词块：合并后的用户词块（如「星语」）只有空备选时也要按词库补等长同音词，
+        // 不能只在整句模式靠 nova_focus_alts 才给备选——iOS 走传统候选模式时没有那份备选池。
         for i in 0..candidate_blocks.len() {
-            if !fallback_block_flags[i] {
-                continue;
-            }
             let cand = &visible_candidates[i];
             // 混输候选文本带显示空格，词块坐标与音节文本都是去空白后的字符下标，按去空白字数比。
             let text_chars = cand.text.chars().filter(|c| !c.is_whitespace()).count();
@@ -11070,6 +11071,69 @@ mod tests {
             alts.contains(&"性欲"),
             "应给出词库等长同音词（如 性欲）: {alts:?}"
         );
+    }
+
+    /// 回归 iOS 反馈：iOS 走 ime-ffi，从未把引擎切到整句模式（candidate_mode 保持传统）。
+    /// 手动组词「星语」后重打 xkyu，合并出的用户词块不能只剩首选没有备选，
+    /// 传统模式下也要像整句模式一样从词库补等长同音词（性欲 / 星雨 / 幸遇）。
+    #[test]
+    fn traditional_mode_user_word_block_keeps_lexicon_alternatives() {
+        use ime_ai::{NovaConfig, NovaEngine, NovaGenerator};
+        use std::time::{Duration, Instant};
+        let lexicon = test_lexicon();
+        let pairs = [
+            ("xing", '星'), ("xing", '行'), ("yu", '语'), ("yu", '与'),
+        ];
+        let (model_path, charmap_path) =
+            write_fixed_nova_model("xkyu-alts-traditional", &pairs);
+        let cfg = NovaConfig {
+            enabled: true,
+            engine: NovaEngine::Gpt2Charmap,
+            model_path: model_path.to_string_lossy().to_string(),
+            charmap_path: charmap_path.to_string_lossy().to_string(),
+            prompt_prefix: String::new(),
+            ..NovaConfig::default()
+        };
+        let generator = NovaGenerator::new(cfg, lexicon)
+            .unwrap()
+            .with_scorer(Arc::new(TargetNovaScorer(vec![1, 3])));
+        let mut s = strict_session(lexicon, ShuangpinScheme::Xiaohe);
+        s.core.user_dict.record_commit("xing'yu", "星语", None);
+        s.core.user_dict.rebuild_derived_indexes();
+        assert_eq!(
+            s.candidate_mode,
+            CandidateMode::Traditional,
+            "iOS 默认走传统候选模式，本测试要覆盖的正是这条路径"
+        );
+        s.set_nova_generator(Some(generator));
+        type_str(&mut s, "xkyu");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while s.nova_result_pending() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!s.nova_result_pending(), "Nova 后台计算超时");
+        s.refresh_candidates_after_ai();
+
+        let vm = s.build_view_model();
+        let texts: Vec<&str> = vm.visible_candidates.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts.first().copied(), Some("星语"), "实际候选={texts:?}");
+        assert!(texts.contains(&"性欲"), "其他同音候选不应丢失: {texts:?}");
+        let blocks = vm.candidate_blocks.first().cloned().unwrap_or_default();
+        let block = blocks
+            .iter()
+            .find(|b| b.text == "星语")
+            .unwrap_or_else(|| panic!("首选词块应为「星语」: {blocks:?}"));
+        let alts: Vec<&str> = block.alternatives.iter().map(|a| a.text.as_str()).collect();
+        assert!(
+            alts.iter().all(|t| t.chars().count() == 2),
+            "备选不应混入单字: {alts:?}"
+        );
+        assert!(
+            alts.contains(&"性欲") && alts.contains(&"星雨"),
+            "传统模式下用户词块也要有词库等长同音备选: {alts:?}"
+        );
+        let _ = std::fs::remove_file(&model_path);
+        let _ = std::fs::remove_file(&charmap_path);
     }
 
 }
