@@ -34,6 +34,25 @@ enum QuickSettingsToggle: CaseIterable {
     case toolbarVoice
 }
 
+/// 快捷设置的顶部分类胶囊标签。每类独占一组磁贴，≤ 8 格、4 列 2 行一屏放下。
+enum QuickSettingsCategory: CaseIterable {
+    case common
+    case candidate
+    case keyboard
+    case toolbar
+    case data
+
+    var title: String {
+        switch self {
+        case .common: return "常用"
+        case .candidate: return "候选"
+        case .keyboard: return "键盘"
+        case .toolbar: return "工具栏"
+        case .data: return "数据"
+        }
+    }
+}
+
 protocol QuickSettingsPanelDelegate: AnyObject {
     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didSelectAIMode mode: IMESettings.AIMode)
     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didSelectKeyboardLayout layout: IMESettings.KeyboardLayoutMode)
@@ -111,13 +130,14 @@ extension QuickSettingsPanelDelegate {
 
 /// 点击工具栏齿轮后，在按键区原位展开的快捷配置面板（不改变键盘高度、不跳出宿主应用）。
 ///
-/// 版式是**一行 4 格、一屏 3 行的平铺网格**，一格只有「图标 + 一行标题」：
-/// 所有项（AI 模式、各种开关、清空记忆、打开 App）都是同一尺寸的磁贴。
+/// 版式是**顶部一行分类胶囊标签 + 4 列磁贴网格**：按「常用 / 候选 / 键盘 / 工具栏 / 数据」
+/// 分类直达，每类 ≤ 8 格、一屏放得下，不再需要横向翻页和页码点。
+/// 一格只有「图标 + 一行标题」，所有项都是同一尺寸的磁贴。
 ///
 /// 为什么去掉副标题：原来每格是「图标 + 标题 + 一行说明」，格子高到一屏只排得下两行，
-/// 而说明里大半是「已开启 / 已关闭」这种颜色已经说清楚的话。去掉之后三行排得下，
+/// 而说明里大半是「已开启 / 已关闭」这种颜色已经说清楚的话。去掉之后空间留给分类标签，
 /// 一格只回答「这是什么、开没开」。
-final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
+final class QuickSettingsPanelView: UIView,
                                     CandidateSettingsViewDelegate, NovaInlineSettingsViewDelegate,
                                     SpaceArcFanSettingsViewDelegate {
     struct State: Equatable {
@@ -157,12 +177,13 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
     }
 
-    /// 必须是 `TouchCancellingScrollView`：磁贴是 `UIControl`，普通 UIScrollView 不会取消
-    /// 落在 `UIControl` 上的触摸 —— 而这一页几乎被磁贴铺满，手指永远落在某格上，
-    /// 于是「左右划不动」：拖动被那一格吃掉，翻页手势永远起不来
-    private let scrollView = TouchCancellingScrollView()
-    private var pageViews: [UIView] = []
-    private let pageControl = UIPageControl()
+    /// 顶部分类胶囊标签栏
+    private let categoryBar = UIView()
+    private let categoryDivider = UIView()
+    private var categoryTabs: [QuickSettingsCategory: CategoryTabButton] = [:]
+    private var activeCategory: QuickSettingsCategory = .common
+    /// 当前分类的磁贴网格容器（每类 ≤ 8 格、一屏放得下，不需要横向翻页）
+    private let gridView = UIView()
     private var tiles: [String: ToggleTileButton] = [:]
     /// 面板内的子页面：点「候选设置」/「内联数量」磁贴后在原面板范围内切换显示，键盘高度不变
     private enum Subpage: Equatable {
@@ -193,30 +214,22 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
 
     /// 每行 4 格
     private static let columns = 4
-    private static let pageControlHeight: CGFloat = 14
+    private static let tabGap: CGFloat = 6
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = KeyboardTheme.background
 
-        scrollView.isPagingEnabled = true
-        scrollView.showsHorizontalScrollIndicator = false
-        scrollView.showsVerticalScrollIndicator = false
-        scrollView.alwaysBounceHorizontal = true
-        scrollView.alwaysBounceVertical = false
-        scrollView.delaysContentTouches = false
-        scrollView.hideEdgeEffects()
-        scrollView.delegate = self
-        addSubview(scrollView)
-
-        pageControl.hidesForSinglePage = true
-        pageControl.pageIndicatorTintColor = KeyboardTheme.separator
-        pageControl.currentPageIndicatorTintColor = KeyboardTheme.secondaryText
-        pageControl.addAction(UIAction { [weak self] _ in
-            guard let self else { return }
-            self.scrollToPage(self.pageControl.currentPage)
-        }, for: .valueChanged)
-        addSubview(pageControl)
+        categoryDivider.backgroundColor = KeyboardTheme.separator
+        addSubview(categoryDivider)
+        for category in QuickSettingsCategory.allCases {
+            let tab = CategoryTabButton()
+            tab.addAction(UIAction { [weak self] _ in self?.selectCategory(category) }, for: .touchUpInside)
+            categoryTabs[category] = tab
+            categoryBar.addSubview(tab)
+        }
+        addSubview(categoryBar)
+        addSubview(gridView)
 
         candidateSettingsView.isHidden = true
         candidateSettingsView.delegate = self
@@ -367,6 +380,8 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
         let s = newState.settings
         let compact = newState.landscape
 
+        refreshCategoryTabs()
+
         configure(.mode(.apple), icon: "sparkles", title: "Apple 智能",
                   isOn: s.aiMode == .apple, dimmed: !newState.appleAvailable, compact: compact,
                   emphasized: s.aiMode == .apple)
@@ -512,6 +527,23 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
         setNeedsLayout()
     }
 
+    /// 切换顶部分类标签：只换当前显示的那一组磁贴，键盘高度和所有设置状态都不变
+    func selectCategory(_ category: QuickSettingsCategory) {
+        guard activeCategory != category else { return }
+        activeCategory = category
+        refreshCategoryTabs()
+        setNeedsLayout()
+    }
+
+    private func refreshCategoryTabs() {
+        for category in QuickSettingsCategory.allCases {
+            categoryTabs[category]?.configure(
+                title: category.title,
+                isSelected: category == activeCategory,
+                compact: state.landscape)
+        }
+    }
+
     /// 「清空记忆」这一格唯一的一行字：平时是名字，点过一次变「再点一次」，清完短暂显示「已清空」
     private func clearMemoryTitle() -> String {
         let now = CACurrentMediaTime()
@@ -646,35 +678,48 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
         )
     }
 
-    /// 当前要显示的项（顺序就是平铺顺序）。分离键盘开关始终显示：
-    /// 展开内屏与横屏直接切换当前键盘布局，竖屏用来预设横屏默认是整排还是分离
+    /// 某个分类下要显示的项（顺序就是 4 列网格的平铺顺序）。
+    /// 每类控制在 ≤ 8 格、一屏放得下；跨类高频项（候选样式 / 候选设置 / 空闲联想）
+    /// 在「常用」再放一份快捷入口，读的是同一份设置，itemKey 相同、复用同一颗磁贴。
+    private func items(for category: QuickSettingsCategory) -> [Item] {
+        switch category {
+        case .common:
+            return [.mode(.apple), .mode(.local), .mode(.nova), .mode(.off),
+                    .scheme, .toggle(.candidateStyle), .candidateSettings,
+                    .toggle(.idlePrediction)]
+        case .candidate:
+            return [.toggle(.candidateStyle), .candidateSettings,
+                    .toggle(.inlineAlternatives), .novaInlineSettings,
+                    .toggle(.candidateProbability), .toggle(.pairedSymbols),
+                    .toggle(.emoji), .toggle(.typoCorrection)]
+        case .keyboard:
+            var items: [Item] = [.keyboardLayout, .toggle(.splitKeyboard)]
+            // 「输入编码 / 拼音编码」只在双拼下有区别：全拼本来敲的就是完整拼音，放这格只会误导。
+            if state.settings.shuangpin != .none {
+                items.append(.toggle(.syllablePinyin))
+            }
+            items.append(contentsOf: [.letterSwipe, .toggle(.keyClickSound),
+                                      .toggle(.haptics), .toggle(.keyPreview),
+                                      .toggle(.idlePrediction)])
+            return items
+        case .toolbar:
+            var items: [Item] = [.toggle(.toolbarQuickSettings), .toggle(.toolbarClipboard),
+                                 .toggle(.toolbarPhrase), .toggle(.toolbarVoice),
+                                 .toggle(.spaceArcFan), .spaceArcFanSettings]
+            // Nova 模式下给一个手动重启 / 树容量挡位入口
+            if state.settings.aiMode == .nova {
+                items.append(contentsOf: [.restartModel, .novaTreeCap])
+            }
+            return items
+        case .data:
+            return [.addUserWord, .manageUserWords, .syncData, .clearMemory,
+                    .toggle(.memoryReadout), .openApp]
+        }
+    }
+
+    /// 当前分类的磁贴项
     private func currentItems() -> [Item] {
-        var items: [Item] = [.mode(.apple), .mode(.local), .mode(.nova), .mode(.off)]
-        if state.settings.aiMode == .nova {
-            items.append(contentsOf: [.restartModel, .novaTreeCap])
-        }
-        // 候选样式紧跟方案：打字时最常想切的就是它，别埋到第二页去
-        items.append(contentsOf: [.scheme, .letterSwipe, .keyboardLayout,
-                                  .toggle(.candidateStyle), .candidateSettings,
-                                  .toggle(.inlineAlternatives), .novaInlineSettings,
-                                  .toggle(.candidateProbability),
-                                  .toggle(.pairedSymbols),
-                                  .toggle(.splitKeyboard)])
-        // 「输入编码 / 拼音编码」只在双拼下有区别：全拼本来敲的就是完整拼音，放这格只会误导。
-        if state.settings.shuangpin != .none {
-            items.append(.toggle(.syllablePinyin))
-        }
-        items.append(contentsOf: [
-            .toggle(.idlePrediction),
-            .toggle(.emoji), .toggle(.typoCorrection), .toggle(.keyClickSound),
-            .toggle(.haptics), .toggle(.keyPreview), .toggle(.spaceArcFan),
-            .spaceArcFanSettings, .toggle(.memoryReadout),
-            .toggle(.toolbarQuickSettings), .toggle(.toolbarClipboard),
-            .toggle(.toolbarPhrase), .toggle(.toolbarVoice),
-            .addUserWord, .manageUserWords, .syncData,
-            .clearMemory, .openApp,
-        ])
-        return items
+        items(for: activeCategory)
     }
 
     // MARK: - 布局
@@ -685,78 +730,63 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
         let items = currentItems()
         let padX = horizontalInset + 10
         let contentWidth = max(0, bounds.width - padX * 2)
-        let topPad: CGFloat = compact ? 6 : 8
+        let topPad: CGFloat = compact ? 5 : 7
         let bottomPad: CGFloat = compact ? 6 : 8
         let gap: CGFloat = 8
-        // 一格只放「图标 + 一行标题」，所以期望高度可以压到 50 / 42 —— 竖屏一屏正好 3 行。
-        // 之前是 62（图标 + 标题 + 副标题三行字），竖屏只排得下 2 行
-        let desiredTileHeight: CGFloat = compact ? 42 : 50
+        let tabHeight: CGFloat = compact ? 26 : 30
+        let tabBottomGap: CGFloat = compact ? 8 : 10
+        // 一格只放「图标 + 一行标题」，最多 2 行，高度按可用空间自适应并有上限
+        let desiredTileHeight: CGFloat = compact ? 50 : 66
 
-        var usableHeight = max(0, bounds.height - topPad - bottomPad)
-        var rows = max(1, Int((usableHeight + gap) / (desiredTileHeight + gap)))
-        var pages = max(1, Int(ceil(Double(items.count) / Double(rows * Self.columns))))
-        // 多页时底部留一条放页码点
-        if pages > 1 { usableHeight = max(0, usableHeight - Self.pageControlHeight) }
-        rows = max(1, Int((usableHeight + gap) / (desiredTileHeight + gap)))
-        let perPage = rows * Self.columns
-        pages = max(1, Int(ceil(Double(items.count) / Double(perPage))))
-
-        let pageHeight = topPad + usableHeight + bottomPad
-        scrollView.frame = CGRect(x: 0, y: 0, width: bounds.width, height: pageHeight)
-        scrollView.contentSize = CGSize(width: bounds.width * CGFloat(pages), height: pageHeight)
-        // 只有一页时别让用户拖动：拖了弹回去，看着像坏了
-        scrollView.isScrollEnabled = pages > 1
-        scrollView.alwaysBounceHorizontal = pages > 1
-
-        while pageViews.count < pages {
-            let page = UIView()
-            scrollView.addSubview(page)
-            pageViews.append(page)
+        // 顶部分类胶囊标签
+        categoryBar.frame = CGRect(x: padX, y: topPad, width: contentWidth, height: tabHeight)
+        let tabCount = QuickSettingsCategory.allCases.count
+        let tabWidth = max(0, (contentWidth - CGFloat(tabCount - 1) * Self.tabGap) / CGFloat(tabCount))
+        for (index, category) in QuickSettingsCategory.allCases.enumerated() {
+            categoryTabs[category]?.frame = CGRect(
+                x: CGFloat(index) * (tabWidth + Self.tabGap),
+                y: 0, width: tabWidth, height: tabHeight)
         }
-        for (index, page) in pageViews.enumerated() {
-            if index < pages {
-                page.isHidden = false
-                page.frame = CGRect(
-                    x: bounds.width * CGFloat(index), y: 0, width: bounds.width, height: pageHeight)
-            } else {
-                page.isHidden = true
-                page.frame = .zero
-            }
-        }
+        categoryDivider.frame = CGRect(
+            x: padX, y: categoryBar.frame.maxY + tabBottomGap / 2 - 0.5,
+            width: contentWidth, height: 0.5)
+
+        // 当前分类的磁贴网格：≤ 8 格、4 列 2 行，一屏放得下
+        let gridTop = categoryBar.frame.maxY + tabBottomGap
+        let gridHeight = max(0, bounds.height - gridTop - bottomPad)
+        let rows = max(1, Int(ceil(Double(items.count) / Double(Self.columns))))
+        let fitTileHeight = (gridHeight - CGFloat(rows - 1) * gap) / CGFloat(rows)
+        let tileHeight = max(0, min(desiredTileHeight, fitTileHeight))
+        let usedHeight = tileHeight * CGFloat(rows) + CGFloat(rows - 1) * gap
+        let gridViewHeight = min(gridHeight, max(0, usedHeight))
+        // 磁贴总高小于可用区时垂直居中，避免贴着分类栏显得上重下轻
+        let gridViewTop = gridTop + max(0, (gridHeight - gridViewHeight) / 2)
+        gridView.frame = CGRect(x: 0, y: gridViewTop, width: bounds.width, height: gridViewHeight)
 
         let tileWidth = max(0, (contentWidth - CGFloat(Self.columns - 1) * gap) / CGFloat(Self.columns))
-        let tileHeight = max(0, (usableHeight - CGFloat(rows - 1) * gap) / CGFloat(rows))
-
         for (index, item) in items.enumerated() {
-            let pageIndex = min(pages - 1, index / perPage)
-            let slot = index % perPage
-            let row = slot / Self.columns
-            let column = slot % Self.columns
+            let row = index / Self.columns
+            let column = index % Self.columns
             let tile = tile(for: item)
-            let page = pageViews[pageIndex]
-            if tile.superview !== page { page.addSubview(tile) }
+            if tile.superview !== gridView { gridView.addSubview(tile) }
             tile.isHidden = false
             tile.frame = CGRect(
                 x: padX + CGFloat(column) * (tileWidth + gap),
-                y: topPad + CGFloat(row) * (tileHeight + gap),
+                y: CGFloat(row) * (tileHeight + gap),
                 width: tileWidth,
                 height: tileHeight)
         }
-        // 不再显示的项（比如折叠态下的分离键盘）收起来
+        // 其它分类的项收起来，避免残留在视图树里被命中或参与 Link 浮层定位
         let visibleKeys = Set(items.map { itemKey($0) })
         for (key, tile) in tiles where !visibleKeys.contains(key) {
             tile.isHidden = true
+            tile.frame = .zero
         }
 
-        pageControl.numberOfPages = pages
-        pageControl.frame = CGRect(
-            x: 0, y: bounds.height - Self.pageControlHeight,
-            width: bounds.width, height: Self.pageControlHeight)
-        let pageWidth = max(1, scrollView.bounds.width)
-        pageControl.currentPage = min(pages - 1, Int((scrollView.contentOffset.x / pageWidth).rounded()))
         let subpageActive = activeSubpage != nil
-        pageControl.isHidden = subpageActive || pages <= 1
-        scrollView.isHidden = subpageActive
+        categoryBar.isHidden = subpageActive
+        categoryDivider.isHidden = subpageActive
+        gridView.isHidden = subpageActive
 
         candidateSettingsView.frame = bounds
         candidateSettingsView.isHidden = activeSubpage != .candidateSettings
@@ -781,8 +811,9 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
         case .spaceArcFanSettings:
             spaceArcFanSettingsView.apply(state.settings, landscape: state.landscape)
         }
-        scrollView.isHidden = true
-        pageControl.isHidden = true
+        categoryBar.isHidden = true
+        categoryDivider.isHidden = true
+        gridView.isHidden = true
         layoutLinkHost()
         switch subpage {
         case .candidateSettings:
@@ -795,11 +826,13 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
         setNeedsLayout()
     }
 
-    /// 从子页面返回快捷设置网格（收起面板时由控制器调用，保证下次打开回到第一页网格）
+    /// 从子页面返回快捷设置网格（收起面板时由控制器调用，保证下次打开回到网格）
     func resetToGrid() {
         guard activeSubpage != nil else { return }
         activeSubpage = nil
-        scrollView.isHidden = false
+        categoryBar.isHidden = false
+        categoryDivider.isHidden = false
+        gridView.isHidden = false
         setNeedsLayout()
     }
 
@@ -849,7 +882,7 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
         resetToGrid()
     }
 
-    /// 打开 App 那颗磁贴上的 SwiftUI Link 浮层：跟着磁贴走，翻到别的页就藏起来
+    /// 打开 App 那颗磁贴上的 SwiftUI Link 浮层：跟着磁贴走，切到别的分类就藏起来
     private func layoutLinkHost() {
         if activeSubpage != nil {
             openAppLinkHost?.viewController.view.isHidden = true
@@ -858,58 +891,23 @@ final class QuickSettingsPanelView: UIView, UIScrollViewDelegate,
         }
         if let host = openAppLinkHost {
             let tile = tiles[itemKey(.openApp)]
-            guard let tile, !tile.isHidden, let page = tile.superview else {
+            guard let tile, !tile.isHidden, let container = tile.superview else {
                 host.viewController.view.isHidden = true
                 return
             }
             host.viewController.view.isHidden = !state.hasFullAccess
-            host.viewController.view.frame = page.convert(tile.frame, to: self)
+            host.viewController.view.frame = container.convert(tile.frame, to: self)
         }
         if let host = localModelLinkHost {
             let tile = tiles[itemKey(.mode(.local))]
             let canOpenAIDownload = state.hasFullAccess && !state.hasDownloadedLocalModel
-            guard let tile, !tile.isHidden, let page = tile.superview else {
+            guard let tile, !tile.isHidden, let container = tile.superview else {
                 host.viewController.view.isHidden = true
                 return
             }
             host.viewController.view.isHidden = !canOpenAIDownload
-            host.viewController.view.frame = page.convert(tile.frame, to: self)
+            host.viewController.view.frame = container.convert(tile.frame, to: self)
         }
-    }
-
-    private func scrollToPage(_ page: Int) {
-        let width = scrollView.bounds.width
-        guard width > 0 else { return }
-        scrollView.setContentOffset(CGPoint(x: width * CGFloat(page), y: 0), animated: true)
-    }
-
-    func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        let pageWidth = max(1, scrollView.bounds.width)
-        let page = Int((scrollView.contentOffset.x / pageWidth).rounded())
-        if pageControl.currentPage != page {
-            pageControl.currentPage = min(pageControl.numberOfPages - 1, max(0, page))
-        }
-        // 不在这里调 layoutLinkHost()：SwiftUI Link 浮层跟着 contentOffset 每帧重设 frame，
-        // 在首屏右滑时会和 paging 的位移动画互相打断，表现为左右抖。
-    }
-
-    /// 拖动期间先藏起跳 App 的 Link 浮层，等翻页稳定后再归位，避免逐帧改 frame 抖动。
-    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-        openAppLinkHost?.viewController.view.isHidden = true
-        localModelLinkHost?.viewController.view.isHidden = true
-    }
-
-    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
-        guard !decelerate else { return }
-        layoutLinkHost()
-    }
-
-    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
-        layoutLinkHost()
-    }
-
-    func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
-        layoutLinkHost()
     }
 }
 
@@ -1030,5 +1028,64 @@ private final class ToggleTileButton: UIControl {
             x: 4, y: iconView.frame.maxY + gap, width: max(0, bounds.width - 8), height: titleH)
         // 新功能提示小圆点：贴在磁贴右上角
         newDot.frame = CGRect(x: max(4, bounds.width - 13), y: 7, width: 6, height: 6)
+    }
+}
+
+// MARK: - 顶部分类胶囊标签
+
+/// 一行 5 个等宽分类胶囊：选中态用主题强调色点亮，未选中态是普通卡片底。
+private final class CategoryTabButton: UIControl {
+    private let titleLabel = UILabel()
+    private var isSelectedCategory = false
+
+    override var isHighlighted: Bool {
+        didSet { updateColors() }
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        layer.cornerCurve = .continuous
+        isAccessibilityElement = true
+        accessibilityTraits = .button
+
+        titleLabel.textAlignment = .center
+        titleLabel.adjustsFontSizeToFitWidth = true
+        titleLabel.minimumScaleFactor = 0.8
+        titleLabel.numberOfLines = 1
+        addSubview(titleLabel)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(title: String, isSelected: Bool, compact: Bool) {
+        self.isSelectedCategory = isSelected
+        titleLabel.text = title
+        titleLabel.font = .systemFont(ofSize: compact ? 11 : 12,
+                                      weight: isSelected ? .semibold : .medium)
+        accessibilityLabel = title
+        accessibilityTraits = isSelected ? [.button, .selected] : [.button]
+        updateColors()
+    }
+
+    private func updateColors() {
+        if isSelectedCategory {
+            backgroundColor = KeyboardTheme.panelAccentFill
+            layer.borderWidth = 1
+            layer.borderColor = KeyboardTheme.panelAccentBorder.resolvedColor(with: traitCollection).cgColor
+            titleLabel.textColor = KeyboardTheme.pinnedText
+        } else {
+            backgroundColor = isHighlighted ? KeyboardTheme.panelCardPressed : KeyboardTheme.panelCard
+            layer.borderWidth = 0.5
+            layer.borderColor = KeyboardTheme.separator.resolvedColor(with: traitCollection).cgColor
+            titleLabel.textColor = KeyboardTheme.secondaryText
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        layer.cornerRadius = min(bounds.height / 2, 13)
+        titleLabel.frame = bounds
     }
 }

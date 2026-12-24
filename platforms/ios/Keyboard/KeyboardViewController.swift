@@ -2222,6 +2222,32 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         openNovaVerticalStrip(for: index, anchorX: anchorX)
     }
 
+    /// 长按星语词块：震动一下，并判断该词是不是个人记忆（只有个人记忆才弹删除按钮）
+    func novaPanel(_ panel: NovaCandidatePanelView, didLongPressBlock index: Int) -> Bool {
+        let blocks = novaBlocks()
+        guard blocks.indices.contains(index) else { return false }
+        let block = blocks[index]
+        // 竖条备选栏展开时覆盖按键区，先收起，避免遮挡弹出的删除按钮
+        if novaStripMode != nil { dismissNovaVerticalStrip() }
+        feedback.keyDown()
+        let canDelete = input.canForgetNovaBlock(start: block.start, end: block.end, text: block.text)
+        if !canDelete {
+            UIAccessibility.post(notification: .announcement, argument: "这个词来自系统词库，没有个人记忆可删")
+        }
+        return canDelete
+    }
+
+    /// 在删除按钮上点了确认：真正删掉该词块的个人记忆并播报
+    func novaPanel(_ panel: NovaCandidatePanelView, didConfirmDeleteBlock index: Int) {
+        let blocks = novaBlocks()
+        guard blocks.indices.contains(index) else { return }
+        let block = blocks[index]
+        if input.forgetNovaBlock(start: block.start, end: block.end, text: block.text) {
+            feedback.keyDown()
+            UIAccessibility.post(notification: .announcement, argument: "已删除这个词的个人记忆")
+        }
+    }
+
     /// 点短词内联备选：直接上屏该备选（和经典候选栏 didPickAlternative 同一路径）。
     /// 内联只在单块短词时出现，候选下标即首选整句下标 0。
     /// 下标对应 `novaInlineAlternatives(for:)` 截断后的列表（可能来自完整内联池，超过词块自带的 6 个备选）。

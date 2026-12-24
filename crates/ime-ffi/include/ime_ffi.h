@@ -108,6 +108,12 @@ char *ime_engine_predict_next(const ime_engine *engine, uint32_t limit);
 // 返回 {"deleted":true,"view":{…}}（用 ime_string_free 释放）；deleted 为 false 表示没有个人记忆可删
 // （系统词库自带的词删不掉，deleted 永远是 false，候选也不变）。不在组合中时返回 deleted=false + 当前视图。
 char *ime_engine_forget_candidate(ime_engine *engine, uint32_t visible_index);
+// 星语整句：只读判断词块 / 备选 [start_syl, end_syl) + text 是否有个人记忆可删，返回 {"ok":true/false}；
+// 以及删掉该词块 / 备选的个人记忆并重算候选，返回 {"deleted":bool,"view":{…}}（用 ime_string_free 释放）。
+char *ime_engine_can_forget_nova_block(ime_engine *engine, uint32_t start_syl, uint32_t end_syl,
+                                       const char *text);
+char *ime_engine_forget_nova_block(ime_engine *engine, uint32_t start_syl, uint32_t end_syl,
+                                   const char *text);
 // 只读判断第 visible_index 个当前页候选能否删掉个人记忆（长按候选先问「能不能删」），
 // 返回 {"ok":true/false}（用 ime_string_free 释放）。不修改引擎状态。
 char *ime_engine_can_forget_candidate(ime_engine *engine, uint32_t visible_index);

@@ -666,6 +666,29 @@ impl ImeEngine {
         format!("{{\"ok\":{can}}}")
     }
 
+    /// 星语整句：只读判断词块 / 备选 `[start_syl, end_syl)` + `text` 是否有个人记忆可删。
+    /// 返回 `{"ok":true/false}`；不修改、不重算、不写盘。
+    pub fn can_forget_nova_block(&self, start_syl: usize, end_syl: usize, text: &str) -> String {
+        let session = self.session();
+        let can = session.is_composing()
+            && session.can_forget_nova_block(start_syl, end_syl, text);
+        format!("{{\"ok\":{can}}}")
+    }
+
+    /// 星语整句：删掉词块 / 备选 `[start_syl, end_syl)` + `text` 的个人记忆并重算候选。
+    /// 返回 `{"deleted":bool,"view":{…}}`。
+    pub fn forget_nova_block(&self, start_syl: usize, end_syl: usize, text: &str) -> String {
+        let mut session = self.session();
+        if !session.is_composing() {
+            return view::forget_result_json(false, &session.build_view_model());
+        }
+        let (removed, vm) = session.forget_nova_block(start_syl, end_syl, text);
+        if removed {
+            self.sync_flags(&session);
+        }
+        view::forget_result_json(removed, &vm)
+    }
+
     /// 清空全部个人记忆（词频、自造词、搭配、上文改选）并重算候选；系统词库不受影响
     pub fn clear_user_dict(&self) -> String {
         let mut session = self.session();
@@ -2058,6 +2081,52 @@ pub unsafe extern "C" fn ime_engine_can_forget_candidate(
 ) -> *mut c_char {
     // SAFETY: 调用方保证指针有效
     unsafe { call_json(engine, pass_json, |e| e.can_forget_candidate(visible_index as usize)) }
+}
+
+/// 星语整句：只读判断词块 / 备选 `[start_syl, end_syl)` + `text` 是否有个人记忆可删，
+/// 返回 `{"ok":true/false}`（用 `ime_string_free` 释放）。不修改引擎状态。
+///
+/// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针；`text` 必须是以 NUL 结尾的 UTF-8 字符串
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_can_forget_nova_block(
+    engine: *mut ime_engine,
+    start_syl: u32,
+    end_syl: u32,
+    text: *const c_char,
+) -> *mut c_char {
+    // SAFETY: 调用方保证指针有效
+    unsafe {
+        call_json(engine, pass_json, |e| {
+            let Some(text) = borrow_str(text) else {
+                return "{\"ok\":false}".to_string();
+            };
+            e.can_forget_nova_block(start_syl as usize, end_syl as usize, text)
+        })
+    }
+}
+
+/// 星语整句：删掉词块 / 备选 `[start_syl, end_syl)` + `text` 的个人记忆并重算候选，
+/// 返回 `{"deleted":bool,"view":{…}}`（用 `ime_string_free` 释放）。
+///
+/// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针；`text` 必须是以 NUL 结尾的 UTF-8 字符串
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_forget_nova_block(
+    engine: *mut ime_engine,
+    start_syl: u32,
+    end_syl: u32,
+    text: *const c_char,
+) -> *mut c_char {
+    // SAFETY: 调用方保证指针有效
+    unsafe {
+        call_json(engine, pass_json, |e| {
+            let Some(text) = borrow_str(text) else {
+                return view::PASS_JSON.to_string();
+            };
+            e.forget_nova_block(start_syl as usize, end_syl as usize, text)
+        })
+    }
 }
 
 /// 清空全部个人记忆（词频、自造词、搭配、上文改选）并重算候选，返回新视图 JSON（用 `ime_string_free` 释放）；

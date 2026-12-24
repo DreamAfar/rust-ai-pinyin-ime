@@ -3474,6 +3474,71 @@ impl KeySession {
         })
     }
 
+    /// 星语整句长按某词块 / 备选对应的个人记忆键 `(code, text)`。
+    /// `[start_syl, end_syl)` 是词块覆盖的音节下标（与 `nova_block_alt_pool` 同坐标），
+    /// `text` 是被长按的文本。按 `last_syllable_spans` 折算输入串字节区间，
+    /// 再走与经典候选同一套 `memory_code_for` 归一化，兼容全拼与双拼原始按键记录。
+    fn nova_block_memory_keys(
+        &self,
+        start_syl: usize,
+        end_syl: usize,
+        text: &str,
+    ) -> Vec<(String, String)> {
+        let text = text.trim();
+        if text.is_empty() || start_syl >= end_syl {
+            return Vec::new();
+        }
+        let spans = &self.last_syllable_spans;
+        if end_syl > spans.len() {
+            return Vec::new();
+        }
+        let (Some(first), Some(last)) = (spans.get(start_syl), spans.get(end_syl - 1)) else {
+            return Vec::new();
+        };
+        let (s, e) = (first.start, last.end);
+        if s >= e || e > self.input_buffer.len() {
+            return Vec::new();
+        }
+        let code = self.input_buffer[s..e].to_string();
+        let record_code = self.memory_code_for(&code, &spans[start_syl..end_syl]);
+        let text = text.to_string();
+        let mut keys = vec![(record_code.clone(), text.clone())];
+        if record_code != code {
+            keys.push((code, text));
+        }
+        keys
+    }
+
+    /// 只读判断星语整句某词块 / 备选是否有个人记忆可删（长按候选先问「能不能删」）。
+    /// 不修改、不重算、不写盘，与 [`Self::forget_nova_block`] 共用 `nova_block_memory_keys`。
+    pub fn can_forget_nova_block(&self, start_syl: usize, end_syl: usize, text: &str) -> bool {
+        self.nova_block_memory_keys(start_syl, end_syl, text)
+            .iter()
+            .any(|(code, text)| self.core.has_user_word(code, text))
+    }
+
+    /// 星语整句长按「删除这个词」：删掉该词块 / 备选对应的个人记忆并重算候选。
+    /// 返回是否真的删到，以及删后视图。
+    pub fn forget_nova_block(
+        &mut self,
+        start_syl: usize,
+        end_syl: usize,
+        text: &str,
+    ) -> (bool, CandidateWindowViewModel) {
+        let mut removed = false;
+        for (code, text) in self.nova_block_memory_keys(start_syl, end_syl, text) {
+            removed |= self.core.forget_user_word(&code, &text);
+        }
+        if removed {
+            self.ai.invalidate_cache_for_pinyin(&self.input_buffer);
+            self.current_page = 0;
+            self.selected_candidate_index = 0;
+            self.recompute_candidates();
+            self.core.flush_user_dict();
+        }
+        (removed, self.build_view_model())
+    }
+
     /// 清空全部个人记忆（词频、自造词、搭配、上文改选）并重算候选；系统词库不受影响
     pub fn clear_user_memory(&mut self) -> CandidateWindowViewModel {
         self.core.clear_user_dict();
@@ -11340,6 +11405,37 @@ mod tests {
         assert!(texts.contains(&"麻麻"), "改词后池应含当前词「麻麻」: {texts:?}");
         assert!(texts.contains(&"妈妈"), "改词后池应仍含原词「妈妈」以便换回: {texts:?}");
         assert!(texts.iter().all(|t| !t.is_ascii()), "备选不应含 ASCII 按键边: {texts:?}");
+    }
+
+    /// 回归：星语整句下长按某词块删个人记忆，必须按该块的音节区间折算编码后命中并删除，
+    /// 且只删该词的记忆、不影响句中其它块。
+    #[test]
+    fn forget_nova_block_deletes_only_that_blocks_memory() {
+        let mut s = new_test_session();
+        s.set_shuangpin(ShuangpinScheme::Xiaohe);
+        s.candidate_mode = CandidateMode::Sentence;
+        type_str(&mut s, "niuiuvdemama");
+        // 给尾部 `ma ma`（音节 4..6）记一条个人记忆「麻麻」
+        s.core.user_dict.record_commit("mama", "麻麻", None);
+        assert!(
+            s.can_forget_nova_block(4, 6, "麻麻"),
+            "词块「麻麻」来自个人记忆，长按应可删"
+        );
+        assert!(
+            !s.can_forget_nova_block(4, 6, "妈妈"),
+            "系统词库词不该判定为可删"
+        );
+        let (removed, _vm) = s.forget_nova_block(4, 6, "麻麻");
+        assert!(removed, "长按词块「麻麻」应删到个人记忆");
+        assert!(
+            !s.can_forget_nova_block(4, 6, "麻麻"),
+            "删完后再次长按不该再弹删除按钮"
+        );
+        assert!(
+            s.core.user_dict.records.is_empty(),
+            "只应删掉这一条记忆: {:?}",
+            s.core.user_dict.records.keys().collect::<Vec<_>>()
+        );
     }
 
 }

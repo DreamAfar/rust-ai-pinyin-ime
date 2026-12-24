@@ -7,11 +7,18 @@ protocol NovaCandidatePanelDelegate: AnyObject {
     func novaPanel(_ panel: NovaCandidatePanelView, didSelectLocalCandidate index: Int)
     /// 点短词的内联备选：直接上屏该备选，不弹浮层
     func novaPanel(_ panel: NovaCandidatePanelView, didPickInlineAlternative index: Int)
+    /// 长按词块：控制器震动并判断该词是不是个人记忆（只有个人记忆可删）。
+    /// 返回 true 才在词块下方弹「删除」按钮让用户确认；系统词库词返回 false，只震动不弹。
+    func novaPanel(_ panel: NovaCandidatePanelView, didLongPressBlock index: Int) -> Bool
+    /// 用户在弹出的「删除」按钮上点了确认：真正删掉这个词块的个人记忆
+    func novaPanel(_ panel: NovaCandidatePanelView, didConfirmDeleteBlock index: Int)
 }
 
 extension NovaCandidatePanelDelegate {
     func novaPanel(_ panel: NovaCandidatePanelView, didSelectLocalCandidate index: Int) {}
     func novaPanel(_ panel: NovaCandidatePanelView, didPickInlineAlternative index: Int) {}
+    func novaPanel(_ panel: NovaCandidatePanelView, didLongPressBlock index: Int) -> Bool { false }
+    func novaPanel(_ panel: NovaCandidatePanelView, didConfirmDeleteBlock index: Int) {}
 }
 
 /// 备选浮层：盖住音节行 + 候选行，键盘高度不变。点空白处收起，点格子选备选。
@@ -224,6 +231,10 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
     var onSyllableWidthsChanged: (([CGFloat]) -> Void)?
     /// 候选栏被用户横向拖动时通知控制器，同步编码行的滚动位置
     var onScroll: ((CGFloat) -> Void)?
+    /// 长按词块后弹出的「删除」确认按钮（盖在按键区上方）。系统词库词不弹。
+    private let deleteButton = UIButton(type: .system)
+    private var deleteTargetBlock: Int?
+    private var deleteAutoHideWork: DispatchWorkItem?
     private var isSyncingOffset = false
     /// 内容/列宽变化后需要重新计算滚动位置（长整句自动跟到末尾、焦点块居中）
     private var pendingAutoFollow = false
@@ -271,14 +282,40 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
         inlineSeparator.layer.cornerRadius = 1.5
         inlineSeparator.isHidden = true
         scroll.addSubview(inlineSeparator)
+        deleteButton.setTitle("删除这个词", for: .normal)
+        deleteButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+        deleteButton.tintColor = .systemRed
+        deleteButton.backgroundColor = KeyboardTheme.destructiveSoft
+        deleteButton.layer.cornerRadius = 8
+        deleteButton.layer.cornerCurve = .continuous
+        deleteButton.isHidden = true
+        deleteButton.accessibilityLabel = "删除这个词的个人记忆"
+        deleteButton.addTarget(self, action: #selector(confirmDeleteTapped), for: .touchUpInside)
+        addSubview(deleteButton)
         isMultipleTouchEnabled = true
+    }
+
+    /// 删除按钮伸出候选栏 bounds 下方（盖在按键区上方），UIKit 命中测试会先用父视图 bounds
+    /// 裁剪掉子视图，导致点击穿到下面的字母键；这里显式放行删除按钮。
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if !deleteButton.isHidden, deleteButton.frame.contains(point) {
+            return deleteButton
+        }
+        return super.hitTest(point, with: event)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    /// 候选词字号设置（竖屏 pt，基准 20）→ 星语词块比例：星语基准 17pt 按同比例缩放
+    /// 候选词字号设置（竖屏 pt，基准 20）→ 缩放系数
     static func fontScale(forCandidateFontSize size: Int) -> CGFloat {
         CGFloat(size) / CGFloat(IMESettings.defaultCandidateFontSize)
+    }
+
+    /// 星语候选词实际字号，与经典候选 `CandidateCell.font` 完全一致：
+    /// 竖屏 = 设置值（fontScale × 20）、横屏 = 设置值 × 0.85（fontScale × 17）。
+    /// 由设置值统一决定，两种候选样式不再有各自的基准字号。
+    static func candidateFontPointSize(fontScale: CGFloat, landscape: Bool) -> CGFloat {
+        fontScale * (landscape ? 17 : 20)
     }
 
     func setFontScale(_ scale: CGFloat) {
@@ -320,6 +357,7 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
             previewBlock = nil
             previewText = nil
         }
+        if changed { hideDeleteButton() }
         if follow { pendingAutoFollow = true }
         if changed { setNeedsLayout() }
     }
@@ -338,6 +376,7 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
         previewText = nil
         inlineAlternatives = []
         if changed {
+            hideDeleteButton()
             pendingAutoFollow = true
             setNeedsLayout()
         }
@@ -393,6 +432,10 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
             let down = UISwipeGestureRecognizer(target: self, action: #selector(chipSwipedDown(_:)))
             down.direction = .down
             chip.addGestureRecognizer(down)
+            // 长按删词：0.55 秒不动才算长按；手势成功后 UIControl 的触摸被取消，不会误选词块
+            let longPress = UILongPressGestureRecognizer(target: self, action: #selector(chipLongPress(_:)))
+            longPress.minimumPressDuration = 0.55
+            chip.addGestureRecognizer(longPress)
             scroll.addSubview(chip)
             chips.append(chip)
         }
@@ -405,8 +448,9 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
             inlineAltButtons.append(button)
         }
         let rowHeight = max(1, bounds.height - 4)
-        let fontSize: CGFloat = landscape ? 15 : 17
-        let font = UIFont.systemFont(ofSize: fontSize * fontScale, weight: .medium)
+        let font = UIFont.systemFont(
+            ofSize: Self.candidateFontPointSize(fontScale: fontScale, landscape: landscape),
+            weight: .medium)
         // 概率字号调小（竖屏基准 8pt / 横屏 7pt），降低词块整体高度，弱化数字干扰
         let shareBase: CGFloat = landscape ? 7 : 8
         let shareFont = UIFont.monospacedDigitSystemFont(ofSize: shareBase * fontScale, weight: .regular)
@@ -598,6 +642,46 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
         }
     }
 
+    @objc private func chipLongPress(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began, let chip = gesture.view as? NovaChip,
+              let index = chips.firstIndex(of: chip) else { return }
+        // 只在整句词块行启用长按删词；点音节改字时的局部候选表不做
+        guard localCandidateTexts == nil, blocks.indices.contains(index) else { return }
+        hideDeleteButton()
+        // 控制器负责震动 + 判断是不是个人记忆；系统词库词返回 false，只震动不弹按钮
+        guard let delegate, delegate.novaPanel(self, didLongPressBlock: index) else { return }
+        deleteTargetBlock = index
+        showDeleteButton(below: chip)
+    }
+
+    /// 在长按的词块正下方弹「删除」按钮，2.4 秒无操作自动收起
+    private func showDeleteButton(below chip: NovaChip) {
+        deleteAutoHideWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.hideDeleteButton() }
+        deleteAutoHideWork = work
+        let chipRect = scroll.convert(chip.frame, to: self)
+        let width: CGFloat = 104
+        let height: CGFloat = 32
+        let x = min(max(chipRect.midX - width / 2, 4), bounds.maxX - width - 4)
+        deleteButton.frame = CGRect(x: x, y: chipRect.maxY + 3, width: width, height: height)
+        deleteButton.isHidden = false
+        bringSubviewToFront(deleteButton)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4, execute: work)
+    }
+
+    private func hideDeleteButton() {
+        deleteAutoHideWork?.cancel()
+        deleteAutoHideWork = nil
+        deleteTargetBlock = nil
+        deleteButton.isHidden = true
+    }
+
+    @objc private func confirmDeleteTapped() {
+        guard let index = deleteTargetBlock else { return }
+        hideDeleteButton()
+        delegate?.novaPanel(self, didConfirmDeleteBlock: index)
+    }
+
     /// 面板自己不持有音频 / 触感对象，点词块的反馈由控制器统一给；这里只留扩展点避免 UIKit 警告
     private func feedbackLight() {}
 }
@@ -770,7 +854,9 @@ final class NovaChoiceOverlayView: UIView, UIScrollViewDelegate {
             buttons.append(button)
         }
         // 字号、内边距、间距全部对齐 NovaChip，保证一行能放下同样多的候选项。
-        let font = UIFont.systemFont(ofSize: (landscape ? 15 : 17) * fontScale, weight: .medium)
+        let font = UIFont.systemFont(
+            ofSize: NovaCandidatePanelView.candidateFontPointSize(fontScale: fontScale, landscape: landscape),
+            weight: .medium)
         let shareBase: CGFloat = landscape ? 7 : 8
         let shareFont = UIFont.monospacedDigitSystemFont(ofSize: shareBase * fontScale, weight: .regular)
         var x: CGFloat = 8

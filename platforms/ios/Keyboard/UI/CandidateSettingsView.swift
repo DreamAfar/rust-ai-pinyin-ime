@@ -368,9 +368,9 @@ private final class CandidateSettingsPreviewView: UIView {
         }
 
         if isNova {
-            // 星语词块：基准 17pt（竖屏）/ 15pt（横屏），按候选词设置值同比例缩放
-            let scale = CGFloat(settings.candidateFontSize) / CGFloat(IMESettings.defaultCandidateFontSize)
-            let fontSize: CGFloat = (landscape ? 15 : 17) * scale
+            // 星语词块：与经典候选栏字号完全一致（竖屏=设置值、横屏=设置值×0.85）
+            let scale = NovaCandidatePanelView.fontScale(forCandidateFontSize: settings.candidateFontSize)
+            let fontSize = NovaCandidatePanelView.candidateFontPointSize(fontScale: scale, landscape: landscape)
             candidateFont = .systemFont(ofSize: fontSize, weight: .medium)
             let shareBase: CGFloat = landscape ? 7 : 8
             shareFont = .monospacedDigitSystemFont(ofSize: shareBase * scale, weight: .regular)

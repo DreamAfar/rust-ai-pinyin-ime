@@ -624,8 +624,20 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertEqual(tracker.end(id: 5).triggered, [.t9Key(digit: "2", letters: "ABC")])
     }
 
+    /// 在快捷设置面板当前分类的可见视图树里找一颗磁贴
+    private func quickSettingsTile(_ label: String, in panel: QuickSettingsPanelView) -> UIControl? {
+        func search(_ view: UIView) -> UIControl? {
+            for sub in view.subviews where !sub.isHidden {
+                if let tile = sub as? UIControl, tile.accessibilityLabel == label { return tile }
+                if let found = search(sub) { return found }
+            }
+            return nil
+        }
+        return search(panel)
+    }
+
     func testQuickSettingsPanelAndUnfoldedNineKeyRootViewLayout() {
-        // 1) 快捷设置面板改为左右翻页网格：所有磁贴在分页容器内，关键开关都能找到且点击回调正确
+        // 1) 快捷设置面板改为顶部分类胶囊 + 单页网格：切到对应分类后关键磁贴都能找到且点击回调正确
         for (size, isUnfolded, layoutMode) in [
             (CGSize(width: 390, height: 216), false, IMESettings.KeyboardLayoutMode.qwerty),
             (CGSize(width: 390, height: 216), false, IMESettings.KeyboardLayoutMode.nineKey),
@@ -641,24 +653,19 @@ final class KeyboardLayoutTests: XCTestCase {
             panel.apply(state)
             panel.layoutIfNeeded()
 
-            // 翻页容器存在，所有磁贴都在分页里（不再直接挂在 panel.subviews 上）
-            let scroll = panel.subviews.first { $0 is UIScrollView } as? UIScrollView
-            XCTAssertNotNil(scroll)
-            func findTile(_ label: String) -> UIControl? {
-                let pages = scroll?.subviews ?? []
-                for page in pages {
-                    if let tile = page.subviews.first(where: { $0.accessibilityLabel == label }) as? UIControl {
-                        return tile
-                    }
-                }
-                return nil
-            }
-            XCTAssertNotNil(findTile("打开 App"))
-            XCTAssertNotNil(findTile("全键盘"))
-            XCTAssertNotNil(findTile("候选表情"))
+            // 默认「常用」分类含候选设置，切到「数据」「键盘」「候选」核对关键项
+            XCTAssertNotNil(quickSettingsTile("候选设置", in: panel))
+            panel.selectCategory(.data)
+            panel.layoutIfNeeded()
+            XCTAssertNotNil(quickSettingsTile("打开 App", in: panel))
+            panel.selectCategory(.keyboard)
+            panel.layoutIfNeeded()
+            XCTAssertNotNil(quickSettingsTile(layoutMode.title, in: panel))
+            panel.selectCategory(.candidate)
+            panel.layoutIfNeeded()
+            XCTAssertNotNil(quickSettingsTile("候选表情", in: panel))
 
-            if let typoTile = findTile("拼写纠错") {
-                // H 回归：九宫格下拼写纠错磁贴压暗，点击不触发切换回调
+            if let typoTile = quickSettingsTile("拼写纠错", in: panel) {
                 final class SpyDelegate: QuickSettingsPanelDelegate {
                     var toggled: [QuickSettingsToggle] = []
                     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didSelectAIMode mode: IMESettings.AIMode) {}
@@ -674,7 +681,7 @@ final class KeyboardLayoutTests: XCTestCase {
                 typoTile.sendActions(for: .touchUpInside)
                 XCTAssertEqual(spy.toggled, [.typoCorrection])
             } else {
-                XCTFail("快捷设置面板缺少拼写纠错磁贴")
+                XCTFail("快捷设置面板「候选」分类缺少拼写纠错磁贴")
             }
         }
 
@@ -889,23 +896,14 @@ final class KeyboardLayoutTests: XCTestCase {
         toolbar.setIdlePredictions([])
         XCTAssertEqual(scroll?.isHidden, true)
 
-        // 快捷设置面板翻页网格里「空闲联想」磁贴始终存在，展开九宫格下压暗（左侧已常驻联想面板）
-        func quickTile(_ label: String, in panel: QuickSettingsPanelView) -> UIControl? {
-            let scroll = panel.subviews.first { $0 is UIScrollView } as? UIScrollView
-            for page in scroll?.subviews ?? [] {
-                if let tile = page.subviews.first(where: { $0.accessibilityLabel == label }) as? UIControl {
-                    return tile
-                }
-            }
-            return nil
-        }
+        // 快捷设置面板「常用」分类里「空闲联想」磁贴始终存在，展开九宫格下压暗（左侧已常驻联想面板）
         let portraitPanel = QuickSettingsPanelView(frame: CGRect(x: 0, y: 0, width: 390, height: 216))
         var portraitState = QuickSettingsPanelView.State()
         portraitState.isUnfolded = false
         portraitState.settings.portraitIdleNextWordBar = false
         portraitPanel.apply(portraitState)
         portraitPanel.layoutIfNeeded()
-        let idleTile = quickTile("空闲联想", in: portraitPanel)
+        let idleTile = quickSettingsTile("空闲联想", in: portraitPanel)
         XCTAssertNotNil(idleTile)
         XCTAssertEqual(idleTile?.accessibilityValue, "已关闭")
         XCTAssertEqual(idleTile?.alpha, 1)
@@ -916,7 +914,7 @@ final class KeyboardLayoutTests: XCTestCase {
         unfoldedT9State.settings.keyboardLayout = .nineKey
         unfoldedT9Panel.apply(unfoldedT9State)
         unfoldedT9Panel.layoutIfNeeded()
-        let dimmedIdleTile = quickTile("空闲联想", in: unfoldedT9Panel)
+        let dimmedIdleTile = quickSettingsTile("空闲联想", in: unfoldedT9Panel)
         XCTAssertNotNil(dimmedIdleTile)
         XCTAssertEqual(dimmedIdleTile?.alpha, 0.5)
     }

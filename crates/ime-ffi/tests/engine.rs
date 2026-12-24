@@ -3914,3 +3914,33 @@ fn can_forget_candidate_reports_only_personal_memory() {
         assert_eq!(engine.can_forget_candidate(i), "{\"ok\":false}");
     }
 }
+
+#[test]
+fn can_and_forget_nova_block_work_for_sentence_personal_memory() {
+    let engine = engine();
+    // 手动添加一个个人词条，模拟星语整句下用户组过的词
+    assert_eq!(engine.add_user_word("mama", "麻麻"), "{\"ok\":true}");
+    let view = type_letters(&engine, "mama");
+    assert_eq!(top_text(&view), "麻麻", "个人记忆应顶到首选");
+    let syls = view["view"]["syllable_spans"].as_array().unwrap().len();
+    assert_eq!(syls, 2, "ma ma 两个音节");
+
+    // 长按词块 [0, 2)「麻麻」应判定为可删；系统词「妈妈」不可删
+    assert_eq!(
+        engine.can_forget_nova_block(0, 2, "麻麻"),
+        "{\"ok\":true}"
+    );
+    assert_eq!(
+        engine.can_forget_nova_block(0, 2, "妈妈"),
+        "{\"ok\":false}"
+    );
+
+    // 删掉后标记消失，且候选首选不再被个人记忆顶起
+    let forgotten = json(&engine.forget_nova_block(0, 2, "麻麻"));
+    assert_eq!(forgotten["deleted"], true);
+    assert_eq!(
+        engine.can_forget_nova_block(0, 2, "麻麻"),
+        "{\"ok\":false}"
+    );
+    assert_ne!(top_text(&view), top_text(&forgotten));
+}

@@ -31,6 +31,9 @@ final class NovaVerticalAltStripView: UIView {
     private var page = 0
     private var anchorX: CGFloat = 0
     private var fontScale: CGFloat = 1
+    private var landscape = false {
+        didSet { if landscape != oldValue { setNeedsLayout() } }
+    }
     private var showsConfidence = true
     /// 本次备选池是否强制隐藏百分比（点编码展开的单字候选无置信度）
     private var hidesConfidence = false
@@ -152,8 +155,10 @@ final class NovaVerticalAltStripView: UIView {
         let usableH = max(0, bounds.height - top - bottomPad)
         let rowH = min(Self.rowHeight * max(0.9, fontScale),
                        (usableH - rowGap * CGFloat(Self.pageSize - 1)) / CGFloat(Self.pageSize))
-        // 行高被压缩时字号同步收敛，避免横屏字被裁
-        let textSize = min(17 * fontScale, rowH * 0.52)
+        // 行高被压缩时字号同步收敛，避免横屏字被裁；字号真源与候选栏一致（竖屏=设置值、横屏=设置值×0.85）
+        let textSize = min(
+            NovaCandidatePanelView.candidateFontPointSize(fontScale: fontScale, landscape: landscape),
+            rowH * 0.52)
         let shareSize = min(8 * fontScale, rowH * 0.28)
         let font = UIFont.systemFont(ofSize: textSize, weight: .medium)
         let shareFont = UIFont.monospacedDigitSystemFont(ofSize: shareSize, weight: .regular)

@@ -191,6 +191,34 @@ final class RustEngine: IMEEngine {
         }
     }
 
+    func canForgetNovaBlock(start: Int, end: Int, text: String) -> Bool {
+        guard start >= 0, end > start else { return false }
+        return text.withCString { t in
+            guard let data = take(ime_engine_can_forget_nova_block(
+                handle, UInt32(clamping: start), UInt32(clamping: end), t)) else {
+                return false
+            }
+            return (try? IMEEngineJSON.decodeWordOp(data).ok) ?? false
+        }
+    }
+
+    func forgetNovaBlock(start: Int, end: Int, text: String) -> (deleted: Bool, view: IMEView) {
+        guard start >= 0, end > start else { return (false, currentView()) }
+        return text.withCString { t in
+            guard let data = take(ime_engine_forget_nova_block(
+                handle, UInt32(clamping: start), UInt32(clamping: end), t)) else {
+                return (false, currentView())
+            }
+            do {
+                let decoded = try IMEEngineJSON.decodeForgetResult(data)
+                return (decoded.deleted, decoded.view)
+            } catch {
+                assertionFailure("引擎返回的星语词块删词结果无法解码：\(error)")
+                return (false, currentView())
+            }
+        }
+    }
+
     func clearUserMemory() -> IMEView {
         view(ime_engine_clear_user_dict(handle))
     }

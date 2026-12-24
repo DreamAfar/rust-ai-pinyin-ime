@@ -142,4 +142,18 @@ final class CandidateFontSettingsTests: XCTestCase {
         XCTAssertEqual(NovaCandidatePanelView.fontScale(forCandidateFontSize: 24), 1.2, accuracy: 0.001)
         XCTAssertEqual(NovaCandidatePanelView.fontScale(forCandidateFontSize: 16), 0.8, accuracy: 0.001)
     }
+
+    /// 经典候选与星语候选共用同一字号设置：任意设置值、横竖屏下候选词实际字号完全一致。
+    func testNovaAndClassicCandidateFontsMatchForAllSettings() {
+        for size in IMESettings.candidateFontSizeRange {
+            let scale = NovaCandidatePanelView.fontScale(forCandidateFontSize: size)
+            for isLandscape in [false, true] {
+                let classic = CandidateCell.font(isFirst: false, landscape: isLandscape, fontSize: size)
+                let nova = NovaCandidatePanelView.candidateFontPointSize(
+                    fontScale: scale, landscape: isLandscape)
+                XCTAssertEqual(nova, classic.pointSize, accuracy: 0.001,
+                               "候选字号设置=\(size) 横屏=\(isLandscape) 应一致")
+            }
+        }
+    }
 }

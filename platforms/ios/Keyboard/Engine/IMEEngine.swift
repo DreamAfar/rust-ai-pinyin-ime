@@ -219,6 +219,10 @@ protocol IMEEngine: AnyObject {
     /// 删掉第 index 个**当前页内**候选对应的个人记忆（长按候选删词），删后引擎自己重算候选。
     /// 返回是否真的删到了：系统词库自带的词删不掉，deleted 为 false（候选也不会变）
     func forgetCandidate(atVisibleIndex index: Int) -> (deleted: Bool, view: IMEView)
+    /// 星语整句：只读判断词块 / 备选 `[start, end)` + `text` 是否有个人记忆可删（长按候选先问「能不能删」）
+    func canForgetNovaBlock(start: Int, end: Int, text: String) -> Bool
+    /// 星语整句：删掉词块 / 备选 `[start, end)` + `text` 的个人记忆并重算候选，返回是否删到与新视图
+    func forgetNovaBlock(start: Int, end: Int, text: String) -> (deleted: Bool, view: IMEView)
     /// 清空全部个人记忆（词频、自造词、搭配、上文改选），系统词库不受影响；返回重算后的视图
     func clearUserMemory() -> IMEView
     /// 手动添加一条个人词条（键盘「添加词条」入口）。`text` 保留原样大小写（如 GitHub）；
@@ -301,6 +305,10 @@ extension IMEEngine {
     }
     func canForgetCandidate(atVisibleIndex index: Int) -> Bool { false }
     func forgetCandidate(atVisibleIndex index: Int) -> (deleted: Bool, view: IMEView) {
+        (false, currentView())
+    }
+    func canForgetNovaBlock(start: Int, end: Int, text: String) -> Bool { false }
+    func forgetNovaBlock(start: Int, end: Int, text: String) -> (deleted: Bool, view: IMEView) {
         (false, currentView())
     }
     func clearUserMemory() -> IMEView { currentView() }

@@ -124,6 +124,15 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
         if restart { scrollView.contentOffset = .zero }
     }
 
+    /// 删除按钮伸出候选栏 bounds 下方（盖在按键区上方）。UIKit 命中测试先用父视图 bounds
+    /// 判断，触点落在候选栏外面就不会再测子视图，点击会穿到下面的字母键；这里显式放行删除按钮。
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if !deleteButton.isHidden, deleteButton.frame.contains(point) {
+            return deleteButton
+        }
+        return super.hitTest(point, with: event)
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         let buttonX = bounds.maxX - Self.expandButtonWidth - horizontalInset

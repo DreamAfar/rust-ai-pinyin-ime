@@ -737,6 +737,23 @@ final class InputController {
         return true
     }
 
+    /// 星语整句长按词块 / 备选先问「能不能删」：`start..end` 是词块覆盖的音节下标。
+    func canForgetNovaBlock(start: Int, end: Int, text: String) -> Bool {
+        guard let engine, engine.isComposing else { return false }
+        return engine.canForgetNovaBlock(start: start, end: end, text: text)
+    }
+
+    /// 星语整句长按「删除这个词」：删掉该词块 / 备选的个人记忆并刷新候选。
+    @discardableResult
+    func forgetNovaBlock(start: Int, end: Int, text: String) -> Bool {
+        guard let engine, engine.isComposing else { return false }
+        let (deleted, newView) = engine.forgetNovaBlock(start: start, end: end, text: text)
+        guard deleted else { return false }
+        aiRequestedAt = nil
+        setView(newView)
+        return true
+    }
+
     /// 选整句面板里某个词块的备选：start/end 是词块在整句里的字符区间，from 是备选起始下标
     func pickNovaChoice(visibleIndex: Int, start: Int, end: Int, from: Int, text: String) {
         guard let engine, engine.isComposing, end > start else { return }

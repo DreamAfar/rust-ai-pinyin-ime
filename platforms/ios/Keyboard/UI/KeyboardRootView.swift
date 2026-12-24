@@ -117,6 +117,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     var novaVerticalStrip: NovaVerticalAltStripView {
         if let existing = novaVerticalStripIfLoaded { return existing }
         let created = NovaVerticalAltStripView()
+        created.landscape = landscape
         created.setFontScale(NovaCandidatePanelView.fontScale(forCandidateFontSize: candidateFontSize))
         created.setShowsConfidence(showCandidateProbability)
         novaVerticalStripIfLoaded = created
@@ -607,6 +608,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
                                                 height: max(0, top - editorHeight))
             novaOverlayIfLoaded?.rowHeight = candidateFrame.height
             // 竖条备选栏从候选行下缘向下覆盖整个按键区（词块行仍可点，用于再次点同块收起）
+            novaVerticalStripIfLoaded?.landscape = landscape
             novaVerticalStripIfLoaded?.frame = CGRect(x: 0, y: candidateFrame.maxY, width: width,
                                                       height: max(0, bounds.height - candidateFrame.maxY))
         }
