@@ -105,6 +105,9 @@ pub(crate) struct ViewOut<'a> {
     /// 星语整句短词内联备选完整池（未按浮层每页 6 个切片）；为空时不输出该字段。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     nova_inline_alts: Vec<BlockAlternativeOut<'a>>,
+    /// 星语焦点块完整备选池（未分页、去重）；供 iOS 竖条备选栏本地翻页与前后页预览。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    nova_focus_alt_pool: Vec<BlockAlternativeOut<'a>>,
 }
 
 impl<'a> ViewOut<'a> {
@@ -135,6 +138,15 @@ impl<'a> ViewOut<'a> {
             ghost_text_preview: vm.ghost_text_preview.as_deref(),
             nova_inline_alts: vm
                 .nova_inline_alts
+                .iter()
+                .map(|alt| BlockAlternativeOut {
+                    text: &alt.text,
+                    confidence: alt.confidence,
+                    from: alt.from,
+                })
+                .collect(),
+            nova_focus_alt_pool: vm
+                .nova_focus_alt_pool
                 .iter()
                 .map(|alt| BlockAlternativeOut {
                     text: &alt.text,

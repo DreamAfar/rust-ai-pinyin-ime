@@ -389,6 +389,10 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
         while chips.count < count {
             let chip = NovaChip()
             chip.addTarget(self, action: #selector(chipTapped(_:)), for: .touchUpInside)
+            // 词块下滑也展开竖条备选栏（与点击词块同一路径，控制器按展开态 toggle 收起）
+            let down = UISwipeGestureRecognizer(target: self, action: #selector(chipSwipedDown(_:)))
+            down.direction = .down
+            chip.addGestureRecognizer(down)
             scroll.addSubview(chip)
             chips.append(chip)
         }
@@ -570,13 +574,26 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
         return block
     }
 
+    /// 词块中心相对面板自身的 X（扣除滚动偏移并计入左右 inset），供竖条备选栏对齐锚点
+    private func blockAnchorX(_ chip: NovaChip) -> CGFloat {
+        chip.frame.midX - scroll.contentOffset.x + scroll.frame.minX
+    }
+
     @objc private func chipTapped(_ chip: NovaChip) {
         guard let index = chips.firstIndex(of: chip) else { return }
         feedbackLight()
         if localCandidateTexts != nil {
             delegate?.novaPanel(self, didSelectLocalCandidate: index)
         } else if blocks.indices.contains(index) {
-            delegate?.novaPanel(self, didTapBlock: index, anchorX: chip.frame.midX)
+            delegate?.novaPanel(self, didTapBlock: index, anchorX: blockAnchorX(chip))
+        }
+    }
+
+    @objc private func chipSwipedDown(_ gesture: UISwipeGestureRecognizer) {
+        guard let chip = gesture.view as? NovaChip, let index = chips.firstIndex(of: chip) else { return }
+        feedbackLight()
+        if localCandidateTexts == nil && blocks.indices.contains(index) {
+            delegate?.novaPanel(self, didTapBlock: index, anchorX: blockAnchorX(chip))
         }
     }
 

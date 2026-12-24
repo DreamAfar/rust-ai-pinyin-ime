@@ -157,6 +157,8 @@ struct IMEView: Decodable, Equatable {
     /// 星语整句短词内联备选完整池（单块短词、句尾总览态，不按浮层 6 个/页切片）；
     /// 旧引擎可能缺省该字段，此时回退到首选词块自带的 alternatives。
     var novaInlineAlts: [IMECandidateAlternative]?
+    /// 星语焦点块完整备选池（未分页、去重），供竖条备选栏本地按 6 个/页翻页与前后页预览
+    var novaFocusAltPool: [IMECandidateAlternative]?
     /// 当前页内的高亮下标
     var selectedCandidateIndex = 0
     /// 实时整句预览

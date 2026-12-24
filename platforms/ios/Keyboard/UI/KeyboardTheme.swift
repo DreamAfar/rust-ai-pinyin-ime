@@ -82,4 +82,10 @@ enum KeyboardTheme {
     static let novaShareText = dynamic(light: rgb(120, 120, 128), dark: rgb(158, 158, 166))
     /// 短词内联备选的小圆角块底色：中性灰 + 白字，对齐电脑端 dim 备选与截图效果。
     static let novaAltFill = dynamic(light: rgb(0x9a, 0x9a, 0xa0), dark: rgb(0x5f, 0x5f, 0x66))
+    /// 竖条备选栏当前页深色卡片（对齐 PC 版深灰备选格与参考图黑色圆角块）。
+    static let novaStripMainFill = dynamic(light: rgb(38, 38, 42), dark: rgb(28, 28, 32))
+    static let novaStripMainText = dynamic(light: .white, dark: .white)
+    /// 竖条备选栏前后页半透明预览卡片。
+    static let novaStripPreviewFill = dynamic(light: rgb(120, 120, 128, 0.42), dark: rgb(160, 160, 168, 0.34))
+    static let novaStripPreviewText = dynamic(light: rgb(60, 60, 66), dark: rgb(225, 225, 232))
 }

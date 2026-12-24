@@ -467,6 +467,9 @@ pub struct CandidateWindowViewModel {
     /// 超过浮层每页 6 个）。浮层/焦点备选仍走 `candidate_blocks[].alternatives` 的每页切片。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nova_inline_alts: Vec<CandidateBlockAlternative>,
+    /// 星语焦点块完整备选池（未分页，去重），供 iOS 竖条备选栏本地按 6 个/页翻页并渲染前后页半透明预览。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nova_focus_alt_pool: Vec<CandidateBlockAlternative>,
 }
 
 /// 未完成组合的轻量快照（用于宿主切换应用、截图或键盘收起后回到同一输入框时恢复选字状态）
@@ -568,7 +571,10 @@ const HISTORY_MAX_CHARS: usize = 64;
 /// 整句焦点块备选每页显示数（星语 `MAX_ALTS = 6`）。PageUp/PageDown 在整句模式翻的就是这个。
 const NOVA_ALT_PAGE_SIZE: usize = 6;
 /// 焦点块备选池上限：可翻多页；同音字/词按星语 `alternatives` 顺序生成后截断到这里。
-const NOVA_ALT_POOL_MAX: usize = 24;
+/// 星语焦点块备选池上限（每页 `NOVA_ALT_PAGE_SIZE = 6`，48 项可翻 8 页）。
+/// 原为 24（4 页），与星语原版 `PAGE_LIMIT = 36` 相比偏少，生僻同音字翻不到；
+/// 提到 48 后能覆盖绝大多数常用读音的全部同音单字，同时仍受词库查询上限 400 约束。
+const NOVA_ALT_POOL_MAX: usize = 48;
 /// 星语原版 `nova_lm.cc` 的 `repick_min_syllables = 3`：少于 3 音节且无上文时，
 /// 模型只给备选/橙色提示，不覆盖词库+用户词频给出的首选（避免短词跳变、提升单字准确率）。
 const NOVA_REPICK_MIN_SYLLABLES: usize = 3;
@@ -1265,7 +1271,22 @@ fn apply_pins_to_nova_candidate(
     // 按 pin 边界 + 词库真实词重切块（不再沿用 Nova 原块边界）。星语选单字备选后，
     // 选中的编码会收缩成独立单字块（如 xl xk yu 选「像」→「像 / 星语」），若沿用原
     // 2 音节块边界，「像」会和 xk 的字并成一块，后续刷新也看不出来。
-    let syl_keys: Vec<String> = spans.iter().map(|s| s.pinyin.clone()).collect();
+    let syl_keys: Vec<String> = spans
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            // 中英混输时英文/数字被 mixed_nova_input 展开成逐字符字面步，aligned span 的
+            // pinyin 沿用整个英文词（如 "windows" 7 字节）；而 segment_nova_sentence 识别
+            // ASCII 原子段要求 syllables[i] 恰好是单个 ASCII 字符（len() == 1）。若沿用整词
+            // pinyin，英文段既成不了原子段、又因含 ASCII 被禁止参与词库 DP，整句无解会退化成
+            // 一整块，pin 后就变成「pin 前整块 / 选中字 / pin 后整块」。这里对字面步用字符本身。
+            if chars.get(i).is_some_and(|c| c.is_ascii()) {
+                chars[i].to_string()
+            } else {
+                s.pinyin.clone()
+            }
+        })
+        .collect();
     let word_spans = ime_ai::nova::segment_nova_sentence(lexicon, &syl_keys, &chars);
     let mut cuts = std::collections::BTreeSet::new();
     cuts.insert(0usize);
@@ -5577,6 +5598,14 @@ impl KeySession {
                 0
             },
             nova_inline_alts,
+            nova_focus_alt_pool: {
+                let mut seen = std::collections::HashSet::new();
+                self.nova_focus_alts
+                    .iter()
+                    .filter(|alt| !alt.text.is_empty() && seen.insert(alt.text.clone()))
+                    .cloned()
+                    .collect()
+            },
         }
     }
 }
@@ -11134,6 +11163,82 @@ mod tests {
         );
         let _ = std::fs::remove_file(&model_path);
         let _ = std::fs::remove_file(&charmap_path);
+    }
+
+    /// 焦点备选池上限从 24 提到 48：同音字多的音节（如 shi）应能翻到 48 项 / 8 页，
+    /// 让生僻同音单字在整句模式下也有机会翻到，而不是卡在第 4 页。
+    #[test]
+    fn sentence_focus_alt_pool_holds_48_and_pages_to_8() {
+        assert_eq!(NOVA_ALT_POOL_MAX, 48);
+        let mut s = new_test_session();
+        s.candidate_mode = CandidateMode::Sentence;
+        type_str(&mut s, "shi");
+        s.cursor_pos = 1;
+        s.cursor_syllable_mode = true;
+        s.recompute_candidates();
+        assert_eq!(
+            s.nova_focus_alts.len(),
+            48,
+            "shi 的焦点备选池应填满 48 项: {:?}",
+            s.nova_focus_alts.iter().map(|a| a.text.as_str()).collect::<Vec<_>>()
+        );
+        let vm = s.build_view_model();
+        assert_eq!(vm.nova_alt_pages, 8, "48 项 / 每页 6 = 8 页");
+        // 备选去重且不含 ASCII 原始按键边
+        let texts: Vec<&str> = s.nova_focus_alts.iter().map(|a| a.text.as_str()).collect();
+        let unique: std::collections::HashSet<&str> = texts.iter().copied().collect();
+        assert_eq!(unique.len(), texts.len(), "备选不应重复");
+        assert!(texts.iter().all(|t| !t.is_ascii()));
+    }
+
+
+    /// 回归：中英混输句子手动改字后，pin 触发的 segment_nova_sentence 重切块不能把
+    /// 前后汉字和英文吞成一整个大块（「我在用Windows / 版 / 的软件」而非整句一大块）。
+    /// 根因是 mixed_nova_input 展开英文时 aligned span 的 pinyin 沿用整词 "windows"，
+    /// 需对 ASCII 字面步用单字符作 syl_key，segment_nova_sentence 才能识别 ASCII 原子段。
+    #[test]
+    fn mixed_input_pin_keeps_neighboring_words_split() {
+        use ime_ai::nova::{NovaBlock, NovaCandidate};
+        let lexicon = test_lexicon();
+        let mut s = new_test_session();
+        s.set_shuangpin(ShuangpinScheme::Xiaohe);
+        type_str(&mut s, "wozdyswindowsbjderrjm");
+        let cand = s.current_candidates[0].clone();
+        let generated_text = "我在用Windows办的软件";
+        let (_, _, aligned, _) = mixed_nova_input(&cand.syllable_spans).unwrap();
+        assert_eq!(aligned.len(), generated_text.chars().count());
+        let generated = NovaCandidate {
+            text: generated_text.to_string(),
+            score: 0.0,
+            full_score: 0.0,
+            syllables: vec![],
+            blocks: vec![NovaBlock {
+                text: generated_text.to_string(),
+                start: 0,
+                end: generated_text.chars().count(),
+                confidence: 0.5,
+                alternatives: vec![],
+                pinned: false,
+                focused: false,
+                corrected: false,
+                uncertain: false,
+            }],
+        };
+        let mut pinned = std::collections::HashMap::new();
+        pinned.insert(13, (15, "版".to_string())); // ban 音节 13..15 改「办」→「版」
+        let out = apply_pins_to_nova_candidate(
+            &generated, &aligned, &pinned, None, lexicon, &s.core.user_dict,
+        );
+        assert_eq!(out.text, "我在用Windows版的软件");
+        let pieces: Vec<&str> = out.blocks.iter().map(|b| b.text.as_str()).collect();
+        assert!(pieces.contains(&"Windows"), "英文应独立成块: {pieces:?}");
+        assert!(
+            !pieces.iter().any(|p| p.contains("Windows") && p.chars().count() > 7),
+            "英文不应吞并相邻汉字成大块: {pieces:?}"
+        );
+        let ban = out.blocks.iter().find(|b| b.text == "版").unwrap();
+        assert!(ban.pinned, "改选的「版」应标记 pinned: {pieces:?}");
+        assert!(out.blocks.len() >= 4, "前后词应保持细分而非合并成整块: {pieces:?}");
     }
 
 }
