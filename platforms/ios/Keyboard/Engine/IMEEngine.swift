@@ -294,7 +294,6 @@ protocol IMEEngine: AnyObject {
 extension IMEEngine {
     /// 默认返回空池；仅 RustEngine 覆盖为引擎现算的完整备选。
     func novaBlockAltPool(start: Int, end: Int) -> [IMECandidateAlternative] { [] }
-}
     var aiPending: Bool { false }
     func compositionSnapshot() -> String? { nil }
     func restoreComposition(_ snapshot: String) -> IMEResult { .passThrough }
