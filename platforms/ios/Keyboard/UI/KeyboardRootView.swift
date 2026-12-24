@@ -449,10 +449,10 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         let base: CGFloat = landscape ? 24 : 31
         let row = max(base, ceil(base * CGFloat(candidateFontSize) / CGFloat(IMESettings.defaultCandidateFontSize)))
         guard showsProbability else { return row }
-        // 概率字号按候选字号等比缩放：竖屏基准 10pt / 横屏 9pt，行高约 +13pt
-        let shareBase: CGFloat = landscape ? 9 : 10
+        // 概率字号按候选字号等比缩放：竖屏基准 8pt / 横屏 7pt，紧贴文字（间距 0），行高只加约 +9pt
+        let shareBase: CGFloat = landscape ? 7 : 8
         let scale = NovaCandidatePanelView.fontScale(forCandidateFontSize: candidateFontSize)
-        return row + ceil(shareBase * scale) + 3
+        return row + ceil(shareBase * scale) + 1
     }
 
     /// 当前字号下的顶部高度（不含编辑栏 / 同步页）

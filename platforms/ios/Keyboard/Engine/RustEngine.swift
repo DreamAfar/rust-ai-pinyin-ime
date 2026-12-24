@@ -135,6 +135,15 @@ final class RustEngine: IMEEngine {
         }
     }
 
+    func novaBlockAltPool(start: Int, end: Int) -> [IMECandidateAlternative] {
+        guard start >= 0, end > start,
+              let data = take(ime_engine_nova_block_alt_pool(
+                  handle, UInt32(clamping: start), UInt32(clamping: end))) else {
+            return []
+        }
+        return (try? JSONDecoder().decode([IMECandidateAlternative].self, from: data)) ?? []
+    }
+
     func candidates(from offset: Int, count: Int) -> [IMECandidate] {
         guard offset >= 0, count > 0,
               let data = take(ime_engine_candidates(handle, UInt32(clamping: offset), UInt32(clamping: count))) else {

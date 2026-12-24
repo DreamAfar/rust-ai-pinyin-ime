@@ -15,7 +15,10 @@ final class NovaVerticalAltStripView: UIView {
 
     private static let pageSize = 6
     private static let rowHeight: CGFloat = 40
+    private static let rowGap: CGFloat = 4
     private static let columnGap: CGFloat = 8
+    /// 被点词块与竖条之间的连线/留白，尽量紧凑，让竖条贴近词块
+    private static let topGap: CGFloat = 5
 
     private let stem = UIView()
     private let carousel = UIView()
@@ -29,6 +32,8 @@ final class NovaVerticalAltStripView: UIView {
     private var anchorX: CGFloat = 0
     private var fontScale: CGFloat = 1
     private var showsConfidence = true
+    /// 本次备选池是否强制隐藏百分比（点编码展开的单字候选无置信度）
+    private var hidesConfidence = false
     var horizontalInset: CGFloat = 0 {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
     }
@@ -90,11 +95,14 @@ final class NovaVerticalAltStripView: UIView {
         setNeedsLayout()
     }
 
-    /// 展开竖条。`pool` 为完整备选池（未分页），`anchor` 为被点词块中心的 X 坐标。
-    func show(_ pool: [IMECandidateAlternative], anchor: CGFloat, inset: CGFloat) {
+    /// 展开竖条。`pool` 为完整备选池（未分页），`anchor` 为被点词块/音节中心的 X 坐标。
+    /// `hideConfidence` 用于点编码展开的单字候选（无置信度，避免出现无意义的 0%）。
+    func show(_ pool: [IMECandidateAlternative], anchor: CGFloat, inset: CGFloat,
+              hideConfidence: Bool = false) {
         items = pool
         anchorX = anchor
         horizontalInset = inset
+        hidesConfidence = hideConfidence
         page = 0
         isHidden = pool.isEmpty
         setNeedsLayout()
@@ -137,15 +145,16 @@ final class NovaVerticalAltStripView: UIView {
         page = min(page, pages - 1)
 
         // 竖条可用高度 = 自身 frame 高度（从候选行下缘到键盘底边）。
-        // 6 行总高 + 顶部连线必须不超过可用高度，否则最底下一行会被键盘底边裁掉（横屏更矮，尤其要夹住）。
-        let top: CGFloat = 10
+        // 6 行 + 行间距 + 顶部连线必须不超过可用高度，否则最底下一行会被键盘底边裁掉（横屏更矮，尤其要夹住）。
+        let top = Self.topGap
         let bottomPad: CGFloat = 6
+        let rowGap = Self.rowGap
         let usableH = max(0, bounds.height - top - bottomPad)
         let rowH = min(Self.rowHeight * max(0.9, fontScale),
-                       usableH / CGFloat(Self.pageSize))
+                       (usableH - rowGap * CGFloat(Self.pageSize - 1)) / CGFloat(Self.pageSize))
         // 行高被压缩时字号同步收敛，避免横屏字被裁
         let textSize = min(17 * fontScale, rowH * 0.52)
-        let shareSize = min(10 * fontScale, rowH * 0.30)
+        let shareSize = min(8 * fontScale, rowH * 0.28)
         let font = UIFont.systemFont(ofSize: textSize, weight: .medium)
         let shareFont = UIFont.monospacedDigitSystemFont(ofSize: shareSize, weight: .regular)
         let inset = horizontalInset
@@ -159,21 +168,27 @@ final class NovaVerticalAltStripView: UIView {
         let prevItems = slice(page - 1)
         let nextItems = slice(page + 1)
 
-        // 宽度随候选字数自适应：取当前页与相邻页里最长候选的文字宽度 + 序号/概率留白
+        // 列宽随候选字数自适应。开概率时额外预留百分比宽度，保证文字不被挤成省略号；
+        // 关概率时不预留百分比空间，列宽贴合文字，避免右侧大片留白。
         let allVisible = mainItems + prevItems + nextItems
         var textMax: CGFloat = 0
         for alt in allVisible {
             let w = (alt.text as NSString).size(withAttributes: [.font: font]).width
             textMax = max(textMax, w)
         }
+        let showConf = showsConfidence && !hidesConfidence
+        let shareReserve: CGFloat = showConf ? 40 : 0
         let columnWidth = min(bounds.width - inset * 2 - 16,
-                              max(96, ceil(textMax) + 56))
+                              max(showConf ? 104 : 64,
+                                  ceil(textMax) + 28 + shareReserve))
         let gap = Self.columnGap
         let carouselWidth = columnWidth * 3 + gap * 2
         let carouselX = min(max(0, anchorX - carouselWidth / 2),
                             max(0, bounds.width - carouselWidth))
+        let carouselHeight = rowH * CGFloat(Self.pageSize)
+            + rowGap * CGFloat(Self.pageSize - 1)
         let carouselFrame = CGRect(x: carouselX, y: top, width: carouselWidth,
-                                   height: rowH * CGFloat(Self.pageSize))
+                                   height: carouselHeight)
         if carousel.frame != carouselFrame { carousel.frame = carouselFrame }
         gradientMask.frame = carousel.bounds
         gradientMask.colors = [
@@ -190,16 +205,16 @@ final class NovaVerticalAltStripView: UIView {
         let stemX = carouselX + gap + columnWidth + columnWidth / 2
         stem.frame = CGRect(x: stemX - 1, y: 0, width: 2, height: top)
 
-        prevColumn.frame = CGRect(x: 0, y: 0, width: columnWidth, height: carouselFrame.height)
-        mainColumn.frame = CGRect(x: columnWidth + gap, y: 0, width: columnWidth, height: carouselFrame.height)
-        nextColumn.frame = CGRect(x: (columnWidth + gap) * 2, y: 0, width: columnWidth, height: carouselFrame.height)
+        prevColumn.frame = CGRect(x: 0, y: 0, width: columnWidth, height: carouselHeight)
+        mainColumn.frame = CGRect(x: columnWidth + gap, y: 0, width: columnWidth, height: carouselHeight)
+        nextColumn.frame = CGRect(x: (columnWidth + gap) * 2, y: 0, width: columnWidth, height: carouselHeight)
 
         prevColumn.configure(prevItems, page: page - 1, font: font, shareFont: shareFont,
-                             rowHeight: rowH, showsShare: showsConfidence)
+                             rowHeight: rowH, rowGap: rowGap, showsShare: showConf)
         mainColumn.configure(mainItems, page: page, font: font, shareFont: shareFont,
-                             rowHeight: rowH, showsShare: showsConfidence)
+                             rowHeight: rowH, rowGap: rowGap, showsShare: showConf)
         nextColumn.configure(nextItems, page: page + 1, font: font, shareFont: shareFont,
-                             rowHeight: rowH, showsShare: showsConfidence)
+                             rowHeight: rowH, rowGap: rowGap, showsShare: showConf)
     }
 
     /// 一列备选格。主列深色卡片白字，前后页预览列半透明渐隐。
@@ -216,7 +231,7 @@ final class NovaVerticalAltStripView: UIView {
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
         func configure(_ items: [IMECandidateAlternative], page: Int, font: UIFont,
-                       shareFont: UIFont, rowHeight: CGFloat, showsShare: Bool) {
+                       shareFont: UIFont, rowHeight: CGFloat, rowGap: CGFloat, showsShare: Bool) {
             isHidden = items.isEmpty
             while rows.count < items.count {
                 let index = rows.count
@@ -234,7 +249,7 @@ final class NovaVerticalAltStripView: UIView {
                 row.isHidden = false
                 row.configure(items[i], number: i + 1, font: font, shareFont: shareFont,
                               showsShare: showsShare, isMain: isMain)
-                row.frame = CGRect(x: 0, y: CGFloat(i) * rowHeight,
+                row.frame = CGRect(x: 0, y: CGFloat(i) * (rowHeight + rowGap),
                                    width: bounds.width, height: rowHeight)
             }
         }
@@ -249,7 +264,7 @@ final class NovaVerticalAltStripView: UIView {
                 numberLabel.font = .systemFont(ofSize: 11, weight: .regular)
                 numberLabel.textAlignment = .center
                 textLabel.font = .systemFont(ofSize: 17, weight: .medium)
-                shareLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+                shareLabel.font = .monospacedDigitSystemFont(ofSize: 8, weight: .regular)
                 shareLabel.textAlignment = .right
                 addSubview(numberLabel)
                 addSubview(textLabel)
@@ -280,9 +295,12 @@ final class NovaVerticalAltStripView: UIView {
                 super.layoutSubviews()
                 let h = bounds.height
                 numberLabel.frame = CGRect(x: 4, y: 0, width: 18, height: h)
-                let shareW: CGFloat = shareLabel.isHidden ? 0 : 40
-                textLabel.frame = CGRect(x: 24, y: 0, width: max(0, bounds.width - 24 - shareW - 2), height: h)
-                shareLabel.frame = CGRect(x: bounds.width - shareW - 4, y: 0, width: shareW, height: h)
+                // 概率固定占右侧 36pt，文字区按剩余宽度铺开；关概率时文字区占满右侧
+                let shareW: CGFloat = shareLabel.isHidden ? 0 : 36
+                textLabel.frame = CGRect(x: 24, y: 0,
+                                         width: max(0, bounds.width - 24 - shareW - 4), height: h)
+                shareLabel.frame = CGRect(x: bounds.width - shareW - 4, y: 0,
+                                          width: shareW, height: h)
             }
         }
     }

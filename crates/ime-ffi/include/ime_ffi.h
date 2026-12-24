@@ -92,6 +92,10 @@ char *ime_engine_select_candidate(ime_engine *engine, uint32_t global_index);
 char *ime_engine_pick_nova_choice(ime_engine *engine, uint32_t visible_index,
                                   uint32_t start, uint32_t end, uint32_t from,
                                   const char *alt_text);
+// 按词块音节区间 [start_syl, end_syl) 现算完整备选池（对齐星语 all_alternatives），
+// 返回 [{"text":…,"confidence":…,"from":…}, …] JSON 数组（用 ime_string_free 释放）。
+// 点开任意词块都实时查询，保证改词后备选栏刷新且包含被替换掉的原词。
+char *ime_engine_nova_block_alt_pool(ime_engine *engine, uint32_t start_syl, uint32_t end_syl);
 // 点击预编辑栏的第 index 个音节；再点一次同一个音节回到整句。
 // 在点的音节上选字之后回到整句（选到句尾且整句都已选定时直接上屏）；点着已选定的音节按退格，撤销那里的选字
 char *ime_engine_tap_syllable(ime_engine *engine, uint32_t index);

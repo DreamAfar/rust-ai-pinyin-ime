@@ -295,7 +295,7 @@ private final class CandidateSettingsPreviewView: UIView {
     private let tagFont = UIFont.systemFont(ofSize: 9.5, weight: .medium)
     private var encodingFont = UIFont.systemFont(ofSize: 14, weight: .regular)
     private var candidateFont = UIFont.systemFont(ofSize: 20, weight: .regular)
-    private var shareFont = UIFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+    private var shareFont = UIFont.monospacedDigitSystemFont(ofSize: 8, weight: .regular)
     private var isNova = false
     private var showsProbability = true
 
@@ -372,7 +372,7 @@ private final class CandidateSettingsPreviewView: UIView {
             let scale = CGFloat(settings.candidateFontSize) / CGFloat(IMESettings.defaultCandidateFontSize)
             let fontSize: CGFloat = (landscape ? 15 : 17) * scale
             candidateFont = .systemFont(ofSize: fontSize, weight: .medium)
-            let shareBase: CGFloat = landscape ? 9 : 10
+            let shareBase: CGFloat = landscape ? 7 : 8
             shareFont = .monospacedDigitSystemFont(ofSize: shareBase * scale, weight: .regular)
             for (text, share) in [("今天", "98%"), ("天气", "92%"), ("真好", "88%")] {
                 let chip = UIView()
@@ -449,9 +449,9 @@ private final class CandidateSettingsPreviewView: UIView {
         if isNova {
             let textLine = ceil(candidateFont.lineHeight)
             let shareLine = ceil(shareFont.lineHeight)
-            let showsShare = showsProbability && availableHeight >= textLine + shareLine + 2
+            let showsShare = showsProbability && availableHeight >= textLine + shareLine
             let chipHeight = min(availableHeight,
-                                 showsShare ? textLine + shareLine + 2 : textLine + 2)
+                                 showsShare ? textLine + shareLine : textLine + 2)
             let chipY = y + max(0, (availableHeight - chipHeight) / 2)
             var cx = padX
             for (i, chip) in candidateViews.enumerated() {

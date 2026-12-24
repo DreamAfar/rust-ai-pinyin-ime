@@ -175,11 +175,11 @@ final class NovaChip: UIControl {
     override func layoutSubviews() {
         super.layoutSubviews()
         let h = bounds.height
-        // 概率固定占下方第二行，与候选文字之间只留 1pt 间距；整组垂直居中。
-        // 之前文字标签占满剩余高度再垂直居中，行高留白全落在文字与概率之间，视觉间隙偏大。
+        // 概率固定占下方第二行，紧贴候选文字（间距 0）；整组垂直居中。
+        // 文字 label 的 lineHeight 自带下行留白，再叠间距会让文字与概率看着离得远、词块显得高。
         let textHeight = ceil(textLabel.font.lineHeight)
         let shareHeight = ceil(shareLabel.font.lineHeight)
-        let gap: CGFloat = 1
+        let gap: CGFloat = 0
         let showShare = showsShare && h >= textHeight + gap + shareHeight
         if showShare {
             let top = max(0, (h - (textHeight + gap + shareHeight)) / 2)
@@ -407,7 +407,8 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
         let rowHeight = max(1, bounds.height - 4)
         let fontSize: CGFloat = landscape ? 15 : 17
         let font = UIFont.systemFont(ofSize: fontSize * fontScale, weight: .medium)
-        let shareBase: CGFloat = landscape ? 9 : 10
+        // 概率字号调小（竖屏基准 8pt / 横屏 7pt），降低词块整体高度，弱化数字干扰
+        let shareBase: CGFloat = landscape ? 7 : 8
         let shareFont = UIFont.monospacedDigitSystemFont(ofSize: shareBase * fontScale, weight: .regular)
         // 短词内联备选时隐藏百分比（截图里首选"测试"只有文字），并走紧凑布局：
         // 备选按钮不对应任何音节，不能参与栅格对齐，否则编码行会被撑乱；短词一屏放得下。
@@ -648,10 +649,10 @@ final class NovaChoiceButton: UIControl {
     override func layoutSubviews() {
         super.layoutSubviews()
         let h = bounds.height
-        // 与主词块一致：概率在文字下方第二行，间距固定 1pt，整组垂直居中。
+        // 与主词块一致：概率在文字下方第二行，紧贴文字（间距 0），整组垂直居中。
         let textHeight = ceil(textLabel.font.lineHeight)
         let shareHeight = ceil(shareLabel.font.lineHeight)
-        let gap: CGFloat = 1
+        let gap: CGFloat = 0
         let showShare = showsShare && h >= textHeight + gap + shareHeight
         if showShare {
             let top = max(0, (h - (textHeight + gap + shareHeight)) / 2)
@@ -770,7 +771,7 @@ final class NovaChoiceOverlayView: UIView, UIScrollViewDelegate {
         }
         // 字号、内边距、间距全部对齐 NovaChip，保证一行能放下同样多的候选项。
         let font = UIFont.systemFont(ofSize: (landscape ? 15 : 17) * fontScale, weight: .medium)
-        let shareBase: CGFloat = landscape ? 9 : 10
+        let shareBase: CGFloat = landscape ? 7 : 8
         let shareFont = UIFont.monospacedDigitSystemFont(ofSize: shareBase * fontScale, weight: .regular)
         var x: CGFloat = 8
         for (i, button) in buttons.enumerated() {

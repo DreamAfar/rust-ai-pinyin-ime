@@ -3606,6 +3606,72 @@ impl KeySession {
         }
     }
 
+    /// 按词块覆盖的音节区间 `[start_syl, end_syl)` 现算完整备选池（对齐星语 `all_alternatives`）。
+    /// 点开任意词块（焦点 / 已锁定 / 纠错 / 总览块）都实时按该区间重算，而不是复用当初生成
+    /// 候选时挂在该块上的静态 6 项切片：因此手动改词（如把「妈妈」改成「麻麻」）后再次点开，
+    /// 备选栏会随当前词刷新，且包含被替换掉的原词（「妈妈」是 `ma ma` 的同音词，由词库补齐），
+    /// 用户可以随时换回原词或在所有同音字词间切换。
+    pub fn nova_block_alt_pool(
+        &self,
+        start_syl: usize,
+        end_syl: usize,
+    ) -> Vec<CandidateBlockAlternative> {
+        let total_syls = self.last_syllable_spans.len();
+        if start_syl >= end_syl || end_syl > total_syls {
+            return Vec::new();
+        }
+        let Some(cand) = self.current_candidates.first() else {
+            return Vec::new();
+        };
+        let first_text = cand.text.clone();
+        let block_len = end_syl - start_syl;
+        let mut blocks = self
+            .nova_blocks_for_text(&first_text)
+            .unwrap_or_else(|| fallback_blocks_from_candidate(cand));
+        remap_blocks_to_syllable_spans(&mut blocks, &cand.syllable_spans);
+        let mut alt_conf: std::collections::HashMap<String, f32> = std::collections::HashMap::new();
+        let mut model_alts: Vec<CandidateBlockAlternative> = Vec::new();
+        for b in &blocks {
+            if b.start < end_syl && b.end > start_syl {
+                for a in &b.alternatives {
+                    alt_conf.entry(a.text.clone()).or_insert(a.confidence);
+                    if !model_alts.iter().any(|x| x.text == a.text) {
+                        model_alts.push(a.clone());
+                    }
+                }
+            }
+        }
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // 只排除整句文本本身，不排除当前块文本（如「麻麻」），这样原词「妈妈」与当前词都在池里。
+        if !first_text.is_empty() {
+            seen.insert(first_text.clone());
+        }
+        let mut alts: Vec<CandidateBlockAlternative> = Vec::new();
+        // 1) 模型给该块自带的备选（带置信度），排在最前
+        for a in &model_alts {
+            if alts.len() >= NOVA_ALT_POOL_MAX {
+                break;
+            }
+            if !a.text.is_empty() && seen.insert(a.text.clone()) {
+                let mut x = a.clone();
+                if let Some(&c) = alt_conf.get(&x.text) {
+                    x.confidence = c;
+                }
+                alts.push(x);
+            }
+        }
+        // 2) 词库按块首音节补齐同长度词、更短/更长词（含被替换掉的原词等全部同音字词）
+        self.fill_block_alt_pool(&mut alts, &mut seen, &first_text, start_syl, block_len, &alt_conf);
+        // 3) 多字块补首音节单字，支持改第一个字（星语 whole 分支）
+        if block_len > 1 {
+            self.append_block_first_char_alts(&mut alts, start_syl, &alt_conf);
+            let mut dedup = std::collections::HashSet::new();
+            alts.retain(|a| !a.text.is_empty() && dedup.insert(a.text.clone()));
+        }
+        alts.truncate(NOVA_ALT_POOL_MAX);
+        alts
+    }
+
     pub fn recompute_candidates(&mut self) {
         self.cursor_pos = self.cursor_pos.min(self.input_buffer.len());
         self.nova_blocks_by_text.clear();
@@ -11239,6 +11305,41 @@ mod tests {
         let ban = out.blocks.iter().find(|b| b.text == "版").unwrap();
         assert!(ban.pinned, "改选的「版」应标记 pinned: {pieces:?}");
         assert!(out.blocks.len() >= 4, "前后词应保持细分而非合并成整块: {pieces:?}");
+    }
+
+    /// 回归：手动改词后按该块音节区间现算的完整备选池必须刷新，且包含被替换掉的原词。
+    /// 以「妈妈」→「麻麻」为例：改完后点「麻麻」块，nova_block_alt_pool(4, 6) 应同时含
+    /// 「麻麻」（当前词）与「妈妈」（原词），让用户可以随时换回去。
+    #[test]
+    fn block_alt_pool_refreshes_after_pick_and_keeps_original_word() {
+        let mut s = new_test_session();
+        s.set_shuangpin(ShuangpinScheme::Xiaohe);
+        s.candidate_mode = CandidateMode::Sentence;
+        type_str(&mut s, "niuiuvdemama");
+        let first = s.current_candidates.first().unwrap();
+        assert_eq!(first.text, "你是谁的妈妈");
+        let syls = first.syllable_spans.len();
+        assert_eq!(syls, 6, "ni ui uv de ma ma 六个音节");
+        // 先确认改词前「妈妈」块（音节 4..6）的备选池含「妈妈」同音词
+        let before = s.nova_block_alt_pool(4, 6);
+        assert!(
+            before.iter().any(|a| a.text == "妈妈"),
+            "改词前池应含「妈妈」: {:?}",
+            before.iter().map(|a| a.text.as_str()).collect::<Vec<_>>()
+        );
+        // 手动把「妈妈」块改成「麻麻」
+        assert!(s.replace_nova_block(0, 4, 6, 4, "麻麻"));
+        assert!(
+            s.current_candidates.first().unwrap().text.ends_with("麻麻"),
+            "改词后尾部应为「麻麻」: {:?}",
+            s.current_candidates.first().unwrap().text
+        );
+        // 改词后再次点开「麻麻」块，现算池应刷新且仍含原词「妈妈」和当前词「麻麻」
+        let after = s.nova_block_alt_pool(4, 6);
+        let texts: Vec<&str> = after.iter().map(|a| a.text.as_str()).collect();
+        assert!(texts.contains(&"麻麻"), "改词后池应含当前词「麻麻」: {texts:?}");
+        assert!(texts.contains(&"妈妈"), "改词后池应仍含原词「妈妈」以便换回: {texts:?}");
+        assert!(texts.iter().all(|t| !t.is_ascii()), "备选不应含 ASCII 按键边: {texts:?}");
     }
 
 }

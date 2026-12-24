@@ -82,11 +82,11 @@ final class CandidateFontSettingsTests: XCTestCase {
         let base = KeyboardRootView.candidateRowHeight(landscape: false)
         let withShare = KeyboardRootView.candidateRowHeight(landscape: false, showsProbability: true)
         XCTAssertGreaterThan(withShare, base)
-        XCTAssertEqual(withShare - base, 10 + 3)
+        XCTAssertEqual(withShare - base, 8 + 1)
 
         let baseLandscape = KeyboardRootView.candidateRowHeight(landscape: true)
         let withShareLandscape = KeyboardRootView.candidateRowHeight(landscape: true, showsProbability: true)
-        XCTAssertEqual(withShareLandscape - baseLandscape, 9 + 3)
+        XCTAssertEqual(withShareLandscape - baseLandscape, 7 + 1)
 
         // 字号没变：概率只占高度，不改候选字体的换算
         XCTAssertEqual(

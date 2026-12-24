@@ -230,8 +230,12 @@ final class KeyboardViewController: UIInputViewController {
     private var resignedWhileVisible = false
     /// 本轮输入是否进入过组合态：只在组合结束瞬间按需清理暂存快照，空闲态每次 `render()` 不再做磁盘 `stat`
     private var hadActiveComposition = false
-    /// 星语整句样式：当前展开备选的词块下标（每次输入重绘都收起）
-    private var novaOpenedBlock: Int?
+    /// 星语竖条备选栏的展开来源（每次输入重绘都收起）：点词块 / 点编码音节
+    private enum NovaVerticalStripMode: Equatable {
+        case block(Int)
+        case syllable(Int)
+    }
+    private var novaStripMode: NovaVerticalStripMode?
     /// 短词备选自动展开：点备选要一次上屏；手动点词块展开仍保持「替换后继续组句」
     private var novaShortAlternativesAutoOpened = false
     /// 点音节改字时，展示下标 → pager 候选下标的 1:1 映射
@@ -1006,14 +1010,16 @@ final class KeyboardViewController: UIInputViewController {
                                                        syllableCount: composition.syllables.count)
                     let widths = rootView.strip.alignedChipWidths
                     if input.view.activeSyllableIndex != nil {
-                        // 点音节改字：改画该音节的整张候选表，隐藏无意义的 0%
+                        // 点音节改字：候选栏改画该音节的局部候选表，竖条备选栏也展示这份单字候选
+                        // （由 compositionStrip didTapSyllable 在 tapSyllable 之后打开，避免每次 render 重开重置页码）
                         rootView.novaOverlayIfLoaded?.close()
                         rootView.novaVerticalStripIfLoaded?.close()
+                        novaStripMode = nil
                         novaShortAlternativesAutoOpened = false
                         novaLocalCandidateIndices = Array(pager.candidates.indices)
                         panel.showLocalCandidates(pager.candidates.map(\.text), landscape: landscape)
                     } else {
-                        novaOpenedBlock = nil
+                        novaStripMode = nil
                         rootView.novaVerticalStripIfLoaded?.close()
                         novaLocalCandidateIndices = []
                         // 短词单块、至少 1 个备选：备选内联显示在首选后面（数量按词长封顶），点一下直接上屏。
@@ -1945,7 +1951,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
 
     func keyboardViewDidChangeArcFanCell(_ keyboardView: KeyboardView) {
         // 扇形菜单与整句备选浮层共用顶部空间：扇形一弹出就收起备选
-        if novaOpenedBlock != nil {
+        if novaStripMode != nil {
             dismissNovaVerticalStrip()
         }
         feedback.keyDown()
@@ -2097,8 +2103,27 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         input.loadMoreCandidates()
     }
 
-    func compositionStrip(_ strip: CompositionStripView, didTapSyllable index: Int) {
+    func compositionStrip(_ strip: CompositionStripView, didTapSyllable index: Int, anchorX: CGFloat) {
+        // 再点同一已展开竖条的音节 → 收起（引擎侧 tapSyllable 会回到整句）
+        if novaStripMode == .syllable(index) {
+            dismissNovaVerticalStrip()
+            return
+        }
         input.tapSyllable(at: index)
+        // 点击编码展开单字备选：与点词块一样走竖条备选栏，锚点对齐被点音节。
+        // 数据源用本轮的 pager.candidates（该音节的局部候选），点选走 selectCandidate。
+        guard settings.candidateStyle == .nova,
+              input.view.activeSyllableIndex == index else { return }
+        let pool = input.pager.candidates.map {
+            IMECandidateAlternative(text: $0.text, confidence: 0, from: nil)
+        }
+        guard !pool.isEmpty else { return }
+        feedback.keyDown()
+        novaStripMode = .syllable(index)
+        let strip = rootView.novaVerticalStrip
+        strip.delegate = self
+        strip.show(pool, anchor: rootView.strip.frame.minX + anchorX,
+                   inset: rootView.strip.horizontalInset, hideConfidence: true)
     }
 
     func t9CandidatePanel(_ panel: T9CandidatePanelView, didSelectCandidateAt index: Int) {
@@ -2190,7 +2215,7 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
 
     /// 点词块 / 在词块下滑：展开竖条备选栏；再次点已展开的同块则收起
     func novaPanel(_ panel: NovaCandidatePanelView, didTapBlock index: Int, anchorX: CGFloat) {
-        if novaOpenedBlock == index {
+        if novaStripMode == .block(index) {
             dismissNovaVerticalStrip()
             return
         }
@@ -2215,14 +2240,18 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
     }
 
     /// 展开某个词块的竖条备选栏（点词块 / 下滑手动触发）。短词备选已内联常显，不再自动弹。
-    /// 备选数据：焦点块优先用引擎完整备选池 `novaFocusAltPool`（可翻页 + 前后页半透明预览），
-    /// 其它词块回退到该块自带的 alternatives（当前页最多 6 个）。
+    /// 备选数据一律按该块覆盖的音节区间向引擎现算完整备选池（对齐星语 all_alternatives）：
+    /// 不依赖 focused 标记或生成候选时挂在该块上的静态切片，因此手动改词（如「妈妈」→「麻麻」）
+    /// 后再次点开，备选栏会刷新且包含被替换掉的原词，可随时换回去。
     private func openNovaVerticalStrip(for index: Int, anchorX: CGFloat) {
         guard settings.candidateStyle == .nova else { return }
         let blocks = novaBlocks()
-        guard blocks.indices.contains(index), !blocks[index].alternatives.isEmpty else { return }
+        guard blocks.indices.contains(index) else { return }
+        let block = blocks[index]
+        let pool = input.engine?.novaBlockAltPool(start: block.start, end: block.end) ?? []
+        guard !pool.isEmpty else { return }
         feedback.keyDown()
-        novaOpenedBlock = index
+        novaStripMode = .block(index)
         let panel = rootView.novaBar
         let (alignment, widths) = novaAlignmentAndWidths()
         panel.show(blocks, landscape: rootView.landscape, openedBlock: index,
@@ -2231,9 +2260,6 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
             rootView.strip.highlightSyllables(range)
             rootView.strip.ensureVisibleSyllable(first)
         }
-        let pool = blocks[index].focused && (input.view.novaFocusAltPool?.isEmpty == false)
-            ? (input.view.novaFocusAltPool ?? [])
-            : blocks[index].alternatives
         let strip = rootView.novaVerticalStrip
         strip.delegate = self
         strip.show(pool, anchor: rootView.novaBar.frame.minX + anchorX,
@@ -2242,9 +2268,14 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
 
     /// 收起竖条备选栏，恢复内联备选并清除音节高亮
     private func dismissNovaVerticalStrip() {
-        novaOpenedBlock = nil
+        let mode = novaStripMode
+        novaStripMode = nil
         rootView.novaVerticalStripIfLoaded?.close()
         rootView.strip.highlightSyllables(nil)
+        if case .syllable = mode {
+            // 编码展开的竖条收起后，候选栏保留 render() 已画好的该音节局部候选表，不改动引擎编辑态
+            return
+        }
         let (alignment, widths) = novaAlignmentAndWidths()
         let blocks = novaBlocks()
         rootView.novaBarIfLoaded?.show(blocks, landscape: rootView.landscape,
@@ -2275,22 +2306,36 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
 
     func novaVerticalAltStrip(_ strip: NovaVerticalAltStripView, didPick alt: IMECandidateAlternative,
                               alternativeIndex: Int) {
-        guard let blockIndex = novaOpenedBlock else { return }
-        let blocks = novaBlocks()
-        guard blocks.indices.contains(blockIndex) else {
+        switch novaStripMode {
+        case .syllable:
+            // 点编码展开的单字备选：竖条第 alternativeIndex 项对应本轮 pager 的局部候选表
+            guard novaLocalCandidateIndices.indices.contains(alternativeIndex) else {
+                dismissNovaVerticalStrip()
+                return
+            }
+            feedback.keyDown()
+            input.selectCandidate(at: novaLocalCandidateIndices[alternativeIndex])
             dismissNovaVerticalStrip()
+            render()
+        case .block(let blockIndex):
+            let blocks = novaBlocks()
+            guard blocks.indices.contains(blockIndex) else {
+                dismissNovaVerticalStrip()
+                return
+            }
+            feedback.keyDown()
+            let block = blocks[blockIndex]
+            guard let engineIndex = input.pager.engineIndex(at: 0) else {
+                dismissNovaVerticalStrip()
+                return
+            }
+            input.pickNovaChoice(visibleIndex: engineIndex, start: block.start, end: block.end,
+                                 from: alt.from ?? block.start, text: alt.text)
+            dismissNovaVerticalStrip()
+            render()
+        case .none:
             return
         }
-        feedback.keyDown()
-        let block = blocks[blockIndex]
-        guard let engineIndex = input.pager.engineIndex(at: 0) else {
-            dismissNovaVerticalStrip()
-            return
-        }
-        input.pickNovaChoice(visibleIndex: engineIndex, start: block.start, end: block.end,
-                             from: alt.from ?? block.start, text: alt.text)
-        dismissNovaVerticalStrip()
-        render()
     }
 
     func novaChoiceOverlay(_ overlay: NovaChoiceOverlayView, didPick alternativeIndex: Int,
@@ -2313,7 +2358,7 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
                                  start: block.start, end: block.end,
                                  from: alternative.from ?? block.start, text: alternative.text)
         }
-        novaOpenedBlock = nil
+        novaStripMode = nil
         novaShortAlternativesAutoOpened = false
         overlay.close()
     }

@@ -201,6 +201,9 @@ protocol IMEEngine: AnyObject {
     /// 选整句面板里某个词块的备选。start/end 是词块在整句里的字符区间，
     /// from 是备选起始下标（引擎会夹到 start..end），覆盖整段时直接上屏。
     func pickNovaChoice(visibleIndex: Int, start: Int, end: Int, from: Int, text: String) -> IMEResult
+    /// 按词块覆盖的音节区间现算完整备选池（对齐星语 all_alternatives）。点开任意词块都调用，
+    /// 改词后再次点开能刷新并包含被替换掉的原词。start/end 是音节下标（与 CandidateBlockView 一致）。
+    func novaBlockAltPool(start: Int, end: Int) -> [IMECandidateAlternative]
     /// 取全部候选里的 [offset, offset + count)，不改变引擎状态（不翻页）。候选栏「加载更多」用它，
     /// 引擎始终停在第 0 页，空格上屏的就是用户看到的第一个候选。超出范围的部分不返回，空闲时返回空数组
     func candidates(from offset: Int, count: Int) -> [IMECandidate]
@@ -285,6 +288,9 @@ protocol IMEEngine: AnyObject {
 }
 
 extension IMEEngine {
+    /// 默认返回空池；仅 RustEngine 覆盖为引擎现算的完整备选。
+    func novaBlockAltPool(start: Int, end: Int) -> [IMECandidateAlternative] { [] }
+}
     var aiPending: Bool { false }
     func compositionSnapshot() -> String? { nil }
     func restoreComposition(_ snapshot: String) -> IMEResult { .passThrough }

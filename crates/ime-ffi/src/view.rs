@@ -34,10 +34,10 @@ impl<'a> CandidateOut<'a> {
 
 /// 星语式词块的备选（宿主据此把备选铺到浮层里，`from` 是句内字符下标）。
 #[derive(Serialize)]
-struct BlockAlternativeOut<'a> {
-    text: &'a str,
-    confidence: f32,
-    from: Option<usize>,
+pub(crate) struct BlockAlternativeOut<'a> {
+    pub(crate) text: &'a str,
+    pub(crate) confidence: f32,
+    pub(crate) from: Option<usize>,
 }
 
 #[derive(Serialize)]

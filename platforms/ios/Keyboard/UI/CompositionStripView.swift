@@ -1,7 +1,7 @@
 import UIKit
 
 protocol CompositionStripDelegate: AnyObject {
-    func compositionStrip(_ strip: CompositionStripView, didTapSyllable index: Int)
+    func compositionStrip(_ strip: CompositionStripView, didTapSyllable index: Int, anchorX: CGFloat)
 }
 
 /// 候选栏上方的音节栏：按音节显示拼音，点哪个音节光标就移到哪；
@@ -203,7 +203,13 @@ final class CompositionStripView: UIView, UIScrollViewDelegate {
         onScroll?(offset)
     }
 
+    /// 音节 chip 中心相对编码行自身的 X（扣除滚动偏移并计入左右 inset），供竖条备选栏对齐锚点
+    private func syllableAnchorX(_ chip: SyllableChip) -> CGFloat {
+        chip.frame.midX - scrollView.contentOffset.x + scrollView.frame.minX
+    }
+
     @objc private func chipTapped(_ chip: SyllableChip) {
-        delegate?.compositionStrip(self, didTapSyllable: chip.index)
+        delegate?.compositionStrip(self, didTapSyllable: chip.index,
+                                   anchorX: syllableAnchorX(chip))
     }
 }

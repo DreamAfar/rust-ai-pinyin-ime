@@ -768,6 +768,21 @@ impl ImeEngine {
         self.finish(&session, action)
     }
 
+    /// 按词块音节区间现算完整备选池的 JSON 数组（对齐星语 all_alternatives）。只读，不改状态。
+    pub fn nova_block_alt_pool(&self, start_syl: usize, end_syl: usize) -> String {
+        let session = self.session();
+        let alts = session.nova_block_alt_pool(start_syl, end_syl);
+        let out: Vec<view::BlockAlternativeOut<'_>> = alts
+            .iter()
+            .map(|alt| view::BlockAlternativeOut {
+                text: &alt.text,
+                confidence: alt.confidence,
+                from: alt.from,
+            })
+            .collect();
+        serde_json::to_string(&out).unwrap_or_else(|_| "[]".to_string())
+    }
+
     /// 把当前整句预览上屏。没有输入时放行；正在输入时一定上屏：
     /// 解码不出整句时（在已选定的多音节片段里再次改选之后可能出现「没有任何候选」），
     /// 退回「已选定的词 + 剩余字母原样上屏」，与回车相同
@@ -1997,6 +2012,25 @@ pub unsafe extern "C" fn ime_engine_pick_nova_choice(
                 from as usize,
                 text,
             )
+        })
+    }
+}
+
+/// 按词块覆盖的音节区间 `[start_syl, end_syl)` 现算完整备选池，返回 JSON 数组
+/// `[{"text":…,"confidence":…,"from":…}, …]`（用 `ime_string_free` 释放）。
+/// 点开任意词块都实时查询，保证手动改词后备选栏刷新且包含被替换掉的原词。
+///
+/// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_nova_block_alt_pool(
+    engine: *mut ime_engine,
+    start_syl: u32,
+    end_syl: u32,
+) -> *mut c_char {
+    unsafe {
+        call_json(engine, || "[]".to_string(), |e| {
+            e.nova_block_alt_pool(start_syl as usize, end_syl as usize)
         })
     }
 }
