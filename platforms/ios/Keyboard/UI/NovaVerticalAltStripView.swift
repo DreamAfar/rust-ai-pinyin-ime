@@ -31,7 +31,7 @@ final class NovaVerticalAltStripView: UIView {
     private var page = 0
     private var anchorX: CGFloat = 0
     private var fontScale: CGFloat = 1
-    private var landscape = false {
+    var landscape = false {
         didSet { if landscape != oldValue { setNeedsLayout() } }
     }
     private var showsConfidence = true
