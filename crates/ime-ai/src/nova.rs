@@ -442,14 +442,15 @@ fn nova_one_span() -> bool {
 fn nova_de_rule() -> bool {
     std::env::var("NOVA_DE_RULE").map(|v| v == "1").unwrap_or(false)
 }
-/// 星语 run_bpe_v3：BEAM = max(4, min(beam_w, 12))。字级 beam 上限收窄到 12。
-/// 200 条 A/B：准确率持平（169/200），耗时降约 6%（154s→144s），故默认开启。
-/// 设 NOVA_BPE_BEAM_CAP=0 可恢复旧的 beam_width（20）。
+/// 星语 run_bpe_v3：BEAM = max(4, min(beam_w, cap))。字级 beam 上限收窄。
+/// 从 12 收到 8：eval1 1435 句准确率完全持平（1174/1435，修 2 破 2），
+/// 冷启动末键延迟 p50 223→204ms / p95 481→425ms；真实逐键 p50 ~211→182ms。
+/// 设 NOVA_BPE_BEAM_CAP=0 可恢复旧的 beam_width（20），设 12 可回到旧上限。
 fn nova_bpe_beam_cap() -> usize {
     std::env::var("NOVA_BPE_BEAM_CAP")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(12)
+        .unwrap_or(8)
 }
 /// 逐键增量调度：取消 debounce 攒帧，每键到达立即算、只提交最新帧。
 ///
@@ -708,6 +709,7 @@ fn lexicon_supports_span(lexicon: &CompiledLexicon, syllables: &[String], text: 
 
 /// 照搬星语的颜色来源：GPT-2 对整句解码结果 + beam 句做 softmax，
 /// 每个词块得到「认同该写法的句子份额」；低于 `tau` 标橙，词频首选被推翻标紫。
+/// 展示的百分比统一用词库词频份额（与星语 UI 的 `share` 同口径），模型份额只用于橙块判定。
 fn attach_nova_blocks(
     candidates: &mut [NovaCandidate],
     lexicon: &CompiledLexicon,
@@ -764,7 +766,10 @@ fn attach_nova_blocks(
             }
             let cur: String = chars[start..end].iter().collect();
             let cls = nova_norm(&cur);
-            let confidence = mass.get(&cls).copied().unwrap_or(0.0);
+            // 模型整句 softmax 份额只用于「橙块（模型拿不准）」判定，不再作为 UI 百分比显示：
+            // 对齐星语 UI，词块与备选统一显示词库词频份额（`span_weights` / `share`），
+            // 否则会出现首选显示模型份额 76%、备选显示词库份额 90% 的口径混用。
+            let model_share = mass.get(&cls).copied().unwrap_or(0.0);
             // 模型 beam 里与当前写法不同的同音写法，按句子份额从高到低取前几个作备选。
             // 星语原版只取份额最高的 1 个，词库没有同音词的短词（如「动不动」）只剩 1 个备选，
             // 内联备选就永远凑不够数；这里多取几个，内联与浮层都够用。
@@ -809,29 +814,34 @@ fn attach_nova_blocks(
                     confidence: *share,
                 })
                 .collect();
-            for (alt_text, alt_conf) in alt_writings {
+            for (alt_text, _model_share) in alt_writings {
+                // 模型独有、词库没有同码词条的写法没有词频份额，按 0 显示（与星语模型备选不带 share 一致）。
+                let share = freq.get(&alt_text).copied().unwrap_or(0.0);
                 if let Some(existing) = alternatives.iter_mut().find(|a| a.text == alt_text) {
-                    existing.confidence = existing.confidence.max(alt_conf);
+                    existing.confidence = existing.confidence.max(share);
                 } else {
                     alternatives.push(NovaAlternative {
                         text: alt_text,
-                        confidence: alt_conf,
+                        confidence: share,
                     });
                 }
             }
             alternatives.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
             alternatives.truncate(NOVA_ALTERNATIVES_MAX);
 
+            // 对齐星语 `nova_sentences.lua` 的 `measure_block`：词块百分比用当前写法在本段同码词里的
+            // 词库份额；词库没有该写法（模型生造/极低频）时记 0。
+            let display_share = own_freq.unwrap_or(0.0).clamp(0.0, 1.0);
             blocks.push(NovaBlock {
                 text: cur,
                 start,
                 end,
-                confidence: confidence.clamp(0.0, 1.0),
+                confidence: display_share,
                 alternatives,
                 pinned: false,
                 focused: false,
                 corrected,
-                uncertain: confidence < NOVA_TAU,
+                uncertain: model_share < NOVA_TAU,
             });
         }
         cand.blocks = blocks;
@@ -880,14 +890,23 @@ fn beam_step_signature(code: &str, opts: &[(i64, char, f64)]) -> String {
 struct WordScoreState {
     node: usize,
     score: f64,
+    /// 该节点对应的已打分前缀长度（音节数），用于续打分起点。
+    len: usize,
 }
 
 #[derive(Default)]
 struct WordRankCache {
     context: String,
     epoch: u64,
-    /// 只保留当前整句长度的候选前缀（最多 `WORD_SENTENCE_CANDIDATES` 条）。
+    /// 前缀文本 -> 持久节点与累计分数；跨击键复用词库整句的前缀打分。
     prefixes: HashMap<String, WordScoreState>,
+}
+
+/// 词级整句前缀缓存开关（默认开，`NOVA_WORD_REUSE=0` 回退到每轮从根打分）。
+fn word_prefix_reuse() -> bool {
+    std::env::var("NOVA_WORD_REUSE")
+        .map(|v| v != "0")
+        .unwrap_or(true)
 }
 
 pub struct NovaGenerator {
@@ -1391,7 +1410,7 @@ impl NovaGenerator {
         let root = session.root();
 
         // 取上一次整句得分的前缀；只有同一个模型 / 同一段上文 / 同一个树纪元才有效。
-        let cached: Option<HashMap<String, WordScoreState>> = if persistent {
+        let cached: Option<HashMap<String, WordScoreState>> = if persistent && word_prefix_reuse() {
             self.word_reuse.lock().ok().and_then(|cache| {
                 (cache.context == cache_key && cache.epoch == epoch).then(|| cache.prefixes.clone())
             })
@@ -1399,18 +1418,23 @@ impl NovaGenerator {
             None
         };
         // (会话节点, pool 下标, 累计 logprob, 下一个待打分音节下标)。
+        // 缓存按「前缀文本」存，查询从最长可用前缀（L-1）向下回退，命中后从 state.len 层续打分。
         let mut beams: Vec<(usize, usize, f64, usize)> = pool
             .iter()
             .enumerate()
             .map(|(i, (text, _, _, _))| {
                 let chars: Vec<char> = text.chars().collect();
-                let prefix_text: String = chars[..chars.len().saturating_sub(1)].iter().collect();
-                match cached.as_ref().and_then(|m| m.get(&prefix_text)) {
-                    Some(state) if chars.len() >= 2 => {
-                        (state.node, i, state.score, chars.len() - 1)
+                if let Some(map) = cached.as_ref() {
+                    for k in (1..chars.len()).rev() {
+                        let prefix_text: String = chars[..k].iter().collect();
+                        if let Some(state) = map.get(&prefix_text) {
+                            if state.len == k {
+                                return (state.node, i, state.score, k);
+                            }
+                        }
                     }
-                    _ => (root, i, 0.0, 0),
                 }
+                (root, i, 0.0, 0)
             })
             .collect();
         if std::env::var_os("NOVA_DEBUG_TIMING").is_some() {
@@ -1466,15 +1490,21 @@ impl NovaGenerator {
                 beams[bi].0 = new_node;
                 beams[bi].2 += lps[k];
                 beams[bi].3 += 1;
-                if persistent && beams[bi].3 == syllables.len() {
+                if persistent && word_prefix_reuse() {
                     let text = &pool[beams[bi].1].0;
-                    next_prefixes.insert(
-                        text.clone(),
-                        WordScoreState {
-                            node: new_node,
-                            score: beams[bi].2,
-                        },
-                    );
+                    let chars: Vec<char> = text.chars().collect();
+                    let len = beams[bi].3;
+                    if len >= 1 && len <= chars.len() {
+                        let prefix_text: String = chars[..len].iter().collect();
+                        next_prefixes.insert(
+                            prefix_text,
+                            WordScoreState {
+                                node: new_node,
+                                score: beams[bi].2,
+                                len,
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -2034,8 +2064,8 @@ impl NovaGenerator {
         }
         let base = self.gpt2_prefix_tokens(context);
         let persistent = scorer.supports_persistent_nodes();
-        // 星语 run_bpe_v3: BEAM = max(4, min(beam_w, 12))。
-        // 默认不收窄（保持基线）；NOVA_BPE_BEAM_CAP=N 时把字级 beam 收到 N。
+        // 星语 run_bpe_v3: BEAM = max(4, min(beam_w, cap))，默认 cap=8。
+        // NOVA_BPE_BEAM_CAP=0 时恢复 beam_width（20）；设 12 可回到旧上限。
         let beam_width = {
             let cap = nova_bpe_beam_cap();
             if cap > 0 {
@@ -2423,8 +2453,9 @@ impl NovaScheduler {
             notify: Mutex::new(None),
         });
         let worker_inner = Arc::clone(&inner);
-        // 星语式 debounce：连续击键时不在中途每一帧都跑整句模型，等安静一小段再算最后一帧。
-        // 120ms 对打字几乎无感，却能把 24 键的排队计算压缩成一次。
+        // 仅 NOVA_STREAMING=0（非逐键增量调度）时使用的 debounce：连续击键时不在中途
+        // 每一帧都跑整句模型，等安静一小段再算最后一帧。默认 streaming 模式不走此分支，
+        // 故调 NOVA_DEBOUNCE_MS 对默认路径无影响。
         let debounce = std::env::var("NOVA_DEBOUNCE_MS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
@@ -2931,11 +2962,67 @@ mod tests {
                 .all(|b| (0.0..=1.0).contains(&b.confidence)),
             "share 必须落在 0..1"
         );
-        // 20 句同分：单个写法的 share 远低于星语 tau=0.075，应标橙并提供替换。
+        // 20 句同分：模型份额远低于星语 tau=0.075，应标橙并提供替换。
         assert!(
             top.blocks.iter().any(|b| b.uncertain),
-            "低 share 词块必须可标橙: {:?}",
+            "低模型份额词块必须可标橙: {:?}",
             top.blocks
+        );
+    }
+
+    /// 对齐星语 UI：词块与备选都显示词库词频份额（同码词相对权重），
+    /// 不再让首选块显示模型整句 softmax 份额、备选显示词库份额，导致「备选 90% 排在首选 76% 后面」。
+    #[test]
+    fn attach_nova_blocks_displays_lexicon_share_consistently() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(&root).unwrap();
+        let syllables: Vec<String> = ["cha", "kan"].iter().map(|s| s.to_string()).collect();
+        let chars: Vec<char> = "察看".chars().collect();
+        let freq = lexicon_span_shares(&lexicon, &syllables, &chars);
+        let own_share = freq.get("察看").copied().unwrap_or(0.0);
+        let alt_share = freq.get("查看").copied().unwrap_or(0.0);
+        assert!(
+            alt_share > own_share,
+            "词库词频份额应偏向「查看」: 查看={alt_share} 察看={own_share}"
+        );
+        let cases = [("察看", -0.5), ("查看", -2.0)];
+        let mut candidates: Vec<NovaCandidate> = cases
+            .iter()
+            .map(|(text, score)| NovaCandidate {
+                text: (*text).to_string(),
+                score: *score,
+                full_score: *score,
+                syllables: syllables.clone(),
+                blocks: Vec::new(),
+            })
+            .collect();
+        attach_nova_blocks(&mut candidates, &lexicon, &syllables, &load_reading_prior());
+        let block = &candidates[0].blocks[0];
+        assert_eq!(block.text, "察看");
+        assert!(
+            (block.confidence - own_share).abs() < 1e-9,
+            "首选块应显示自身词库份额 {own_share}，实际 {}",
+            block.confidence
+        );
+        assert!(
+            !block.uncertain,
+            "模型整句份额高（>tau），不应标橙: {:?}",
+            block
+        );
+        let view_alt = block
+            .alternatives
+            .iter()
+            .find(|a| a.text == "查看")
+            .expect("「查看」应作为同码备选");
+        assert!(
+            (view_alt.confidence - alt_share).abs() < 1e-9,
+            "备选「查看」应显示词库份额 {alt_share}，实际 {}",
+            view_alt.confidence
         );
     }
 

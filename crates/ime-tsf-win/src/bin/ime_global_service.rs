@@ -2816,6 +2816,11 @@ fn cancel_composition_state(st: &mut GlobalImeState) {
     {
         st.session.cancel_composition();
         st.eaten_vks = [false; 256];
+        // 与 iOS ime-ffi::reset 对齐：输入结束后把清树排到 worker 队尾，
+        // 防止 tree_lm 节点跨句累积吃满 cap，在下一句中途 truncate 导致打分失败。
+        if let Some(nova) = st.session.nova.as_ref() {
+            nova.reset_tree_async();
+        }
     }
     COMPOSITION_OWNER_PID.store(0, Ordering::Relaxed);
 }
@@ -4940,6 +4945,13 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
             }
 
             if !resp.commit_text.is_empty() {
+                // 上屏后组合已结束：异步回收 tree_lm 前缀节点（同 iOS ime-ffi::finish）。
+                // 非阻塞，不拖慢按键线程；避免跨句累积触发中途 truncate / append 失败。
+                if !st.session.is_composing() {
+                    if let Some(nova) = st.session.nova.as_ref() {
+                        nova.reset_tree_async();
+                    }
+                }
                 if caller_fullscreen {
                     resp.use_tsf_commit = true;
                 } else if !caller_elevated {
