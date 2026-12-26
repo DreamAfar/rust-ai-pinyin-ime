@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -15,6 +16,10 @@
 
 struct nova_tree_model {
     nova_lm::TreeLM lm;
+    // `TreeLM` 内部（节点表、KV 指针）没有任何锁：以前靠「同一个 worker 顺序调用」隐含串行。
+    // 现在键盘收起会从别的线程调 `nova_tree_release_context` 释放 KV，必须显式串行化，
+    // 否则可能正好撞上一次 flush（读到刚被释放的 kbuf_ → 崩溃）。
+    mutable std::recursive_mutex mtx;
     std::atomic<bool> cancel{false};
     int cap = 0;
     uint64_t epoch = 0;
@@ -121,7 +126,23 @@ int64_t nova_tree_epoch(const nova_tree_model *m) { return m ? (int64_t)m->epoch
 
 void nova_tree_reset(nova_tree_model *m) {
     if (!m) return;
+    std::lock_guard<std::recursive_mutex> guard(m->mtx);
     clear_tree(m);
+}
+
+// 释放 KV / 掩码 / 计算缓冲，保留权重（只读 mmap）。返回释放的字节数，0 表示没放
+// （本来就没建，或 hybrid 模型不支持就地裁剪——那种情况调用方应当整份卸载）。
+// 释放后第一次 append 会按原参数重建（`TreeLM::ensure_kv`），已经算过的前缀要重算一遍。
+int64_t nova_tree_release_context(nova_tree_model *m) {
+    try {
+        if (!m) return 0;
+        std::lock_guard<std::recursive_mutex> guard(m->mtx);
+        // 先清树：节点 id 会从头开始，epoch 自增让 Rust 侧的 beam 缓存与 base_nodes 一起作废。
+        clear_tree(m);
+        return (int64_t)m->lm.release_kv();
+    } catch (...) {
+        return 0;
+    }
 }
 
 int32_t nova_tree_vocab_size(const nova_tree_model *m) { return m ? m->lm.vocab_size() : 0; }
@@ -153,6 +174,7 @@ nova_tree_session *nova_tree_begin(nova_tree_model *m, const int32_t *base_token
             write_err(err, err_cap, "bad arguments");
             return nullptr;
         }
+        std::lock_guard<std::recursive_mutex> guard(m->mtx);
         std::string key;
         key.reserve((size_t)n_base * sizeof(int32_t));
         for (int i = 0; i < n_base; ++i) {
@@ -214,6 +236,7 @@ int32_t nova_tree_append(nova_tree_session *s, const int32_t *parents, const int
     try {
         if (!s || n < 0 || (n > 0 && (!parents || !tokens || !out_nodes))) return -1;
         if (s->model->cancel.load(std::memory_order_relaxed)) return NOVA_TREE_ABORTED;
+        std::lock_guard<std::recursive_mutex> guard(s->model->mtx);
         for (int i = 0; i < n; ++i) {
             int parent = parents[i];
             if (parent < -1 || parent >= s->model->lm.size()) return -1;
@@ -234,6 +257,7 @@ int32_t nova_tree_logprob(nova_tree_session *s, int32_t node, const int32_t *tar
         if (!s || node < 0 || node >= s->model->lm.size() || n_targets < 0 ||
             (n_targets > 0 && (!targets || !out)))
             return -1;
+        std::lock_guard<std::recursive_mutex> guard(s->model->mtx);
         for (int i = 0; i < n_targets; ++i)
             out[i] = (double)s->model->lm.logp(node, targets[i]);
         return 0;

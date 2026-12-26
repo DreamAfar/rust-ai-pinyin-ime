@@ -23,19 +23,27 @@ $Def = Join-Path $ShimDir "nova_tree_shim.def"
 if (-not (Test-Path $Source)) { throw "Missing shim source: $Source" }
 if (-not (Test-Path $Def)) { throw "Missing exports file: $Def" }
 
-if ([string]::IsNullOrWhiteSpace($NovaLmDir)) {
-    $NovaLmDir = $env:NOVA_LM_DIR
-}
-if ([string]::IsNullOrWhiteSpace($NovaLmDir)) {
-    $depsNovaLm = Join-Path $RootDir "deps\nova-lm"
-    if (Test-Path (Join-Path $depsNovaLm "tree_lm.h")) {
-        $NovaLmDir = $depsNovaLm
-    } else {
-        $NovaLmDir = Join-Path (Split-Path -Parent $RootDir) "nova-macos\nova-lm"
+# tree_lm.h 以仓库内 `shim/vendor/tree_lm.h` 为准（与 iOS 的 HEADER_SEARCH_PATHS 同一份）：
+# 它自包含、只依赖 ggml 头，这样 PC 打包不再依赖仓库外的 nova-macos/nova-lm 检出，
+# 也不会出现「iOS 编 A 版本、PC 编 B 版本」的垫片行为不一致。
+$VendorDir = Join-Path $ShimDir "vendor"
+$useVendoredHeader = Test-Path (Join-Path $VendorDir "tree_lm.h")
+
+if (-not $useVendoredHeader) {
+    if ([string]::IsNullOrWhiteSpace($NovaLmDir)) {
+        $NovaLmDir = $env:NOVA_LM_DIR
     }
-}
-if (-not (Test-Path (Join-Path $NovaLmDir "tree_lm.h"))) {
-    throw "tree_lm.h not found in $NovaLmDir. Set -NovaLmDir or NOVA_LM_DIR."
+    if ([string]::IsNullOrWhiteSpace($NovaLmDir)) {
+        $depsNovaLm = Join-Path $RootDir "deps\nova-lm"
+        if (Test-Path (Join-Path $depsNovaLm "tree_lm.h")) {
+            $NovaLmDir = $depsNovaLm
+        } else {
+            $NovaLmDir = Join-Path (Split-Path -Parent $RootDir) "nova-macos\nova-lm"
+        }
+    }
+    if (-not (Test-Path (Join-Path $NovaLmDir "tree_lm.h"))) {
+        throw "tree_lm.h not found in $NovaLmDir. Set -NovaLmDir or NOVA_LM_DIR."
+    }
 }
 
 if ([string]::IsNullOrWhiteSpace($GgmlIncludeDir) -and -not [string]::IsNullOrWhiteSpace($env:GGML_INCLUDE_DIR)) {
@@ -67,7 +75,7 @@ if ([string]::IsNullOrWhiteSpace($GgmlLibDir)) {
         $GgmlLibDir = Join-Path (Split-Path -Parent $RootDir) "ggml\build\src"
     }
 }
-Write-Host "tree_lm deps: nova-lm=$NovaLmDir | ggml.include=$GgmlIncludeDir | ggml.lib=$GgmlLibDir"
+Write-Host "tree_lm deps: header=$(if ($useVendoredHeader) { $VendorDir } else { $NovaLmDir }) | ggml.include=$GgmlIncludeDir | ggml.lib=$GgmlLibDir"
 if (-not (Test-Path (Join-Path $GgmlIncludeDir "gguf.h"))) {
     throw "gguf.h not found in $GgmlIncludeDir. Set -GgmlIncludeDir / GGML_INCLUDE_DIR."
 }
@@ -114,7 +122,7 @@ try {
     $ErrorActionPreference = "Continue"
     try {
         & $cl "/nologo" "/utf-8" "/std:c++17" "/O2" "/EHsc" "/MD" "/DNOEMINMAX" "/DNOMINMAX" "/D_USE_MATH_DEFINES" `
-            "/I$ShimDir" "/I$NovaLmDir" "/I$GgmlIncludeDir" $Source `
+            "/I$ShimDir" $(if ($useVendoredHeader) { "/I$VendorDir" } else { "/I$NovaLmDir" }) "/I$GgmlIncludeDir" $Source `
             "/Fo:$obj" "/LD" "/Fe:$dll" `
             (Join-Path $GgmlLibDir "ggml.lib") `
             (Join-Path $GgmlLibDir "ggml-base.lib") `

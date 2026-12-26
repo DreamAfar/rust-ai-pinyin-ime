@@ -4,6 +4,7 @@ EXPORTS
     nova_tree_load
     nova_tree_free
     nova_tree_reset
+    nova_tree_release_context
     nova_tree_epoch
     nova_tree_vocab_size
     nova_tree_head_dim

@@ -99,7 +99,8 @@ enum ModelCatalog {
 /// Rust 层 `ime_engine_load_nova` / `ime_engine_load_llm` 已保证互斥卸载。
 ///
 /// 自签 / 无 App Group 键盘共享权限时，模型和 charmap 直接内置进键盘 bundle：
-/// `bundleURL` 只依赖 `Bundle.main`，不需要 App Group（见 `resolvedModelURL`）。
+/// `bundleURL` 会在「当前进程 → 同 App 的 `PlugIns/*.appex` → 上层 `.app`」里找，
+/// 不依赖 App Group（见 `resolvedModelURL`），App 设置页因此也能正确判断「已内置」。
 struct NovaModel {
     let id: String
     let title: String
@@ -112,21 +113,68 @@ struct NovaModel {
     let minimumAvailableMiB: Int
     let note: String
 
-    /// 内置资源在键盘 bundle 中的 URL（自签场景唯一可靠来源）。
+    /// 可能装着内置资源的 bundle：当前进程 → 同 App 里的键盘扩展 → 上层 App。
+    ///
+    /// Nova 的 gguf 只打进 `AIPinyinKeyboard.appex`（`project.yml` 的 AIPinyinKeyboard sources），
+    /// 所以「App 设置页」和「键盘扩展」两个进程里 `Bundle.main` 都只看到自己那一份：
+    /// 设置页看 App 的 Resource（没有 gguf，于是永远显示「未内置」并把模型行置灰），
+    /// 键盘扩展看 appex 的 Resource（有）。按目录把兄弟 bundle 都找一遍，两个进程才都判断得对。
+    /// 做法与 `AuxBridgeLoader.loadFrameworkIfNeeded` 的多路径探测一致。
+    private static let searchableBundles: [Bundle] = {
+        var bundles: [Bundle] = [Bundle.main]
+        let mainURL = Bundle.main.bundleURL
+        // App 进程：.app/PlugIns/*.appex；扩展进程：.appex，其容器 .app 在上两层，
+        // 扩展自己的 PlugIns 不存在（列目录失败即跳过）
+        let roots = [
+            Bundle.main.builtInPlugInsURL,
+            mainURL.appendingPathComponent("PlugIns", isDirectory: true),
+            mainURL.deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("PlugIns", isDirectory: true),
+        ].compactMap { $0 }
+        for root in roots {
+            guard let items = try? FileManager.default.contentsOfDirectory(
+                at: root, includingPropertiesForKeys: nil) else { continue }
+            for item in items where item.pathExtension == "appex" {
+                guard let bundle = Bundle(url: item),
+                      !bundles.contains(where: { $0.bundleURL == bundle.bundleURL }) else { continue }
+                bundles.append(bundle)
+            }
+        }
+        return bundles
+    }()
+
+    /// 内置资源的 URL：按 `searchableBundles` 顺序找，只认真的在磁盘上的文件。
     func bundleURL(for fileName: String) -> URL? {
-        Bundle.main.url(forResource: fileName, withExtension: nil)
-            ?? Bundle.main.resourceURL?.appendingPathComponent(fileName)
+        let fm = FileManager.default
+        for bundle in Self.searchableBundles {
+            if let url = bundle.url(forResource: fileName, withExtension: nil),
+               fm.fileExists(atPath: url.path) {
+                return url
+            }
+            if let resources = bundle.resourceURL {
+                let direct = resources.appendingPathComponent(fileName)
+                if fm.fileExists(atPath: direct.path) { return direct }
+            }
+        }
+        return nil
     }
 
-    /// 优先用键盘 bundle 内置文件；没有则从 App Group 下载目录取（有共享权限时）。
+    /// 优先用内置文件（键盘 bundle / 上层的 App bundle）；没有则从 App Group 下载目录取（有共享权限时）。
     func resolvedModelURL() -> URL? {
-        bundleURL(for: modelFileName)
-            ?? AppGroup.modelsDirectory?.appendingPathComponent(modelFileName)
+        bundleURL(for: modelFileName) ?? existingInGroup(groupFileURL(for: modelFileName))
     }
 
     func resolvedCharmapURL() -> URL? {
-        bundleURL(for: charmapFileName)
-            ?? AppGroup.modelsDirectory?.appendingPathComponent(charmapFileName)
+        bundleURL(for: charmapFileName) ?? existingInGroup(groupFileURL(for: charmapFileName))
+    }
+
+    private func existingInGroup(_ url: URL?) -> URL? {
+        guard let url, FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return url
+    }
+
+    private func groupFileURL(for fileName: String) -> URL? {
+        AppGroup.modelsDirectory?.appendingPathComponent(fileName)
     }
 
     var isReady: Bool {

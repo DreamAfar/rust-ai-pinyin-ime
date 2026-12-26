@@ -232,7 +232,8 @@ impl NovaBackendKind {
 struct NovaScorerHandle {
     backend: Arc<dyn NovaScorer>,
     kind: NovaBackendKind,
-    /// 后端专属的资源释放。llama.cpp 捕获原 scorer 调 `release_context()`；tree_lm 为空。
+    /// 后端专属的资源释放。llama.cpp 捕获原 scorer 调 `release_context()`；
+    /// tree_lm 调 `nova_tree_release_context`（放 KV / 掩码 / 计算缓冲，权重仍 mmap）。
     release: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -1177,6 +1178,8 @@ impl ImeEngine {
     /// 下次加载会复用，不会无限增长。权重本身是只读 mmap，从来不计入 phys_footprint
     pub fn unload_llm(&self) {
         let Some(detached) = self.detach_llm() else {
+            // 本引擎没装模型：仍然可能有一份上一个控制器留下的进程缓存，顺手清掉
+            release_orphan_shared_caches();
             return;
         };
         let last_active = ACTIVE_LLM_ENGINES.load(Ordering::Acquire) == 0;
@@ -1279,11 +1282,20 @@ impl ImeEngine {
                         scorer.has_ent(),
                         scorer.has_seg()
                     );
-                    let scorer: Arc<dyn NovaScorer> = Arc::new(scorer);
+                    let tree = Arc::new(scorer);
+                    let release_tree = Arc::clone(&tree);
+                    let scorer: Arc<dyn NovaScorer> = Arc::clone(&tree) as Arc<dyn NovaScorer>;
                     return Ok(Arc::new(NovaScorerHandle {
                         backend: Arc::clone(&scorer),
                         kind: NovaBackendKind::Tree,
-                        release: Arc::new(|| {}),
+                        // tree_lm 现在支持「只放 KV、保权重」：键盘收起时能把十几到几十 MB
+                        // 立刻还给系统，下次打分在 shim 里按原参数重建，不必重读 GGUF。
+                        release: Arc::new(move || {
+                            let freed = release_tree.release_context();
+                            if freed > 0 {
+                                eprintln!("[nova] tree_lm context released {} KiB", freed / 1024);
+                            }
+                        }),
                     }));
                 }
                 Err(e) => {
@@ -1438,14 +1450,17 @@ impl ImeEngine {
     /// 把 Nova 从调度器里摘掉（在途 beam 被取消），返回这里留着的引用供调用方在锁外释放。
     fn detach_nova(&self) -> Option<Arc<NovaScorerHandle>> {
         let mut session = self.session();
+        // 先清标志、再动调度器（与 `detach_llm` 同一顺序，`llm_backend_active()` 读的就是这个标志）
         self.nova_loaded.store(false, Ordering::Release);
-        // 与 load_nova 对称：卸载后会话不再是 NovaGpt2 模式，避免遗留标志影响后续规则候选。
-        session.local_model_mode = LocalModelMode::Off;
-        self.sync_llm_switch(&mut session);
         let detached = lock_ignoring_poison(&self.nova).take();
         if detached.is_some() {
+            // 与 load_nova 对称：卸载后会话不再是 NovaGpt2 模式，避免遗留标志影响后续规则候选。
+            // 只有真的摘掉了 Nova 才动这个标志——本引擎没装 Nova 时（.local 模式下 Qwen 打分器在跑）
+            // 把它置 Off 会静默停用那份本地模型：键盘收起时 Swift 侧现在一律调卸载，必须区分这两种情况。
+            session.local_model_mode = LocalModelMode::Off;
             ACTIVE_LLM_ENGINES.fetch_sub(1, Ordering::AcqRel);
         }
+        self.sync_llm_switch(&mut session);
         session.set_nova_generator(None);
         detached
     }
@@ -1453,6 +1468,9 @@ impl ImeEngine {
     /// 卸载 Nova（在途 beam 被取消），并在最后一个活跃引擎放手时清空共享缓存、归还堆页。
     pub fn unload_nova(&self) {
         let Some(detached) = self.detach_nova() else {
+            // 本引擎没装 Nova：进程缓存可能是上一个控制器留下的（键盘收起时 Swift 侧一律调卸载，
+            // 就是为了能走到这里），没有活跃引擎时一并清掉，别让权重和前缀树 KV 常驻。
+            release_orphan_shared_caches();
             return;
         };
         let last_active = ACTIVE_LLM_ENGINES.load(Ordering::Acquire) == 0;
@@ -1620,6 +1638,28 @@ fn release_allocator_pressure() {
             let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
         }
     }
+}
+
+/// 本引擎身上没有模型时 `unload_llm` / `unload_nova` 会提前返回；但进程级缓存可能是上一个
+/// （已被销毁的）控制器留下的。`ACTIVE_LLM_ENGINES == 0` 说明此刻没有任何引擎还持有它
+/// （计数器只在引擎真正装上后端时加、摘下后减），可以安全清掉；否则键盘收起后这份后端
+/// ——尤其是 tree_lm 的权重与前缀树 KV，十几到几十 MB——会一直挂在键盘扩展进程里，
+/// 下次呼出量到的可用内存就少一大截，Nova 加载门槛（Lite 20MiB / 12 层 32MiB）因此过不去。
+fn release_orphan_shared_caches() {
+    if ACTIVE_LLM_ENGINES.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let llm = lock_ignoring_poison(&SHARED_LLM).take();
+    let nova = lock_ignoring_poison(&SHARED_NOVA).take();
+    if let Some(cached) = llm {
+        cached.scorer.cancel();
+        drop(cached);
+    }
+    if let Some(cached) = nova {
+        cached.scorer.cancel();
+        drop(cached);
+    }
+    release_allocator_pressure();
 }
 
 /// 立即清理空闲缓存并向系统归还空闲堆页：

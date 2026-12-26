@@ -84,6 +84,11 @@ final class LocalModelCoordinator {
     /// - 挂起期间常驻内存只剩模型本体（真机实测 Qwen2.5 模型本体仅占约 10 MiB）；
     /// - 即使约 1 秒后系统销毁了该控制器，Rust 层 `SHARED_LLM` 仍保留模型本体，下次呼出新控制器几毫秒内即可直接复用；
     /// - 真正卸载整个模型只在系统内存警告 / 内存压力、关闭本地模型或更换模型时发生。
+    ///
+    /// llama.cpp 与 tree_lm（Nova）现在都能被 `trim` 裁：`nova_tree_release_context` 会放掉
+    /// KV / 掩码 / 计算缓冲、保留权重 mmap（见 `crates/ime-llm/tests/tree_release.rs`）。
+    /// Nova 的整份卸载仍走 `AIController.keyboardWillHide → unloadNovaModel()`，Rust 在
+    /// 「没有活跃引擎」时清 `SHARED_NOVA`（含上一个控制器留下的孤儿缓存）。
     func controllerDidDisappear(_ id: ObjectIdentifier) {
         guard visibleControllers.remove(id) != nil, visibleControllers.isEmpty else { return }
         let trim = trimContext

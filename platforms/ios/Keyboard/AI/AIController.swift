@@ -622,10 +622,14 @@ final class AIController {
         deferredLocalLoadWorkItem?.cancel()
         deferredLocalLoadWorkItem = nil
         chooser.cancel()
-        if let engine, engine.isNovaLoaded {
-            // 键盘收起时释放 Nova 的 KV / 计算缓冲（模型权重仍 mmap 保留，进程级缓存复用）。
-            engine.unloadNovaModel()
-        }
+        // 键盘收起时整份卸载 Nova：Rust 在「没有活跃引擎」时连 `SHARED_NOVA` 一起清掉
+        // （tree_lm 的权重 mmap、前缀树与 KV 都会放手），这是拿回内存最直接的一步；
+        // 想让下次呼出更快，可改成只 `trim` 掉 KV（见 `LocalModelLoader.controllerDidDisappear`）。
+        // 不再用 `engine.isNovaLoaded` 挡着：Swift 与 Rust 的状态可能已经不同步（加载失败的残帧、
+        // 引擎被换过、上一次显示期里模型被 Jetsam 收走），那种情况下模型其实还挂在进程级
+        // `SHARED_NOVA` 里，只有让引擎真的走一遍卸载，Rust 才能在「没有活跃引擎」时把它清掉。
+        // 同进程还有可见键盘时，Rust 侧 `ACTIVE_LLM_ENGINES != 0`，不会动别人的模型。
+        engine?.unloadNovaModel()
         loadedNovaModelID = nil
         attemptedNovaModelID = nil
         novaFallbackFromID = nil
@@ -681,7 +685,12 @@ final class AIController {
     }
 
     /// 空格键左上角角标：当前实际在用的模型短名（Qwen / GPT-2 / Lite）。
-    /// AI 关闭、模型未加载成功时不显示；Apple 端侧模型不属于这三个，只有它回退到本地模型时才显示 Qwen。
+    /// AI 关闭时不显示；Apple 端侧模型不属于这三个，只有它回退到本地模型时才显示 Qwen。
+    ///
+    /// Nova 模式下**没加载成功也要显示**：以前只有 `novaState == .loaded` 才画角标，
+    /// 模型没起来时左上角一片空白，和「AI 没开」看起来完全一样，只能去翻 2 秒就消失的状态行。
+    /// 现在失败态显示 `Lite⚠内存` / `Lite⚠加载` / `Lite⚠缺文件`，加载中显示 `Lite…`，
+    /// 一眼就能看出是哪种原因（完整原因仍看状态行与 trace.log）。
     var activeModelBadge: String? {
         switch settings.aiMode {
         case .off:
@@ -699,13 +708,25 @@ final class AIController {
         case .nova:
             // Swift 的 novaState 只是调度状态；空格角标必须反映 Rust 侧真的驻留了模型。
             // 之前后端已被卸掉（内存 30MiB 那种情况）角标仍写 GPT-2，误导排查。
-            guard novaState == .loaded, let engine, engine.isNovaLoaded else { return nil }
-            let id = loadedNovaModelID ?? attemptedNovaModelID
-            let base = NovaModel.find(id)?.badgeShortName
-                ?? NovaModel.resolved(preferenceID: settings.novaModelID).badgeShortName
-            // 空格角标必须短，但要一眼看出是不是降级以及卡在哪条后端路径。
-            guard let mark = novaFallbackMark else { return base }
-            return base + "⚠" + mark
+            if novaState == .loaded, let engine, engine.isNovaLoaded {
+                let id = loadedNovaModelID ?? attemptedNovaModelID
+                let base = NovaModel.find(id)?.badgeShortName
+                    ?? NovaModel.resolved(preferenceID: settings.novaModelID).badgeShortName
+                // 空格角标必须短，但要一眼看出是不是降级以及卡在哪条后端路径。
+                guard let mark = novaFallbackMark else { return base }
+                return base + "⚠" + mark
+            }
+            let name = (NovaModel.find(attemptedNovaModelID)
+                ?? NovaModel.resolved(preferenceID: settings.novaModelID)).badgeShortName
+            switch novaState {
+            case .loading: return name + "…"
+            case .failed: return name + "⚠加载"
+            case .skippedLowMemory: return name + "⚠内存"
+            case .missing: return name + "⚠缺文件"
+            // Swift 记着已加载、引擎里却没有模型：后端被内存警告或 Jetsam 收走了
+            case .loaded: return name + "⚠掉线"
+            case .idle: return novaRetryNotBefore != nil ? name + "⚠恢复中" : nil
+            }
         }
     }
 

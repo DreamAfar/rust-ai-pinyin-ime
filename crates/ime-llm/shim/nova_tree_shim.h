@@ -24,7 +24,7 @@ extern "C" {
 #define NOVA_TREE_API
 #endif
 
-#define NOVA_TREE_ABI_VERSION 3
+#define NOVA_TREE_ABI_VERSION 4
 
 typedef struct nova_tree_model nova_tree_model;
 typedef struct nova_tree_session nova_tree_session;
@@ -40,6 +40,14 @@ NOVA_TREE_API nova_tree_model *nova_tree_load(const char *model_path, int32_t th
 NOVA_TREE_API void nova_tree_free(nova_tree_model *m);
 // Clear all cached prefix nodes. Call once at the start of one whole-sentence generation.
 NOVA_TREE_API void nova_tree_reset(nova_tree_model *m);
+
+// Release the KV / mask / compute buffers but keep the weights (read-only mmap), so a keyboard
+// that is being dismissed can hand the anonymous memory back without re-reading the GGUF.
+// Also clears the prefix tree and bumps the epoch (cached node handles become invalid).
+// Returns the number of bytes freed; 0 means nothing was released (already released, or a hybrid
+// model — those must be unloaded as a whole). The next append rebuilds the buffers and recomputes
+// the prefix from the root. Safe to call from another thread than the one scoring.
+NOVA_TREE_API int64_t nova_tree_release_context(nova_tree_model *m);
 
 // Model info.
 // Incremented whenever the prefix tree is truncated; cached node handles are invalid after it changes.

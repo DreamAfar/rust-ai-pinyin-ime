@@ -16,7 +16,7 @@ use std::ffi::{c_char, c_double, c_void, CString};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-const ABI_VERSION: i32 = 3;
+const ABI_VERSION: i32 = 4;
 const NOVA_TREE_ABORTED: i32 = -8;
 
 type FnAbi = unsafe extern "C" fn() -> i32;
@@ -30,6 +30,7 @@ type FnLoad = unsafe extern "C" fn(
 ) -> *mut c_void;
 type FnFree = unsafe extern "C" fn(*mut c_void);
 type FnReset = unsafe extern "C" fn(*mut c_void);
+type FnReleaseContext = unsafe extern "C" fn(*mut c_void) -> i64;
 type FnEpoch = unsafe extern "C" fn(*const c_void) -> i64;
 type FnInfo = unsafe extern "C" fn(*const c_void) -> i32;
 type FnToken = unsafe extern "C" fn(*const c_void, i32, *mut c_char, i32) -> i32;
@@ -49,6 +50,7 @@ struct TreeApi {
     load: FnLoad,
     free: FnFree,
     reset: FnReset,
+    release_context: FnReleaseContext,
     epoch: FnEpoch,
     vocab_size: FnInfo,
     has_ent: FnInfo,
@@ -155,6 +157,7 @@ fn build_api<S: SymSource + ?Sized>(src: &S, lib: Option<Library>) -> Result<Tre
             load: src.get(b"nova_tree_load\0")?,
             free: src.get(b"nova_tree_free\0")?,
             reset: src.get(b"nova_tree_reset\0")?,
+            release_context: src.get(b"nova_tree_release_context\0")?,
             epoch: src.get(b"nova_tree_epoch\0")?,
             vocab_size: src.get(b"nova_tree_vocab_size\0")?,
             has_ent: src.get(b"nova_tree_has_ent\0")?,
@@ -380,6 +383,16 @@ impl NovaTreeScorer {
     /// 词表大小（beam 里把汉字 UTF-8 映射到 token id 时用）。
     pub fn vocab_size(&self) -> usize {
         unsafe { (self.model.api.vocab_size)(self.model.ptr).max(0) as usize }
+    }
+
+    /// 放掉 KV / 掩码 / 计算缓冲（十几到几十 MB），权重保持只读 mmap 不动，返回释放的字节数。
+    /// 0 表示没放（本来就没建，或 hybrid 模型不支持就地裁剪，需要整份卸载）。
+    ///
+    /// 键盘收起时用：不必重读一遍 GGUF（几百毫秒），下次打分在 shim 里按原参数重建缓冲、
+    /// 从 root 重算一遍前缀。shim 内部有锁，可以从打分线程之外的线程调用。
+    pub fn release_context(&self) -> u64 {
+        let freed = unsafe { (self.model.api.release_context)(self.model.ptr) };
+        freed.max(0) as u64
     }
 
     pub fn token_id(&self, token: &str) -> Option<i32> {

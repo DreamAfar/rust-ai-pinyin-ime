@@ -548,6 +548,18 @@ class TreeLM {
 
     cap_ = cap;
     hybrid_cap_ = is_hybrid_ ? std::min(std::min(cap_, npos_), 512) : 0;
+    if (!init_kv()) return false;
+    meta_.resize(ggml_tensor_overhead() * (4096 + (size_t)L_ * 256) + ggml_graph_overhead_custom(8192, false));
+    row_.resize(D_);
+    raw_row_.resize(score_out_->nb[1]);
+    ebuf_.resize(V_);
+    return true;
+  }
+
+  // KV 缓存、注意力掩码与计算图缓冲——权重之外的那部分匿名内存。
+  // load() 建一次；release_kv() 之后由 ensure_kv() 按需重建（形状只取决于模块参数与 cap）。
+  // 返回值：失败时 false（load 里直接失败退出）。
+  bool init_kv() {
     const int kv_cells = is_hybrid_ ? hybrid_cap_ : cap_;
     tv_.reserve(kv_cells);
     pv_.reserve(kv_cells);
@@ -572,7 +584,11 @@ class TreeLM {
       }
     }
     kbuf_ = ggml_backend_alloc_ctx_tensors(kctx_, be_);
-    if (!kbuf_) return false;
+    if (!kbuf_) {
+      ggml_free(kctx_);
+      kctx_ = nullptr;
+      return false;
+    }
     kv_bytes_ = ggml_backend_buffer_get_size(kbuf_);
     if (is_hybrid_) {
       for (int s = 0; s < 2; ++s) {
@@ -586,11 +602,43 @@ class TreeLM {
       }
     }
     galloc_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be_));
-    meta_.resize(ggml_tensor_overhead() * (4096 + (size_t)L_ * 256) + ggml_graph_overhead_custom(8192, false));
-    row_.resize(D_);
-    raw_row_.resize(score_out_->nb[1]);
-    ebuf_.resize(V_);
     return true;
+  }
+
+  // 放掉 KV / 掩码 / 计算缓冲与已算好的节点，权重（只读 mmap）不动。返回释放的字节数（0 = 没放）。
+  // 用途：输入法收起键盘要立刻把十几到几十 MB 交还给系统，而重读一遍 GGUF 要几百毫秒；
+  // 下次 add/flush 时按 init_kv() 原样重建，代价是那一次要重新算前缀。
+  // hybrid（SSM）模型的递归状态与 KV 耦合更紧，不在这里放，仍走整份卸载。
+  size_t release_kv() {
+    if (is_hybrid_ || !kbuf_) return 0;
+    const size_t freed = kv_bytes_;
+    truncate(0);  // 节点作废：KV 里存的东西不再有效
+    lg_cache_.clear();
+    lg_cache_.shrink_to_fit();
+    ggml_backend_buffer_free(kbuf_);
+    kbuf_ = nullptr;
+    ggml_free(kctx_);
+    kctx_ = nullptr;
+    kc_.clear();
+    vc_.clear();
+    if (galloc_) {
+      ggml_gallocr_free(galloc_);
+      galloc_ = nullptr;
+    }
+    std::vector<int32_t>().swap(tv_);
+    std::vector<int32_t>().swap(pv_);
+    std::vector<ggml_fp16_t>().swap(mh_);
+    kv_bytes_ = 0;
+    done_ = 0;
+    return freed;
+  }
+
+  bool kv_released() const { return !is_hybrid_ && kbuf_ == nullptr; }
+
+  // flush 开头调用：正常路径下 kbuf_ 已在，无开销。
+  bool ensure_kv() {
+    if (is_hybrid_) return true;
+    return kbuf_ != nullptr || init_kv();
   }
 
   const std::string &arch() const { return arch_; }
@@ -841,6 +889,8 @@ class TreeLM {
     if (is_hybrid_) return;
     int c0 = done_, n = (int)nodes_.size() - c0, nkv = (int)nodes_.size();
     if (n <= 0) return;
+    // KV 被 release_kv() 放过（输入法收起键盘时）：按原参数重建后从头算，代价只是这一次前缀。
+    if (!ensure_kv()) return;
     ggml_init_params cp{meta_.size(), meta_.data(), true};
     ggml_context *ctx = ggml_init(cp);
     ggml_cgraph *gf = ggml_new_graph_custom(ctx, 8192, false);
