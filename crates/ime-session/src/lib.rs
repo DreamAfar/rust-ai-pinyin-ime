@@ -10485,6 +10485,78 @@ mod tests {
         );
     }
 
+    /// 小鹤双拼下英文用户词参与中英混输：英文词边界不因双拼 2 键滑动音节被误判为切音节，
+    /// 大写英文词（Shift 上档）只遮住英文词本身，后面的拼音照常出中文。
+    #[test]
+    fn manual_english_words_mixed_with_xiaohe_and_uppercase() {
+        let mut s = session_with(ShuangpinScheme::Xiaohe);
+        s.candidate_mode = CandidateMode::Sentence;
+        assert!(s.core.add_user_word("keepassxc", "KeePassXC"));
+        assert!(s.core.add_user_word("keepass", "KeePass"));
+        assert!(s.core.add_user_word("github", "GitHub"));
+
+        let cases = [
+            ("keepassxcdeuujuku", "KeePassXC", "的数据库"),
+            ("keepassderrjm", "KeePass", "的软件"),
+            ("Githubderrjm", "GitHub", "的软件"),
+        ];
+        for (code, english, chinese) in cases {
+            s.process_key(VirtualKey::Escape);
+            type_keys(&mut s, code);
+            let vm = s.build_view_model();
+            let top = vm
+                .visible_candidates
+                .first()
+                .map(|c| c.text.clone())
+                .unwrap_or_default();
+            assert!(
+                top.contains(english) && top.ends_with(chinese),
+                "{code} 首选应含 {english} + {chinese}，实际={top:?}，候选={:?}",
+                vm.visible_candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+            );
+            let block_texts: Vec<&str> = vm
+                .candidate_blocks
+                .first()
+                .map(|blocks| blocks.iter().map(|b| b.text.as_str()).collect())
+                .unwrap_or_default();
+            let block_joined: String = block_texts.concat();
+            assert!(
+                block_texts.first() == Some(&english)
+                    && block_joined == format!("{english}{chinese}"),
+                "{code} 词块应为 {english} + {chinese}，实际={block_texts:?}"
+            );
+        }
+
+        // 不添加手动词时，内置英文词 github 同样只遮住英文词本身，后面照常出中文
+        let mut plain = session_with(ShuangpinScheme::Xiaohe);
+        plain.candidate_mode = CandidateMode::Sentence;
+        type_keys(&mut plain, "Githubderrjm");
+        let plain_top = plain
+            .current_candidates
+            .first()
+            .map(|c| c.text.clone())
+            .unwrap_or_default();
+        assert!(
+            plain_top.to_ascii_lowercase().contains("github") && plain_top.ends_with("的软件"),
+            "内置 github 大写混输应出 github + 的软件，实际={plain_top:?}"
+        );
+
+        // 全拼同样：大写英文词后接中文拼音不被整段吞成裸英文
+        let mut full = session_with(ShuangpinScheme::None);
+        full.candidate_mode = CandidateMode::Sentence;
+        assert!(full.core.add_user_word("github", "GitHub"));
+        type_keys(&mut full, "Githubderuanjian");
+        let top = full
+            .current_candidates
+            .first()
+            .map(|c| c.text.clone())
+            .unwrap_or_default();
+        assert!(
+            top.contains("GitHub") && top.ends_with("的软件"),
+            "全拼 Githubderuanjian 应出 GitHub + 的软件，实际={top:?}"
+        );
+    }
+
 
 
 

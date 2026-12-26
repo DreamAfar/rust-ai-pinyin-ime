@@ -600,8 +600,7 @@ impl ImeCoreEngine {
         let raw_slice = &input[start_pos..end_clamped];
         // 大写开启的英文 token 区间（如 `A`、`KeePass`）不补中文同音单字与拆短前缀单字，
         // 否则 `A` 会带出「啊/阿」、`KeePass` 的 `ee` 会带出「呃」等中文候选。
-        let in_uppercase_english =
-            crate::lattice::range_in_uppercase_english(input, start_pos, end_clamped);
+        let in_uppercase_english = lattice.range_in_uppercase_english(start_pos, end_clamped);
         let is_t9_single_key_tap = is_t9
             && end_clamped == start_pos + 1
             && raw_slice.len() == 1

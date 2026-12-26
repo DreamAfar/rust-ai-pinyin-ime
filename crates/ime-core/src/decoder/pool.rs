@@ -1006,11 +1006,7 @@ pub(super) fn append_prefix_and_fallback_candidates(
             && syl_end <= n
             // 大写开启的英文 token（`A`、`KeePass`）不补中文同音单字/拆前缀单字，
             // 否则大写输入会混进「啊/阿」等中文候选。
-            && !crate::lattice::range_in_uppercase_english(
-                &lattice.input,
-                unpinned_start,
-                syl_end,
-            )
+            && !lattice.range_in_uppercase_english(unpinned_start, syl_end)
         {
             let lower_syl = lattice.input[unpinned_start..syl_end].to_ascii_lowercase();
             let canon_syl = crate::pinyin::canonical_syllable(&lower_syl);
@@ -1511,7 +1507,6 @@ pub(super) fn append_prefix_and_fallback_candidates(
     // 双拼模式不延后整词：双拼整词按键数少（如小鹤 `bwzj` = 被赞），把完整整词压到首音节单字后面
     // 会让 2 键前缀单字（被/备/北…）反超覆盖整串的整词，违背「整串整词优先于前缀单字」。
     let deferred_beam_full: Vec<Candidate> = if has_full_pinyin_at_start
-        && lattice.shuangpin == crate::pinyin::ShuangpinScheme::None
         && !has_strict_prefix_words
         && !char_edges.is_empty()
         && candidates.len() > 3

@@ -64,46 +64,124 @@ fn range_cuts_syllable(spans_at: &[Vec<&SyllableSpan>], start: usize, end: usize
     })
 }
 
-/// 大写字母开启的连续 ASCII 字母数字 token 掩码：中文拼音编码全小写，落在这些
-/// token 内的区间不再参与中文拼音解码/同音字补齐（`KeePass` 不拆出「呃/啊」，
-/// `A` 只出英文）；大写之前的小写前缀（`wozaiyongRust` 的 `wozaiyong`）不受影响。
-pub(crate) fn uppercase_english_mask(input: &str) -> Vec<bool> {
+/// 后缀 `[start, n)` 是否能完整切成中文拼音音节（双拼为 2 键音节对；全拼为合法音节）。
+/// 用于判断大写开头的英文词在哪里结束：只有后面还能完整拼出中文时，才把英文词截到
+/// 词典/手动词条边界，否则整段大写 token 都按英文处理（`KeePass` 不拆出 `ee`/`ass`）。
+fn suffix_fully_coverable(
+    raw_spans_at: &[Vec<&SyllableSpan>],
+    n: usize,
+    start: usize,
+) -> bool {
+    if start >= n {
+        return true;
+    }
+    let mut reachable = vec![false; n + 1];
+    reachable[start] = true;
+    for pos in start..n {
+        if !reachable[pos] {
+            continue;
+        }
+        for sp in &raw_spans_at[pos] {
+            if !sp.is_abbrev && sp.origin != SpanOrigin::AdjacentInvalid && sp.end <= n {
+                reachable[sp.end] = true;
+            }
+        }
+    }
+    reachable[n]
+}
+
+/// 大写字母开启的英文 token 掩码：中文拼音编码全小写，落在这些 token 内的区间不再参与
+/// 中文拼音解码/同音字补齐（`KeePass` 不拆出「呃/啊」，`A` 只出英文）；大写之前的小写前缀
+/// （`wozaiyongRust` 的 `wozaiyong`）不受影响。
+///
+/// token 的结束位置优先取「手动词条 / 内置英文词」边界，且要求其后缀还能完整切成中文拼音，
+/// 这样 `Githubderrjm`（手动词 GitHub + `de rr jm`）只把 `Github` 当英文、后面照常出中文；
+/// 找不到可用边界时退回整段连续字母数字 token（如单独输入 `KeePass`）。
+fn uppercase_english_mask(
+    input: &str,
+    lower_input: &str,
+    raw_spans_at: &[Vec<&SyllableSpan>],
+    user_dict: &crate::user_dict::UserDict,
+    lexicon: &CompiledLexicon,
+) -> Vec<bool> {
     let bytes = input.as_bytes();
     let n = bytes.len();
     let mut mask = vec![false; n];
+    let manual_codes: Vec<&str> = user_dict
+        .records
+        .values()
+        .filter(|rec| {
+            rec.manual
+                && rec.text.is_ascii()
+                && rec.text.bytes().any(|b| b.is_ascii_alphabetic())
+                && !rec.code_key.is_empty()
+                && rec
+                    .code_key
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+        .map(|rec| rec.code_key.as_str())
+        .collect();
     let mut i = 0usize;
     while i < n {
-        if bytes[i].is_ascii_uppercase() {
-            let mut j = i;
-            while j < n && bytes[j].is_ascii_alphanumeric() {
-                mask[j] = true;
-                j += 1;
-            }
-            i = j;
-        } else {
+        if !bytes[i].is_ascii_uppercase() {
             i += 1;
+            continue;
         }
+        let mut token_end = i + 1;
+        while token_end < n && bytes[token_end].is_ascii_alphanumeric() {
+            token_end += 1;
+        }
+        let lower_rem = &lower_input[i..token_end];
+        let mut cuts: Vec<usize> = Vec::new();
+        for code in &manual_codes {
+            if !code.is_empty() && lower_rem.starts_with(code) {
+                cuts.push(i + code.len());
+            }
+        }
+        for (len, _) in lexicon.english_trie().common_prefix_search(lower_rem) {
+            if len >= 2 {
+                cuts.push(i + len);
+            }
+        }
+        for (len, _) in crate::supplement::english_supplement_trie().common_prefix_search(lower_rem)
+        {
+            if len >= 2 {
+                cuts.push(i + len);
+            }
+        }
+        cuts.sort_unstable_by(|a, b| b.cmp(a));
+        cuts.dedup();
+        let mut chosen: Option<usize> = None;
+        for cut in cuts {
+            if cut == token_end {
+                chosen = Some(cut);
+                break;
+            }
+            if suffix_fully_coverable(raw_spans_at, n, cut) {
+                chosen = Some(cut);
+                break;
+            }
+        }
+        let end = chosen.unwrap_or(token_end);
+        for p in i..end {
+            mask[p] = true;
+        }
+        i = end.max(i + 1);
     }
     mask
 }
 
-/// `input[start..end]` 是否与任一「大写开启的英文 token」相交。
-pub(crate) fn range_in_uppercase_english(input: &str, start: usize, end: usize) -> bool {
-    if start >= end {
-        return false;
-    }
-    uppercase_english_mask(input)
-        .get(start..end)
-        .is_some_and(|mask| mask.iter().any(|&v| v))
-}
-
 /// 针对输入字符串构建的中英统一有向无环图
 #[derive(Debug, Clone)]
-pub struct BilingualLattice {    pub input: String,
+pub struct BilingualLattice {
+    pub input: String,
     /// `edges_from[i]` 存储所有从字符下标 `i` 出发的候选边
     pub edges_from: Vec<Vec<LatticeEdge>>,
     /// 当前输入采用的拼音方案（全拼 / 双拼）；T9 晶格恒为全拼
     pub shuangpin: ShuangpinScheme,
+    /// 大写英文 token 掩码（见 `uppercase_english_mask`）
+    uppercase_english: Vec<bool>,
 }
 
 impl BilingualLattice {
@@ -122,6 +200,7 @@ impl BilingualLattice {
                 input: String::new(),
                 edges_from,
                 shuangpin,
+                uppercase_english: Vec::new(),
             };
         }
 
@@ -177,11 +256,24 @@ impl BilingualLattice {
                 }
             }
         }
-        // 大写字母开启的连续字母数字 token 视作英文词：token 内（含紧随其后的小写字母）
-        // 不再生成拼音音节步，避免 `KeePass` 这类大写英文词被拆出 `ee`/`ass` 的「呃/啊」
-        // 等中文候选；中英混输里大写之前的小写前缀（如 `wozaiyongRust` 的 `wozaiyong`）不受影响。
-        let uppercase_english = uppercase_english_mask(input);
+        // 大写字母开启的英文词区间不再生成拼音音节步，避免 `KeePass` 这类大写英文词被拆出
+        // `ee`/`ass` 的「呃/啊」等中文候选；`Githubderrjm` 这类「大写英文词 + 中文拼音」则按
+        // 手动词条/英文词边界只遮住 `Github`，后面 `derrjm` 继续出中文；大写之前的小写前缀
+        // （如 `wozaiyongRust` 的 `wozaiyong`）不受影响。
         let spans = extract_syllable_spans(input, fuzzy, shuangpin);
+        let mut raw_spans_at: Vec<Vec<&SyllableSpan>> = vec![Vec::new(); n + 1];
+        for sp in &spans {
+            if !sp.is_abbrev {
+                raw_spans_at[sp.start].push(sp);
+            }
+        }
+        let uppercase_english = uppercase_english_mask(
+            input,
+            &lower_input,
+            &raw_spans_at,
+            user_dict,
+            lexicon,
+        );
         let mut spans_at: Vec<Vec<&SyllableSpan>> = vec![Vec::new(); n + 1];
         for sp in &spans {
             if sp.is_abbrev {
@@ -838,8 +930,10 @@ impl BilingualLattice {
             }
 
             if bytes[start_pos].is_ascii_uppercase() {
+                // 原样英文兜底边只覆盖大写英文词本身（`Githubderrjm` 只到 `Github`），
+                // 后面的中文拼音由正常音节边接管，不能把整段连续字母数字都吞成裸英文。
                 let mut end_pos = start_pos + 1;
-                while end_pos < n && bytes[end_pos].is_ascii_alphanumeric() {
+                while end_pos < n && uppercase_english[end_pos] {
                     end_pos += 1;
                 }
                 let raw_token = &input[start_pos..end_pos];
@@ -912,7 +1006,12 @@ impl BilingualLattice {
                     {
                         continue;
                     }
-                    if range_cuts_syllable(&spans_at, start_byte, end_byte) {
+                    // 双拼下每个相邻两键都是候选音节（滑动 2 字节窗口），任意奇数长度英文词都会
+                    // 被某个窗口「跨过边界」；双拼编码本身是键位对而非全拼字母串，英文词不会像
+                    // 全拼 `zai` 里的 `ai` 那样抢走拼音，因此只在全拼下做切音节保护。
+                    if shuangpin == ShuangpinScheme::None
+                        && range_cuts_syllable(&spans_at, start_byte, end_byte)
+                    {
                         continue;
                     }
                     let same_text = edges_from[start_byte].iter_mut().find(|edge| {
@@ -966,6 +1065,7 @@ impl BilingualLattice {
             input: input.to_string(),
             edges_from,
             shuangpin,
+            uppercase_english,
         }
     }
 
@@ -984,6 +1084,7 @@ impl BilingualLattice {
                 input: String::new(),
                 edges_from,
                 shuangpin: ShuangpinScheme::None,
+                uppercase_english: Vec::new(),
             };
         }
 
@@ -1259,7 +1360,18 @@ impl BilingualLattice {
             input: input.to_string(),
             edges_from,
             shuangpin: ShuangpinScheme::None,
+            uppercase_english: vec![false; n],
         }
+    }
+
+    /// `input[start..end]` 是否与任一大写英文 token 相交（不补中文同音单字/拆前缀单字）。
+    pub(crate) fn range_in_uppercase_english(&self, start: usize, end: usize) -> bool {
+        if start >= end {
+            return false;
+        }
+        self.uppercase_english
+            .get(start..end)
+            .is_some_and(|mask| mask.iter().any(|&v| v))
     }
 }
 
@@ -2061,6 +2173,47 @@ fn collect_chinese_edges<'a>(
                         base_cost: entry.cost() + 1.35,
                         domain: entry.domain(),
                         syllable_count: syl_count + 1,
+                        is_fuzzy: false,
+                        pronunciation_hint: None,
+                    });
+                }
+            }
+        }
+    }
+
+    // 双拼句尾孤立键（奇数键）的词级补全：最后一键可能是下一个音节的声母（如小鹤 `wom` = wo + m(men)
+    // -> 我们、`nid` -> 你的、`nihcm` = ni + hao + m(ma) -> 你好吗）。已完整匹配的音节沿 Trie 走到
+    // `base_node`，再按该键对应的声母补出「整音节 + 声母」的完整多音节词；只接受音节数恰好为
+    // `syl_count` 的词条，避免把没敲过的后续音节也带出来。
+    // 注：必须与上面全拼半音节补全分开，双拼按键不是全拼字母片段（如 `bwzj` 的 `zj` 已是完整音节 zan）。
+    if shuangpin != ShuangpinScheme::None
+        && depth >= 1
+        && accum_fuzzy == 0.0
+        && effective_pos + 1 == n
+    {
+        let tail_key = input.as_bytes()[effective_pos];
+        if tail_key.is_ascii_lowercase() {
+            if let Some(initial) = shuangpin.initial_for_key(tail_key) {
+                for id in collect_syllable_prefix_entries(lexicon, base_node, initial, false, 12) {
+                    let entry = lexicon.entry(id);
+                    if entry.syllable_count() != syl_count {
+                        continue;
+                    }
+                    let cal_cost = calibrated_exact_word_cost(
+                        lexicon,
+                        entry.text(),
+                        entry.syllable_count(),
+                        entry.cost(),
+                    );
+                    out_edges.push(LatticeEdge {
+                        start: origin_start,
+                        end: n,
+                        text: entry.text().to_string(),
+                        code_key: entry.syllable_key().to_string(),
+                        kind: EdgeKind::ChineseWord,
+                        base_cost: cal_cost + 1.45,
+                        domain: entry.domain(),
+                        syllable_count: syl_count,
                         is_fuzzy: false,
                         pronunciation_hint: None,
                     });
