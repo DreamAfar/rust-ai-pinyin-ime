@@ -2446,6 +2446,8 @@ const ID_BTN_SCHEME_FULL: isize = 1025;
 const ID_BTN_SCHEME_SP: isize = 1026;
 /// 双拼方案列表项起始 ID：第 i 项 = `ID_BTN_SCHEME_BASE + i`，顺序与 `ShuangpinScheme::ALL` 一致
 const ID_BTN_SCHEME_BASE: isize = 1100;
+/// 双拼方案按钮个数：跟着 `ShuangpinScheme::ALL` 走，新增方案不用再改这里和下面几处 range
+const SCHEME_BTN_COUNT: usize = ShuangpinScheme::ALL.len();
 /// 「候选与界面」页的子页签：排列 / 字体 / 窗口 / 预编辑 / 接入
 const ID_BTN_CANDTAB_BASE: isize = 1120;
 const CAND_TAB_COUNT: usize = 6;
@@ -2606,8 +2608,8 @@ struct SettingsControls {
     chk_paired_symbols: isize,
     btn_scheme_full: isize,
     btn_scheme_sp: isize,
-    /// 7 个双拼方案按钮，顺序同 `ShuangpinScheme::ALL`
-    btn_schemes: [isize; 7],
+    /// 双拼方案按钮，顺序同 `ShuangpinScheme::ALL`
+    btn_schemes: [isize; SCHEME_BTN_COUNT],
     cand: CandCtrls,
     btn_mode_trad: isize,
     btn_mode_sent: isize,
@@ -9816,7 +9818,7 @@ unsafe fn get_toggle(hwnd_ctrl: isize) -> bool {
 }
 
 /// 输入方案选中态：全拼 / 双拼 两个分段按钮的 USERDATA 各存布尔值；
-/// 7 个双拼方案按钮同样存布尔值，全拼时整栏置灰不可点。
+/// 双拼方案按钮同样存布尔值，全拼时整栏置灰不可点。
 unsafe fn apply_scheme_ui(ctrls: &SettingsControls, scheme: ShuangpinScheme) {
     let sp_on = scheme != ShuangpinScheme::None;
     if let Some(idx) = ShuangpinScheme::ALL.iter().position(|s| *s == scheme) {
@@ -10001,7 +10003,7 @@ unsafe fn settings_draw_item_inner(dis: &DRAWITEMSTRUCT, rc: &RECT) {
     }
 
     // 双拼方案项：统一的「可选卡片」
-    if (ID_BTN_SCHEME_BASE..ID_BTN_SCHEME_BASE + 7).contains(&id) {
+    if (ID_BTN_SCHEME_BASE..ID_BTN_SCHEME_BASE + SCHEME_BTN_COUNT as isize).contains(&id) {
         let on = get_toggle(dis.hwnd_item);
         s_choice_card(hdc, &r, &rc, &text, on, enabled, r.f_body, 8);
         return;
@@ -11378,8 +11380,8 @@ unsafe extern "system" fn wnd_proc_settings(
                 PAGE_INPUT,
             );
 
-            // 栏 2「双拼方案」：7 个方案，4 列 2 行；全拼时整栏置灰
-            let mut btn_schemes = [0isize; 7];
+            // 栏 2「双拼方案」：4 列排列（8 个方案正好 4×2）；全拼时整栏置灰
+            let mut btn_schemes = [0isize; SCHEME_BTN_COUNT];
             {
                 let cols = 4i32;
                 let gap = 8i32;
@@ -12119,7 +12121,7 @@ unsafe extern "system" fn wnd_proc_settings(
                     );
                     settings_redraw_all(hwnd);
                 }
-                id if (ID_BTN_SCHEME_BASE..ID_BTN_SCHEME_BASE + 7).contains(&id) => {
+                id if (ID_BTN_SCHEME_BASE..ID_BTN_SCHEME_BASE + SCHEME_BTN_COUNT as isize).contains(&id) => {
                     let idx = (id - ID_BTN_SCHEME_BASE) as usize;
                     let Some(next) = ShuangpinScheme::ALL.get(idx).copied() else {
                         return 0;

@@ -789,6 +789,7 @@ fn shuangpin_key(scheme: ShuangpinScheme) -> &'static str {
         ShuangpinScheme::Ziguang => "ziguang",
         ShuangpinScheme::Abc => "abc",
         ShuangpinScheme::Pyjj => "pyjj",
+        ShuangpinScheme::Gb => "gb",
     }
 }
 
@@ -802,12 +803,13 @@ fn shuangpin_from_key(key: &str) -> Option<ShuangpinScheme> {
         "ziguang" => Some(ShuangpinScheme::Ziguang),
         "abc" => Some(ShuangpinScheme::Abc),
         "pyjj" => Some(ShuangpinScheme::Pyjj),
+        "gb" => Some(ShuangpinScheme::Gb),
         _ => None,
     }
 }
 
 fn common_supports(scheme: &str) -> bool {
-    matches!(scheme.to_ascii_lowercase().as_str(), "none" | "xiaohe" | "ziranma" | "mspy" | "sogou" | "ziguang" | "abc" | "pyjj")
+    matches!(scheme.to_ascii_lowercase().as_str(), "none" | "xiaohe" | "ziranma" | "mspy" | "sogou" | "ziguang" | "abc" | "pyjj" | "gb")
 }
 
 // ---------------------------------------------------------------------------

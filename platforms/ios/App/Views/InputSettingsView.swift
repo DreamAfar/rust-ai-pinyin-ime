@@ -61,15 +61,21 @@ struct InputSettingsView: View {
 
             Section {
                 Picker("拼音输入方案", selection: settings.binding(\.shuangpin)) {
-                    Text("全拼").tag(IMESettings.ShuangpinScheme.none)
-                    Text("小鹤双拼").tag(IMESettings.ShuangpinScheme.xiaohe)
+                    ForEach(IMESettings.ShuangpinScheme.pickerOrder, id: \.self) { scheme in
+                        Text(scheme.title).tag(scheme)
+                    }
                 }
-                .pickerStyle(.segmented)
+                .pickerStyle(.navigationLink)
                 .accessibilityIdentifier("picker-shuangpin")
+                .onChange(of: settings.settings.shuangpin) { _, newValue in
+                    // 记住选过的双拼，键盘快捷设置磁贴据此在 全拼 ↔ 上次方案 之间切换
+                    guard newValue != .none else { return }
+                    settings.update { $0.lastShuangpin = newValue }
+                }
             } header: {
                 Text("输入方案")
             } footer: {
-                Text("也可随时在键盘快捷设置里切换全拼与小鹤双拼。双拼仅支持 26 键全键盘；小鹤双拼键位：zh=v、ch=i、sh=u。")
+                Text("也可随时在键盘快捷设置里轮换输入方案。双拼仅支持 26 键全键盘；各方案键位见说明页，默认推荐小鹤（zh=v、ch=i、sh=u）。")
             }
 
             Section {

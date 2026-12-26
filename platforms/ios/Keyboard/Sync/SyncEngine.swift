@@ -71,7 +71,7 @@ struct CommonSettings: Codable, Equatable {
 enum SyncCommon {
     static let defaultCommon = CommonSettings(shuangpin: "none", fuzzy: IMESettings.Fuzzy())
     /// iOS 支持的双拼方案 rawValue（其余方案在 iOS 上无法表示，同步时保留远端值不覆盖）
-    static let supportedSchemes: Set<String> = ["none", "xiaohe"]
+    static let supportedSchemes: Set<String> = Set(IMESettings.ShuangpinScheme.allCases.map(\.rawValue))
 
     /// 把本机设置投影成公共设置；`base` 里是 iOS 不支持的双拼方案且本机仍是全拼时保留 base 的值
     static func common(from settings: IMESettings, base: CommonSettings?) -> CommonSettings {

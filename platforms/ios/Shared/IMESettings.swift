@@ -283,20 +283,44 @@ struct IMESettings: Codable, Equatable {
         }
     }
 
-    /// 拼音输入方案：全拼（默认）或小鹤双拼
+    /// 拼音输入方案：全拼或双拼（双拼方案与 Rust 侧 `ShuangpinScheme` 一一对应，
+    /// `rawValue` 必须与 `ShuangpinScheme::id()` 完全一致，否则引擎按全拼处理）
     enum ShuangpinScheme: String, Codable, CaseIterable {
         /// 全拼
         case none
         /// 小鹤双拼
         case xiaohe
+        /// 自然码
+        case ziranma
+        /// 微软双拼
+        case mspy
+        /// 搜狗双拼
+        case sogou
+        /// 紫光双拼
+        case ziguang
+        /// 智能ABC双拼
+        case abc
+        /// 拼音加加
+        case pyjj
+        /// 国标双拼（GB/T 34947-2017）
+        case gb
 
-        /// 设置界面里的顺序（当前分支只有全拼和小鹤）
-        static var pickerOrder: [Self] { [.none, .xiaohe] }
+        /// 设置界面里的顺序（与 Rust 侧 `ShuangpinScheme::ALL` 一致，全拼排最前）
+        static var pickerOrder: [Self] {
+            [.none, .xiaohe, .ziranma, .mspy, .sogou, .ziguang, .abc, .pyjj, .gb]
+        }
 
         var title: String {
             switch self {
             case .none: return "全拼"
             case .xiaohe: return "小鹤双拼"
+            case .ziranma: return "自然码"
+            case .mspy: return "微软双拼"
+            case .sogou: return "搜狗双拼"
+            case .ziguang: return "紫光双拼"
+            case .abc: return "智能ABC双拼"
+            case .pyjj: return "拼音加加"
+            case .gb: return "国标双拼"
             }
         }
 
@@ -305,6 +329,13 @@ struct IMESettings: Codable, Equatable {
             switch self {
             case .none: return "全拼"
             case .xiaohe: return "小鹤"
+            case .ziranma: return "自然"
+            case .mspy: return "微软"
+            case .sogou: return "搜狗"
+            case .ziguang: return "紫光"
+            case .abc: return "ABC"
+            case .pyjj: return "加加"
+            case .gb: return "国标"
             }
         }
     }
@@ -401,8 +432,11 @@ struct IMESettings: Codable, Equatable {
     var splitLandscapeKeyboard = false
     /// 中文拼音键盘布局（默认全键盘，可在键盘快捷设置或 App 设置中切换九宫格）
     var keyboardLayout: KeyboardLayoutMode = .qwerty
-    /// 拼音输入方案（默认全拼，可在键盘快捷设置或 App 设置中切换小鹤双拼；仅 26 键全键盘生效）
+    /// 拼音输入方案（默认全拼，可在键盘快捷设置或 App 设置中切换；仅 26 键全键盘生效）
     var shuangpin: ShuangpinScheme = .none
+    /// 上次选中的双拼方案：快捷设置里的「输入方案」磁贴点一下在「全拼 ↔ 该方案」之间切换，
+    /// 而不是在九个方案里逐个轮换。只记录非全拼的选择。
+    var lastShuangpin: ShuangpinScheme = .xiaohe
     /// iPhone Duo 展开态九宫格时按键区是否靠右（true = 左候选右九宫格；false = 左九宫格右候选）
     var nineKeyRightHanded = true
     /// 在键盘顶部工具栏显示离线语音输入麦克风按钮
@@ -472,6 +506,9 @@ struct IMESettings: Codable, Equatable {
         splitLandscapeKeyboard = c.value(.splitLandscapeKeyboard) ?? d.splitLandscapeKeyboard
         keyboardLayout = c.value(.keyboardLayout) ?? d.keyboardLayout
         shuangpin = c.value(.shuangpin) ?? d.shuangpin
+        // 记住的「上次双拼方案」只能是双拼；坏值或全拼都回退到小鹤
+        let remembered = c.value(.lastShuangpin) ?? d.lastShuangpin
+        lastShuangpin = remembered == .none ? d.lastShuangpin : remembered
         nineKeyRightHanded = c.value(.nineKeyRightHanded) ?? d.nineKeyRightHanded
         voiceInput = c.value(.voiceInput) ?? d.voiceInput
         toolbarQuickSettings = c.value(.toolbarQuickSettings) ?? d.toolbarQuickSettings

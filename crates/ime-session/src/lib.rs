@@ -8721,7 +8721,7 @@ mod tests {
     }
 
     /// 任何输入的编码栏都必须完整：正常词、乱码、单键、半截、超长串，
-    /// 全拼与七种双拼方案一个都不能例外。
+    /// 全拼与各双拼方案一个都不能例外。
     #[test]
     #[ignore = "Nova 引擎数据未接入当前分支"]
     fn view_model_always_shows_every_typed_key() {

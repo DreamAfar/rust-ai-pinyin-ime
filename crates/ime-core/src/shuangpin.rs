@@ -191,9 +191,33 @@ pub static PYJJ: Scheme = Scheme {
     zero: ZeroRule::Initial,
 };
 
+/// 国家标准方案（GB/T 34947-2017《信息技术 汉语拼音双拼和三拼输入通用要求》）
+///
+/// 与自然码系（小鹤/微软/搜狗）最大的差别在 `ing`→J、`iu`/`uai`→Y、`ei`→B、`in`/`er`→L，
+/// 零声母固定用 `a`（`an`→`af`、`ai`→`ak`），不是 `o`。
+pub static GB: Scheme = Scheme {
+    id: "gb",
+    label: "国标双拼",
+    note: "zh=v、ch=i、sh=u；零声母固定 A 开头（an=af），GB/T 34947-2017 标准方案",
+    zh: b'v',
+    ch: b'i',
+    sh: b'u',
+    finals: &[
+        ("a", b'a'), ("o", b'o'), ("e", b'e'), ("i", b'i'), ("u", b'u'), ("v", b'v'),
+        ("ai", b'k'), ("ei", b'b'), ("ao", b'c'), ("ou", b'p'), ("er", b'l'),
+        ("an", b'f'), ("en", b'r'), ("ang", b'g'), ("eng", b'h'),
+        ("ia", b'q'), ("ie", b't'), ("iao", b'm'), ("iu", b'y'), ("ian", b'd'),
+        ("in", b'l'), ("iang", b'n'), ("ing", b'j'), ("iong", b's'), ("ong", b's'),
+        ("ua", b'q'), ("uo", b'o'), ("uai", b'y'), ("ui", b'v'), ("uan", b'w'),
+        ("un", b'z'), ("uang", b'n'),
+        ("ue", b'x'), ("ve", b'x'), ("van", b'w'), ("vn", b'z'),
+    ],
+    zero: ZeroRule::Fixed(b'a'),
+};
+
 /// 全部方案，顺序即设置界面里的顺序
 pub static SCHEMES: &[&Scheme] = &[
-    &XIAOHE, &ZIRANMA, &MSPY, &SOGOU, &ZIGUANG, &ABC, &PYJJ,
+    &XIAOHE, &ZIRANMA, &MSPY, &SOGOU, &ZIGUANG, &ABC, &PYJJ, &GB,
 ];
 
 /// 按 id 查方案
@@ -424,6 +448,14 @@ mod tests {
             (&ABC, "chi", "ei"),
             (&PYJJ, "zhong", "vy"),
             (&PYJJ, "an", "af"),
+            (&GB, "shuang", "un"),
+            (&GB, "zhong", "vs"),
+            (&GB, "bing", "bj"),
+            (&GB, "zhang", "vg"),
+            (&GB, "nv", "nv"),
+            (&GB, "an", "af"),
+            (&GB, "ai", "ak"),
+            (&GB, "a", "aa"),
         ];
         for &(scheme, syl, code) in cases {
             let got = scheme.encode(syl).map(|c| String::from_utf8_lossy(&c).to_string());
@@ -454,5 +486,6 @@ mod tests {
         assert!(!ZIRANMA.uses_semicolon());
         assert!(!ABC.uses_semicolon());
         assert!(!PYJJ.uses_semicolon());
+        assert!(!GB.uses_semicolon());
     }
 }

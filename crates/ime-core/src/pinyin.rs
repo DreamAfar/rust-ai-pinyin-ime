@@ -662,11 +662,12 @@ pub enum ShuangpinScheme {
     Ziguang,
     Abc,
     Pyjj,
+    Gb,
 }
 
 impl ShuangpinScheme {
     /// 全部双拼方案，顺序即设置界面里的顺序
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Xiaohe,
         Self::Ziranma,
         Self::MsPy,
@@ -674,6 +675,7 @@ impl ShuangpinScheme {
         Self::Ziguang,
         Self::Abc,
         Self::Pyjj,
+        Self::Gb,
     ];
 
     /// 设置界面显示名
@@ -716,6 +718,7 @@ impl ShuangpinScheme {
             "ziguang" | "紫光" | "紫光双拼" => Self::Ziguang,
             "abc" | "智能abc" | "智能abc双拼" => Self::Abc,
             "pyjj" | "拼音加加" => Self::Pyjj,
+            "gb" | "国标" | "国标双拼" | "standard" => Self::Gb,
             other => crate::shuangpin::scheme_by_id(other)
                 .and_then(|sc| Self::ALL.iter().copied().find(|s| s.id() == sc.id))
                 .unwrap_or(Self::None),

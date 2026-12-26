@@ -1594,9 +1594,15 @@ extension KeyboardViewController: KeyboardViewDelegate {
     private func cycleInputScheme() {
         panelNotice = nil
         settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
-        let all = IMESettings.ShuangpinScheme.pickerOrder
-        let idx = all.firstIndex(of: settings.shuangpin) ?? 0
-        let scheme = all[(idx + 1) % all.count]
+        // 方案有九个，逐个轮换太累：这里在「全拼 ↔ 上次选过的双拼」之间切换，
+        // 具体用哪个双拼在 App 设置或下面这个面板的说明里选。
+        let scheme: IMESettings.ShuangpinScheme
+        if settings.shuangpin == .none {
+            scheme = settings.lastShuangpin == .none ? .xiaohe : settings.lastShuangpin
+        } else {
+            settings.lastShuangpin = settings.shuangpin
+            scheme = .none
+        }
         settings.shuangpin = scheme
         settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
         input.resetComposition()
