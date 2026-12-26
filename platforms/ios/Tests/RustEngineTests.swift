@@ -77,13 +77,28 @@ final class RustEngineTests: XCTestCase {
 
     func testIdleKeysPassThrough() {
         for key in [IMEKey.space, .enter, .backspace, .escape, .pageUp, .pageDown, .cursorLeft, .cursorRight,
-                    .character("A"), .character(","), .character("1"), .character("你")] {
+                    .character(","), .character("1"), .character("你")] {
             guard case .passThrough = engine.handle(key) else {
                 return XCTFail("空闲时 \(key) 应当放行")
             }
         }
         guard case .passThrough = engine.selectCandidate(at: 0) else { return XCTFail("空闲时点候选应当放行") }
         guard case .passThrough = engine.commitFullSentence() else { return XCTFail("空闲时整句上屏应当放行") }
+    }
+
+    func testIdleUppercaseStartsEnglishCandidateComposition() {
+        let view = type("A")
+        XCTAssertTrue(engine.isComposing, "空闲时大写字母应进入候选而不是直接上屏")
+        XCTAssertEqual(view.visibleCandidates.first?.text, "A")
+        XCTAssertTrue(view.visibleCandidates.allSatisfy { candidate in
+            candidate.text.allSatisfy { $0.isASCII }
+        }, "大写输入只应出英文候选：\(view.visibleCandidates.map(\.text))")
+        _ = engine.handle(.escape)
+        XCTAssertFalse(engine.isComposing)
+        let lower = type("a")
+        XCTAssertTrue(lower.visibleCandidates.contains { candidate in
+            !candidate.text.allSatisfy { $0.isASCII }
+        }, "小写输入照常出中文候选")
     }
 
     func testEnterCommitsRawLettersAndBackspaceEdits() {

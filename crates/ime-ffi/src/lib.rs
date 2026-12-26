@@ -604,11 +604,8 @@ impl ImeEngine {
             return KeyAction::PassThrough;
         }
         if ch.is_ascii_alphabetic() {
-            // 空闲时的大写字母直接上屏（英文缩写、人名首字母）；输入中途的大写保留给解码器，
-            // 它用大小写判断中英混输的词边界（如 wozaiyongRust）
-            if ch.is_ascii_uppercase() && !session.is_composing() {
-                return KeyAction::PassThrough;
-            }
+            // Shift 上档的大写字母与普通字母一样进候选栏（引擎词图对含大写区间不建中文
+            // 拼音边，只出英文候选；输入中途大写继续用于中英混输词边界如 wozaiyongRust）。
             return Self::extend_composition(session, ch);
         }
         // 单引号是手动分词符，只在输入中途有意义

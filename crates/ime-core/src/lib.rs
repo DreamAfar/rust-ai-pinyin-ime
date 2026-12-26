@@ -145,7 +145,7 @@ pub struct ImeCoreEngine {
     /// 个人词库的持久化状态（`None` 表示不持久化，单元测试与体验台默认如此）
     persistence: Option<UserDictPersistence>,
     /// 最近一次输入串对应的晶格图缓存（避免 `decode_with_pins` 与 `query_segment_alternatives` 及左右移动光标时重复构图）
-    lattice_cache: std::sync::Mutex<Option<(String, u32, Arc<BilingualLattice>)>>,
+    lattice_cache: std::sync::Mutex<Option<(String, u32, u64, usize, Arc<BilingualLattice>)>>,
     /// 最近一次九宫格（T9）输入串对应的晶格图缓存（键包含个人词库版本号与条目数，确保重载/学习后即时失效，Arc 零深拷贝复用）
     t9_lattice_cache: std::sync::Mutex<
         Option<(String, u32, u64, usize, Vec<(usize, usize, String)>, Arc<BilingualLattice>)>,
@@ -189,9 +189,17 @@ impl ImeCoreEngine {
 
     fn get_or_build_lattice(&self, input: &str) -> Arc<BilingualLattice> {
         let fp = self.config_fingerprint();
+        let ud_ver = self.user_dict.version();
+        let ud_len = self.user_dict.records.len();
         if let Ok(guard) = self.lattice_cache.lock() {
-            if let Some((cached_input, cached_fp, cached_lattice)) = guard.as_ref() {
-                if cached_input == input && *cached_fp == fp {
+            if let Some((cached_input, cached_fp, cached_ud_ver, cached_ud_len, cached_lattice)) =
+                guard.as_ref()
+            {
+                if cached_input == input
+                    && *cached_fp == fp
+                    && *cached_ud_ver == ud_ver
+                    && *cached_ud_len == ud_len
+                {
                     return Arc::clone(cached_lattice);
                 }
             }
@@ -201,9 +209,16 @@ impl ImeCoreEngine {
             &self.lexicon,
             &self.fuzzy_config,
             self.shuangpin,
+            &self.user_dict,
         ));
         if let Ok(mut guard) = self.lattice_cache.lock() {
-            *guard = Some((input.to_string(), fp, Arc::clone(&lattice)));
+            *guard = Some((
+                input.to_string(),
+                fp,
+                ud_ver,
+                ud_len,
+                Arc::clone(&lattice),
+            ));
         }
         lattice
     }
@@ -583,6 +598,10 @@ impl ImeCoreEngine {
         // 补齐当前音节在词库中的全部同音单字（或简拼首字母对应的全部单字）
         let end_clamped = preferred_end.min(input.len()).max(start_pos + 1);
         let raw_slice = &input[start_pos..end_clamped];
+        // 大写开启的英文 token 区间（如 `A`、`KeePass`）不补中文同音单字与拆短前缀单字，
+        // 否则 `A` 会带出「啊/阿」、`KeePass` 的 `ee` 会带出「呃」等中文候选。
+        let in_uppercase_english =
+            crate::lattice::range_in_uppercase_english(input, start_pos, end_clamped);
         let is_t9_single_key_tap = is_t9
             && end_clamped == start_pos + 1
             && raw_slice.len() == 1
@@ -694,7 +713,7 @@ impl ImeCoreEngine {
                     }
                 }
             }
-        } else {
+        } else if !in_uppercase_english {
             let lower_slice = raw_slice.to_ascii_lowercase();
             let canon_slice = crate::pinyin::canonical_syllable(&lower_slice);
             let exact_ids = self.lexicon.syllable_trie().exact_lookup(canon_slice);
@@ -732,12 +751,16 @@ impl ImeCoreEngine {
         // 同时补齐从 `start_pos` 出发的更长完整单音节（如 `xian`）的全部同音单字，避免长句下仅剩前 4 个单字。
         // 只在被切下的部分本身是合法零声母音节（`an`/`e`/`ao`…）时才这样做：`henan` 里点 `he`
         // 剩下的 `n` 是下一个音节的声母，不能把 `he` 当成被切短的 `hen`
-        let full_single_syl_end = ((end_clamped + 1)..=(start_pos + 6).min(input.len()))
-            .rev()
-            .find(|&cand_end| {
-                crate::pinyin::is_unapostrophed_single_syllable(&input[start_pos..cand_end])
-                    && crate::pinyin::is_unapostrophed_single_syllable(&input[end_clamped..cand_end])
-            });
+        let full_single_syl_end = if in_uppercase_english {
+            None
+        } else {
+            ((end_clamped + 1)..=(start_pos + 6).min(input.len()))
+                .rev()
+                .find(|&cand_end| {
+                    crate::pinyin::is_unapostrophed_single_syllable(&input[start_pos..cand_end])
+                        && crate::pinyin::is_unapostrophed_single_syllable(&input[end_clamped..cand_end])
+                })
+        };
         if let Some(full_end) = full_single_syl_end {
             let full_canon = crate::pinyin::canonical_syllable(&input[start_pos..full_end]);
             for id in self.lexicon.syllable_trie().exact_lookup(full_canon) {
@@ -767,7 +790,7 @@ impl ImeCoreEngine {
         // 排在原样完整音节全部单字与模糊音纠错之后作为兜底（避免因晶格图单音节截断上限 24/4 而漏掉「饥」等字）
         let mut split_prefix_edges: Vec<LatticeEdge> = Vec::new();
         let clamped_target_end = target_syl_end.min(input.len());
-        if clamped_target_end > start_pos + 1 {
+        if !in_uppercase_english && clamped_target_end > start_pos + 1 {
             for short_end in ((start_pos + 1)..clamped_target_end).rev() {
                 let short_raw = &input[start_pos..short_end];
                 if !crate::pinyin::is_unapostrophed_single_syllable(short_raw) {

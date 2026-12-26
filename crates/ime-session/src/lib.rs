@@ -3576,12 +3576,22 @@ impl KeySession {
         );
         let mut by_len: std::collections::HashMap<usize, Vec<String>> =
             std::collections::HashMap::new();
+        // 手动添加/个人记忆里的英文词（如 `KeePass`/`PC`/`WebDAV`）不能进 `by_len`：
+        // 它的字符数不是音节数，且纯 ASCII 会被当成原样字母边过滤掉，这里单独收集。
+        let mut english_user_words: Vec<String> = Vec::new();
         for c in &block_cands {
             if c.text.is_empty() || c.text == first_text {
                 continue;
             }
-            // 过滤纯 ASCII 的原样字母候选（晶格里的原始按键边），面板只列汉字词。
-            if c.text.chars().any(|ch| ch.is_ascii()) {
+            // 纯 ASCII 候选里只放行个人记忆词条（tag `[记忆·n次]`）；晶格里的原样字母边
+            // （`EnglishRaw` / `[英文大写]` / `[英文原词]` 兜底）仍不进面板备选。
+            if c.text.is_ascii() {
+                if c.tag.starts_with("[记忆")
+                    && alt_syllable_len(&c.text) == 1
+                    && !english_user_words.iter().any(|t| t == &c.text)
+                {
+                    english_user_words.push(c.text.clone());
+                }
                 continue;
             }
             let len = c.text.chars().count();
@@ -3621,6 +3631,22 @@ impl KeySession {
             add(other, 2, alts);
         }
         add(block_len, NOVA_ALT_POOL_MAX, alts);
+        // 手动添加的英文词条（同一编码可有多条大小写变体）整词替换进池，最多 4 条；
+        // 英文词按 `alt_syllable_len` 只占 1 个音节，`from` 与词块起点对齐。
+        for text in english_user_words.into_iter().take(4) {
+            if alts.len() >= NOVA_ALT_POOL_MAX {
+                break;
+            }
+            if !seen.insert(text.clone()) {
+                continue;
+            }
+            let confidence = alt_conf.get(&text).copied().unwrap_or(0.0);
+            alts.push(CandidateBlockAlternative {
+                text,
+                confidence,
+                from: Some(block_start),
+            });
+        }
     }
 
     /// 星语 `all_alternatives` 的 whole 分支：光标停在块尾（选中的是整词）时，
@@ -10293,6 +10319,169 @@ mod tests {
         assert!(
             texts.iter().any(|t| *t == "立沙新区"),
             "手动添加的中文词在双拼下应被召回，实际候选={texts:?}"
+        );
+    }
+
+    /// 手动添加的英文词要真正进入整句混输词图：候选栏首选保留大小写，
+    /// 点词块展开的备选池也能召回，不像旧版只按整段输入查记忆而漏掉。
+    #[test]
+    fn manual_english_words_participate_in_sentence_and_alt_pool() {
+        let mut s = session_with(ShuangpinScheme::None);
+        s.candidate_mode = CandidateMode::Sentence;
+        assert!(s.core.add_user_word("keepass", "KeePass"));
+        assert!(s.core.add_user_word("pc", "PC"));
+        assert!(s.core.add_user_word("webdav", "WebDAV"));
+
+        // 整句混输：小写前缀照常中文，手动词尾保留原始大小写
+        type_keys(&mut s, "woyongkeepass");
+        let top = s
+            .current_candidates
+            .first()
+            .map(|c| c.text.clone())
+            .unwrap_or_default();
+        assert!(
+            top.contains("KeePass") && !top.contains("keepass"),
+            "首选应保留手动词条大小写，实际首选={top:?}，候选={:?}",
+            s.current_candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+        assert!(top.starts_with("我用"), "小写前缀仍应解码成中文: {top:?}");
+
+        // 备选池：英文词块所在音节区间的备选要含手动英文词（不被 ASCII 过滤丢掉）
+        let syl_idx = s
+            .last_syllable_spans
+            .iter()
+            .position(|sp| sp.text.eq_ignore_ascii_case("keepass"))
+            .expect("整句应有 keepass 英文音节");
+        let pool = s.nova_block_alt_pool(syl_idx, syl_idx + 1);
+        assert!(
+            pool.iter().any(|a| a.text == "KeePass"),
+            "英文词块备选池应召回手动词条 KeePass，实际备选={:?}",
+            pool.iter().map(|a| a.text.as_str()).collect::<Vec<_>>()
+        );
+
+        // 另两个手动词同样能在整句混输中出候选
+        s.process_key(VirtualKey::Escape);
+        type_keys(&mut s, "woyongpc");
+        assert!(
+            s.current_candidates
+                .iter()
+                .any(|c| c.text.contains("PC") && c.text.starts_with("我用")),
+            "woyongpc 首选应含 PC，实际={:?}",
+            s.current_candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+        s.process_key(VirtualKey::Escape);
+        type_keys(&mut s, "shiyongwebdav");
+        assert!(
+            s.current_candidates
+                .iter()
+                .any(|c| c.text.contains("WebDAV") && c.text.starts_with("使用")),
+            "shiyongwebdav 首选应含 WebDAV，实际={:?}",
+            s.current_candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+
+        // 同一编码下手动添加多个大小写变体：整句候选与备选池都要召回另一条，不能只留一条
+        assert!(s.core.add_user_word("webdav", "WEBDAV"));
+        s.process_key(VirtualKey::Escape);
+        type_keys(&mut s, "shiyongwebdav");
+        // 候选栏（整句首选）：同编码大小写变体里按代价取最优展示（此时最新添加的 WEBDAV 领先）
+        let top = s
+            .current_candidates
+            .first()
+            .map(|c| c.text.clone())
+            .unwrap_or_default();
+        assert!(
+            top.starts_with("使用") && top.contains("WEBDAV"),
+            "同编码两个手动词条时整句首选应召回手动词条，实际={top:?}"
+        );
+        let texts: Vec<&str> = s
+            .current_candidates
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("WEBDAV")),
+            "整句候选栏应包含手动词条 WEBDAV: {texts:?}"
+        );
+        let syl_idx = s
+            .last_syllable_spans
+            .iter()
+            .position(|sp| sp.text.eq_ignore_ascii_case("webdav"))
+            .expect("整句应有 webdav 英文音节");
+        let pool = s.nova_block_alt_pool(syl_idx, syl_idx + 1);
+        assert!(
+            pool.iter().any(|a| a.text == "WebDAV") && pool.iter().any(|a| a.text == "WEBDAV"),
+            "备选池应同时召回同编码的大小写变体: {:?}",
+            pool.iter().map(|a| a.text.as_str()).collect::<Vec<_>>()
+        );
+
+        // 只打英文编码本身时，候选栏首选也应是手动英文词（大小写按用户填写）
+        s.process_key(VirtualKey::Escape);
+        type_keys(&mut s, "webdav");
+        let top = s
+            .current_candidates
+            .first()
+            .map(|c| c.text.clone())
+            .unwrap_or_default();
+        assert!(
+            top == "WEBDAV" || top == "WebDAV",
+            "webdav 候选栏首选应命手动英文词，实际={top:?}"
+        );
+
+        // 中英混输中途的大写（小写前缀 + 大写英文词）不受影响
+        s.process_key(VirtualKey::Escape);
+        type_keys(&mut s, "wozaiyongRust");
+        assert!(
+            s.current_candidates
+                .first()
+                .is_some_and(|c| c.text.contains("Rust") && c.text.starts_with("我在用")),
+            "wozaiyongRust 混输应正常，实际={:?}",
+            s.current_candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+    }
+
+    /// 大写字母参与的区间不再生成中文拼音候选：`A` 只出英文，
+    /// `KeePass` 里的 `ee`/`ass` 也不被拆成拼音单字；小写输入照常出中文。
+    #[test]
+    fn uppercase_input_does_not_produce_chinese_candidates() {
+        let mut s = session_with(ShuangpinScheme::None);
+        type_keys(&mut s, "A");
+        let texts: Vec<String> = s
+            .build_view_model()
+            .visible_candidates
+            .iter()
+            .map(|c| c.text.clone())
+            .collect();
+        assert_eq!(texts.first().map(String::as_str), Some("A"), "{texts:?}");
+        assert!(
+            texts.iter().all(|t| t.is_ascii()),
+            "大写输入只应出英文候选: {texts:?}"
+        );
+
+        s.process_key(VirtualKey::Escape);
+        type_keys(&mut s, "KeePass");
+        let texts: Vec<String> = s
+            .build_view_model()
+            .visible_candidates
+            .iter()
+            .map(|c| c.text.clone())
+            .collect();
+        assert!(!texts.is_empty());
+        assert!(
+            texts.iter().all(|t| t.is_ascii()),
+            "KeePass 大写输入不应拆出中文候选: {texts:?}"
+        );
+
+        s.process_key(VirtualKey::Escape);
+        type_keys(&mut s, "a");
+        let texts: Vec<String> = s
+            .build_view_model()
+            .visible_candidates
+            .iter()
+            .map(|c| c.text.clone())
+            .collect();
+        assert!(
+            texts.iter().any(|t| !t.is_ascii()),
+            "小写 a 仍应有中文候选，确认未误伤: {texts:?}"
         );
     }
 

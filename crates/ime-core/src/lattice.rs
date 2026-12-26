@@ -52,10 +52,54 @@ pub struct LatticeEdge {
     pub pronunciation_hint: Option<&'static str>,
 }
 
+/// 手动添加英文词条的边代价：低于内置英文词与 `EnglishRaw` 兜底，
+/// 保证用户明确添加的词在相同编码下成为首选。
+const MANUAL_ENGLISH_EDGE_COST: f32 = 1.0;
+
+/// 手动英文词匹配区间 `[start, end)` 是否被合法拼音音节切在内部
+/// （如 `zai` 里的 `ai` 不能当成英文词 `AI` 抢走拼音）。
+fn range_cuts_syllable(spans_at: &[Vec<&SyllableSpan>], start: usize, end: usize) -> bool {
+    spans_at.iter().flatten().any(|sp| {
+        (sp.start < start && start < sp.end) || (sp.start < end && end < sp.end)
+    })
+}
+
+/// 大写字母开启的连续 ASCII 字母数字 token 掩码：中文拼音编码全小写，落在这些
+/// token 内的区间不再参与中文拼音解码/同音字补齐（`KeePass` 不拆出「呃/啊」，
+/// `A` 只出英文）；大写之前的小写前缀（`wozaiyongRust` 的 `wozaiyong`）不受影响。
+pub(crate) fn uppercase_english_mask(input: &str) -> Vec<bool> {
+    let bytes = input.as_bytes();
+    let n = bytes.len();
+    let mut mask = vec![false; n];
+    let mut i = 0usize;
+    while i < n {
+        if bytes[i].is_ascii_uppercase() {
+            let mut j = i;
+            while j < n && bytes[j].is_ascii_alphanumeric() {
+                mask[j] = true;
+                j += 1;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    mask
+}
+
+/// `input[start..end]` 是否与任一「大写开启的英文 token」相交。
+pub(crate) fn range_in_uppercase_english(input: &str, start: usize, end: usize) -> bool {
+    if start >= end {
+        return false;
+    }
+    uppercase_english_mask(input)
+        .get(start..end)
+        .is_some_and(|mask| mask.iter().any(|&v| v))
+}
+
 /// 针对输入字符串构建的中英统一有向无环图
 #[derive(Debug, Clone)]
-pub struct BilingualLattice {
-    pub input: String,
+pub struct BilingualLattice {    pub input: String,
     /// `edges_from[i]` 存储所有从字符下标 `i` 出发的候选边
     pub edges_from: Vec<Vec<LatticeEdge>>,
     /// 当前输入采用的拼音方案（全拼 / 双拼）；T9 晶格恒为全拼
@@ -63,12 +107,13 @@ pub struct BilingualLattice {
 }
 
 impl BilingualLattice {
-    /// 构建中英统一晶格图
+    /// 构建中英统一晶格图。`user_dict` 里手动添加的英文词条会按编码注入为英文边（保留用户大小写）。
     pub fn build(
         input: &str,
         lexicon: &CompiledLexicon,
         fuzzy: &FuzzyPinyinConfig,
         shuangpin: ShuangpinScheme,
+        user_dict: &crate::user_dict::UserDict,
     ) -> Self {
         let n = input.len();
         let mut edges_from: Vec<Vec<LatticeEdge>> = vec![Vec::new(); n + 1];
@@ -132,10 +177,22 @@ impl BilingualLattice {
                 }
             }
         }
+        // 大写字母开启的连续字母数字 token 视作英文词：token 内（含紧随其后的小写字母）
+        // 不再生成拼音音节步，避免 `KeePass` 这类大写英文词被拆出 `ee`/`ass` 的「呃/啊」
+        // 等中文候选；中英混输里大写之前的小写前缀（如 `wozaiyongRust` 的 `wozaiyong`）不受影响。
+        let uppercase_english = uppercase_english_mask(input);
         let spans = extract_syllable_spans(input, fuzzy, shuangpin);
         let mut spans_at: Vec<Vec<&SyllableSpan>> = vec![Vec::new(); n + 1];
         for sp in &spans {
             if sp.is_abbrev {
+                continue;
+            }
+            // 中文拼音编码全小写：大写开启的英文 token 区间不建中文音节步，Shift+大写输入
+            // 只出英文候选；中英混输的小写前缀不受影响。
+            if uppercase_english
+                .get(sp.start..sp.end)
+                .is_some_and(|mask| mask.iter().any(|&v| v))
+            {
                 continue;
             }
             if sp.origin == SpanOrigin::AdjacentInvalid
@@ -286,6 +343,9 @@ impl BilingualLattice {
         // 双拼模式下按键串不是声母序列，跳过整段简拼/全拼前缀补全，避免 `aj` 被当成 a+j 简拼抢走「安静」
         for start_pos in 0..n {
             if shuangpin != ShuangpinScheme::None {
+                continue;
+            }
+            if uppercase_english[start_pos] {
                 continue;
             }
             let Some(suffix) = input.get(start_pos..) else {
@@ -813,6 +873,92 @@ impl BilingualLattice {
                     is_fuzzy: false,
                     pronunciation_hint: None,
                 });
+            }
+        }
+
+        // 6. 手动添加的英文词条（UserDict `manual` 且纯 ASCII）：按编码在输入串中定位匹配区间，
+        //    以用户填写的原始大小写建 `EnglishWord` 边（如添加 `KeePass` 后输入 `keepass` /
+        //    `woyongkeepass` 首选出 `KeePass`），并压过 `EnglishRaw` 原样小写兜底。
+        //    匹配区间不允许切在任何合法拼音音节内部（避免 `zai` 里的 `ai` 被英文词 `AI` 抢走）。
+        if !user_dict.records.is_empty() {
+            let mut manual_words: Vec<(&str, &str)> = user_dict
+                .records
+                .values()
+                .filter(|rec| {
+                    rec.manual
+                        && rec.text.is_ascii()
+                        && rec.text.bytes().any(|b| b.is_ascii_alphabetic())
+                        && !rec.code_key.is_empty()
+                        && rec
+                            .code_key
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                })
+                .map(|rec| (rec.code_key.as_str(), rec.text.as_str()))
+                .collect();
+            manual_words.sort_unstable();
+            manual_words.dedup();
+            for (code, text) in manual_words {
+                let key = code.as_bytes();
+                if key.len() > n {
+                    continue;
+                }
+                for start_byte in 0..=(n - key.len()) {
+                    let end_byte = start_byte + key.len();
+                    if !lower_input
+                        .as_bytes()
+                        .get(start_byte..end_byte)
+                        .is_some_and(|part| part == key)
+                    {
+                        continue;
+                    }
+                    if range_cuts_syllable(&spans_at, start_byte, end_byte) {
+                        continue;
+                    }
+                    let same_text = edges_from[start_byte].iter_mut().find(|edge| {
+                        edge.end == end_byte
+                            && matches!(
+                                edge.kind,
+                                EdgeKind::EnglishWord
+                                    | EdgeKind::EnglishPrefixCompletion
+                                    | EdgeKind::EnglishRaw
+                            )
+                            && edge.text == text
+                    });
+                    if let Some(existing) = same_text {
+                        existing.code_key = code.to_string();
+                        existing.base_cost = existing.base_cost.min(MANUAL_ENGLISH_EDGE_COST);
+                        existing.kind = EdgeKind::EnglishWord;
+                        existing.domain = DomainTag::General;
+                        continue;
+                    }
+                    // 原样回显边（如输入 `PC` 时的 `EnglishRaw`）：升级成手动大小写，不重复建边
+                    let raw_same = edges_from[start_byte].iter_mut().find(|edge| {
+                        edge.end == end_byte
+                            && edge.kind == EdgeKind::EnglishRaw
+                            && edge.text.eq_ignore_ascii_case(text)
+                    });
+                    if let Some(raw) = raw_same {
+                        raw.text = text.to_string();
+                        raw.code_key = code.to_string();
+                        raw.base_cost = raw.base_cost.min(MANUAL_ENGLISH_EDGE_COST);
+                        raw.kind = EdgeKind::EnglishWord;
+                        raw.domain = DomainTag::General;
+                        continue;
+                    }
+                    edges_from[start_byte].push(LatticeEdge {
+                        start: start_byte,
+                        end: end_byte,
+                        text: text.to_string(),
+                        code_key: code.to_string(),
+                        kind: EdgeKind::EnglishWord,
+                        base_cost: MANUAL_ENGLISH_EDGE_COST,
+                        domain: DomainTag::General,
+                        syllable_count: 1,
+                        is_fuzzy: false,
+                        pronunciation_hint: None,
+                    });
+                }
             }
         }
 

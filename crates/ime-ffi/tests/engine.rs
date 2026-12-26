@@ -98,11 +98,22 @@ fn idle_keys_pass_through() {
     assert_eq!(json(&engine.select_candidate(0))["action"], "pass");
     assert_eq!(json(&engine.tap_syllable(0))["action"], "pass");
     assert_eq!(json(&engine.commit_full_sentence())["action"], "pass");
-    // 空闲时的大写字母、标点、数字、非法码点都交还给宿主
-    for value in ['A' as u32, ',' as u32, '1' as u32, '\'' as u32, '你' as u32, 0xD800] {
+    // 空闲时的标点、数字、非法码点都交还给宿主（大写字母改为进候选栏，见下方断言）
+    for value in [',' as u32, '1' as u32, '\'' as u32, '你' as u32, 0xD800] {
         assert_eq!(json(&engine.key(IME_KEY_CHAR, value))["action"], "pass", "{value:#x}");
     }
-    assert!(!engine.is_composing());
+    let upper = json(&engine.key(IME_KEY_CHAR, 'A' as u32));
+    assert_eq!(upper["action"], "update", "{upper}");
+    assert!(engine.is_composing(), "空闲大写字母应进入候选而非直通");
+    let cands = upper["view"]["visible_candidates"].as_array().unwrap();
+    assert_eq!(top_text(&upper), "A");
+    assert!(
+        cands
+            .iter()
+            .all(|c| c["text"].as_str().is_some_and(|t| t.is_ascii())),
+        "大写字母只应出英文候选: {cands:?}"
+    );
+    assert!(engine.is_composing());
 }
 
 #[test]
@@ -181,6 +192,21 @@ fn uppercase_is_kept_inside_a_composition() {
     let upper = json(&engine.key(IME_KEY_CHAR, 'R' as u32));
     assert_eq!(upper["action"], "update");
     assert!(engine.is_composing());
+}
+
+#[test]
+fn uppercase_english_word_stays_english_only() {
+    let engine = engine();
+    let typed = type_letters(&engine, "KeePass");
+    assert!(engine.is_composing());
+    let cands = typed["view"]["visible_candidates"].as_array().unwrap();
+    assert!(!cands.is_empty());
+    assert!(
+        cands
+            .iter()
+            .all(|c| c["text"].as_str().is_some_and(|t| t.is_ascii())),
+        "大写英文词不应拆出中文候选: {cands:?}"
+    );
 }
 
 #[test]

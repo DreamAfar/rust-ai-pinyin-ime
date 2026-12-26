@@ -1002,7 +1002,16 @@ pub(super) fn append_prefix_and_fallback_candidates(
     let mut extra_char_edges: Vec<LatticeEdge> = Vec::new();
     let mut split_char_edges: Vec<LatticeEdge> = Vec::new();
     if let Some(syl_end) = first_syl_end {
-        if syl_end > unpinned_start && syl_end <= n {
+        if syl_end > unpinned_start
+            && syl_end <= n
+            // 大写开启的英文 token（`A`、`KeePass`）不补中文同音单字/拆前缀单字，
+            // 否则大写输入会混进「啊/阿」等中文候选。
+            && !crate::lattice::range_in_uppercase_english(
+                &lattice.input,
+                unpinned_start,
+                syl_end,
+            )
+        {
             let lower_syl = lattice.input[unpinned_start..syl_end].to_ascii_lowercase();
             let canon_syl = crate::pinyin::canonical_syllable(&lower_syl);
             let exact = lexicon.syllable_trie().exact_lookup(canon_syl);

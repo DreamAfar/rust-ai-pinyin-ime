@@ -1208,6 +1208,8 @@ extern "system" {
 const WH_KEYBOARD_LL: i32 = 13;
 const LLKHF_INJECTED: u32 = 0x00000010;
 const WM_CREATE: u32 = 0x0001;
+const WM_SETTINGCHANGE: u32 = 0x001A;
+const WM_THEMECHANGED: u32 = 0x031A;
 const WM_DESTROY: u32 = 0x0002;
 const WM_CLOSE: u32 = 0x0010;
 const WM_PAINT: u32 = 0x000F;
@@ -1311,15 +1313,343 @@ fn current_status_size() -> (i32, i32) {
 }
 
 // ---------------------------------------------------------------------------
-// 候选框 / 状态栏共享字体与配色（Win11 微软拼音风格：纯白底、深灰字、单一蓝色强调）
+// 系统浅色 / 暗色主题与配色表
+//
+// 程序设置窗、右下角悬浮状态栏、剪贴板/常用语面板、用户词与整句样式编辑器
+// 统一从 `pal()` 取色，跟随 Windows「选择应用模式」（AppsUseLightTheme）。
+// 候选栏自身的用户自定义主题（ime_theme.json）不受影响。
 // ---------------------------------------------------------------------------
-const UI_BG: u32 = rgb(255, 255, 255);
-const UI_TEXT: u32 = rgb(26, 26, 26);
-const UI_TEXT2: u32 = rgb(96, 96, 96);
-const UI_MUTED: u32 = rgb(150, 150, 150);
-const UI_ACCENT: u32 = rgb(0, 103, 192);
-const UI_HOVER: u32 = rgb(243, 243, 243);
-const UI_BORDER: u32 = rgb(214, 214, 214);
+#[derive(Clone, Copy)]
+struct ThemePalette {
+    // 悬浮状态栏 / 剪贴板面板 / 候选窗纯色描边
+    ui_bg: u32,
+    ui_text: u32,
+    ui_text2: u32,
+    ui_muted: u32,
+    ui_accent: u32,
+    ui_hover: u32,
+    ui_border: u32,
+    // 设置窗口 / 子对话框（Fluent 风格）
+    c_bg: u32,
+    c_sidebar: u32,
+    c_card: u32,
+    c_border: u32,
+    c_input_border: u32,
+    c_text: u32,
+    c_text2: u32,
+    c_muted: u32,
+    c_disabled: u32,
+    c_disabled_bg: u32,
+    c_accent: u32,
+    c_accent_dark: u32,
+    c_accent_soft: u32,
+    c_toggle_off: u32,
+    c_green: u32,
+    c_green_soft: u32,
+    c_hover: u32,
+    c_pressed: u32,
+    // 零散强调色：危险操作、状态绿点、滚动条、按钮前景
+    c_danger: u32,
+    c_danger_soft: u32,
+    c_green_dot: u32,
+    c_scroll_track: u32,
+    c_scroll_thumb: u32,
+    c_on_accent: u32,
+}
+
+const LIGHT_PALETTE: ThemePalette = ThemePalette {
+    ui_bg: rgb(255, 255, 255),
+    ui_text: rgb(26, 26, 26),
+    ui_text2: rgb(96, 96, 96),
+    ui_muted: rgb(150, 150, 150),
+    ui_accent: rgb(0, 103, 192),
+    ui_hover: rgb(243, 243, 243),
+    ui_border: rgb(214, 214, 214),
+
+    c_bg: rgb(245, 246, 248),
+    c_sidebar: rgb(237, 239, 243),
+    c_card: rgb(255, 255, 255),
+    c_border: rgb(227, 230, 235),
+    c_input_border: rgb(206, 211, 218),
+    c_text: rgb(28, 32, 38),
+    c_text2: rgb(92, 100, 112),
+    c_muted: rgb(138, 145, 156),
+    c_disabled: rgb(178, 184, 193),
+    c_disabled_bg: rgb(246, 247, 249),
+    c_accent: rgb(37, 99, 235),
+    c_accent_dark: rgb(29, 78, 216),
+    c_accent_soft: rgb(234, 241, 254),
+    c_toggle_off: rgb(198, 203, 211),
+    c_green: rgb(22, 150, 75),
+    c_green_soft: rgb(224, 246, 233),
+    c_hover: rgb(226, 229, 235),
+    c_pressed: rgb(240, 242, 245),
+
+    c_danger: rgb(196, 43, 28),
+    c_danger_soft: rgb(253, 231, 233),
+    c_green_dot: rgb(16, 163, 74),
+    c_scroll_track: rgb(235, 238, 242),
+    c_scroll_thumb: rgb(190, 196, 206),
+    c_on_accent: rgb(255, 255, 255),
+};
+
+const DARK_PALETTE: ThemePalette = ThemePalette {
+    ui_bg: rgb(32, 32, 32),
+    ui_text: rgb(240, 240, 240),
+    ui_text2: rgb(176, 176, 176),
+    ui_muted: rgb(132, 132, 132),
+    ui_accent: rgb(96, 175, 255),
+    ui_hover: rgb(52, 52, 52),
+    ui_border: rgb(66, 66, 66),
+
+    c_bg: rgb(32, 32, 32),
+    c_sidebar: rgb(39, 39, 39),
+    c_card: rgb(45, 45, 45),
+    c_border: rgb(62, 62, 62),
+    c_input_border: rgb(82, 82, 82),
+    c_text: rgb(240, 240, 240),
+    c_text2: rgb(180, 180, 180),
+    c_muted: rgb(140, 140, 140),
+    c_disabled: rgb(108, 108, 108),
+    c_disabled_bg: rgb(42, 42, 42),
+    c_accent: rgb(76, 145, 240),
+    c_accent_dark: rgb(45, 108, 206),
+    c_accent_soft: rgb(30, 50, 82),
+    c_toggle_off: rgb(95, 95, 95),
+    c_green: rgb(74, 200, 120),
+    c_green_soft: rgb(28, 66, 45),
+    c_hover: rgb(62, 62, 62),
+    c_pressed: rgb(54, 54, 54),
+
+    c_danger: rgb(255, 120, 110),
+    c_danger_soft: rgb(84, 38, 38),
+    c_green_dot: rgb(74, 200, 120),
+    c_scroll_track: rgb(52, 52, 52),
+    c_scroll_thumb: rgb(96, 96, 96),
+    c_on_accent: rgb(255, 255, 255),
+};
+
+/// -1 = 未初始化，0 = 浅色，1 = 暗色
+static SYS_DARK_MODE: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+
+unsafe fn read_apps_use_light_theme() -> Option<bool> {
+    const HKEY_CURRENT_USER: isize = -2147483647isize; // 0x80000001
+    const KEY_READ: u32 = 0x20019;
+    const REG_DWORD: u32 = 4;
+    let sub = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let mut hk: isize = 0;
+    if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut hk) != 0 || hk == 0 {
+        return None;
+    }
+    let name = to_wide("AppsUseLightTheme");
+    let mut data: u32 = 0;
+    let mut cb = std::mem::size_of::<u32>() as u32;
+    let mut ty: u32 = 0;
+    let rc = RegQueryValueExW(
+        hk,
+        name.as_ptr(),
+        std::ptr::null_mut(),
+        &mut ty,
+        &mut data as *mut u32 as *mut u8,
+        &mut cb,
+    );
+    RegCloseKey(hk);
+    if rc != 0 || ty != REG_DWORD {
+        return None;
+    }
+    Some(data != 0)
+}
+
+fn system_dark_mode() -> bool {
+    use std::sync::atomic::Ordering;
+    let cached = SYS_DARK_MODE.load(Ordering::Relaxed);
+    if cached >= 0 {
+        return cached == 1;
+    }
+    let dark = unsafe { read_apps_use_light_theme() }
+        .map(|light| !light)
+        .unwrap_or(false);
+    SYS_DARK_MODE.store(if dark { 1 } else { 0 }, Ordering::Relaxed);
+    dark
+}
+
+fn pal() -> &'static ThemePalette {
+    if system_dark_mode() {
+        &DARK_PALETTE
+    } else {
+        &LIGHT_PALETTE
+    }
+}
+
+/// 给顶层窗口设置 Win11 原生标题栏深/浅色（DWMWA_USE_IMMERSIVE_DARK_MODE = 20）
+unsafe fn apply_dwm_dark_mode(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    let dll = to_wide("dwmapi.dll");
+    let h_mod = LoadLibraryW(dll.as_ptr());
+    if h_mod == 0 {
+        return;
+    }
+    let p = GetProcAddress(h_mod, b"DwmSetWindowAttribute\0".as_ptr());
+    if !p.is_null() {
+        type DwmSetAttrFn = unsafe extern "system" fn(isize, u32, *const u32, u32) -> i32;
+        let func: DwmSetAttrFn = std::mem::transmute(p);
+        let dark: u32 = system_dark_mode() as u32;
+        let _ = func(
+            hwnd,
+            20, /* DWMWA_USE_IMMERSIVE_DARK_MODE */
+            &dark,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
+/// 系统主题切换时刷新缓存、画刷、标题栏并重绘本输入法所有窗口；返回是否真的变化。
+unsafe fn refresh_system_theme() -> bool {
+    use std::sync::atomic::Ordering;
+    let new_dark = read_apps_use_light_theme()
+        .map(|light| !light)
+        .unwrap_or(false);
+    let new_val: i8 = if new_dark { 1 } else { 0 };
+    if SYS_DARK_MODE.swap(new_val, Ordering::Relaxed) == new_val {
+        return false;
+    }
+    // 设置窗 / 子控件复用的编辑框底色画刷
+    let old_br = if let Ok(mut g) = SETTINGS_RES.lock() {
+        let old = g.br_white;
+        g.br_white = CreateSolidBrush(pal().c_card);
+        old
+    } else {
+        0
+    };
+    if old_br != 0 {
+        DeleteObject(old_br);
+    }
+    let (mut hwnd_cand, mut hwnd_status, mut hwnd_settings) = (0, 0, 0);
+    if let Ok(g) = GLOBAL_STATE.lock() {
+        if let Some(st) = g.as_ref() {
+            hwnd_cand = st.hwnd_cand;
+            hwnd_status = st.hwnd_status;
+            hwnd_settings = st.hwnd_settings;
+        }
+    }
+    apply_dwm_dark_mode(hwnd_settings);
+    // 同步更新候选窗 / 状态栏 / 剪贴板面板的 DWM 细描边颜色
+    for h in [hwnd_cand, hwnd_status, PANEL_HWND.load(Ordering::Relaxed)] {
+        if h != 0 {
+            enable_win11_round_corners(h);
+        }
+    }
+    for h in [
+        hwnd_cand,
+        hwnd_status,
+        hwnd_settings,
+        SETTINGS_CONTENT_HWND.load(Ordering::Relaxed),
+        PANEL_HWND.load(Ordering::Relaxed),
+        NOVA_EDITOR_HWND.load(Ordering::Relaxed),
+        USER_WORDS_HWND.load(Ordering::Relaxed),
+    ] {
+        if h != 0 && IsWindow(h) != 0 {
+            InvalidateRect(h, null(), 1);
+        }
+    }
+    true
+}
+
+#[inline]
+#[allow(non_snake_case)]
+fn UI_BG() -> u32 { pal().ui_bg }
+#[inline]
+#[allow(non_snake_case)]
+fn UI_TEXT() -> u32 { pal().ui_text }
+#[inline]
+#[allow(non_snake_case)]
+fn UI_TEXT2() -> u32 { pal().ui_text2 }
+#[inline]
+#[allow(non_snake_case)]
+fn UI_MUTED() -> u32 { pal().ui_muted }
+#[inline]
+#[allow(non_snake_case)]
+fn UI_ACCENT() -> u32 { pal().ui_accent }
+#[inline]
+#[allow(non_snake_case)]
+fn UI_HOVER() -> u32 { pal().ui_hover }
+#[inline]
+#[allow(non_snake_case)]
+fn UI_BORDER() -> u32 { pal().ui_border }
+#[inline]
+#[allow(non_snake_case)]
+fn C_BG() -> u32 { pal().c_bg }
+#[inline]
+#[allow(non_snake_case)]
+fn C_SIDEBAR() -> u32 { pal().c_sidebar }
+#[inline]
+#[allow(non_snake_case)]
+fn C_CARD() -> u32 { pal().c_card }
+#[inline]
+#[allow(non_snake_case)]
+fn C_BORDER() -> u32 { pal().c_border }
+#[inline]
+#[allow(non_snake_case)]
+fn C_INPUT_BORDER() -> u32 { pal().c_input_border }
+#[inline]
+#[allow(non_snake_case)]
+fn C_TEXT() -> u32 { pal().c_text }
+#[inline]
+#[allow(non_snake_case)]
+fn C_TEXT2() -> u32 { pal().c_text2 }
+#[inline]
+#[allow(non_snake_case)]
+fn C_MUTED() -> u32 { pal().c_muted }
+#[inline]
+#[allow(non_snake_case)]
+fn C_DISABLED() -> u32 { pal().c_disabled }
+#[inline]
+#[allow(non_snake_case)]
+fn C_DISABLED_BG() -> u32 { pal().c_disabled_bg }
+#[inline]
+#[allow(non_snake_case)]
+fn C_ACCENT() -> u32 { pal().c_accent }
+#[inline]
+#[allow(non_snake_case)]
+fn C_ACCENT_DARK() -> u32 { pal().c_accent_dark }
+#[inline]
+#[allow(non_snake_case)]
+fn C_ACCENT_SOFT() -> u32 { pal().c_accent_soft }
+#[inline]
+#[allow(non_snake_case)]
+fn C_TOGGLE_OFF() -> u32 { pal().c_toggle_off }
+#[inline]
+#[allow(non_snake_case)]
+fn C_GREEN() -> u32 { pal().c_green }
+#[inline]
+#[allow(non_snake_case)]
+fn C_GREEN_SOFT() -> u32 { pal().c_green_soft }
+#[inline]
+#[allow(non_snake_case)]
+fn C_HOVER() -> u32 { pal().c_hover }
+#[inline]
+#[allow(non_snake_case)]
+fn C_PRESSED() -> u32 { pal().c_pressed }
+#[inline]
+#[allow(non_snake_case)]
+fn C_DANGER() -> u32 { pal().c_danger }
+#[inline]
+#[allow(non_snake_case)]
+fn C_DANGER_SOFT() -> u32 { pal().c_danger_soft }
+#[inline]
+#[allow(non_snake_case)]
+fn C_GREEN_DOT() -> u32 { pal().c_green_dot }
+#[inline]
+#[allow(non_snake_case)]
+fn C_SCROLL_TRACK() -> u32 { pal().c_scroll_track }
+#[inline]
+#[allow(non_snake_case)]
+fn C_SCROLL_THUMB() -> u32 { pal().c_scroll_thumb }
+#[inline]
+#[allow(non_snake_case)]
+fn C_ON_ACCENT() -> u32 { pal().c_on_accent }
 
 #[derive(Clone, Copy)]
 struct UiFonts {
@@ -2076,7 +2406,7 @@ unsafe fn enable_win11_round_corners(hwnd: isize) {
                 if hr == 0 {
                     DWM_ROUND_OK.store(true, Ordering::Relaxed);
                     // 细浅灰描边，与 Win11 系统弹出层一致
-                    let border: u32 = UI_BORDER;
+                    let border: u32 = UI_BORDER();
                     let _ = func(
                         hwnd,
                         34, /* DWMWA_BORDER_COLOR */
@@ -2223,6 +2553,9 @@ const ID_STATIC_USER_WORD_COUNT: isize = 2312;
 const ID_STATIC_USER_WORD_STATUS: isize = 2313;
 const ID_BTN_USER_WORD_DELETE: isize = 2314;
 const ID_BTN_USER_WORD_CLOSE: isize = 2315;
+const ID_EDT_USER_WORD_CODE: isize = 2316;
+const ID_EDT_USER_WORD_TEXT: isize = 2317;
+const ID_BTN_USER_WORD_ADD: isize = 2318;
 
 /// 「候选与界面」页里成组出现的控件句柄（按子页签切换显隐）
 #[derive(Default, Clone, Copy)]
@@ -4096,11 +4429,11 @@ unsafe fn sync_ui_windows() {
                 // 整句面板：透明分层窗，外框/底色由逐像素 alpha 决定，不需要窗口区域裁剪；
                 // 同时去掉 DWM 给顶层窗口画的圆角描边（否则透明面板外会多出一圈浅灰边框）。
                 cand_ui::set_window_layered(hwnd_cand, true);
-                cand_ui::set_window_plain_frame(hwnd_cand, true, UI_BORDER);
+                cand_ui::set_window_plain_frame(hwnd_cand, true, UI_BORDER());
                 SetWindowRgn(hwnd_cand, 0, 1);
             } else {
                 cand_ui::set_window_layered(hwnd_cand, false);
-                cand_ui::set_window_plain_frame(hwnd_cand, false, UI_BORDER);
+                cand_ui::set_window_plain_frame(hwnd_cand, false, UI_BORDER());
                 apply_cand_window_style(hwnd_cand, &cand_app());
             }
             ShowWindow(hwnd_cand, SW_SHOWNOACTIVATE);
@@ -4259,7 +4592,7 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                         } else if st.session.english_passthrough_mode || caps_on {
                             resp.eaten = false;
                         } else if st.session.input_buffer.is_empty() {
-                            if (0x41..=0x5A).contains(&vk) && !req.shift && !req.ctrl {
+                            if (0x41..=0x5A).contains(&vk) && !req.ctrl {
                                 resp.eaten = true;
                             } else if vk == 0x09 && st.session.pending_ghost_text.is_some() {
                                 resp.eaten = true;
@@ -4408,8 +4741,14 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                         need_ui_sync = true;
                     } else if !st.session.english_passthrough_mode && !caps_on {
                         if st.session.input_buffer.is_empty() {
-                            if (0x41..=0x5A).contains(&vk) && !req.shift && !req.ctrl {
-                                let ch = (b'a' + (vk as u8 - 0x41)) as char;
+                            if (0x41..=0x5A).contains(&vk) && !req.ctrl {
+                                // Shift 上档的大写字母也进候选栏（引擎对含大写区间不建中文拼音边，
+                                // 只出英文候选）；Caps Lock 仍走上面的直通分支。
+                                let ch = if req.shift {
+                                    (b'A' + (vk as u8 - 0x41)) as char
+                                } else {
+                                    (b'a' + (vk as u8 - 0x41)) as char
+                                };
                                 let _ = st.session.process_key(VirtualKey::Char(ch));
                                 resp.eaten = true;
                                 need_ui_sync = true;
@@ -4936,8 +5275,9 @@ unsafe extern "system" fn low_level_keyboard_proc(
 
                 if !composing {
                     // 当前未在拼写拼音：
-                    // 1) 若敲击小写字母 a..z (未按 Shift)，启动拼音输入并锚定候选窗位置
-                    if (0x41..=0x5A).contains(&vk) && !shift && !ctrl && !focus_is_password_field() {
+                    // 1) 若敲击字母 a..z（Shift 上档也进候选栏，引擎对含大写 token 只出英文），
+                    //    启动拼音输入并锚定候选窗位置
+                    if (0x41..=0x5A).contains(&vk) && !ctrl && !focus_is_password_field() {
                         if fg_exe.eq_ignore_ascii_case("startmenuexperiencehost.exe") {
                             need_activate_win_search = true;
                         }
@@ -4960,7 +5300,11 @@ unsafe extern "system" fn low_level_keyboard_proc(
                             fg_exe, st.cand_pos.0, st.cand_pos.1,
                             INPROC_ANCHOR_VALID.load(Ordering::Relaxed)
                         ));
-                        let ch = (b'a' + (vk as u8 - 0x41)) as char;
+                        let ch = if shift {
+                            (b'A' + (vk as u8 - 0x41)) as char
+                        } else {
+                            (b'a' + (vk as u8 - 0x41)) as char
+                        };
                         let _ = st.session.process_key(VirtualKey::Char(ch));
                         st.eaten_vks[vk as usize] = true;
                         eat_key = true;
@@ -5903,7 +6247,7 @@ unsafe extern "system" fn wnd_proc_cand(
             let old_font = SelectObject(hdc, cf.pinyin);
 
             SetBkMode(hdc, TRANSPARENT);
-            fill_rect_color(hdc, 0, 0, cw, ch, UI_BG);
+            fill_rect_color(hdc, 0, 0, cw, ch, UI_BG());
             draw_fallback_border(hdc, cw, ch);
 
             if let Ok(guard) = GLOBAL_STATE.lock() {
@@ -5955,10 +6299,10 @@ unsafe fn track_mouse_leave(hwnd: isize) {
 /// Win10 等不支持 DWM 圆角的系统上，自绘 1px 浅灰边框
 unsafe fn draw_fallback_border(hdc: isize, w: i32, h: i32) {
     if !DWM_ROUND_OK.load(Ordering::Relaxed) {
-        fill_rect_color(hdc, 0, 0, w, 1, UI_BORDER);
-        fill_rect_color(hdc, 0, h - 1, w, h, UI_BORDER);
-        fill_rect_color(hdc, 0, 0, 1, h, UI_BORDER);
-        fill_rect_color(hdc, w - 1, 0, w, h, UI_BORDER);
+        fill_rect_color(hdc, 0, 0, w, 1, UI_BORDER());
+        fill_rect_color(hdc, 0, h - 1, w, h, UI_BORDER());
+        fill_rect_color(hdc, 0, 0, 1, h, UI_BORDER());
+        fill_rect_color(hdc, w - 1, 0, w, h, UI_BORDER());
     }
 }
 
@@ -6282,7 +6626,7 @@ unsafe fn paint_clip_panel(hwnd: isize) {
     let f = ui_fonts();
     let res = sres();
 
-    fill_rect_color(hdc, 0, 0, PANEL_W, PANEL_H, C_CARD);
+    fill_rect_color(hdc, 0, 0, PANEL_W, PANEL_H, C_CARD());
     draw_fallback_border(hdc, PANEL_W, PANEL_H);
 
     let (tab, scroll, hover, clear_armed, clipboard, phrases, edit_meta) = {
@@ -6318,18 +6662,18 @@ unsafe fn paint_clip_panel(hwnd: isize) {
             *r,
             36,
             8,
-            if selected { C_ACCENT_SOFT } else { C_BG },
-            if selected { C_ACCENT } else { C_BORDER },
+            if selected { C_ACCENT_SOFT() } else { C_BG() },
+            if selected { C_ACCENT() } else { C_BORDER() },
         );
         s_text(
             hdc,
             if selected { res.f_body_bold } else { res.f_body },
             if selected {
-                C_ACCENT
+                C_ACCENT()
             } else if editing {
-                C_DISABLED
+                C_DISABLED()
             } else {
-                C_TEXT2
+                C_TEXT2()
             },
             *l,
             8,
@@ -6347,7 +6691,7 @@ unsafe fn paint_clip_panel(hwnd: isize) {
     s_text(
         hdc,
         res.f_small,
-        C_MUTED,
+        C_MUTED(),
         PANEL_W - 132,
         8,
         PANEL_W - 12,
@@ -6355,13 +6699,13 @@ unsafe fn paint_clip_panel(hwnd: isize) {
         header_hint,
         T_CENTER,
     );
-    fill_rect_color(hdc, 0, PANEL_HEADER_H - 1, PANEL_W, PANEL_HEADER_H, C_BORDER);
+    fill_rect_color(hdc, 0, PANEL_HEADER_H - 1, PANEL_W, PANEL_HEADER_H, C_BORDER());
 
     // 编辑态：列表区域换成内联表单（真正的输入由内嵌 EDIT 子控件承担）
     if let Some((_, error, focus)) = edit_meta.as_ref() {
         let text_focus = *focus == 1;
         let alias_focus = *focus == 2;
-        s_text(hdc, res.f_body, C_TEXT2, 18, 58, PANEL_W - 18, 80, "正文", T_LINE);
+        s_text(hdc, res.f_body, C_TEXT2(), 18, 58, PANEL_W - 18, 80, "正文", T_LINE);
         let (tl, tt, tr, tb) = PHRASE_TEXT_FRAME;
         s_round(
             hdc,
@@ -6370,16 +6714,16 @@ unsafe fn paint_clip_panel(hwnd: isize) {
             tr,
             tb,
             8,
-            C_CARD,
-            if text_focus { C_ACCENT } else { C_INPUT_BORDER },
+            C_CARD(),
+            if text_focus { C_ACCENT() } else { C_INPUT_BORDER() },
         );
         if text_focus {
-            s_round(hdc, tl + 1, tt + 1, tr - 1, tb - 1, 7, C_CARD, C_ACCENT);
+            s_round(hdc, tl + 1, tt + 1, tr - 1, tb - 1, 7, C_CARD(), C_ACCENT());
         }
         s_text(
             hdc,
             res.f_body,
-            C_TEXT2,
+            C_TEXT2(),
             18,
             142,
             PANEL_W - 18,
@@ -6395,16 +6739,16 @@ unsafe fn paint_clip_panel(hwnd: isize) {
             ar,
             ab,
             8,
-            C_CARD,
-            if alias_focus { C_ACCENT } else { C_INPUT_BORDER },
+            C_CARD(),
+            if alias_focus { C_ACCENT() } else { C_INPUT_BORDER() },
         );
         if alias_focus {
-            s_round(hdc, al + 1, at + 1, ar - 1, ab - 1, 7, C_CARD, C_ACCENT);
+            s_round(hdc, al + 1, at + 1, ar - 1, ab - 1, 7, C_CARD(), C_ACCENT());
         }
         s_text(
             hdc,
             res.f_small,
-            C_MUTED,
+            C_MUTED(),
             18,
             218,
             PANEL_W - 18,
@@ -6416,7 +6760,7 @@ unsafe fn paint_clip_panel(hwnd: isize) {
             s_text(
                 hdc,
                 res.f_small,
-                rgb(196, 43, 28),
+                C_DANGER(),
                 18,
                 250,
                 PANEL_W - 18,
@@ -6439,7 +6783,7 @@ unsafe fn paint_clip_panel(hwnd: isize) {
             s_text(
                 hdc,
                 res.f_body,
-                C_MUTED,
+                C_MUTED(),
                 16,
                 list_top + 100,
                 PANEL_W - 16,
@@ -6463,8 +6807,8 @@ unsafe fn paint_clip_panel(hwnd: isize) {
                     PANEL_W - 8,
                     y + PANEL_ROW_H - 3,
                     8,
-                    if row_hover { C_ACCENT_SOFT } else { C_CARD },
-                    C_BORDER,
+                    if row_hover { C_ACCENT_SOFT() } else { C_CARD() },
+                    C_BORDER(),
                 );
                 if tab == 0 {
                     let e = &clipboard[idx];
@@ -6481,7 +6825,7 @@ unsafe fn paint_clip_panel(hwnd: isize) {
                     s_text(
                         hdc,
                         res.f_body,
-                        if e.pinned { C_ACCENT } else { C_TEXT },
+                        if e.pinned { C_ACCENT() } else { C_TEXT() },
                         18,
                         y + 4,
                         text_right,
@@ -6497,13 +6841,13 @@ unsafe fn paint_clip_panel(hwnd: isize) {
                             PANEL_W - 100,
                             y + 25,
                             6,
-                            C_ACCENT_SOFT,
-                            C_ACCENT,
+                            C_ACCENT_SOFT(),
+                            C_ACCENT(),
                         );
                         s_text(
                             hdc,
                             res.f_small,
-                            C_ACCENT,
+                            C_ACCENT(),
                             PANEL_W - 146,
                             y + 7,
                             PANEL_W - 100,
@@ -6520,13 +6864,13 @@ unsafe fn paint_clip_panel(hwnd: isize) {
                         PANEL_W - 52,
                         y + 40,
                         6,
-                        if pin_hover { C_HOVER } else { C_BG },
-                        C_BORDER,
+                        if pin_hover { C_HOVER() } else { C_BG() },
+                        C_BORDER(),
                     );
                     s_text(
                         hdc,
                         res.f_small,
-                        if pin_hover { C_ACCENT } else { C_TEXT2 },
+                        if pin_hover { C_ACCENT() } else { C_TEXT2() },
                         PANEL_W - 90,
                         y + 12,
                         PANEL_W - 52,
@@ -6542,13 +6886,13 @@ unsafe fn paint_clip_panel(hwnd: isize) {
                         PANEL_W - 14,
                         y + 40,
                         6,
-                        if del_hover { rgb(253, 231, 233) } else { C_BG },
-                        C_BORDER,
+                        if del_hover { C_DANGER_SOFT() } else { C_BG() },
+                        C_BORDER(),
                     );
                     s_text(
                         hdc,
                         res.f_small,
-                        if del_hover { rgb(196, 43, 28) } else { C_TEXT2 },
+                        if del_hover { C_DANGER() } else { C_TEXT2() },
                         PANEL_W - 48,
                         y + 12,
                         PANEL_W - 14,
@@ -6561,7 +6905,7 @@ unsafe fn paint_clip_panel(hwnd: isize) {
                     s_text(
                         hdc,
                         res.f_body,
-                        C_TEXT,
+                        C_TEXT(),
                         18,
                         y + 4,
                         PANEL_W - 96,
@@ -6577,13 +6921,13 @@ unsafe fn paint_clip_panel(hwnd: isize) {
                         PANEL_W - 52,
                         y + 40,
                         6,
-                        if edit_hover { C_HOVER } else { C_BG },
-                        C_BORDER,
+                        if edit_hover { C_HOVER() } else { C_BG() },
+                        C_BORDER(),
                     );
                     s_text(
                         hdc,
                         res.f_small,
-                        if edit_hover { C_ACCENT } else { C_TEXT2 },
+                        if edit_hover { C_ACCENT() } else { C_TEXT2() },
                         PANEL_W - 90,
                         y + 12,
                         PANEL_W - 52,
@@ -6599,13 +6943,13 @@ unsafe fn paint_clip_panel(hwnd: isize) {
                         PANEL_W - 14,
                         y + 40,
                         6,
-                        if del_hover { rgb(253, 231, 233) } else { C_BG },
-                        C_BORDER,
+                        if del_hover { C_DANGER_SOFT() } else { C_BG() },
+                        C_BORDER(),
                     );
                     s_text(
                         hdc,
                         res.f_small,
-                        if del_hover { rgb(196, 43, 28) } else { C_TEXT2 },
+                        if del_hover { C_DANGER() } else { C_TEXT2() },
                         PANEL_W - 48,
                         y + 12,
                         PANEL_W - 14,
@@ -6624,15 +6968,15 @@ unsafe fn paint_clip_panel(hwnd: isize) {
                 let max_scroll = panel_max_scroll_rows_from_count(count);
                 let thumb_y = track_top
                     + ((track_h - thumb_h) * scroll as i32 / max_scroll.max(1) as i32);
-                s_round(hdc, PANEL_W - 6, track_top, PANEL_W - 3, track_bottom, 2, C_BG, C_BG);
-                s_round(hdc, PANEL_W - 6, thumb_y, PANEL_W - 3, thumb_y + thumb_h, 2, C_INPUT_BORDER, C_INPUT_BORDER);
+                s_round(hdc, PANEL_W - 6, track_top, PANEL_W - 3, track_bottom, 2, C_BG(), C_BG());
+                s_round(hdc, PANEL_W - 6, thumb_y, PANEL_W - 3, thumb_y + thumb_h, 2, C_INPUT_BORDER(), C_INPUT_BORDER());
             }
         }
     }
 
     // 底栏
     let footer_y = PANEL_H - PANEL_FOOTER_H;
-    fill_rect_color(hdc, 0, footer_y, PANEL_W, footer_y + 1, C_BORDER);
+    fill_rect_color(hdc, 0, footer_y, PANEL_W, footer_y + 1, C_BORDER());
     if editing {
         let save_hover = hover == PanelHit::SavePhrase;
         s_round(
@@ -6642,13 +6986,13 @@ unsafe fn paint_clip_panel(hwnd: isize) {
             PANEL_FOOTER_LEFT.1,
             footer_y + 33,
             6,
-            if save_hover { C_ACCENT_DARK } else { C_ACCENT },
-            if save_hover { C_ACCENT_DARK } else { C_ACCENT },
+            if save_hover { C_ACCENT_DARK() } else { C_ACCENT() },
+            if save_hover { C_ACCENT_DARK() } else { C_ACCENT() },
         );
         s_text(
             hdc,
             res.f_small,
-            rgb(255, 255, 255),
+            C_ON_ACCENT(),
             PANEL_FOOTER_LEFT.0,
             footer_y + 7,
             PANEL_FOOTER_LEFT.1,
@@ -6664,13 +7008,13 @@ unsafe fn paint_clip_panel(hwnd: isize) {
             PANEL_FOOTER_CLOSE.1,
             footer_y + 33,
             6,
-            if cancel_hover { C_HOVER } else { C_BG },
-            C_BORDER,
+            if cancel_hover { C_HOVER() } else { C_BG() },
+            C_BORDER(),
         );
         s_text(
             hdc,
             res.f_small,
-            if cancel_hover { C_ACCENT } else { C_TEXT2 },
+            if cancel_hover { C_ACCENT() } else { C_TEXT2() },
             PANEL_FOOTER_CLOSE.0,
             footer_y + 7,
             PANEL_FOOTER_CLOSE.1,
@@ -6699,23 +7043,23 @@ unsafe fn paint_clip_panel(hwnd: isize) {
             footer_y + 33,
             6,
             if left_hover && !left_disabled {
-                C_ACCENT_SOFT
+                C_ACCENT_SOFT()
             } else {
-                C_BG
+                C_BG()
             },
-            C_BORDER,
+            C_BORDER(),
         );
         s_text(
             hdc,
             res.f_small,
             if left_disabled {
-                C_DISABLED
+                C_DISABLED()
             } else if clear_armed {
-                rgb(196, 43, 28)
+                C_DANGER()
             } else if left_hover {
-                C_ACCENT
+                C_ACCENT()
             } else {
-                C_TEXT
+                C_TEXT()
             },
             PANEL_FOOTER_LEFT.0,
             footer_y + 7,
@@ -6732,13 +7076,13 @@ unsafe fn paint_clip_panel(hwnd: isize) {
             PANEL_FOOTER_CLOSE.1,
             footer_y + 33,
             6,
-            if close_hover { C_HOVER } else { C_BG },
-            C_BORDER,
+            if close_hover { C_HOVER() } else { C_BG() },
+            C_BORDER(),
         );
         s_text(
             hdc,
             res.f_small,
-            if close_hover { C_ACCENT } else { C_TEXT2 },
+            if close_hover { C_ACCENT() } else { C_TEXT2() },
             PANEL_FOOTER_CLOSE.0,
             footer_y + 7,
             PANEL_FOOTER_CLOSE.1,
@@ -6759,7 +7103,7 @@ unsafe fn paint_clip_panel(hwnd: isize) {
         s_text(
             hdc,
             res.f_small,
-            C_MUTED,
+            C_MUTED(),
             106,
             footer_y,
             PANEL_W - 70,
@@ -7042,8 +7386,8 @@ unsafe extern "system" fn wnd_proc_clip_panel(
         }
         WM_ERASEBKGND => 1,
         WM_CTLCOLOREDIT => {
-            SetBkColor(w_param as isize, C_CARD);
-            SetTextColor(w_param as isize, C_TEXT);
+            SetBkColor(w_param as isize, C_CARD());
+            SetTextColor(w_param as isize, C_TEXT());
             let br = sres().br_white;
             if br != 0 {
                 br
@@ -7621,21 +7965,21 @@ unsafe extern "system" fn wnd_proc_status(
             let old_font = SelectObject(hdc, f.status);
 
             SetBkMode(hdc, TRANSPARENT);
-            fill_rect_color(hdc, 0, 0, sw, sh, UI_BG);
+            fill_rect_color(hdc, 0, 0, sw, sh, UI_BG());
             draw_fallback_border(hdc, sw, sh);
 
             if let Ok(guard) = GLOBAL_STATE.lock() {
                 if let Some(st) = guard.as_ref() {
                     let is_en = st.session.english_passthrough_mode;
                     let ai_on = st.persistent_cfg.ai_config.enabled;
-                    let lang_col = if is_en { UI_TEXT } else { UI_ACCENT };
+                    let lang_col = if is_en { UI_TEXT() } else { UI_ACCENT() };
                     let lang = if is_en { "英" } else { "中" };
 
                     if is_collapsed {
                         // 贴边小方块：只显示当前中/英状态（单击展开，拖动即展开并跟随）
                         s_text(hdc, f.status_b, lang_col, 0, 0, sw, sh, lang, T_CENTER);
                         if ai_on {
-                            s_ellipse(hdc, sw - 9, 4, sw - 4, 9, rgb(16, 163, 74));
+                            s_ellipse(hdc, sw - 9, 4, sw - 4, 9, C_GREEN_DOT());
                         }
                     } else {
                         let tsf_on = st.tsf_mode_active || TSF_MODE_ACTIVE.load(Ordering::Relaxed);
@@ -7648,22 +7992,22 @@ unsafe extern "system" fn wnd_proc_status(
                         let mid = sh / 2;
                         for gx in [8, 13] {
                             for gy in [mid - 5, mid, mid + 5] {
-                                s_ellipse(hdc, gx - 1, gy - 1, gx + 2, gy + 2, UI_MUTED);
+                                s_ellipse(hdc, gx - 1, gy - 1, gx + 2, gy + 2, UI_MUTED());
                             }
                         }
 
                         if hover == StatusHitZone::ToggleLangBtn {
-                            hover_bg(S_LANG, UI_HOVER);
+                            hover_bg(S_LANG, UI_HOVER());
                         }
                         s_text(hdc, f.status_b, lang_col, S_LANG.0, 0, S_LANG.1, sh, lang, T_CENTER);
 
                         if hover == StatusHitZone::TogglePunctBtn {
-                            hover_bg(S_PUNCT, UI_HOVER);
+                            hover_bg(S_PUNCT, UI_HOVER());
                         }
                         s_text(
                             hdc,
                             f.status,
-                            UI_TEXT,
+                            UI_TEXT(),
                             S_PUNCT.0,
                             0,
                             S_PUNCT.1,
@@ -7673,33 +8017,33 @@ unsafe extern "system" fn wnd_proc_status(
                         );
 
                         if hover == StatusHitZone::OpenSettingsBtn {
-                            hover_bg(S_SET, UI_HOVER);
+                            hover_bg(S_SET, UI_HOVER());
                         }
                         let gx = S_SET.0 + 8;
-                        s_text(hdc, f.icon, UI_TEXT2, gx, 0, gx + 16, sh, "\u{E713}", T_CENTER);
+                        s_text(hdc, f.icon, UI_TEXT2(), gx, 0, gx + 16, sh, "\u{E713}", T_CENTER);
                         if ai_on {
-                            s_ellipse(hdc, gx + 12, mid - 9, gx + 17, mid - 4, rgb(16, 163, 74));
+                            s_ellipse(hdc, gx + 12, mid - 9, gx + 17, mid - 4, C_GREEN_DOT());
                         }
-                        s_text(hdc, f.num, UI_TEXT, gx + 20, 0, S_SET.1 - 4, sh, "设置", T_LINE);
+                        s_text(hdc, f.num, UI_TEXT(), gx + 20, 0, S_SET.1 - 4, sh, "设置", T_LINE);
 
                         if hover == StatusHitZone::ClipboardBtn {
-                            hover_bg(S_CLIP, UI_HOVER);
+                            hover_bg(S_CLIP, UI_HOVER());
                         }
                         let panel_open = clip_panel_visible();
-                        let clip_col = if panel_open { UI_ACCENT } else { UI_TEXT2 };
+                        let clip_col = if panel_open { UI_ACCENT() } else { UI_TEXT2() };
                         s_text(hdc, f.icon, clip_col, S_CLIP.0, 0, S_CLIP.1, sh, "\u{E8C8}", T_CENTER);
                         if panel_open {
-                            s_ellipse(hdc, S_CLIP.1 - 11, mid - 10, S_CLIP.1 - 5, mid - 4, UI_ACCENT);
+                            s_ellipse(hdc, S_CLIP.1 - 11, mid - 10, S_CLIP.1 - 5, mid - 4, UI_ACCENT());
                         }
 
                         if !tsf_on {
                             if hover == StatusHitZone::ExitBtn {
-                                hover_bg(S_EXIT, rgb(253, 231, 233));
+                                hover_bg(S_EXIT, C_DANGER_SOFT());
                             }
                             let col = if hover == StatusHitZone::ExitBtn {
-                                rgb(196, 43, 28)
+                                C_DANGER()
                             } else {
-                                UI_TEXT2
+                                UI_TEXT2()
                             };
                             s_text(hdc, f.icon, col, S_EXIT.0, 0, S_EXIT.1, sh, "\u{E711}", T_CENTER);
                         }
@@ -7718,6 +8062,10 @@ unsafe extern "system" fn wnd_proc_status(
         WM_DESTROY => {
             PostQuitMessage(0);
             0
+        }
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            refresh_system_theme();
+            DefWindowProcW(hwnd, msg, w_param, l_param)
         }
         _ => DefWindowProcW(hwnd, msg, w_param, l_param),
     }
@@ -7795,6 +8143,7 @@ extern "system" {
     fn GetClipboardData(u_format: u32) -> isize;
     fn AddClipboardFormatListener(h_wnd: isize) -> i32;
     fn SetFocus(h_wnd: isize) -> isize;
+    fn GetFocus() -> isize;
 }
 
 #[repr(C)]
@@ -7915,28 +8264,6 @@ const T_CENTER: u32 = DT_SINGLELINE | DT_VCENTER | DT_CENTER;
 const WS_MINIMIZEBOX: u32 = 0x0002_0000;
 const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
-
-// 配色（浅色 Fluent 风格）
-const C_BG: u32 = rgb(245, 246, 248);
-const C_SIDEBAR: u32 = rgb(237, 239, 243);
-const C_CARD: u32 = rgb(255, 255, 255);
-const C_BORDER: u32 = rgb(227, 230, 235);
-const C_INPUT_BORDER: u32 = rgb(206, 211, 218);
-const C_TEXT: u32 = rgb(28, 32, 38);
-const C_TEXT2: u32 = rgb(92, 100, 112);
-const C_MUTED: u32 = rgb(138, 145, 156);
-/// 置灰（不可用）状态的前景色
-const C_DISABLED: u32 = rgb(178, 184, 193);
-/// 置灰（不可用）状态的填充色
-const C_DISABLED_BG: u32 = rgb(246, 247, 249);
-const C_ACCENT: u32 = rgb(37, 99, 235);
-const C_ACCENT_DARK: u32 = rgb(29, 78, 216);
-const C_ACCENT_SOFT: u32 = rgb(234, 241, 254);
-const C_TOGGLE_OFF: u32 = rgb(198, 203, 211);
-const C_GREEN: u32 = rgb(22, 150, 75);
-const C_GREEN_SOFT: u32 = rgb(224, 246, 233);
-const C_HOVER: u32 = rgb(226, 229, 235);
-const C_PRESSED: u32 = rgb(240, 242, 245);
 
 // 布局（客户区坐标）
 const SET_CW: i32 = 800;
@@ -8449,7 +8776,7 @@ unsafe fn create_settings_resources() {
         f_title: mk(-22, 700, &ui),
         f_brand: mk(-16, 700, &ui),
         f_icon: mk(-16, 400, &icon),
-        br_white: CreateSolidBrush(C_CARD),
+        br_white: CreateSolidBrush(C_CARD()),
     };
     if let Ok(mut g) = SETTINGS_RES.lock() {
         *g = res;
@@ -8718,7 +9045,7 @@ unsafe fn s_text(hdc: isize, font: isize, color: u32, l: i32, t: i32, r: i32, b:
 }
 
 unsafe fn s_card(hdc: isize, t: i32, b: i32) {
-    s_round(hdc, CARD_L, t, CARD_R, b, 12, C_CARD, C_BORDER);
+    s_round(hdc, CARD_L, t, CARD_R, b, 12, C_CARD(), C_BORDER());
 }
 
 /// 小号胶囊标签（如「免管理员」「当前使用」）
@@ -8766,15 +9093,15 @@ unsafe fn paint_settings(hwnd: isize) {
     let page = SETTINGS_PAGE.load(Ordering::Relaxed).min(NAV_ITEMS.len() - 1);
     let reg = TSF_REGISTERED.load(Ordering::Relaxed);
 
-    fill_rect_color(hdc, 0, 0, SET_CW, SET_CH, C_BG);
+    fill_rect_color(hdc, 0, 0, SET_CW, SET_CH, C_BG());
 
     // ---- 侧栏 ----
-    fill_rect_color(hdc, 0, 0, SIDEBAR_W, SET_CH, C_SIDEBAR);
-    fill_rect_color(hdc, SIDEBAR_W - 1, 0, SIDEBAR_W, SET_CH, C_BORDER);
-    s_round(hdc, 20, 22, 52, 54, 10, C_ACCENT, C_ACCENT);
-    s_text(hdc, r.f_heading, C_CARD, 20, 22, 52, 54, "拼", T_CENTER);
-    s_text(hdc, r.f_brand, C_TEXT, 62, 20, SIDEBAR_W - 8, 40, "Rust AI 拼音", T_LINE);
-    s_text(hdc, r.f_small, C_MUTED, 62, 39, SIDEBAR_W - 8, 57, "设置中心", T_LINE);
+    fill_rect_color(hdc, 0, 0, SIDEBAR_W, SET_CH, C_SIDEBAR());
+    fill_rect_color(hdc, SIDEBAR_W - 1, 0, SIDEBAR_W, SET_CH, C_BORDER());
+    s_round(hdc, 20, 22, 52, 54, 10, C_ACCENT(), C_ACCENT());
+    s_text(hdc, r.f_heading, C_CARD(), 20, 22, 52, 54, "拼", T_CENTER);
+    s_text(hdc, r.f_brand, C_TEXT(), 62, 20, SIDEBAR_W - 8, 40, "Rust AI 拼音", T_LINE);
+    s_text(hdc, r.f_small, C_MUTED(), 62, 39, SIDEBAR_W - 8, 57, "设置中心", T_LINE);
 
     let hover = NAV_HOVER.load(Ordering::Relaxed);
     for (i, (icon, label)) in NAV_ITEMS.iter().enumerate() {
@@ -8782,17 +9109,17 @@ unsafe fn paint_settings(hwnd: isize) {
         let (l, rr, b) = (12, SIDEBAR_W - 12, t + NAV_H);
         let selected = i == page;
         if selected {
-            s_round(hdc, l, t, rr, b, 10, C_CARD, C_BORDER);
-            s_round(hdc, l + 5, t + 11, l + 9, b - 11, 4, C_ACCENT, C_ACCENT);
+            s_round(hdc, l, t, rr, b, 10, C_CARD(), C_BORDER());
+            s_round(hdc, l + 5, t + 11, l + 9, b - 11, 4, C_ACCENT(), C_ACCENT());
         } else if hover == i as i32 {
-            s_round(hdc, l, t, rr, b, 10, C_HOVER, C_HOVER);
+            s_round(hdc, l, t, rr, b, 10, C_HOVER(), C_HOVER());
         }
-        let icon_col = if selected { C_ACCENT } else { C_TEXT2 };
+        let icon_col = if selected { C_ACCENT() } else { C_TEXT2() };
         s_text(hdc, r.f_icon, icon_col, l + 18, t, l + 42, b, icon, T_LINE);
         s_text(
             hdc,
             if selected { r.f_body_bold } else { r.f_body },
-            if selected { C_TEXT } else { C_TEXT2 },
+            if selected { C_TEXT() } else { C_TEXT2() },
             l + 46,
             t,
             rr - 6,
@@ -8802,12 +9129,12 @@ unsafe fn paint_settings(hwnd: isize) {
         );
     }
 
-    s_text(hdc, r.f_small, C_MUTED, 24, SET_CH - 78, SIDEBAR_W - 10, SET_CH - 60, "当前输入模式", T_LINE);
-    s_ellipse(hdc, 24, SET_CH - 51, 32, SET_CH - 43, C_GREEN);
+    s_text(hdc, r.f_small, C_MUTED(), 24, SET_CH - 78, SIDEBAR_W - 10, SET_CH - 60, "当前输入模式", T_LINE);
+    s_ellipse(hdc, 24, SET_CH - 51, 32, SET_CH - 43, C_GREEN());
     s_text(
         hdc,
         r.f_body,
-        C_TEXT,
+        C_TEXT(),
         40,
         SET_CH - 58,
         SIDEBAR_W - 10,
@@ -8818,7 +9145,7 @@ unsafe fn paint_settings(hwnd: isize) {
     s_text(
         hdc,
         r.f_small,
-        C_MUTED,
+        C_MUTED(),
         24,
         SET_CH - 32,
         SIDEBAR_W - 10,
@@ -8829,14 +9156,14 @@ unsafe fn paint_settings(hwnd: isize) {
 
     // ---- 页头 ----
     let (title, sub) = PAGE_HEADERS[page];
-    s_text(hdc, r.f_title, C_TEXT, CARD_L, 16, CARD_R, 48, title, T_LINE);
-    s_text(hdc, r.f_small, C_TEXT2, CARD_L, 50, CARD_R, 70, sub, T_LINE);
+    s_text(hdc, r.f_title, C_TEXT(), CARD_L, 16, CARD_R, 48, title, T_LINE);
+    s_text(hdc, r.f_small, C_TEXT2(), CARD_L, 50, CARD_R, 70, sub, T_LINE);
 
     // 页内容由独立的内容子窗口绘制（见 paint_settings_content），这里只画固定不动的页头/侧栏/底栏
 
     // ---- 底栏 ----
-    fill_rect_color(hdc, SIDEBAR_W, FOOTER_Y, SET_CW, SET_CH, C_CARD);
-    fill_rect_color(hdc, SIDEBAR_W, FOOTER_Y, SET_CW, FOOTER_Y + 1, C_BORDER);
+    fill_rect_color(hdc, SIDEBAR_W, FOOTER_Y, SET_CW, SET_CH, C_CARD());
+    fill_rect_color(hdc, SIDEBAR_W, FOOTER_Y, SET_CW, FOOTER_Y + 1, C_BORDER());
 
     BitBlt(hdc_screen, 0, 0, sc(SET_CW), sc(SET_CH), hdc, 0, 0, SRCCOPY);
     SelectObject(hdc, old_bm);
@@ -8867,7 +9194,7 @@ unsafe fn paint_settings_content(hwnd: isize) {
 
     SETTINGS_PAINT_DX.store(0, Ordering::Relaxed);
     SETTINGS_PAINT_DY.store(0, Ordering::Relaxed);
-    fill_rect_color(hdc, 0, 0, cw, ch, C_BG);
+    fill_rect_color(hdc, 0, 0, cw, ch, C_BG());
 
     // 页面绘制函数使用设置窗客户区绝对坐标；平移到内容窗口本地坐标并减去滚动偏移。
     SETTINGS_PAINT_DX.store(-SIDEBAR_W, Ordering::Relaxed);
@@ -8892,13 +9219,13 @@ unsafe fn paint_settings_content(hwnd: isize) {
         let max_scroll = (content_h - viewport_h).max(1);
         let track_l = cw - 9;
         let track_r = cw - 4;
-        s_round(hdc, track_l, 4, track_r, viewport_h - 4, 5, rgb(235, 238, 242), rgb(235, 238, 242));
+        s_round(hdc, track_l, 4, track_r, viewport_h - 4, 5, C_SCROLL_TRACK(), C_SCROLL_TRACK());
         let thumb_h = ((viewport_h - 8) as f64 * viewport_h as f64 / content_h as f64)
             .round()
             .max(36.0) as i32;
         let thumb_y = 4 + (((viewport_h - 8 - thumb_h) as f64 * scroll as f64 / max_scroll as f64)
             .round() as i32);
-        s_round(hdc, track_l, thumb_y, track_r, thumb_y + thumb_h, 5, rgb(190, 196, 206), rgb(190, 196, 206));
+        s_round(hdc, track_l, thumb_y, track_r, thumb_y + thumb_h, 5, C_SCROLL_THUMB(), C_SCROLL_THUMB());
     }
 
     BitBlt(hdc_screen, 0, 0, sc(cw), sc(ch), hdc, 0, 0, SRCCOPY);
@@ -8912,13 +9239,13 @@ unsafe fn paint_settings_content(hwnd: isize) {
 unsafe fn paint_page_ai(hdc: isize, r: &SettingsRes) {
     // 卡片 1：本地模型模式，三选一
     s_card(hdc, 78, 138);
-    s_text(hdc, r.f_heading, C_TEXT, IN_L, 90, IN_L + 122, 118, "本地模型模式", T_LINE);
+    s_text(hdc, r.f_heading, C_TEXT(), IN_L, 90, IN_L + 122, 118, "本地模型模式", T_LINE);
 
     // 卡片 2：内置本地模型（一键下载并运行于 127.0.0.1:18434）
     s_card(hdc, 146, 272);
-    s_text(hdc, r.f_heading, C_TEXT, IN_L, 158, IN_L + 110, 180, "内置本地模型", T_LINE);
-    s_pill(hdc, IN_L + 104, 159, IN_L + 204, 179, "免安装 Ollama", C_GREEN_SOFT, C_GREEN, false);
-    s_pill(hdc, IN_L + 212, 159, IN_L + 300, 179, "纯本地离线", C_ACCENT_SOFT, C_ACCENT, false);
+    s_text(hdc, r.f_heading, C_TEXT(), IN_L, 158, IN_L + 110, 180, "内置本地模型", T_LINE);
+    s_pill(hdc, IN_L + 104, 159, IN_L + 204, 179, "免安装 Ollama", C_GREEN_SOFT(), C_GREEN(), false);
+    s_pill(hdc, IN_L + 212, 159, IN_L + 300, 179, "纯本地离线", C_ACCENT_SOFT(), C_ACCENT(), false);
     // 说明文字按当前模式分组：Qwen 模式只介绍 Qwen 两张卡片，星语模式介绍 Nova 四档
     let nova_mode =
         ACTIVE_LOCAL_MODE.load(Ordering::Relaxed) == local_mode_slot(LocalModelMode::NovaGpt2);
@@ -8930,7 +9257,7 @@ unsafe fn paint_page_ai(hdc: isize, r: &SettingsRes) {
     s_text(
         hdc,
         r.f_small,
-        C_MUTED,
+        C_MUTED(),
         IN_L,
         182,
         IN_R,
@@ -8941,11 +9268,11 @@ unsafe fn paint_page_ai(hdc: isize, r: &SettingsRes) {
 
     // 卡片 3：本机推理服务配置（仅允许回环地址，支持内置 / Ollama / llama.cpp / LM Studio）
     s_card(hdc, 282, 526);
-    s_text(hdc, r.f_heading, C_TEXT, IN_L, 294, IN_L + 116, 316, "本机推理服务", T_LINE);
+    s_text(hdc, r.f_heading, C_TEXT(), IN_L, 294, IN_L + 116, 316, "本机推理服务", T_LINE);
     s_text(
         hdc,
         r.f_small,
-        C_ACCENT,
+        C_ACCENT(),
         IN_L + 118,
         295,
         IN_R,
@@ -8955,22 +9282,22 @@ unsafe fn paint_page_ai(hdc: isize, r: &SettingsRes) {
     );
     let focused = FOCUSED_EDIT.load(Ordering::Relaxed);
     for (id, y, label) in EDIT_ROWS {
-        s_text(hdc, r.f_body, C_TEXT2, IN_L, y, FIELD_L - 8, y + 32, label, T_LINE);
+        s_text(hdc, r.f_body, C_TEXT2(), IN_L, y, FIELD_L - 8, y + 32, label, T_LINE);
         if focused == id {
-            s_round(hdc, FIELD_L, y, IN_R, y + 32, 8, C_CARD, C_ACCENT);
-            s_round(hdc, FIELD_L + 1, y + 1, IN_R - 1, y + 31, 7, C_CARD, C_ACCENT);
+            s_round(hdc, FIELD_L, y, IN_R, y + 32, 8, C_CARD(), C_ACCENT());
+            s_round(hdc, FIELD_L + 1, y + 1, IN_R - 1, y + 31, 7, C_CARD(), C_ACCENT());
         } else {
-            s_round(hdc, FIELD_L, y, IN_R, y + 32, 8, C_CARD, C_INPUT_BORDER);
+            s_round(hdc, FIELD_L, y, IN_R, y + 32, 8, C_CARD(), C_INPUT_BORDER());
         }
     }
-    s_text(hdc, r.f_body, C_TEXT2, IN_L, ACT_Y, FIELD_L - 8, ACT_Y + 30, "连接检测", T_LINE);
+    s_text(hdc, r.f_body, C_TEXT2(), IN_L, ACT_Y, FIELD_L - 8, ACT_Y + 30, "连接检测", T_LINE);
 
     // 本地模式隐私与选型说明框
-    s_round(hdc, IN_L, 460, IN_R, 514, 6, C_BG, C_BORDER);
+    s_round(hdc, IN_L, 460, IN_R, 514, 6, C_BG(), C_BORDER());
     s_text(
         hdc,
         r.f_small,
-        C_TEXT2,
+        C_TEXT2(),
         IN_L + 8,
         463,
         IN_R - 8,
@@ -8981,7 +9308,7 @@ unsafe fn paint_page_ai(hdc: isize, r: &SettingsRes) {
     s_text(
         hdc,
         r.f_small,
-        C_TEXT2,
+        C_TEXT2(),
         IN_L + 8,
         479,
         IN_R - 8,
@@ -8992,7 +9319,7 @@ unsafe fn paint_page_ai(hdc: isize, r: &SettingsRes) {
     s_text(
         hdc,
         r.f_small,
-        C_MUTED,
+        C_MUTED(),
         IN_L + 8,
         495,
         IN_R - 8,
@@ -9007,14 +9334,14 @@ unsafe fn paint_page_input(hdc: isize, r: &SettingsRes) {
 
     // 栏 1：输入方案（全拼 / 双拼）
     s_card(hdc, 78, 150);
-    s_text(hdc, r.f_heading, C_TEXT, IN_L, 88, IN_R, 108, "输入方案", T_LINE);
+    s_text(hdc, r.f_heading, C_TEXT(), IN_L, 88, IN_R, 108, "输入方案", T_LINE);
 
     // 栏 2：双拼方案（7 个方案，全拼时整栏置灰）
     s_card(hdc, 158, 274);
     s_text(
         hdc,
         r.f_heading,
-        if sp_on { C_TEXT } else { C_MUTED },
+        if sp_on { C_TEXT() } else { C_MUTED() },
         IN_L,
         168,
         IN_R,
@@ -9029,36 +9356,36 @@ unsafe fn paint_page_input(hdc: isize, r: &SettingsRes) {
 
     // 栏 3：模糊音（4 个开关）
     s_card(hdc, 282, 494);
-    s_text(hdc, r.f_heading, C_TEXT, IN_L, 292, IN_R, 312, "模糊音", T_LINE);
+    s_text(hdc, r.f_heading, C_TEXT(), IN_L, 292, IN_R, 312, "模糊音", T_LINE);
     for i in 1..4 {
         let y = 318 + i * 42 - 2;
-        fill_rect_color(hdc, IN_L, y, IN_R, y + 1, C_BORDER);
+        fill_rect_color(hdc, IN_L, y, IN_R, y + 1, C_BORDER());
     }
 
     // 栏 4：按键纠错 + 成对符号（2 个开关）
     s_card(hdc, 502, 646);
-    s_text(hdc, r.f_heading, C_TEXT, IN_L, 512, IN_R, 532, "按键纠错", T_LINE);
+    s_text(hdc, r.f_heading, C_TEXT(), IN_L, 512, IN_R, 532, "按键纠错", T_LINE);
     // 两个开关之间的分隔线（对齐上方模糊音卡片的分隔样式）
-    fill_rect_color(hdc, IN_L, 584, IN_R, 585, C_BORDER);
+    fill_rect_color(hdc, IN_L, 584, IN_R, 585, C_BORDER());
 }
 
 unsafe fn paint_page_cand(hdc: isize, r: &SettingsRes, reg: bool) {
     let tab = CAND_TAB.load(Ordering::Relaxed).min(CAND_TAB_COUNT - 1);
 
     // 页签条下方的分隔线
-    fill_rect_color(hdc, IN_L, 118, IN_R, 119, C_BORDER);
+    fill_rect_color(hdc, IN_L, 118, IN_R, 119, C_BORDER());
 
     match tab {
         CAND_TAB_LAYOUT => {
             s_card(hdc, 126, 214);
-            s_text(hdc, r.f_heading, C_TEXT, IN_L, 134, IN_R, 154, "候选栏模式", T_LINE);
+            s_text(hdc, r.f_heading, C_TEXT(), IN_L, 134, IN_R, 154, "候选栏模式", T_LINE);
             s_card(hdc, 224, 312);
-            s_text(hdc, r.f_heading, C_TEXT, IN_L, 232, IN_R, 252, "候选词排列方式", T_LINE);
+            s_text(hdc, r.f_heading, C_TEXT(), IN_L, 232, IN_R, 252, "候选词排列方式", T_LINE);
             s_card(hdc, 322, 430);
             s_text(
                 hdc,
                 r.f_small,
-                C_MUTED,
+                C_MUTED(),
                 IN_L,
                 388,
                 IN_R,
@@ -9069,12 +9396,12 @@ unsafe fn paint_page_cand(hdc: isize, r: &SettingsRes, reg: bool) {
         }
         CAND_TAB_FONT => {
             s_card(hdc, 126, 214);
-            s_text(hdc, r.f_heading, C_TEXT, IN_L, 134, IN_R, 154, "候选词字体", T_LINE);
+            s_text(hdc, r.f_heading, C_TEXT(), IN_L, 134, IN_R, 154, "候选词字体", T_LINE);
             s_card(hdc, 224, 330);
             s_text(
                 hdc,
                 r.f_small,
-                C_MUTED,
+                C_MUTED(),
                 IN_L,
                 292,
                 IN_R,
@@ -9085,14 +9412,14 @@ unsafe fn paint_page_cand(hdc: isize, r: &SettingsRes, reg: bool) {
         }
         CAND_TAB_WINDOW => {
             s_card(hdc, 126, 404);
-            s_text(hdc, r.f_heading, C_TEXT, IN_L, 134, IN_R, 154, "窗口样式", T_LINE);
+            s_text(hdc, r.f_heading, C_TEXT(), IN_L, 134, IN_R, 154, "窗口样式", T_LINE);
             for y in [206, 260, 314] {
-                fill_rect_color(hdc, IN_L, y, IN_R, y + 1, C_BORDER);
+                fill_rect_color(hdc, IN_L, y, IN_R, y + 1, C_BORDER());
             }
             s_text(
                 hdc,
                 r.f_small,
-                C_MUTED,
+                C_MUTED(),
                 IN_L,
                 372,
                 IN_R,
@@ -9104,11 +9431,11 @@ unsafe fn paint_page_cand(hdc: isize, r: &SettingsRes, reg: bool) {
         CAND_TAB_PREEDIT => {
             s_card(hdc, 126, 222);
             s_card(hdc, 232, 404);
-            s_text(hdc, r.f_heading, C_TEXT, IN_L, 240, IN_R, 262, "预编辑区显示内容", T_LINE);
+            s_text(hdc, r.f_heading, C_TEXT(), IN_L, 240, IN_R, 262, "预编辑区显示内容", T_LINE);
             s_text(
                 hdc,
                 r.f_small,
-                C_MUTED,
+                C_MUTED(),
                 IN_L,
                 372,
                 IN_R,
@@ -9119,11 +9446,11 @@ unsafe fn paint_page_cand(hdc: isize, r: &SettingsRes, reg: bool) {
         }
         CAND_TAB_NOVA => {
             s_card(hdc, 126, 558);
-            s_text(hdc, r.f_heading, C_TEXT, IN_L, 134, IN_R, 154, "整句面板样式", T_LINE);
+            s_text(hdc, r.f_heading, C_TEXT(), IN_L, 134, IN_R, 154, "整句面板样式", T_LINE);
             s_text(
                 hdc,
                 r.f_small,
-                C_MUTED,
+                C_MUTED(),
                 IN_L,
                 158,
                 IN_R,
@@ -9132,7 +9459,7 @@ unsafe fn paint_page_cand(hdc: isize, r: &SettingsRes, reg: bool) {
                 DT_WORDBREAK,
             );
             // 预览底板：星语主题编辑器的预览卡用深色底（0.18 灰）
-            s_round(hdc, IN_L, 206, IN_R, 456, 12, 0x002E2E2E, C_BORDER);
+            s_round(hdc, IN_L, 206, IN_R, 456, 12, 0x002E2E2E, C_BORDER());
             let theme = cand_theme();
             let app = cand_app();
             let scale_pct = (settings_scale() * 100.0).round().max(100.0) as i32;
@@ -9151,12 +9478,12 @@ unsafe fn paint_page_cand(hdc: isize, r: &SettingsRes, reg: bool) {
         _ => {
             // 接入方式：全局钩子 / 系统 TSF / 切换说明
             s_card(hdc, 126, 232);
-            s_text(hdc, r.f_heading, C_TEXT, IN_L, 136, IN_L + 100, 158, "全局钩子模式", T_LINE);
-            s_pill(hdc, IN_L + 106, 137, IN_L + 178, 157, "免管理员", C_ACCENT_SOFT, C_ACCENT, false);
+            s_text(hdc, r.f_heading, C_TEXT(), IN_L, 136, IN_L + 100, 158, "全局钩子模式", T_LINE);
+            s_pill(hdc, IN_L + 106, 137, IN_L + 178, 157, "免管理员", C_ACCENT_SOFT(), C_ACCENT(), false);
             s_text(
                 hdc,
                 r.f_small,
-                C_TEXT2,
+                C_TEXT2(),
                 IN_L,
                 164,
                 IN_R - 136,
@@ -9165,16 +9492,16 @@ unsafe fn paint_page_cand(hdc: isize, r: &SettingsRes, reg: bool) {
                 DT_WORDBREAK,
             );
             if !reg {
-                s_pill(hdc, IN_R - 112, 152, IN_R, 184, "当前使用", C_GREEN_SOFT, C_GREEN, true);
+                s_pill(hdc, IN_R - 112, 152, IN_R, 184, "当前使用", C_GREEN_SOFT(), C_GREEN(), true);
             }
 
             s_card(hdc, 240, 346);
-            s_text(hdc, r.f_heading, C_TEXT, IN_L, 250, IN_L + 120, 272, "系统 TSF 输入法", T_LINE);
-            s_pill(hdc, IN_L + 126, 251, IN_L + 216, 271, "Win + Space", C_ACCENT_SOFT, C_ACCENT, false);
+            s_text(hdc, r.f_heading, C_TEXT(), IN_L, 250, IN_L + 120, 272, "系统 TSF 输入法", T_LINE);
+            s_pill(hdc, IN_L + 126, 251, IN_L + 216, 271, "Win + Space", C_ACCENT_SOFT(), C_ACCENT(), false);
             s_text(
                 hdc,
                 r.f_small,
-                C_TEXT2,
+                C_TEXT2(),
                 IN_L,
                 278,
                 IN_R - 136,
@@ -9183,15 +9510,15 @@ unsafe fn paint_page_cand(hdc: isize, r: &SettingsRes, reg: bool) {
                 DT_WORDBREAK,
             );
             if reg {
-                s_pill(hdc, IN_R - 112, 266, IN_R, 298, "当前使用", C_GREEN_SOFT, C_GREEN, true);
+                s_pill(hdc, IN_R - 112, 266, IN_R, 298, "当前使用", C_GREEN_SOFT(), C_GREEN(), true);
             }
 
             s_card(hdc, 354, 500);
-            s_text(hdc, r.f_heading, C_TEXT, IN_L, 364, IN_R, 386, "切换说明", T_LINE);
+            s_text(hdc, r.f_heading, C_TEXT(), IN_L, 364, IN_R, 386, "切换说明", T_LINE);
             s_text(
                 hdc,
                 r.f_small,
-                C_TEXT2,
+                C_TEXT2(),
                 IN_L,
                 392,
                 IN_R,
@@ -9206,12 +9533,12 @@ unsafe fn paint_page_cand(hdc: isize, r: &SettingsRes, reg: bool) {
 unsafe fn paint_page_lib(hdc: isize, r: &SettingsRes) {
     // 卡片 A：系统词库
     s_card(hdc, 78, 190);
-    s_text(hdc, r.f_heading, C_TEXT, IN_L, 88, IN_R, 108, "系统词库", T_LINE);
+    s_text(hdc, r.f_heading, C_TEXT(), IN_L, 88, IN_R, 108, "系统词库", T_LINE);
     let count = LEXICON_ENTRY_COUNT.load(Ordering::Relaxed);
     s_text(
         hdc,
         r.f_body,
-        C_TEXT,
+        C_TEXT(),
         IN_L,
         116,
         IN_R,
@@ -9222,7 +9549,7 @@ unsafe fn paint_page_lib(hdc: isize, r: &SettingsRes) {
     s_text(
         hdc,
         r.f_small,
-        C_TEXT2,
+        C_TEXT2(),
         IN_L,
         140,
         IN_R,
@@ -9233,7 +9560,7 @@ unsafe fn paint_page_lib(hdc: isize, r: &SettingsRes) {
     s_text(
         hdc,
         r.f_small,
-        C_MUTED,
+        C_MUTED(),
         IN_L,
         162,
         IN_R,
@@ -9244,11 +9571,11 @@ unsafe fn paint_page_lib(hdc: isize, r: &SettingsRes) {
 
     // 卡片 B：个人输入记忆
     s_card(hdc, 200, 360);
-    s_text(hdc, r.f_heading, C_TEXT, IN_L, 210, IN_R - 130, 232, "个人输入记忆", T_LINE);
+    s_text(hdc, r.f_heading, C_TEXT(), IN_L, 210, IN_R - 130, 232, "个人输入记忆", T_LINE);
     s_text(
         hdc,
         r.f_small,
-        C_TEXT2,
+        C_TEXT2(),
         IN_L,
         238,
         IN_R - 130,
@@ -9259,11 +9586,11 @@ unsafe fn paint_page_lib(hdc: isize, r: &SettingsRes) {
 
     // 卡片 C：词库文件
     s_card(hdc, 370, 474);
-    s_text(hdc, r.f_heading, C_TEXT, IN_L, 380, IN_R - 140, 402, "词库文件", T_LINE);
+    s_text(hdc, r.f_heading, C_TEXT(), IN_L, 380, IN_R - 140, 402, "词库文件", T_LINE);
     s_text(
         hdc,
         r.f_small,
-        C_MUTED,
+        C_MUTED(),
         IN_L,
         406,
         IN_R - 140,
@@ -9276,11 +9603,11 @@ unsafe fn paint_page_lib(hdc: isize, r: &SettingsRes) {
 unsafe fn paint_page_data(hdc: isize, r: &SettingsRes) {
     // 卡片 A：数据目录
     s_card(hdc, 78, 200);
-    s_text(hdc, r.f_heading, C_TEXT, IN_L, 88, IN_R - 140, 110, "数据目录", T_LINE);
+    s_text(hdc, r.f_heading, C_TEXT(), IN_L, 88, IN_R - 140, 110, "数据目录", T_LINE);
     s_text(
         hdc,
         r.f_small,
-        C_TEXT2,
+        C_TEXT2(),
         IN_L,
         116,
         IN_R - 140,
@@ -9291,7 +9618,7 @@ unsafe fn paint_page_data(hdc: isize, r: &SettingsRes) {
     s_text(
         hdc,
         r.f_small,
-        C_MUTED,
+        C_MUTED(),
         IN_L,
         142,
         IN_R - 140,
@@ -9302,7 +9629,7 @@ unsafe fn paint_page_data(hdc: isize, r: &SettingsRes) {
 
     // 卡片 B：隐私说明
     s_card(hdc, 212, 360);
-    s_text(hdc, r.f_heading, C_TEXT, IN_L, 222, IN_R, 244, "隐私说明", T_LINE);
+    s_text(hdc, r.f_heading, C_TEXT(), IN_L, 222, IN_R, 244, "隐私说明", T_LINE);
     for (i, line) in [
         "· 打字内容、候选与个人记忆仅保存在本机，不上传云端。",
         "· 智能选词只允许连接本机回环地址（127.0.0.1 / localhost）。",
@@ -9313,16 +9640,16 @@ unsafe fn paint_page_data(hdc: isize, r: &SettingsRes) {
     .enumerate()
     {
         let y = 252 + i as i32 * 24;
-        s_text(hdc, r.f_small, C_TEXT2, IN_L, y, IN_R, y + 22, line, T_LINE);
+        s_text(hdc, r.f_small, C_TEXT2(), IN_L, y, IN_R, y + 22, line, T_LINE);
     }
 
     // 卡片 C：重置
     s_card(hdc, 372, 470);
-    s_text(hdc, r.f_heading, C_TEXT, IN_L, 382, IN_R - 140, 404, "重置全部设置", T_LINE);
+    s_text(hdc, r.f_heading, C_TEXT(), IN_L, 382, IN_R - 140, 404, "重置全部设置", T_LINE);
     s_text(
         hdc,
         r.f_small,
-        C_MUTED,
+        C_MUTED(),
         IN_L,
         410,
         IN_R - 140,
@@ -9335,11 +9662,11 @@ unsafe fn paint_page_data(hdc: isize, r: &SettingsRes) {
 unsafe fn paint_page_sync(hdc: isize, r: &SettingsRes) {
     // 卡片 1：WebDAV 账号（加高到 260，容纳第 4 行「加密口令」输入框）
     s_card(hdc, 78, 260);
-    s_text(hdc, r.f_heading, C_TEXT, IN_L, 88, IN_L + 110, 110, "WebDAV 账号", T_LINE);
+    s_text(hdc, r.f_heading, C_TEXT(), IN_L, 88, IN_L + 110, 110, "WebDAV 账号", T_LINE);
     s_text(
         hdc,
         r.f_small,
-        C_MUTED,
+        C_MUTED(),
         IN_L + 112,
         90,
         IN_R,
@@ -9349,22 +9676,22 @@ unsafe fn paint_page_sync(hdc: isize, r: &SettingsRes) {
     );
     let focused = FOCUSED_EDIT.load(Ordering::Relaxed);
     for (id, y, label) in SYNC_ROWS {
-        s_text(hdc, r.f_body, C_TEXT2, IN_L, y, FIELD_L - 8, y + 32, label, T_LINE);
+        s_text(hdc, r.f_body, C_TEXT2(), IN_L, y, FIELD_L - 8, y + 32, label, T_LINE);
         if focused == id {
-            s_round(hdc, FIELD_L, y, IN_R, y + 32, 8, C_CARD, C_ACCENT);
-            s_round(hdc, FIELD_L + 1, y + 1, IN_R - 1, y + 31, 7, C_CARD, C_ACCENT);
+            s_round(hdc, FIELD_L, y, IN_R, y + 32, 8, C_CARD(), C_ACCENT());
+            s_round(hdc, FIELD_L + 1, y + 1, IN_R - 1, y + 31, 7, C_CARD(), C_ACCENT());
         } else {
-            s_round(hdc, FIELD_L, y, IN_R, y + 32, 8, C_CARD, C_INPUT_BORDER);
+            s_round(hdc, FIELD_L, y, IN_R, y + 32, 8, C_CARD(), C_INPUT_BORDER());
         }
     }
 
     // 卡片 2：同步内容（整体下移，避开加高后的卡片 1）
     s_card(hdc, 270, 514);
-    s_text(hdc, r.f_heading, C_TEXT, IN_L, 280, IN_L + 90, 302, "同步内容", T_LINE);
+    s_text(hdc, r.f_heading, C_TEXT(), IN_L, 280, IN_L + 90, 302, "同步内容", T_LINE);
     s_text(
         hdc,
         r.f_small,
-        C_MUTED,
+        C_MUTED(),
         IN_L + 92,
         282,
         IN_R,
@@ -9378,7 +9705,7 @@ unsafe fn paint_page_sync(hdc: isize, r: &SettingsRes) {
     s_text(
         hdc,
         r.f_small,
-        C_MUTED,
+        C_MUTED(),
         IN_L,
         532,
         IN_R - 240,
@@ -9390,14 +9717,14 @@ unsafe fn paint_page_sync(hdc: isize, r: &SettingsRes) {
 
 unsafe fn paint_page_about(hdc: isize, r: &SettingsRes) {
     s_card(hdc, 86, 206);
-    s_round(hdc, IN_L, 104, IN_L + 52, 156, 14, C_ACCENT, C_ACCENT);
-    s_text(hdc, r.f_title, C_CARD, IN_L, 104, IN_L + 52, 156, "拼", T_CENTER);
+    s_round(hdc, IN_L, 104, IN_L + 52, 156, 14, C_ACCENT(), C_ACCENT());
+    s_text(hdc, r.f_title, C_CARD(), IN_L, 104, IN_L + 52, 156, "拼", T_CENTER);
     let tx = IN_L + 70;
-    s_text(hdc, r.f_brand, C_TEXT, tx, 100, IN_R, 124, "Rust AI 拼音输入法", T_LINE);
+    s_text(hdc, r.f_brand, C_TEXT(), tx, 100, IN_R, 124, "Rust AI 拼音输入法", T_LINE);
     s_text(
         hdc,
         r.f_small,
-        C_TEXT2,
+        C_TEXT2(),
         tx,
         128,
         IN_R,
@@ -9411,7 +9738,7 @@ unsafe fn paint_page_about(hdc: isize, r: &SettingsRes) {
     s_text(
         hdc,
         r.f_small,
-        C_MUTED,
+        C_MUTED(),
         tx,
         150,
         IN_R,
@@ -9422,7 +9749,7 @@ unsafe fn paint_page_about(hdc: isize, r: &SettingsRes) {
     s_text(
         hdc,
         r.f_small,
-        C_MUTED,
+        C_MUTED(),
         tx,
         172,
         IN_R,
@@ -9432,12 +9759,12 @@ unsafe fn paint_page_about(hdc: isize, r: &SettingsRes) {
     );
 
     s_card(hdc, 218, 556);
-    s_text(hdc, r.f_heading, C_TEXT, IN_L, 230, IN_R, 254, "快捷键", T_LINE);
+    s_text(hdc, r.f_heading, C_TEXT(), IN_L, 230, IN_R, 254, "快捷键", T_LINE);
     for (i, (key, action)) in SHORTCUT_ROWS.iter().enumerate() {
         let y = 264 + i as i32 * 28;
-        s_round(hdc, IN_L, y, IN_L + 150, y + 22, 6, C_BG, C_BORDER);
-        s_text(hdc, r.f_small, C_TEXT, IN_L, y, IN_L + 150, y + 22, key, T_CENTER);
-        s_text(hdc, r.f_body, C_TEXT2, IN_L + 168, y, IN_R, y + 22, action, T_LINE);
+        s_round(hdc, IN_L, y, IN_L + 150, y + 22, 6, C_BG(), C_BORDER());
+        s_text(hdc, r.f_small, C_TEXT(), IN_L, y, IN_L + 150, y + 22, key, T_CENTER);
+        s_text(hdc, r.f_body, C_TEXT2(), IN_L + 168, y, IN_R, y + 22, action, T_LINE);
     }
 }
 
@@ -9562,11 +9889,11 @@ unsafe fn s_choice_card(
     radius: i32,
 ) {
     let (fill, border, fg) = if !enabled {
-        (C_DISABLED_BG, C_BORDER, C_DISABLED)
+        (C_DISABLED_BG(), C_BORDER(), C_DISABLED())
     } else if selected {
-        (C_ACCENT_SOFT, C_ACCENT, C_ACCENT)
+        (C_ACCENT_SOFT(), C_ACCENT(), C_ACCENT())
     } else {
-        (C_CARD, C_INPUT_BORDER, C_TEXT)
+        (C_CARD(), C_INPUT_BORDER(), C_TEXT())
     };
     s_round(hdc, rc.left, rc.top, rc.right, rc.bottom, radius, fill, border);
     if selected && enabled {
@@ -9597,8 +9924,8 @@ unsafe fn s_choice_card(
     if selected && enabled {
         let cy = (rc.top + rc.bottom) / 2;
         let cx = rc.right - 18;
-        s_ellipse(hdc, cx - 8, cy - 8, cx + 8, cy + 8, C_ACCENT);
-        s_text(hdc, r.f_small, C_CARD, cx - 8, cy - 8, cx + 8, cy + 8, "✓", T_CENTER);
+        s_ellipse(hdc, cx - 8, cy - 8, cx + 8, cy + 8, C_ACCENT());
+        s_text(hdc, r.f_small, C_CARD(), cx - 8, cy - 8, cx + 8, cy + 8, "✓", T_CENTER);
     }
 }
 
@@ -9613,7 +9940,7 @@ unsafe fn settings_draw_item_inner(dis: &DRAWITEMSTRUCT, rc: &RECT) {
     let h = rc.bottom - rc.top;
 
     SetBkMode(hdc, TRANSPARENT);
-    fill_rect_struct(hdc, &rc, C_CARD);
+    fill_rect_struct(hdc, &rc, C_CARD());
 
     if is_toggle_id(id) {
         let on = get_toggle(dis.hwnd_item);
@@ -9621,15 +9948,15 @@ unsafe fn settings_draw_item_inner(dis: &DRAWITEMSTRUCT, rc: &RECT) {
         // 紧凑行（h < 48）改用小字号，避免两行文字被 40px 行高裁掉
         let (title_font, title_h) = if h >= 48 { (r.f_body, 22) } else { (r.f_small, 18) };
         let ty = rc.top + ((h - (title_h + 18)) / 2).max(1);
-        s_text(hdc, title_font, C_TEXT, rc.left, ty, rc.right - 64, ty + title_h, title, T_LINE);
-        s_text(hdc, r.f_small, C_MUTED, rc.left, ty + title_h, rc.right - 64, ty + title_h + 18, desc, T_LINE);
+        s_text(hdc, title_font, C_TEXT(), rc.left, ty, rc.right - 64, ty + title_h, title, T_LINE);
+        s_text(hdc, r.f_small, C_MUTED(), rc.left, ty + title_h, rc.right - 64, ty + title_h + 18, desc, T_LINE);
         let (sw, sh) = (44, 24);
         let sx = rc.right - sw;
         let sy = rc.top + (h - sh) / 2;
-        let track = if on { C_ACCENT } else { C_TOGGLE_OFF };
+        let track = if on { C_ACCENT() } else { C_TOGGLE_OFF() };
         s_round(hdc, sx, sy, sx + sw, sy + sh, sh, track, track);
         let kx = if on { sx + sw - 21 } else { sx + 3 };
-        s_ellipse(hdc, kx, sy + 3, kx + 18, sy + 21, C_CARD);
+        s_ellipse(hdc, kx, sy + 3, kx + 18, sy + 21, C_CARD());
         return;
     }
 
@@ -9637,11 +9964,11 @@ unsafe fn settings_draw_item_inner(dis: &DRAWITEMSTRUCT, rc: &RECT) {
     if matches!(id, ID_BTN_SCHEME_FULL | ID_BTN_SCHEME_SP) {
         let on = get_toggle(dis.hwnd_item);
         let (fill, border, fg) = if !enabled {
-            (C_DISABLED_BG, C_BORDER, C_DISABLED)
+            (C_DISABLED_BG(), C_BORDER(), C_DISABLED())
         } else if on {
-            (C_ACCENT_SOFT, C_ACCENT, C_ACCENT)
+            (C_ACCENT_SOFT(), C_ACCENT(), C_ACCENT())
         } else {
-            (C_CARD, C_INPUT_BORDER, C_TEXT)
+            (C_CARD(), C_INPUT_BORDER(), C_TEXT())
         };
         s_round(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, fill, border);
         if on && enabled {
@@ -9672,15 +9999,15 @@ unsafe fn settings_draw_item_inner(dis: &DRAWITEMSTRUCT, rc: &RECT) {
     if (ID_BTN_CANDTAB_BASE..ID_BTN_CANDTAB_BASE + CAND_TAB_COUNT as isize).contains(&id) {
         let on = get_toggle(dis.hwnd_item);
         if on {
-            s_round(hdc, rc.left + 6, rc.top + 2, rc.right - 6, rc.bottom - 2, 8, C_ACCENT_SOFT, C_ACCENT_SOFT);
-            fill_rect_color(hdc, rc.left + 12, rc.bottom - 4, rc.right - 12, rc.bottom - 1, C_ACCENT);
+            s_round(hdc, rc.left + 6, rc.top + 2, rc.right - 6, rc.bottom - 2, 8, C_ACCENT_SOFT(), C_ACCENT_SOFT());
+            fill_rect_color(hdc, rc.left + 12, rc.bottom - 4, rc.right - 12, rc.bottom - 1, C_ACCENT());
         } else if pressed {
-            s_round(hdc, rc.left + 6, rc.top + 2, rc.right - 6, rc.bottom - 2, 8, C_PRESSED, C_PRESSED);
+            s_round(hdc, rc.left + 6, rc.top + 2, rc.right - 6, rc.bottom - 2, 8, C_PRESSED(), C_PRESSED());
         }
         s_text(
             hdc,
             if on { r.f_body_bold } else { r.f_body },
-            if on { C_ACCENT } else { C_TEXT2 },
+            if on { C_ACCENT() } else { C_TEXT2() },
             rc.left,
             rc.top,
             rc.right,
@@ -9707,9 +10034,9 @@ unsafe fn settings_draw_item_inner(dis: &DRAWITEMSTRUCT, rc: &RECT) {
     {
         let on = get_toggle(dis.hwnd_item);
         let (fill, border, fg) = if on {
-            (C_ACCENT_SOFT, C_ACCENT, C_ACCENT)
+            (C_ACCENT_SOFT(), C_ACCENT(), C_ACCENT())
         } else {
-            (C_CARD, C_INPUT_BORDER, C_TEXT)
+            (C_CARD(), C_INPUT_BORDER(), C_TEXT())
         };
         s_round(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, fill, border);
         if on {
@@ -9733,13 +10060,13 @@ unsafe fn settings_draw_item_inner(dis: &DRAWITEMSTRUCT, rc: &RECT) {
         } else {
             // 两行卡片：标题与说明各占一行，避免 20px 行高下两段文字相互压边
             s_text(hdc, r.f_body, fg, rc.left + 12, rc.top + 2, text_r, rc.top + 20, title, T_LINE);
-            s_text(hdc, r.f_small, C_MUTED, rc.left + 12, rc.top + 21, text_r, rc.bottom - 2, desc, T_LINE);
+            s_text(hdc, r.f_small, C_MUTED(), rc.left + 12, rc.top + 21, text_r, rc.bottom - 2, desc, T_LINE);
         }
         if on {
             let cy = rc.top + 16;
             let cx = rc.right - 16;
-            s_ellipse(hdc, cx - 8, cy - 8, cx + 8, cy + 8, C_ACCENT);
-            s_text(hdc, r.f_small, C_CARD, cx - 8, cy - 8, cx + 8, cy + 8, "✓", T_CENTER);
+            s_ellipse(hdc, cx - 8, cy - 8, cx + 8, cy + 8, C_ACCENT());
+            s_text(hdc, r.f_small, C_CARD(), cx - 8, cy - 8, cx + 8, cy + 8, "✓", T_CENTER);
         }
         return;
     }
@@ -9763,12 +10090,12 @@ unsafe fn settings_draw_item_inner(dis: &DRAWITEMSTRUCT, rc: &RECT) {
             | ID_BTN_PREEDIT_SIZE_INC
     ) {
         let (fill, border) = if pressed {
-            (C_PRESSED, C_INPUT_BORDER)
+            (C_PRESSED(), C_INPUT_BORDER())
         } else {
-            (C_CARD, C_INPUT_BORDER)
+            (C_CARD(), C_INPUT_BORDER())
         };
         s_round(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, fill, border);
-        s_text(hdc, r.f_body_bold, C_TEXT, rc.left, rc.top, rc.right, rc.bottom, &text, T_CENTER);
+        s_text(hdc, r.f_body_bold, C_TEXT(), rc.left, rc.top, rc.right, rc.bottom, &text, T_CENTER);
         return;
     }
 
@@ -9780,32 +10107,32 @@ unsafe fn settings_draw_item_inner(dis: &DRAWITEMSTRUCT, rc: &RECT) {
         let downloaded = ManagedLocalLlm::is_nova_tier_downloaded(tier);
         let active = mode_selected && ACTIVE_NOVA_TIER.load(Ordering::Relaxed) == slot && downloaded;
         let (fill, border, title_col, title_font) = if active || downloading {
-            (C_ACCENT_SOFT, C_ACCENT, C_ACCENT, r.f_body_bold)
+            (C_ACCENT_SOFT(), C_ACCENT(), C_ACCENT(), r.f_body_bold)
         } else if pressed {
-            (C_PRESSED, C_INPUT_BORDER, C_TEXT, r.f_body_bold)
+            (C_PRESSED(), C_INPUT_BORDER(), C_TEXT(), r.f_body_bold)
         } else {
-            (C_CARD, C_INPUT_BORDER, C_TEXT, r.f_body_bold)
+            (C_CARD(), C_INPUT_BORDER(), C_TEXT(), r.f_body_bold)
         };
         s_round(hdc, rc.left, rc.top, rc.right, rc.bottom, 10, fill, border);
         if active || downloading {
             s_round(hdc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1, 9, fill, border);
         }
         let (sub, sub_col) = if downloading {
-            ("下载中…".to_string(), C_ACCENT)
+            ("下载中…".to_string(), C_ACCENT())
         } else if active {
-            ("使用中".to_string(), C_GREEN)
+            ("使用中".to_string(), C_GREEN())
         } else if downloaded {
-            ("已下载 · 切换".to_string(), C_MUTED)
+            ("已下载 · 切换".to_string(), C_MUTED())
         } else {
-            (format!("下载 {}", tier.approx_size()), C_MUTED)
+            (format!("下载 {}", tier.approx_size()), C_MUTED())
         };
         s_text(hdc, title_font, title_col, rc.left + 8, rc.top + 5, rc.right - 6, rc.top + 24, &text, T_LINE);
         s_text(hdc, r.f_small, sub_col, rc.left + 8, rc.top + 24, rc.right - 6, rc.bottom - 5, &sub, T_LINE);
         if active {
             let cy = rc.top + 14;
             let cx = rc.right - 14;
-            s_ellipse(hdc, cx - 7, cy - 7, cx + 7, cy + 7, C_ACCENT);
-            s_text(hdc, r.f_small, C_CARD, cx - 7, cy - 7, cx + 7, cy + 7, "✓", T_CENTER);
+            s_ellipse(hdc, cx - 7, cy - 7, cx + 7, cy + 7, C_ACCENT());
+            s_text(hdc, r.f_small, C_CARD(), cx - 7, cy - 7, cx + 7, cy + 7, "✓", T_CENTER);
         }
         return;
     }
@@ -9822,11 +10149,11 @@ unsafe fn settings_draw_item_inner(dis: &DRAWITEMSTRUCT, rc: &RECT) {
         };
 
         let (fill, border, title_col, title_font) = if active || downloading {
-            (C_ACCENT_SOFT, C_ACCENT, C_ACCENT, r.f_body_bold)
+            (C_ACCENT_SOFT(), C_ACCENT(), C_ACCENT(), r.f_body_bold)
         } else if pressed {
-            (C_PRESSED, C_INPUT_BORDER, C_TEXT, r.f_body_bold)
+            (C_PRESSED(), C_INPUT_BORDER(), C_TEXT(), r.f_body_bold)
         } else {
-            (C_CARD, C_INPUT_BORDER, C_TEXT, r.f_body_bold)
+            (C_CARD(), C_INPUT_BORDER(), C_TEXT(), r.f_body_bold)
         };
         s_round(hdc, rc.left, rc.top, rc.right, rc.bottom, 10, fill, border);
         if active || downloading {
@@ -9835,15 +10162,15 @@ unsafe fn settings_draw_item_inner(dis: &DRAWITEMSTRUCT, rc: &RECT) {
         }
 
         let (sub, sub_col) = if downloading {
-            ("正在下载 / 启动…".to_string(), C_ACCENT)
+            ("正在下载 / 启动…".to_string(), C_ACCENT())
         } else if active && enabled {
-            ("使用中 · GPU 加速".to_string(), C_GREEN)
+            ("使用中 · GPU 加速".to_string(), C_GREEN())
         } else if active {
-            ("已选择 · 本地大模型未开启".to_string(), C_TEXT2)
+            ("已选择 · 本地大模型未开启".to_string(), C_TEXT2())
         } else if downloaded {
-            ("已下载 · 点击切换到此模型".to_string(), C_MUTED)
+            ("已下载 · 点击切换到此模型".to_string(), C_MUTED())
         } else {
-            (format!("点击下载并启用 · {size_txt}"), C_MUTED)
+            (format!("点击下载并启用 · {size_txt}"), C_MUTED())
         };
 
         let badge_w = if active { 30 } else { 0 };
@@ -9854,19 +10181,22 @@ unsafe fn settings_draw_item_inner(dis: &DRAWITEMSTRUCT, rc: &RECT) {
             // 右侧圆形勾选徽标
             let cy = (rc.top + rc.bottom) / 2;
             let cx = rc.right - 22;
-            let badge_col = if enabled { C_ACCENT } else { C_TOGGLE_OFF };
+            let badge_col = if enabled { C_ACCENT() } else { C_TOGGLE_OFF() };
             s_ellipse(hdc, cx - 10, cy - 10, cx + 10, cy + 10, badge_col);
-            s_text(hdc, r.f_body_bold, C_CARD, cx - 10, cy - 10, cx + 10, cy + 10, "✓", T_CENTER);
+            s_text(hdc, r.f_body_bold, C_CARD(), cx - 10, cy - 10, cx + 10, cy + 10, "✓", T_CENTER);
         }
         return;
     }
 
-    let primary = matches!(id, ID_BTN_SAVE | ID_BTN_REG_TSF | ID_BTN_SYNC_NOW);
+    let primary = matches!(
+        id,
+        ID_BTN_SAVE | ID_BTN_REG_TSF | ID_BTN_SYNC_NOW | ID_BTN_USER_WORD_ADD
+    );
     let (fill, border, fg) = match (primary, pressed) {
-        (true, false) => (C_ACCENT, C_ACCENT, C_CARD),
-        (true, true) => (C_ACCENT_DARK, C_ACCENT_DARK, C_CARD),
-        (false, false) => (C_CARD, C_INPUT_BORDER, C_TEXT),
-        (false, true) => (C_PRESSED, C_INPUT_BORDER, C_TEXT),
+        (true, false) => (C_ACCENT(), C_ACCENT(), C_CARD()),
+        (true, true) => (C_ACCENT_DARK(), C_ACCENT_DARK(), C_CARD()),
+        (false, false) => (C_CARD(), C_INPUT_BORDER(), C_TEXT()),
+        (false, true) => (C_PRESSED(), C_INPUT_BORDER(), C_TEXT()),
     };
     s_round(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, fill, border);
     s_text(
@@ -11583,13 +11913,13 @@ unsafe extern "system" fn wnd_proc_settings(
             1
         }
         WM_CTLCOLORSTATIC => {
-            SetBkColor(w_param as isize, C_CARD);
-            SetTextColor(w_param as isize, C_TEXT2);
+            SetBkColor(w_param as isize, C_CARD());
+            SetTextColor(w_param as isize, C_TEXT2());
             sres().br_white
         }
         WM_CTLCOLOREDIT => {
-            SetBkColor(w_param as isize, C_CARD);
-            SetTextColor(w_param as isize, C_TEXT);
+            SetBkColor(w_param as isize, C_CARD());
+            SetTextColor(w_param as isize, C_TEXT());
             sres().br_white
         }
         WM_SETCURSOR => {
@@ -12463,6 +12793,10 @@ unsafe extern "system" fn wnd_proc_settings(
             ShowWindow(hwnd, SW_HIDE);
             0
         }
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            refresh_system_theme();
+            DefWindowProcW(hwnd, msg, w_param, l_param)
+        }
         _ => DefWindowProcW(hwnd, msg, w_param, l_param),
     }
 }
@@ -12628,14 +12962,14 @@ unsafe fn paint_nova_editor(hwnd: isize) {
     SetBkMode(hdc, TRANSPARENT);
     let r = sres();
 
-    fill_rect_color(hdc, 0, 0, NOVA_ED_W, NOVA_ED_H, C_BG);
+    fill_rect_color(hdc, 0, 0, NOVA_ED_W, NOVA_ED_H, C_BG());
 
     // 标题区
-    s_text(hdc, r.f_title, C_TEXT, 20, 14, NOVA_ED_W - 20, 46, "编辑整句面板样式", T_LINE);
+    s_text(hdc, r.f_title, C_TEXT(), 20, 14, NOVA_ED_W - 20, 46, "编辑整句面板样式", T_LINE);
     s_text(
         hdc,
         r.f_small,
-        C_TEXT2,
+        C_TEXT2(),
         20,
         48,
         NOVA_ED_W - 20,
@@ -12647,20 +12981,20 @@ unsafe fn paint_nova_editor(hwnd: isize) {
     // 形状与字号卡片
     {
         let (l, t, rr, b) = NOVA_ED_SHAPE_CARD;
-        s_round(hdc, l, t, rr, b, 12, C_CARD, C_BORDER);
-        s_text(hdc, r.f_heading, C_TEXT, l + 14, t + 8, rr - 14, t + 28, "形状与字号", T_LINE);
+        s_round(hdc, l, t, rr, b, 12, C_CARD(), C_BORDER());
+        s_text(hdc, r.f_heading, C_TEXT(), l + 14, t + 8, rr - 14, t + 28, "形状与字号", T_LINE);
     }
     // 颜色卡片
     {
         let (l, t, rr, b) = NOVA_ED_COLOR_CARD;
-        s_round(hdc, l, t, rr, b, 12, C_CARD, C_BORDER);
-        s_text(hdc, r.f_heading, C_TEXT, l + 14, t + 8, rr - 14, t + 28, "颜色", T_LINE);
+        s_round(hdc, l, t, rr, b, 12, C_CARD(), C_BORDER());
+        s_text(hdc, r.f_heading, C_TEXT(), l + 14, t + 8, rr - 14, t + 28, "颜色", T_LINE);
     }
     // 预览卡片（深色底，同星语 NovaPreviewCard）
     {
         let (l, t, rr, b) = NOVA_ED_PREVIEW_CARD;
-        s_round(hdc, l, t, rr, b, 12, C_CARD, C_BORDER);
-        s_text(hdc, r.f_heading, C_TEXT, l + 14, t + 8, rr - 14, t + 28, "预览", T_LINE);
+        s_round(hdc, l, t, rr, b, 12, C_CARD(), C_BORDER());
+        s_text(hdc, r.f_heading, C_TEXT(), l + 14, t + 8, rr - 14, t + 28, "预览", T_LINE);
         s_round(hdc, 650, 112, 974, 496, 10, 0x002E2E2E, 0x002E2E2E);
         let theme = nova_edit_theme();
         let app = cand_app();
@@ -12677,11 +13011,11 @@ unsafe fn paint_nova_editor(hwnd: isize) {
     }
 
     // 底栏
-    fill_rect_color(hdc, 0, 512, NOVA_ED_W, 513, C_BORDER);
+    fill_rect_color(hdc, 0, 512, NOVA_ED_W, 513, C_BORDER());
     s_text(
         hdc,
         r.f_small,
-        C_MUTED,
+        C_MUTED(),
         20,
         524,
         628,
@@ -12712,14 +13046,14 @@ unsafe fn nova_editor_draw_item(dis: &DRAWITEMSTRUCT) {
     let id = dis.ctl_id as isize;
     let pressed = dis.item_state & ODS_SELECTED != 0;
     SetBkMode(hdc, TRANSPARENT);
-    fill_rect_struct(hdc, &rc, C_CARD);
+    fill_rect_struct(hdc, &rc, C_CARD());
 
     // 颜色色块
     if (ID_NOVA_COLOR_BASE..ID_NOVA_COLOR_BASE + NOVA_COLOR_FIELDS.len() as isize).contains(&id) {
         let idx = (id - ID_NOVA_COLOR_BASE) as usize;
         let theme = nova_edit_theme();
         let col = theme.nova_color_at(idx);
-        let border = if pressed { C_ACCENT } else { C_INPUT_BORDER };
+        let border = if pressed { C_ACCENT() } else { C_INPUT_BORDER() };
         s_round(hdc, rc.left, rc.top, rc.right, rc.bottom, 6, col, border);
         if pressed {
             s_round(hdc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1, 5, col, border);
@@ -12735,20 +13069,20 @@ unsafe fn nova_editor_draw_item(dis: &DRAWITEMSTRUCT) {
     let primary = id == ID_BTN_NOVA_SAVE;
     let (fill, border, fg, font) = if is_stepper {
         if pressed {
-            (C_PRESSED, C_INPUT_BORDER, C_TEXT, r.f_body_bold)
+            (C_PRESSED(), C_INPUT_BORDER(), C_TEXT(), r.f_body_bold)
         } else {
-            (C_CARD, C_INPUT_BORDER, C_TEXT, r.f_body_bold)
+            (C_CARD(), C_INPUT_BORDER(), C_TEXT(), r.f_body_bold)
         }
     } else if primary {
         if pressed {
-            (C_ACCENT_DARK, C_ACCENT_DARK, C_CARD, r.f_body_bold)
+            (C_ACCENT_DARK(), C_ACCENT_DARK(), C_CARD(), r.f_body_bold)
         } else {
-            (C_ACCENT, C_ACCENT, C_CARD, r.f_body_bold)
+            (C_ACCENT(), C_ACCENT(), C_CARD(), r.f_body_bold)
         }
     } else if pressed {
-        (C_PRESSED, C_INPUT_BORDER, C_TEXT, r.f_body)
+        (C_PRESSED(), C_INPUT_BORDER(), C_TEXT(), r.f_body)
     } else {
-        (C_CARD, C_INPUT_BORDER, C_TEXT, r.f_body)
+        (C_CARD(), C_INPUT_BORDER(), C_TEXT(), r.f_body)
     };
     s_round(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, fill, border);
     let text = get_window_text_string(dis.hwnd_item);
@@ -12795,8 +13129,8 @@ unsafe extern "system" fn wnd_proc_nova_editor(
                     is_value = true;
                 }
             }
-            SetBkColor(w_param as isize, C_CARD);
-            SetTextColor(w_param as isize, if is_value { C_TEXT } else { C_TEXT2 });
+            SetBkColor(w_param as isize, C_CARD());
+            SetTextColor(w_param as isize, if is_value { C_TEXT() } else { C_TEXT2() });
             sres().br_white
         }
         WM_COMMAND => {
@@ -12985,10 +13319,11 @@ unsafe fn open_nova_theme_editor(owner: isize) {
 // ---------------------------------------------------------------------------
 
 const USER_WORDS_W: i32 = 760;
-const USER_WORDS_H: i32 = 560;
+const USER_WORDS_H: i32 = 620;
 const USER_WORD_ROW_H: i32 = 34;
+const USER_WORDS_ADD_Y: i32 = 86;
 const USER_WORDS_LIST_X: i32 = 24;
-const USER_WORDS_LIST_Y: i32 = 146;
+const USER_WORDS_LIST_Y: i32 = 196;
 const USER_WORDS_LIST_W: i32 = USER_WORDS_W - 48;
 const USER_WORDS_LIST_H: i32 = USER_WORDS_H - USER_WORDS_LIST_Y - 68;
 
@@ -13133,9 +13468,9 @@ unsafe fn draw_user_word_list_item(dis: &DRAWITEMSTRUCT) {
         rc.top,
         rc.right,
         rc.bottom,
-        if selected { C_ACCENT_SOFT } else { C_CARD },
+        if selected { C_ACCENT_SOFT() } else { C_CARD() },
     );
-    fill_rect_color(hdc, rc.left + 14, rc.bottom - 1, rc.right - 14, rc.bottom, C_BORDER);
+    fill_rect_color(hdc, rc.left + 14, rc.bottom - 1, rc.right - 14, rc.bottom, C_BORDER());
     let idx = dis.item_id as usize;
     let row = USER_WORDS_VIEW
         .lock()
@@ -13146,7 +13481,7 @@ unsafe fn draw_user_word_list_item(dis: &DRAWITEMSTRUCT) {
         s_text(
             hdc,
             r.f_body_bold,
-            C_TEXT,
+            C_TEXT(),
             rc.left + 14,
             rc.top,
             rc.left + 170,
@@ -13157,7 +13492,7 @@ unsafe fn draw_user_word_list_item(dis: &DRAWITEMSTRUCT) {
         s_text(
             hdc,
             r.f_small,
-            if row.manual { C_ACCENT } else { C_MUTED },
+            if row.manual { C_ACCENT() } else { C_MUTED() },
             rc.left + 170,
             rc.top,
             rc.left + 214,
@@ -13168,7 +13503,7 @@ unsafe fn draw_user_word_list_item(dis: &DRAWITEMSTRUCT) {
         s_text(
             hdc,
             r.f_small,
-            C_TEXT2,
+            C_TEXT2(),
             rc.left + 214,
             rc.top,
             rc.left + 382,
@@ -13179,7 +13514,7 @@ unsafe fn draw_user_word_list_item(dis: &DRAWITEMSTRUCT) {
         s_text(
             hdc,
             r.f_small,
-            C_TEXT2,
+            C_TEXT2(),
             rc.left + 382,
             rc.top,
             rc.left + 466,
@@ -13190,7 +13525,7 @@ unsafe fn draw_user_word_list_item(dis: &DRAWITEMSTRUCT) {
         s_text(
             hdc,
             r.f_small,
-            if row.explicit_count > 0 { C_TEXT2 } else { C_MUTED },
+            if row.explicit_count > 0 { C_TEXT2() } else { C_MUTED() },
             rc.left + 466,
             rc.top,
             rc.left + 552,
@@ -13205,7 +13540,7 @@ unsafe fn draw_user_word_list_item(dis: &DRAWITEMSTRUCT) {
         s_text(
             hdc,
             r.f_small,
-            C_MUTED,
+            C_MUTED(),
             rc.left + 560,
             rc.top,
             rc.right - 8,
@@ -13229,12 +13564,12 @@ unsafe fn paint_user_words(hwnd: isize) {
     SetBkMode(hdc, TRANSPARENT);
     let r = sres();
 
-    fill_rect_color(hdc, 0, 0, USER_WORDS_W, USER_WORDS_H, C_CARD);
+    fill_rect_color(hdc, 0, 0, USER_WORDS_W, USER_WORDS_H, C_CARD());
 
     s_text(
         hdc,
         r.f_title,
-        C_TEXT,
+        C_TEXT(),
         24,
         16,
         USER_WORDS_W - 24,
@@ -13245,24 +13580,24 @@ unsafe fn paint_user_words(hwnd: isize) {
     s_text(
         hdc,
         r.f_small,
-        C_TEXT2,
+        C_TEXT2(),
         24,
         54,
         USER_WORDS_W - 24,
         74,
-        "这里列出上屏确认过的字词（个人词库）。删除后不再优先推荐，以后重新上屏会再次学习。",
+        "可手动添加词库里没有的词（英文词可只填词条，编码自动取小写）；下方列出全部个人词库记录。",
         T_LINE,
     );
 
     // 表头（与列表行内的列位置对齐：列表从 x=24 起）
     let lx = USER_WORDS_LIST_X;
-    s_text(hdc, r.f_small, C_MUTED, lx + 14, 112, lx + 170, 136, "词", T_LINE);
-    s_text(hdc, r.f_small, C_MUTED, lx + 170, 112, lx + 214, 136, "类型", T_LINE);
-    s_text(hdc, r.f_small, C_MUTED, lx + 214, 112, lx + 382, 136, "编码", T_LINE);
-    s_text(hdc, r.f_small, C_MUTED, lx + 382, 112, lx + 466, 136, "上屏次数", T_LINE);
-    s_text(hdc, r.f_small, C_MUTED, lx + 466, 112, lx + 552, 136, "主动改选", T_LINE);
-    s_text(hdc, r.f_small, C_MUTED, lx + 560, 112, lx + 706, 136, "最近使用", T_LINE);
-    fill_rect_color(hdc, 24, 140, USER_WORDS_W - 24, 141, C_BORDER);
+    s_text(hdc, r.f_small, C_MUTED(), lx + 14, 162, lx + 170, 186, "词", T_LINE);
+    s_text(hdc, r.f_small, C_MUTED(), lx + 170, 162, lx + 214, 186, "类型", T_LINE);
+    s_text(hdc, r.f_small, C_MUTED(), lx + 214, 162, lx + 382, 186, "编码", T_LINE);
+    s_text(hdc, r.f_small, C_MUTED(), lx + 382, 162, lx + 466, 186, "上屏次数", T_LINE);
+    s_text(hdc, r.f_small, C_MUTED(), lx + 466, 162, lx + 552, 186, "主动改选", T_LINE);
+    s_text(hdc, r.f_small, C_MUTED(), lx + 560, 162, lx + 706, 186, "最近使用", T_LINE);
+    fill_rect_color(hdc, 24, 190, USER_WORDS_W - 24, 191, C_BORDER());
 
     // 列表为空（LISTBOX 被隐藏）时显示空状态提示
     let empty = USER_WORDS_VIEW
@@ -13275,12 +13610,12 @@ unsafe fn paint_user_words(hwnd: isize) {
         let msg = if searching {
             "没有匹配的用户词"
         } else {
-            "还没有用户词记录\n用输入法上屏确认过的字词会出现在这里"
+            "还没有用户词记录\n在上方添加词条，或用输入法上屏确认过的字词会出现在这里"
         };
         s_text(
             hdc,
             r.f_body,
-            C_MUTED,
+            C_MUTED(),
             USER_WORDS_LIST_X,
             USER_WORDS_LIST_Y + 80,
             USER_WORDS_W - USER_WORDS_LIST_X,
@@ -13296,7 +13631,7 @@ unsafe fn paint_user_words(hwnd: isize) {
         USER_WORDS_H - 64,
         USER_WORDS_W - 24,
         USER_WORDS_H - 63,
-        C_BORDER,
+        C_BORDER(),
     );
 
     BitBlt(hdc_screen, 0, 0, sc(USER_WORDS_W), sc(USER_WORDS_H), hdc, 0, 0, SRCCOPY);
@@ -13340,13 +13675,55 @@ unsafe fn create_user_words_controls(hwnd: isize) {
         hc
     };
 
-    mk("STATIC", "搜索", SS_NOPREFIX, 24, 92, 40, 22, 0, r.f_small);
+    // 手动添加词条（与 iOS「添加词条」共用引擎 add_user_word）：
+    // 英文词可只填词条，编码留空时自动取词条的小写 ASCII 形式；中文词填对应拼音编码。
+    mk("STATIC", "编码", SS_NOPREFIX, 24, USER_WORDS_ADD_Y + 5, 40, 22, 0, r.f_small);
+    let edt_code = mk(
+        "EDIT",
+        "",
+        ES_AUTOHSCROLL | WS_TABSTOP | WS_BORDER,
+        66,
+        USER_WORDS_ADD_Y,
+        150,
+        28,
+        ID_EDT_USER_WORD_CODE,
+        r.f_body,
+    );
+    let cue_code = to_wide("拼音编码，英文词可留空");
+    SendMessageW(edt_code, EM_SETCUEBANNER, 1, cue_code.as_ptr() as isize);
+    mk("STATIC", "词条", SS_NOPREFIX, 226, USER_WORDS_ADD_Y + 5, 40, 22, 0, r.f_small);
+    let edt_word = mk(
+        "EDIT",
+        "",
+        ES_AUTOHSCROLL | WS_TABSTOP | WS_BORDER,
+        268,
+        USER_WORDS_ADD_Y,
+        340,
+        28,
+        ID_EDT_USER_WORD_TEXT,
+        r.f_body,
+    );
+    let cue_word = to_wide("要添加的词，如 GitHub / 自定义术语");
+    SendMessageW(edt_word, EM_SETCUEBANNER, 1, cue_word.as_ptr() as isize);
+    mk(
+        "BUTTON",
+        "添加",
+        BS_OWNERDRAW | WS_TABSTOP,
+        620,
+        USER_WORDS_ADD_Y,
+        116,
+        28,
+        ID_BTN_USER_WORD_ADD,
+        r.f_body,
+    );
+
+    mk("STATIC", "搜索", SS_NOPREFIX, 24, 132, 40, 22, 0, r.f_small);
     let edt = mk(
         "EDIT",
         "",
         ES_AUTOHSCROLL | WS_TABSTOP | WS_BORDER,
         66,
-        88,
+        128,
         260,
         26,
         ID_EDT_USER_WORD_SEARCH,
@@ -13359,7 +13736,7 @@ unsafe fn create_user_words_controls(hwnd: isize) {
         "",
         SS_NOPREFIX | SS_RIGHT,
         USER_WORDS_W - 320,
-        92,
+        132,
         296,
         22,
         ID_STATIC_USER_WORD_COUNT,
@@ -13411,6 +13788,101 @@ unsafe fn create_user_words_controls(hwnd: isize) {
         ID_BTN_USER_WORD_CLOSE,
         r.f_body,
     );
+}
+
+/// 与 iOS `UserWordDraft.normalizedCode` 一致：只留 ASCII 字母数字并转小写
+fn normalize_user_word_code(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// 从「编码 / 词条」录入框添加一条手动词条，语义与 iOS「添加词条」一致：
+/// 英文词可只填词条（编码自动取小写），中文词填拼音编码；保存后立即落盘、清缓存并标同步脏。
+unsafe fn add_user_word_from_controls(hwnd: isize) {
+    let status = GetDlgItem(hwnd, ID_STATIC_USER_WORD_STATUS as i32);
+    let code_edit = GetDlgItem(hwnd, ID_EDT_USER_WORD_CODE as i32);
+    let word_edit = GetDlgItem(hwnd, ID_EDT_USER_WORD_TEXT as i32);
+    let raw_code = if code_edit != 0 {
+        get_ctrl_text(code_edit)
+    } else {
+        String::new()
+    };
+    let raw_word = if word_edit != 0 {
+        get_ctrl_text(word_edit)
+    } else {
+        String::new()
+    };
+    let raw_code = raw_code.trim();
+    let word = raw_word.trim();
+    let fail = |msg: &str| {
+        if status != 0 {
+            set_ctrl_text(status, msg);
+        }
+    };
+    if word.is_empty() {
+        fail("请先填写词条");
+        return;
+    }
+    if !raw_code.is_empty()
+        && !raw_code
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '\'')
+    {
+        fail("编码只能包含字母和数字");
+        return;
+    }
+    let mut code = normalize_user_word_code(raw_code);
+    if code.is_empty()
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b.is_ascii_whitespace())
+    {
+        code = normalize_user_word_code(word);
+    }
+    if code.is_empty() {
+        fail("请填写编码（中文词需要拼音编码）");
+        return;
+    }
+    // 与 iOS 保存前校验一致：全小写英文回显直接输入即可，无需占用个人词库
+    if word.bytes().all(|b| b.is_ascii_lowercase()) && word == code {
+        fail("全小写英文直接输入即可，无需添加");
+        return;
+    }
+
+    let mut added = false;
+    if let Ok(mut guard) = GLOBAL_STATE.lock() {
+        if let Some(st) = guard.as_mut() {
+            if st.session.core.add_user_word(&code, word) {
+                st.session.core.flush_user_dict();
+                st.session.ai.invalidate_cache_for_pinyin(&code);
+                added = true;
+            }
+        }
+    }
+    if !added {
+        fail("添加失败，请检查编码与词条");
+        return;
+    }
+    mark_auto_sync_dirty();
+    // 清空搜索与录入框，确保刚添加的词立刻出现在列表里
+    let search = GetDlgItem(hwnd, ID_EDT_USER_WORD_SEARCH as i32);
+    if search != 0 {
+        set_ctrl_text(search, "");
+    }
+    if code_edit != 0 {
+        set_ctrl_text(code_edit, "");
+    }
+    if word_edit != 0 {
+        set_ctrl_text(word_edit, "");
+        SetFocus(word_edit);
+    }
+    refresh_user_words_list(hwnd);
+    sync_ui_windows();
+    if status != 0 {
+        set_ctrl_text(status, &format!("已添加词条「{word}」（编码 {code}）"));
+    }
 }
 
 /// 删除 LISTBOX 里选中的用户词记录（逐条 `forget_user_word` + 落盘）
@@ -13507,18 +13979,18 @@ unsafe extern "system" fn wnd_proc_user_words(
             1
         }
         WM_CTLCOLORSTATIC => {
-            SetBkColor(w_param as isize, C_CARD);
-            SetTextColor(w_param as isize, C_TEXT2);
+            SetBkColor(w_param as isize, C_CARD());
+            SetTextColor(w_param as isize, C_TEXT2());
             sres().br_white
         }
         WM_CTLCOLOREDIT => {
-            SetBkColor(w_param as isize, C_CARD);
-            SetTextColor(w_param as isize, C_TEXT);
+            SetBkColor(w_param as isize, C_CARD());
+            SetTextColor(w_param as isize, C_TEXT());
             sres().br_white
         }
         WM_CTLCOLORLISTBOX => {
-            SetBkColor(w_param as isize, C_CARD);
-            SetTextColor(w_param as isize, C_TEXT);
+            SetBkColor(w_param as isize, C_CARD());
+            SetTextColor(w_param as isize, C_TEXT());
             sres().br_white
         }
         WM_COMMAND => {
@@ -13527,6 +13999,12 @@ unsafe extern "system" fn wnd_proc_user_words(
             if id == ID_BTN_USER_WORD_CLOSE {
                 if notify == BN_CLICKED || notify == BN_DOUBLECLICKED {
                     DestroyWindow(hwnd);
+                }
+                return 0;
+            }
+            if id == ID_BTN_USER_WORD_ADD {
+                if notify == BN_CLICKED || notify == BN_DOUBLECLICKED {
+                    add_user_word_from_controls(hwnd);
                 }
                 return 0;
             }
@@ -13545,6 +14023,20 @@ unsafe extern "system" fn wnd_proc_user_words(
                 return 0;
             }
             0
+        }
+        WM_KEYDOWN => {
+            // 在编码 / 词条框里按回车直接提交，省得来回点「添加」
+            const VK_RETURN: usize = 0x0D;
+            if w_param == VK_RETURN {
+                let focus = GetFocus();
+                if focus == GetDlgItem(hwnd, ID_EDT_USER_WORD_CODE as i32)
+                    || focus == GetDlgItem(hwnd, ID_EDT_USER_WORD_TEXT as i32)
+                {
+                    add_user_word_from_controls(hwnd);
+                    return 0;
+                }
+            }
+            DefWindowProcW(hwnd, msg, w_param, l_param)
         }
         WM_CLOSE => {
             DestroyWindow(hwnd);
@@ -13832,7 +14324,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             h_instance,
             h_icon: h_icon_big,
             h_cursor,
-            hbr_background: CreateSolidBrush(rgb(248, 250, 253)),
+            hbr_background: CreateSolidBrush(UI_BG()),
             lpsz_menu_name: null(),
             lpsz_class_name: cand_class.as_ptr(),
             h_icon_sm,
@@ -13849,7 +14341,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             h_instance,
             h_icon: h_icon_big,
             h_cursor,
-            hbr_background: CreateSolidBrush(rgb(248, 250, 253)),
+            hbr_background: CreateSolidBrush(UI_BG()),
             lpsz_menu_name: null(),
             lpsz_class_name: status_class.as_ptr(),
             h_icon_sm,
@@ -13866,7 +14358,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             h_instance,
             h_icon: h_icon_big,
             h_cursor,
-            hbr_background: CreateSolidBrush(C_BG),
+            hbr_background: CreateSolidBrush(C_BG()),
             lpsz_menu_name: null(),
             lpsz_class_name: settings_class.as_ptr(),
             h_icon_sm,
@@ -13900,7 +14392,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             h_instance,
             h_icon: h_icon_big,
             h_cursor,
-            hbr_background: CreateSolidBrush(C_BG),
+            hbr_background: CreateSolidBrush(C_BG()),
             lpsz_menu_name: null(),
             lpsz_class_name: editor_class.as_ptr(),
             h_icon_sm,
@@ -13917,7 +14409,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             h_instance,
             h_icon: h_icon_big,
             h_cursor,
-            hbr_background: CreateSolidBrush(C_BG),
+            hbr_background: CreateSolidBrush(C_BG()),
             lpsz_menu_name: null(),
             lpsz_class_name: user_words_class.as_ptr(),
             h_icon_sm,
@@ -13934,7 +14426,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             h_instance,
             h_icon: h_icon_big,
             h_cursor,
-            hbr_background: CreateSolidBrush(C_BG),
+            hbr_background: CreateSolidBrush(C_BG()),
             lpsz_menu_name: null(),
             lpsz_class_name: panel_class.as_ptr(),
             h_icon_sm,
@@ -14060,6 +14552,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if prev_dpi_ctx != 0 {
             set_thread_dpi_context(prev_dpi_ctx);
         }
+        apply_dwm_dark_mode(hwnd_settings);
         if h_icon_big != 0 {
             SendMessageW(hwnd_settings, WM_SETICON, 1, h_icon_big);
         }
