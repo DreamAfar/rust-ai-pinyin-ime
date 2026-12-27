@@ -578,13 +578,15 @@ final class InputController {
         return changed
     }
 
-    /// 删除键下滑：撤销上一个删除批次（一整段滑动删除，或一次上滑清空）
+    /// 删除键下滑：撤销上一个删除批次（一整段滑动删除，或一次上滑清空）。
+    /// 本次按下删掉的那一下也算在里面——否则「删一个再还一个」，等于没反应
     @discardableResult
     func undoLastDeletion() -> Bool {
         restore(journal.undoLastBurst())
     }
 
-    /// 删除手势结束（抬手）：之后的下滑只撤销新手势里删掉的东西
+    /// 删除手势结束（抬手）：之后的下滑只撤销「上一批已抬手封批的删除」，
+    /// 右滑逐字还原也不跨批次
     func sealDeleteBurst() {
         journal.sealBurst()
         // 下一批删除开头重新跟宿主对账

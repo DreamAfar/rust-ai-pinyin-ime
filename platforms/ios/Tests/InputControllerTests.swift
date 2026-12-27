@@ -695,8 +695,9 @@ final class InputControllerTests: XCTestCase {
 
     // MARK: - 删除键下滑撤销
 
-    /// 下滑撤销只回退最近一次删除手势；连续下滑可以逐批往回退。
-    func testUndoReversesDeleteGesturesBatchByBatch() {
+    /// 下滑撤销：想下滑就得先按一下删除键，按下去已经删掉一个字。
+    /// 这一下必须和上一批一起还原 —— 只还它自己的话用户看到的是「删一个、还一个」，等于没反应。
+    func testUndoTakesTheTouchDownCharTogetherWithThePreviousBatch() {
         output.hostText = "甲乙丙"
         controller.hostTextDidChange()
 
@@ -705,15 +706,33 @@ final class InputControllerTests: XCTestCase {
         XCTAssertEqual(output.hostText, "甲")
         controller.sealDeleteBurst()
 
-        // 第二次手势：删一个字，抬手封批
+        // 第二次手势：按下去先删了「甲」——这一步是滑动到撤销的必经动作
         XCTAssertTrue(controller.slideDelete(-1))
         XCTAssertEqual(output.hostText, "")
 
         XCTAssertTrue(controller.undoLastDeletion())
-        XCTAssertEqual(output.hostText, "甲", "第一次下滑只撤销第二批")
-        XCTAssertTrue(controller.undoLastDeletion())
-        XCTAssertEqual(output.hostText, "甲乙丙", "再下滑撤销第一批")
+        XCTAssertEqual(output.hostText, "甲乙丙", "按下那一下要和上一批一起还回来")
         XCTAssertFalse(controller.undoLastDeletion(), "没有可撤销的记录时不应报成功")
+    }
+
+    /// 已经删空之后在空框里连续下滑：一次退一批
+    func testUndoWalksBackBatchByBatchWhenNothingLeftToDelete() {
+        output.hostText = "甲乙"
+        controller.hostTextDidChange()
+
+        XCTAssertTrue(controller.slideDelete(-1))
+        XCTAssertEqual(output.hostText, "甲")
+        controller.sealDeleteBurst()
+        XCTAssertTrue(controller.slideDelete(-1))
+        XCTAssertEqual(output.hostText, "")
+        controller.sealDeleteBurst()
+
+        // 空框里按下滑删不到东西，此时只撤上一批，不会一次吐回所有
+        XCTAssertFalse(controller.slideDelete(-1))
+        XCTAssertTrue(controller.undoLastDeletion())
+        XCTAssertEqual(output.hostText, "甲", "第一次下滑只撤最后一个批次")
+        XCTAssertTrue(controller.undoLastDeletion())
+        XCTAssertEqual(output.hostText, "甲乙")
     }
 
     /// 上滑清空（拼音组合 + 宿主文字）能被下滑整批恢复。

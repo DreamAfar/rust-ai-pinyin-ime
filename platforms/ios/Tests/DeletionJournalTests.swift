@@ -23,14 +23,41 @@ final class DeletionJournalTests: XCTestCase {
         XCTAssertFalse(plan.isEmpty)
     }
 
+    /// 下滑撤销的是「上一次删除」：正文 abcde，先按住删了 e、d（第一批，抬手封批），
+    /// 再按一下删了 c（新批次），下滑要把 c、d、e 一起还回来——
+    /// 只还 c 就是「删一个还一个」，用户在真机上看到的就是「下滑没反应」。
+    func testUndoLastBurstIncludesTouchDownCharWithPreviousBatch() {
+        var journal = DeletionJournal()
+        for ch in "ed" { journal.record(.text(ch)) }
+        journal.sealBurst()
+        journal.record(.text("c"))
+        XCTAssertEqual(journal.undoLastBurst().text, "cde")
+        XCTAssertTrue(journal.isEmpty)
+    }
+
     func testEachGestureIsItsOwnBurst() {
         var journal = DeletionJournal()
-        for ch in "cba" { journal.record(.text(ch)) }
+        journal.record(.text("c"))
         journal.sealBurst()
-        for ch in "ed" { journal.record(.text(ch)) }
-        XCTAssertEqual(journal.undoLastBurst().text, "de")
-        XCTAssertEqual(journal.undoLastBurst().text, "abc")
+        journal.record(.text("b"))
+        journal.sealBurst()
+        journal.record(.text("a"))
+        // 本次按下删的 a + 上一批 b（删除总是往左走，拼起来正好是正文顺序）
+        XCTAssertEqual(journal.undoLastBurst().text, "ab")
+        XCTAssertEqual(journal.undoLastBurst().text, "c", "更早的批次留给下一次下滑")
         XCTAssertTrue(journal.undoLastBurst().isEmpty, "批次撤销完就没有了")
+    }
+
+    /// 本次按下什么都没删（输入框已空）：只还原上一批，不去捞更早的
+    func testUndoLastBurstWithoutTouchDownOnlyUndoesOneBatch() {
+        var journal = DeletionJournal()
+        for ch in "ba" { journal.record(.text(ch)) }
+        journal.sealBurst()
+        journal.record(.text("c"))
+        journal.sealBurst()
+        XCTAssertEqual(journal.undoLastBurst().text, "c")
+        XCTAssertEqual(journal.count, 2)
+        XCTAssertEqual(journal.undoLastBurst().text, "ab")
     }
 
     func testCompositionSnapshotBlocksStepUndoButComesBackWithTheBurst() {

@@ -19,6 +19,10 @@ import Foundation
 /// 从按下列删键到抬手算一个批次：右滑按字符逐个还原（`undoCharacters`），
 /// 下滑撤销整批（`undoLastBurst`）。纯值类型，不依赖 UIKit，方便直接单测。
 ///
+/// **下滑撤销的是「上一次删除」而不是「这一次」**：下滑必然要先按一下删除键、
+/// 而按下去就会删掉一个字，那条记录归入新批次。只回退新批次等于删一个还一个，
+/// 所以 `undoLastBurst` 把新批次和上一个批次一起还原。
+///
 /// **右滑还原不跨批次。** 日志是个只进不出的滚动缓冲（最多 `maxEntries` 条），
 /// 上一轮这里没有批次边界，右滑会从日志尾部一路往回弹 —— 于是「按一下删除键、
 /// 什么都不删、直接往右滑」也会把**上一次甚至上上一次**删掉的字符捞回来，
@@ -112,13 +116,22 @@ struct DeletionJournal {
         return Restore(text: text, keys: keys, composition: composition)
     }
 
-    /// 撤销最后一个批次（下滑）：本次手势里删掉 / 清空的全部还原
+    /// 撤销上一次删除（下滑）。
+    ///
+    /// **必须连上一批一起弹**：想下滑就得先按一下删除键，而按下去的瞬间已经删掉了一个字
+    /// （记在本次批次里）。只回退本次批次就是「删一个、还一个」，用户看到的是完全没反应——
+    /// 他要的是刚才按住删掉的那一串。所以把「本次按下删掉的那一下 + 上一个删除批次」一起还原；
+    /// 只有本次按下什么都没删（输入框已经空了）时才只还原上一个批次。更早的批次留给下一次下滑。
     mutating func undoLastBurst() -> Restore {
-        guard let lastBurst = items.last?.burst else { return Restore() }
+        guard let newest = items.last?.burst else { return Restore() }
+        var targets: Set<Int> = [newest]
+        if newest == burst, let previous = items.last(where: { $0.burst < newest })?.burst {
+            targets.insert(previous)
+        }
         var text = ""
         var keys = ""
         var composition: String?
-        while let item = items.last, item.burst == lastBurst {
+        while let item = items.last, targets.contains(item.burst) {
             items.removeLast()
             switch item.entry {
             case .text(let ch): text.append(ch)

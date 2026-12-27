@@ -14,9 +14,19 @@ final class KeyboardViewController: UIInputViewController {
     private lazy var proxyOutput: ProxyTextOutput = {
         let output = ProxyTextOutput(controller: self)
         // 键盘自己写文档就是一次主动操作：组字全选态到此结束，不再把它当宿主丢弃去恢复。
-        output.onWrite = { [weak self] in self?.remarkedSelectionText = nil }
+        output.onWrite = { [weak self] in
+            self?.remarkedSelectionText = nil
+            self?.noteSelfWriteToDocument()
+        }
         return output
     }()
+    /// 键盘自己写文档的次数。宿主每接受一次写入都会回一次 `textDidChange`，
+    /// 那是我们自己造成的回声，不能当成「宿主改了正文」——否则每次上屏 / 退格都会作废上文本地副本，
+    /// 更致命的是会清空撤销日志，删除键右滑还原、下滑撤销就永远没有可还原的内容（真机上表现为「下滑没反应」）。
+    private var pendingSelfWriteEchoes = 0
+    /// 回声窗口：写入后这么久内到的 `textDidChange` 才算自己的回声；超过就当成宿主真改了正文。
+    /// 宿主不回声时靠它把计数清掉，避免一直吞掉后面的宿主变更
+    private var selfWriteEchoDeadline: CFAbsoluteTime = 0
     /// 浮动提示条：划动动作被挡下时（没开完全访问、没选中文字、剪贴板是空的）用它说话。
     private var noticeLabel: UILabel?
     private var noticeHideWork: DispatchWorkItem?
@@ -794,9 +804,16 @@ final class KeyboardViewController: UIInputViewController {
         if newID != documentID || currentTraits() != traits {
             // 换了输入框：组字全选态作废，避免把旧框内容恢复到新框
             remarkedSelectionText = nil
+            // 新输入框没有待回声的写入，计数清零，别吞掉新框里的真实变化
+            pendingSelfWriteEchoes = 0
             // 换了输入框（或同一输入框在消失后重新获得焦点）：首帧前或异步收尾未完时不抢做磁盘/XPC
             let policy: RestorePolicy = (!isVisible || appearSetupPending) ? .deferAll : .immediate
             syncField(policy: policy)
+        } else if consumeSelfWriteEcho() {
+            // 同一个输入框、而且刚才是键盘自己写的：正文变化是键盘造成的，
+            // 上文副本与撤销日志都保持有效，这里只重画
+            hostInterrupted = false
+            render()
         } else {
             // 同一个输入框：组字全选后宿主若丢弃了 marked text，正文会被清空，这里把全文写回。
             // 键盘自己写文档会先清标志，故标志还在就说明变化来自宿主，不会误伤用户主动输入/删除。
@@ -805,6 +822,23 @@ final class KeyboardViewController: UIInputViewController {
             input.hostTextDidChange()
             render()
         }
+    }
+
+    /// 键盘刚写过一次宿主文档：等着宿主回一次 `textDidChange` 回声
+    private func noteSelfWriteToDocument() {
+        pendingSelfWriteEchoes = min(pendingSelfWriteEchoes + 1, 8)
+        selfWriteEchoDeadline = CFAbsoluteTimeGetCurrent() + 0.25
+    }
+
+    /// 这次 `textDidChange` 是不是刚才键盘自己写入的回声。是的话不当作「宿主改了正文」
+    private func consumeSelfWriteEcho() -> Bool {
+        guard pendingSelfWriteEchoes > 0,
+              CFAbsoluteTimeGetCurrent() <= selfWriteEchoDeadline else {
+            pendingSelfWriteEchoes = 0
+            return false
+        }
+        pendingSelfWriteEchoes -= 1
+        return true
     }
 
     /// 当前输入框的标识。头文件里写的是非可选的 UUID，但输入框正在消失时系统会给 nil，

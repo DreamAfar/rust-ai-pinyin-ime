@@ -1017,11 +1017,33 @@ final class KeyboardLayoutTests: XCTestCase {
         keyboardView.dispatchTouchEnd(id: "undo")
         XCTAssertEqual(bridge.undoCount, 1, "一次手势只撤销一整批")
 
-        // 右滑途中手指下沉：保持横向删除，不误触发撤销
+        // 横滑删除途中手指在键帽里往下漂：保持横向删除，不误触发撤销
         keyboardView.dispatchTouchBegin(id: "slide", at: start)
         keyboardView.dispatchTouchMove(id: "slide", to: CGPoint(x: start.x - 30, y: start.y))
-        keyboardView.dispatchTouchMove(id: "slide", to: CGPoint(x: start.x - 40, y: start.y + 40))
+        keyboardView.dispatchTouchMove(id: "slide", to: CGPoint(x: start.x - 40, y: start.y + 12))
         keyboardView.dispatchTouchEnd(id: "slide")
-        XCTAssertEqual(bridge.undoCount, 1, "右滑下沉不能被当成下滑撤销")
+        XCTAssertEqual(bridge.undoCount, 1, "键帽里的小幅下沉不能被当成下滑撤销")
+
+        // 斜着往下滑（真机手指不可能只走一个轴）：不能被横向滑动删除抢先，
+        // 越过键帽底边后要撤销整批 —— 否则「想撤销」反而删掉一串字，且竖向被永久锁死
+        let deletedBeforeDiag = bridge.deleted
+        keyboardView.dispatchTouchBegin(id: "diag", at: start)
+        keyboardView.dispatchTouchMove(id: "diag", to: CGPoint(x: start.x - 14, y: start.y + 11))
+        XCTAssertEqual(bridge.deleted, deletedBeforeDiag, "斜向下滑在竖向判向前不该进入横向滑动删除")
+        XCTAssertEqual(bridge.undoCount, 1)
+        keyboardView.dispatchTouchMove(id: "diag", to: CGPoint(x: start.x - 16, y: start.y + 45))
+        XCTAssertEqual(bridge.undoCount, 2, "斜向下滑越过键帽底边应触发撤销")
+        keyboardView.dispatchTouchEnd(id: "diag")
+
+        // 按住左滑删除，然后顺势往下带：整批撤销（左滑已进入滑动删除态，竖向仍要能触发；
+        // 否则「按住删了一串想撤回来」只能抬手重按，而重按那一下又只还一个字）
+        let deletedBeforeSlideUndo = bridge.deleted
+        keyboardView.dispatchTouchBegin(id: "slideUndo", at: start)
+        keyboardView.dispatchTouchMove(id: "slideUndo", to: CGPoint(x: start.x - 30, y: start.y + 4))
+        XCTAssertGreaterThan(bridge.deleted, deletedBeforeSlideUndo, "左滑先删字")
+        XCTAssertEqual(bridge.undoCount, 2, "只横滑还不能撤销")
+        keyboardView.dispatchTouchMove(id: "slideUndo", to: CGPoint(x: start.x - 32, y: start.y + 60))
+        XCTAssertEqual(bridge.undoCount, 3, "左滑删除后顺势下滑要撤销整批")
+        keyboardView.dispatchTouchEnd(id: "slideUndo")
     }
 }

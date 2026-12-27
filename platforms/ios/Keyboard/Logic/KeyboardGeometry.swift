@@ -484,6 +484,10 @@ struct KeyboardTouchTracker {
     /// 滑动删除的基准灵敏度：每滑这么多 pt 删一个字。
     /// 取 10pt 是因为删除键贴在右边缘，往右滑只有四十来 pt 的余量，太粗的话根本还不回几个字
     static let deleteSlideStepWidth: CGFloat = 10
+    /// 进入横向滑动删除 / 还原前要求的横向占优比。
+    /// 真机上想「下滑撤销」时手指一定是斜的（横向同时走十几点），
+    /// 只要横向压过纵向就抢成横滑，之后竖向被永久锁死 —— 用户想撤销反而删掉一串字。
+    static let deleteSlideDominanceRatio: CGFloat = 1.5
     /// 删除键竖向滑多少（相对键高）触发上滑清空 / 下滑撤销
     static let deleteVerticalActivateRatio: CGFloat = 0.45
     /// 滑动速度对删除量的放大上限：同样一段位移，划得越快删得越多
@@ -558,6 +562,8 @@ struct KeyboardTouchTracker {
         var deleteLastTime: TimeInterval?
         /// 还没攒够一个字符的位移余量
         var deleteRemainder: CGFloat = 0
+        /// 横向滑动里净删掉的字数（删除为负、还原为正）：只有净删过才允许顺势下滑撤销
+        var deleteNetSteps = 0
         /// 空格弧滑判向状态（连续同号帧确认）
         var arcFanResolver = SpaceArcFanResolver()
         /// 扇形菜单已弹出的方向
@@ -921,26 +927,32 @@ struct KeyboardTouchTracker {
         let dy = point.y - state.anchorPoint.y
 
         // 已经在横向滑动删除 / 还原时，从这里开始只认横向。
-        // 右滑到头往回带一下（dx 变小，dy 相对占优）不该被当成「下滑撤销整批」把手势锁死。
-        if !state.deleteSliding {
-            if state.deleteSwipe != .none {
-                // 已经触发清空 / 撤销：这一下不再产生别的动作，直到抬手
-                return out
-            }
-            let threshold = deleteVerticalActivateDistance
-            // 竖向要明显比横向陡（约 56°）才算数：斜着滑、或者按住后手往下沉，都不该触发清空 / 撤销。
-            // 与字母键上划同理，指尖还得真的出了键帽（上滑出顶边 / 下滑出底边）：
-            // 清空是破坏性动作，按住连删时手指在键帽里漂一点绝不能清空。
-            let keyFrame = frames[state.keyIndex].frame
-            if -dy >= threshold, -dy > abs(dx) * 1.5, point.y <= keyFrame.minY {
-                state.deleteSwipe = .up
-                tracked[id] = state
-                out.clearAll = true
-                out.stopBackspaceRepeat = true
-                out.hidePreview = true
-                return out
-            }
-            if dy >= threshold, dy > abs(dx) * 1.5, point.y >= keyFrame.maxY {
+        // 例外：左滑删除途中允许顺势下滑撤销（用户按住往下带就是要撤掉刚删的那一串）；
+        // 右滑还原途中不允许——正往回带的时候往下沉一下把整批倒回来，两个相反的操作挨在一起太危险。
+        if state.deleteSwipe != .none {
+            // 已经触发清空 / 撤销：这一下不再产生别的动作，直到抬手
+            return out
+        }
+        let keyFrame = frames[state.keyIndex].frame
+        // 上滑清空是破坏性动作：横滑删除途中一律不判（按住左滑时手指常带一点上飘，
+        // 误清空的代价太大）。竖向要明显比横向陡（约 56°），指尖还得真的出了键帽顶边。
+        if !state.deleteSliding, -dy >= deleteVerticalActivateDistance,
+           -dy > abs(dx) * 1.5, point.y <= keyFrame.minY {
+            state.deleteSwipe = .up
+            tracked[id] = state
+            out.clearAll = true
+            out.stopBackspaceRepeat = true
+            out.hidePreview = true
+            return out
+        }
+        // 下滑撤销不破坏内容：按住左滑删完顺势往下带，就是要把刚删的那一串撤回来，
+        // 所以横向已经删过字（净删除）时仍然生效。右滑还原途中（净还原）不判：
+        // 正往回带的时候往下沉一下把整批倒回来，两个相反的操作挨在一起。
+        // 出键帽底边 + 0.45 键高这道要求照旧，斜着滑不会误触。
+        // 已在横滑时占优只看这一帧的走向：左滑总量一直变大，用总量判会变成「滑得越长越撤销不了」。
+        if !state.deleteSliding || state.deleteNetSteps < 0 {
+            let sideways = state.deleteSliding ? abs(point.x - state.deleteLastX) : abs(dx)
+            if dy >= deleteVerticalActivateDistance, dy > sideways * 1.5, point.y >= keyFrame.maxY {
                 state.deleteSwipe = .down
                 tracked[id] = state
                 out.undoAll = true
@@ -951,7 +963,10 @@ struct KeyboardTouchTracker {
         }
 
         if !state.deleteSliding {
-            guard abs(dx) >= Self.deleteSlideActivateDistance, abs(dx) > abs(dy) else { return out }
+            // 横向要明显占优（约 56°以内）才算横滑：斜着往下 / 往上滑是竖向手势的路径，
+            // 提前锁成横滑会让「下滑撤销」「上滑清空」永远触发不了（真机上手指不可能只走一个轴）。
+            guard abs(dx) >= Self.deleteSlideActivateDistance,
+                  abs(dx) > abs(dy) * Self.deleteSlideDominanceRatio else { return out }
             state.deleteSliding = true
             // 从按下的位置起算，进入滑动模式前那一段位移也算删除量，用户不会觉得「先白滑了一截」
             state.deleteLastX = state.anchorPoint.x
@@ -985,6 +1000,7 @@ struct KeyboardTouchTracker {
             state.deleteRemainder -= CGFloat(steps) * Self.deleteSlideStepWidth
             // 一次事件里累计的还原量再兜一道：手指抖动 / 帧率抖动下也别一口气吐好几个字
             out.deleteSteps = steps > 0 ? min(steps, Self.deleteSlideMaxRestorePerEvent) : steps
+            state.deleteNetSteps += out.deleteSteps
         }
         tracked[id] = state
         return out
