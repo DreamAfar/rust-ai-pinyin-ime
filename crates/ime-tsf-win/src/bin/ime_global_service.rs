@@ -4286,20 +4286,54 @@ unsafe fn foreground_pid() -> u32 {
     pid
 }
 
-/// 从注册表里选出当前应使用的进程内候选窗：
-/// 1. 前台进程自己的注册优先；
-/// 2. 否则用最近注册且 HWND 仍有效的那个；
-/// 3. 都失效则清空，让服务浮窗接管。
+/// 纯策略：从注册表里挑出「当前该由谁来画候选窗」。
+///
+/// 只认**前台进程**或**当前组合所属进程**的注册。绝不能回落到「任意 pid 最后注册的那个」：
+/// 后台进程（Chrome 关掉窗口但托盘继续运行、微信、VS Code …）只要还有一个活的
+/// 隐藏候选窗挂在注册表里，服务就会把候选推给它、同时把自己的浮窗藏起来，
+/// 于是用户看到「候选栏闪一下就不见了」，而输入/上屏一切正常 —— 只有杀掉那个
+/// 后台进程（重启 Chrome）才恢复。最近注册顺序与「谁在前台」毫无关系。
+///
+/// 例外只留给 AppContainer 壳层宿主（开始菜单 / 搜索）：那里的前台窗口是
+/// SearchHost / StartMenuExperienceHost 的 Immersive 面板，注册窗口偶尔属于
+/// 同会话的另一个壳层进程，只能靠注册顺序兜底；这类宿主必须由进程内窗口绘制，
+/// 否则跨进程 topmost 浮窗会被面板压在下面。
+fn pick_inproc_registration(
+    regs: &[(u32, isize, u64)],
+    fg_pid: u32,
+    owner_pid: u32,
+    allow_any_fallback: bool,
+) -> Option<(u32, isize)> {
+    let pick = |want: u32| {
+        if want == 0 {
+            return None;
+        }
+        regs.iter()
+            .rev()
+            .find(|(pid, _, _)| *pid == want)
+            .map(|(pid, hwnd, _)| (*pid, *hwnd))
+    };
+    pick(fg_pid)
+        .or_else(|| pick(owner_pid))
+        .or_else(|| {
+            if allow_any_fallback {
+                regs.last().map(|(pid, hwnd, _)| (*pid, *hwnd))
+            } else {
+                None
+            }
+        })
+}
+
+/// 从注册表里选出当前应使用的进程内候选窗（策略见 `pick_inproc_registration`）。
+/// 选不出来就清空，让服务浮窗接管。
 unsafe fn select_inproc_registration() {
     let fg_pid = foreground_pid();
+    let owner_pid = COMPOSITION_OWNER_PID.load(Ordering::Relaxed);
+    let shell_host = is_shell_appcontainer_host(&get_foreground_exe_name());
     let mut chosen: Option<(u32, isize)> = None;
     if let Ok(mut regs) = INPROC_REGS.lock() {
         regs.retain(|(_, hwnd, _)| *hwnd != 0 && IsWindow(*hwnd) != 0);
-        if let Some((pid, hwnd, _)) = regs.iter().rev().find(|(pid, _, _)| *pid == fg_pid) {
-            chosen = Some((*pid, *hwnd));
-        } else if let Some((pid, hwnd, _)) = regs.last() {
-            chosen = Some((*pid, *hwnd));
-        }
+        chosen = pick_inproc_registration(&regs, fg_pid, owner_pid, shell_host);
         if regs.len() > 16 {
             let drop_n = regs.len() - 16;
             regs.drain(0..drop_n);
@@ -14792,9 +14826,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_sentinel_caret_point, overlay_page_flags, panel_hit_at, CandidateWindowViewModel,
-        PanelHit, PanelState, PhraseEditState, PANEL_FOOTER_H, PANEL_H, PANEL_W,
+        is_sentinel_caret_point, overlay_page_flags, panel_hit_at, pick_inproc_registration,
+        CandidateWindowViewModel, PanelHit, PanelState, PhraseEditState, PANEL_FOOTER_H, PANEL_H,
+        PANEL_W,
     };
+
+    /// 回归：后台进程（Chrome 关窗口后托盘继续运行）残留的注册不能劫持候选窗。
+    ///
+    /// 旧策略「前台进程优先，否则用最近注册的那个」会在前台宿主还没注册时
+    /// 选中后台进程的隐藏窗口：服务据此把自己的浮窗藏起来、把候选推进那个
+    /// 窗口，用户看到的就是「候选栏闪一下就不显示」，输入上屏都正常。
+    #[test]
+    fn inproc_registration_never_picks_background_process() {
+        let regs = [(29048u32, 592874isize, 0u64)];
+        // 前台 pid 与组合宿主都不是它：不许选中（普通桌面宿主）
+        assert_eq!(pick_inproc_registration(&regs, 1234, 0, false), None);
+        assert_eq!(pick_inproc_registration(&regs, 1234, 5678, false), None);
+        // 前台进程自己注册了才用
+        assert_eq!(
+            pick_inproc_registration(&regs, 29048, 0, false),
+            Some((29048, 592874))
+        );
+        // 组合所属进程的注册也可用（前台可能停在菜单/任务栏上）
+        assert_eq!(
+            pick_inproc_registration(&regs, 1234, 29048, false),
+            Some((29048, 592874))
+        );
+        // 壳层宿主（开始菜单 / 搜索）才允许按注册顺序兜底
+        assert_eq!(
+            pick_inproc_registration(&regs, 1234, 0, true),
+            Some((29048, 592874))
+        );
+    }
 
     /// 回归：成对符号自动补全后注入 VK_LEFT/VK_RIGHT 居中或跨过右半时，
     /// 必须先把用户仍按着的 Shift（等修饰键）松开，注入完再按回，

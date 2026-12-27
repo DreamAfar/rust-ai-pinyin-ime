@@ -1264,6 +1264,34 @@ pub fn update_overlay(
     notify_service_registration(hwnd);
 }
 
+/// TIP 停用（宿主关掉输入焦点/关窗口）：隐藏并**真正销毁**进程内候选窗。
+///
+/// 只 hide 不销毁会留下一个「活的、永远不可见」的窗口挂在服务的注册表里。
+/// Chrome 关掉浏览器窗口但托盘继续运行时，进程不退出、这个窗口也不销毁，
+/// 服务就一直以为「该进程自己画候选」，把自己的浮窗收起来、把候选推进那个
+/// 隐藏窗口 —— 用户重新打开 Chrome 后打字只看到候选栏闪一下，之后再也不显示
+/// （输入、上屏都正常），只有杀掉 Chrome 才恢复。窗口销毁后 `WM_DESTROY`
+/// 会向服务注销，下次按键再按需重建。
+pub fn release_window(reason: &str) {
+    hide_from(reason);
+    let hwnd = OVERLAY.lock().map(|s| s.hwnd).unwrap_or(0);
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        DestroyWindow(hwnd);
+    }
+    if let Ok(mut state) = OVERLAY.lock() {
+        if state.hwnd == hwnd {
+            state.hwnd = 0;
+            state.owner = 0;
+            state.view_owner = 0;
+            state.host_anchor_valid = false;
+            state.anchor_locked = false;
+        }
+    }
+}
+
 pub fn hide() {
     hide_from("default");
 }

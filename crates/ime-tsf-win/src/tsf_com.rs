@@ -2582,7 +2582,7 @@ unsafe extern "system" fn tip_deactivate(this: *mut c_void) -> HRESULT {
         return S_OK;
     }
     #[cfg(target_os = "windows")]
-    crate::inproc_ui::hide_from("tip_deactivate");
+    crate::inproc_ui::release_window("tip_deactivate");
     // 服务侧必须走 cancel_composition()，不能只清几个字段：
     // 否则锁定词块/翻页/幽灵文本会留到下一个输入框。
     notify_server_cancel_composition();
