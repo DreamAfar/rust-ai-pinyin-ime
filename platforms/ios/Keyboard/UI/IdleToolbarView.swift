@@ -12,6 +12,8 @@ final class IdleToolbarView: UIView {
     }
 
     private let settingsButton = SafeHitButton(type: .system)
+    /// 左上角的「粘贴」键：系统剪贴板里有文字时才出现，点一下直接贴上刚复制的内容（不走面板）
+    private let pasteButton = SafeHitButton(type: .system)
     private let clipboardButton = SafeHitButton(type: .system)
     private let phraseButton = SafeHitButton(type: .system)
     private let statusLabel = UILabel()
@@ -20,6 +22,7 @@ final class IdleToolbarView: UIView {
     private let dismissButton = UIButton(type: .system)
 
     var onToggleSettings: (() -> Void)?
+    var onPasteFromClipboard: (() -> Void)?
     var onToggleClipboard: (() -> Void)?
     var onTogglePhrase: (() -> Void)?
     var onToggleVoice: (() -> Void)?
@@ -29,6 +32,8 @@ final class IdleToolbarView: UIView {
 
     private var isPanelOpen = false
     private var showsVoiceButton = false
+    /// 剪贴板里有文字时才显示左上角的「粘贴」键；它和右侧的剪贴板面板键是两件事
+    private var showsPasteButton = false
     /// 剪贴板 / 常用语键：设置里关掉就不显示；面板展开时对应键点亮，再点一次收起
     private var showsClipboardButton = false
     private var showsPhraseButton = false
@@ -58,6 +63,19 @@ final class IdleToolbarView: UIView {
         settingsButton.tintColor = KeyboardTheme.keyText
         settingsButton.addAction(UIAction { [weak self] _ in self?.onToggleSettings?() }, for: .touchUpInside)
         addSubview(settingsButton)
+
+        // 粘贴键紧挨着齿轮靠左对齐：剪贴板里有东西时一眼就能看到，点一下直接上屏。
+        // 用「实心剪贴板」和右侧面板的「空心剪贴板」区分：实心 = 有内容、点了就贴上
+        pasteButton.tintColor = KeyboardTheme.accent
+        pasteButton.setImage(
+            KeyboardSymbolCache.image(named: "doc.on.clipboard.fill", pointSize: 15.5)
+                ?? KeyboardSymbolCache.image(named: "doc.on.clipboard", pointSize: 15.5),
+            for: .normal)
+        pasteButton.accessibilityLabel = "粘贴"
+        pasteButton.accessibilityHint = "贴上刚才复制的内容"
+        pasteButton.accessibilityIdentifier = "toolbarPaste"
+        pasteButton.addAction(UIAction { [weak self] _ in self?.onPasteFromClipboard?() }, for: .touchUpInside)
+        addSubview(pasteButton)
 
         clipboardButton.tintColor = KeyboardTheme.keyText
         clipboardButton.setImage(
@@ -126,6 +144,14 @@ final class IdleToolbarView: UIView {
         showsSettingsButton = visible
         applyAppearance()
         setNeedsLayout()
+    }
+
+    /// 左上角「粘贴」键显隐：系统剪贴板里有可粘贴的文字时由控制器打开。
+    /// 隐藏时它不占位，状态文字的起点自动回到齿轮右边
+    func setPasteControl(visible: Bool) {
+        guard visible != showsPasteButton else { return }
+        showsPasteButton = visible
+        applyAppearance()
     }
 
     /// 剪贴板键显隐与展开态（与语音键一样，再点一次收起）
@@ -241,6 +267,7 @@ final class IdleToolbarView: UIView {
             phraseButton.isHidden = true
             voiceButton.isHidden = true
             splitButton.isHidden = true
+            pasteButton.isHidden = true
 
             dismissButton.setImage(KeyboardSymbolCache.image(named: "xmark.circle", pointSize: 17), for: .normal)
             dismissButton.accessibilityLabel = "关闭设置"
@@ -258,6 +285,8 @@ final class IdleToolbarView: UIView {
             settingsButton.setImage(KeyboardSymbolCache.image(named: "gearshape", pointSize: 16), for: .normal)
             settingsButton.accessibilityLabel = "快捷设置"
             settingsButton.isHidden = !showsSettingsButton
+
+            pasteButton.isHidden = !showsPasteButton
 
             clipboardButton.isHidden = !showsClipboardButton
             if showsClipboardButton {
@@ -315,10 +344,12 @@ final class IdleToolbarView: UIView {
         let voiceWidth: CGFloat = 42
         let phraseWidth: CGFloat = 42
         let clipboardWidth: CGFloat = 42
+        let pasteWidth: CGFloat = 42
         let leftWidth: CGFloat = 42
         let deadZone: CGFloat = isPanelOpen ? 0 : (bounds.height >= 46 ? 6 : 3)
         // 视觉上与文字、右侧收起按钮严格同高垂直居中；未展开面板时底部留出 6pt 防误触死区，避免敲击正下方首行键时误触
         settingsButton.bottomDeadZone = deadZone
+        pasteButton.bottomDeadZone = deadZone
         clipboardButton.bottomDeadZone = deadZone
         phraseButton.bottomDeadZone = deadZone
         voiceButton.bottomDeadZone = deadZone
@@ -329,6 +360,17 @@ final class IdleToolbarView: UIView {
             width: leftWidth,
             height: bounds.height
         )
+        // 粘贴键靠左对齐在齿轮右边；齿轮被设置关掉时它就是最左边那一颗
+        if !pasteButton.isHidden {
+            pasteButton.frame = CGRect(
+                x: settingsButton.isHidden ? horizontalInset + 4 : settingsButton.frame.maxX,
+                y: 0,
+                width: pasteWidth,
+                height: bounds.height
+            )
+        } else {
+            pasteButton.frame = .zero
+        }
         dismissButton.frame = CGRect(
             x: bounds.maxX - horizontalInset - rightWidth,
             y: 0,
@@ -380,7 +422,14 @@ final class IdleToolbarView: UIView {
         } else {
             clipboardButton.frame = .zero
         }
-        let labelX = settingsButton.isHidden ? horizontalInset + 4 : settingsButton.frame.maxX + 4
+        let labelX: CGFloat
+        if !pasteButton.isHidden {
+            labelX = pasteButton.frame.maxX + 4
+        } else if settingsButton.isHidden {
+            labelX = horizontalInset + 4
+        } else {
+            labelX = settingsButton.frame.maxX + 4
+        }
         let middleRect = CGRect(
             x: labelX,
             y: 0,

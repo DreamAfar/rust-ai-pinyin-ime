@@ -110,6 +110,17 @@ final class ClipboardStore {
         return .read
     }
 
+    /// 用户主动点工具栏的「粘贴」键读到的内容：记进历史，并把这次 `changeCount` 记为已读。
+    ///
+    /// 记已读是为了后面打开剪贴板面板时别再弹一次「允许粘贴」——同一条内容已经由用户
+    /// 点「粘贴」授权读过了，`ingestPasteboard()` 再读一遍既多余又会多一次系统确认。
+    /// 返回历史是否有变化（调用方据此标记自动同步待上传）。
+    @discardableResult
+    func recordUserPaste(_ text: String) -> Bool {
+        defaults.set(pasteboard.changeCount(), forKey: Self.changeCountKey)
+        return add(text)
+    }
+
     private static func load(from url: URL?) -> [ClipboardEntry] {
         guard let url, let data = try? Data(contentsOf: url) else { return [] }
         guard let entries = try? JSONDecoder().decode([ClipboardEntry].self, from: data) else { return [] }

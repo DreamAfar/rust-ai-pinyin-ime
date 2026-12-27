@@ -979,6 +979,64 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertEqual(dimmedIdleTile?.alpha, 0.5)
     }
 
+    /// 工具栏左上角的「粘贴」键：默认不出现（剪贴板有内容时由控制器打开），
+    /// 出现时靠左对齐在齿轮右边，点一下只报一次粘贴动作，展开快捷设置面板时一起藏掉。
+    func testIdleToolbarPasteButtonSitsLeftAndReportsTap() {
+        let toolbar = IdleToolbarView(frame: CGRect(x: 0, y: 0, width: 390, height: 50))
+        toolbar.horizontalInset = 8
+        toolbar.setStatus("中文 · AI 选词")
+        toolbar.layoutIfNeeded()
+
+        guard let paste = toolbar.subviews.first(where: { $0.accessibilityIdentifier == "toolbarPaste" }) as? UIButton else {
+            return XCTFail("工具栏里没有粘贴键")
+        }
+        XCTAssertTrue(paste.isHidden, "剪贴板没内容时不该占位置")
+        XCTAssertEqual(paste.accessibilityLabel, "粘贴")
+
+        var pastes = 0
+        toolbar.onPasteFromClipboard = { pastes += 1 }
+        toolbar.setPasteControl(visible: true)
+        toolbar.layoutIfNeeded()
+
+        XCTAssertFalse(paste.isHidden)
+        XCTAssertEqual(paste.frame.height, toolbar.bounds.height, accuracy: 0.5)
+        // 靠左对齐：紧挨着左上角齿轮，且整颗键都在左半屏
+        XCTAssertGreaterThanOrEqual(paste.frame.minX, 8)
+        XCTAssertLessThan(paste.frame.minX, toolbar.bounds.midX)
+        XCTAssertEqual(paste.frame.width, 42, accuracy: 0.5)
+
+        paste.sendActions(for: .touchUpInside)
+        XCTAssertEqual(pastes, 1)
+
+        // 展开快捷设置面板：粘贴键和其他工具键一起藏掉（返回箭头才是唯一的左键）
+        toolbar.setPanelOpen(true)
+        XCTAssertTrue(paste.isHidden)
+        toolbar.setPanelOpen(false)
+        XCTAssertFalse(paste.isHidden)
+
+        // 剪贴板被清空 / 读不到时收回
+        toolbar.setPasteControl(visible: false)
+        XCTAssertTrue(paste.isHidden)
+    }
+
+    func testIdleToolbarPasteButtonLeavesStatusAndPredictionsRoom() {
+        let toolbar = IdleToolbarView(frame: CGRect(x: 0, y: 0, width: 390, height: 50))
+        toolbar.setStatus("中文 · AI 选词")
+        toolbar.setPasteControl(visible: true)
+        toolbar.setIdlePredictions(["攻势", "权利"])
+        toolbar.layoutIfNeeded()
+
+        guard let paste = toolbar.subviews.first(where: { $0.accessibilityIdentifier == "toolbarPaste" }),
+              let scroll = toolbar.subviews.first(where: { $0.accessibilityIdentifier == "idlePredictionScroll" })
+        else {
+            return XCTFail("工具栏里没有粘贴键或联想条")
+        }
+        XCTAssertFalse(scroll.isHidden)
+        XCTAssertGreaterThanOrEqual(
+            scroll.frame.minX, paste.frame.maxX,
+            "联想条不能压在粘贴键上：paste=\(paste.frame) scroll=\(scroll.frame)")
+    }
+
     /// 删除键下滑必须一路报到撤销入口，且一次手势只撤销一次；右滑途中下沉不能被误判成撤销。
     func testBackspaceSwipeDownRequestsUndoOnceThroughRenderLoop() {
         final class Bridge: KeyboardViewDelegate {
