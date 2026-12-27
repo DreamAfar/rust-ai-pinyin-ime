@@ -1052,8 +1052,10 @@ final class KeyboardViewController: UIInputViewController {
         config.keyPreviewEnabled = settings.keyPreview
         rootView.keyboard.apply(config)
 
-        // 候选样式由快捷设置切换：经典候选栏 / 星语整句词块行，两者同框不同时可见
-        rootView.setCandidateStyle(settings.candidateStyle)
+        // 候选样式由快捷设置切换：经典候选栏 / 星语整句词块行，两者同框不同时可见。
+        // 整条编码的首选是「原样英文」时例外地按经典候选栏渲染（见 `isNovaStyleOnScreen`）。
+        let novaStyleOnScreen = isNovaStyleOnScreen
+        rootView.setCandidateStyle(novaStyleOnScreen ? .nova : .classic)
         // 候选词 / 编码字号：下发到各候选视图，并按新字号重算顶部条与键盘高度
         rootView.setFontSizes(candidate: settings.candidateFontSize,
                               encoding: settings.syllableFontSize)
@@ -1067,7 +1069,7 @@ final class KeyboardViewController: UIInputViewController {
                 setSettingsExpanded(false)
             }
             let pager = input.pager
-            let novaStyleEnabled = settings.candidateStyle == .nova
+            let novaStyleEnabled = novaStyleOnScreen
             // 整句星语模式下词块行承担整句展示，音节行右侧的灰色预览藏掉省空间
             rootView.strip.showsSentence = !novaStyleEnabled
             let composition = CompositionModel(view: input.view, display: settings.syllableDisplay)
@@ -2288,7 +2290,7 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         // 竖条展示该音节的单字备选（局部候选 pager）；点选后按单字替换，句子其余部分保持不变。
         let key = novaInputKey()
         var snapshot: NovaSyllableSentenceSnapshot?
-        if settings.candidateStyle == .nova {
+        if isNovaStyleOnScreen {
             if let existing = novaSyllableSnapshot,
                existing.inputKey == key,
                !existing.blocks.isEmpty {
@@ -2314,7 +2316,7 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         novaLocalCandidateIndices = []
         novaSyllableSnapshot = snapshot
         input.tapSyllable(at: index)
-        guard settings.candidateStyle == .nova,
+        guard isNovaStyleOnScreen,
               input.view.activeSyllableIndex == index else {
             novaSyllableSnapshot = nil
             novaStripMode = nil
@@ -2422,6 +2424,24 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
     }
 
     // MARK: 星语整句候选
+
+    /// 这一屏是否真的按「星语整句词块行」渲染。
+    ///
+    /// 星语样式只画首选这一个整句（`novaBlocks()` 取 `candidateBlocks.first`），遇到
+    /// 「整条编码的首选就是原样英文」（小鹤 `ios` → `iOS`、`api` → `API`、`rust` → `Rust`）时，
+    /// 既没有中文词块可分词，引擎给出的中文候选（`戳死`/`戳伤`…，排在候选 2–4 位）也没有
+    /// 绘制位置，屏幕上只剩一个英文词。这类输入退回经典候选栏：`iOS` 与中文备选同排可见，
+    /// 与 PC 传统候选列表一致。判定只看「首选文本 == 原始按键（忽略大小写）且全 ASCII」，
+    /// 中文首选（`ios` → 汉字）不受影响。
+    private var isNovaStyleOnScreen: Bool {
+        guard settings.candidateStyle == .nova else { return false }
+        let view = input.view
+        guard let top = view.visibleCandidates.first?.text, !top.isEmpty,
+              let code = view.rawInput, !code.isEmpty,
+              top.lowercased() == code.lowercased(),
+              top.unicodeScalars.allSatisfy({ $0.isASCII }) else { return true }
+        return false
+    }
 
     /// 当前首选整句的词块。引擎没给词块时退化成一个整句块，面板不至于空白。
     private func novaBlocks() -> [IMECandidateBlock] {
@@ -2558,7 +2578,7 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
     /// 不依赖 focused 标记或生成候选时挂在该块上的静态切片，因此手动改词（如「妈妈」→「麻麻」）
     /// 后再次点开，备选栏会刷新且包含被替换掉的原词，可随时换回去。
     private func openNovaVerticalStrip(for index: Int, anchorX: CGFloat) {
-        guard settings.candidateStyle == .nova else { return }
+        guard isNovaStyleOnScreen else { return }
         let blocks = novaBlocks()
         guard blocks.indices.contains(index) else { return }
         let block = blocks[index]
@@ -2620,7 +2640,7 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
 
     /// 点音节局部候选：面板此时画的是候选表，下标直接交给 pager 选词
     func novaPanel(_ panel: NovaCandidatePanelView, didSelectLocalCandidate index: Int) {
-        guard settings.candidateStyle == .nova, input.view.activeSyllableIndex != nil,
+        guard isNovaStyleOnScreen, input.view.activeSyllableIndex != nil,
               novaLocalCandidateIndices.indices.contains(index) else { return }
         feedback.keyDown()
         input.selectCandidate(at: novaLocalCandidateIndices[index])
