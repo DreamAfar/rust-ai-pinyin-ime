@@ -24,6 +24,14 @@ workflows:
     name: iOS IPA (unsigned, 编译闸门)
     instance_type: mac_mini_m2
     max_build_duration: 120
+    inputs:
+      configuration:
+        description: '构建配置。Debug 会把 243 MB 完整词库打进 ipa（可直接装机验证键盘）；Release 不打，由 App 首次启动下载'
+        type: choice
+        options:
+          - Debug
+          - Release
+        default: Debug
     environment:
       # 部署目标是 iOS 26.0，必须 Xcode 26。可用版本以 Codemagic 的
       # "Xcode versions" 页面为准，这里写成你 GitHub 上跑通的那个版本
@@ -131,10 +139,12 @@ workflows:
       - name: 归档（未签名）
         script: |
           set -e
+          # 配置由构建时选的 input 决定：Debug 会把完整词库打进键盘扩展（project.yml 里
+          # 只有 Release 用 EXCLUDED_SOURCE_FILE_NAMES 排掉 merged_lexicon.bin）
           xcodebuild archive \
             -project platforms/ios/AIPinyin.xcodeproj \
             -scheme AIPinyin \
-            -configuration Release \
+            -configuration ${{ inputs.configuration }} \
             -destination 'generic/platform=iOS' \
             -archivePath build/AIPinyin.xcarchive \
             CODE_SIGNING_ALLOWED=NO \
@@ -149,13 +159,21 @@ workflows:
           test -d "$APP" || { echo "error: 没有 $APP"; exit 1; }
           VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")"
           BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")"
-          NAME="AIPinyin-${VERSION}-${BUILD}-Release-unsigned"
+          NAME="AIPinyin-${VERSION}-${BUILD}-${{ inputs.configuration }}-unsigned"
           rm -rf build/ipa && mkdir -p build/ipa/Payload
           cp -R "$APP" build/ipa/Payload/
           # ipa 就是含 Payload/ 的 zip。用 ditto 保留符号链接与扩展属性
           ( cd build/ipa && ditto -c -k --sequesterRsrc --keepParent Payload "$CM_BUILD_DIR/build/$NAME.ipa" )
           unzip -l "build/$NAME.ipa" | grep -E 'PlugIns/|Frameworks/AIPinyinAux' \
             || { echo "error: ipa 里没有键盘扩展或 AIPinyinAux.framework"; exit 1; }
+          # Debug 的 ipa 必须自带完整词库，否则键盘装上去只能打英文（与 GitHub 工作流同样的断言）
+          if [ "${{ inputs.configuration }}" = "Debug" ]; then
+            unzip -l "build/$NAME.ipa" | grep -q 'merged_lexicon.bin' \
+              || { echo "error: Debug 的 ipa 里没有 merged_lexicon.bin"; exit 1; }
+            echo "已确认 Debug 包内置完整词库"
+          fi
+          echo "产物：build/$NAME.ipa"
+          du -h "build/$NAME.ipa"
     artifacts:
       - build/*.ipa
       - $CM_BUILD_DIR/archive.log
@@ -166,6 +184,14 @@ workflows:
     instance_type: mac_mini_m2
     # Codemagic 限制上限就是 120 分钟，写更大反而通不过配置校验
     max_build_duration: 120
+    inputs:
+      configuration:
+        description: '构建配置。要装到真机验证键盘（自带完整词库）请选 Debug 并把 distribution_type 换成 ad_hoc；App Store/TestFlight 只能用 Release'
+        type: choice
+        options:
+          - Release
+          - Debug
+        default: Release
     integrations:
       # 必须与 Codemagic「Team settings → Team integrations → Developer Portal」
       # 里创建的 App Store Connect API Key 的 Reference name 完全一致
@@ -279,7 +305,7 @@ workflows:
           xcode-project build-ipa \
             --project "$CM_BUILD_DIR/platforms/ios/AIPinyin.xcodeproj" \
             --scheme AIPinyin \
-            --config Release
+            --config ${{ inputs.configuration }}
     artifacts:
       - build/ios/ipa/*.ipa
       - /tmp/xcodebuild_logs/*.log
