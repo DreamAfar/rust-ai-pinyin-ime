@@ -585,6 +585,21 @@ fn nova_can_repick(syllable_count: usize, has_left_context: bool) -> bool {
     syllable_count >= NOVA_REPICK_MIN_SYLLABLES || has_left_context
 }
 
+/// 整串编码的首选是不是「原样英文词」：小鹤 `ios` → `iOS`、`api` → `API`、`rust` → `Rust`。
+///
+/// 小鹤下 `ios` 同时是 `i=ch / o=uo / s=ong` 三个合法音节，所以规则候选里英文词后面还跟着
+/// 「戳死 / 戳伤」这类中文读法；用户打的显然是英文，而纯中文 GPT-2 不认英文，模型整句只会
+/// 往中文方向重排，一旦 repick 就把英文词挤下首选（PC 开 Nova 时「打 ios 只出中文」）。
+/// 故与混输的 `has_literal` 同一保护：整串首选是原样英文时不 repick，中文读法仍留在候选里。
+fn top_is_whole_input_english_word(input: &str, top: &str) -> bool {
+    let code = input.trim_matches('\'');
+    let text = top.trim();
+    !code.is_empty()
+        && !text.is_empty()
+        && text.chars().all(|ch| ch.is_ascii_alphanumeric())
+        && text.eq_ignore_ascii_case(code)
+}
+
 /// 查词库里「文本 + 全拼音节键」对应条目的原始词频权重（未经长度折扣）。
 fn lexicon_raw_weight(lexicon: &CompiledLexicon, text: &str, syllables: &str) -> Option<f64> {
     let key = syllables.trim_matches('\'');
@@ -3895,7 +3910,15 @@ impl KeySession {
             // （如「我在用Rust写API」→「我在咏Rust谢API」）。因此混输句照常请求 Nova 出候选、
             // 标词块置信度与备选，但不让模型抢规则首选（对齐 can_repick 的保护语义）。
             let has_literal = spans.iter().any(|s| s.text.chars().all(|c| c.is_ascii()));
-            let nova_can_repick = !has_literal && nova_can_repick(spans.len(), has_left_context);
+            // 整串编码的首选就是「原样英文词」（小鹤 `ios` → `iOS`）：用户打的是英文，
+            // 中文读法只是同一串键的另一种读法；模型整句只会往中文重排（见
+            // `top_is_whole_input_english_word`），与混输同理不让它抢首选。
+            let whole_input_is_english_word = l1_candidates
+                .first()
+                .is_some_and(|c| top_is_whole_input_english_word(&self.input_buffer, &c.text));
+            let nova_can_repick = !has_literal
+                && !whole_input_is_english_word
+                && nova_can_repick(spans.len(), has_left_context);
             // 去重：Nova 生成的整句很可能与词库候选同文本（如「你在干嘛」）。
             // 先把这些文本从 L1 池移除，再用 Nova 版本插入，避免「输入法一份 + 模型一份」
             // 的重复候选；Nova 版本携带字级词块与提权后的 l1_cost，是更该展示的那一份。
@@ -9547,6 +9570,21 @@ mod tests {
         // 有左侧上文：哪怕单字/2 字词也允许 repick（星语 can_repick 的 context 分支）
         assert!(nova_can_repick(1, true), "单字有上文应允许 repick");
         assert!(nova_can_repick(2, true), "2 字词有上文应允许 repick");
+    }
+
+    /// 整串首选是「原样英文词」时不让 Nova 抢首选：小鹤 `ios` 同时有中文读法
+    /// （ch/uo/ong → 戳死），否则开 Nova 打 `ios` 只会出中文、英文词被挤掉。
+    #[test]
+    fn whole_input_english_word_is_recognised() {
+        assert!(top_is_whole_input_english_word("ios", "iOS"));
+        assert!(top_is_whole_input_english_word("api", "API"));
+        assert!(top_is_whole_input_english_word("rust", "Rust"));
+        assert!(top_is_whole_input_english_word("'ios", "iOS"));
+        // 中文首选、比输入长的英文词、非字母数字都不算「整串原样英文」
+        assert!(!top_is_whole_input_english_word("ios", "戳死"));
+        assert!(!top_is_whole_input_english_word("ios", "iosx"));
+        assert!(!top_is_whole_input_english_word("nihao", "你好"));
+        assert!(!top_is_whole_input_english_word("", "iOS"));
     }
 
     /// 双拼旧词库记录是按原始按键写入的（如 `hzxr -> 候选`），
