@@ -992,7 +992,6 @@ extern "system" {
     fn ShowWindow(h_wnd: isize, n_cmd_show: i32) -> i32;
     fn GetParent(h_wnd: isize) -> isize;
     fn IsChild(h_wnd_parent: isize, h_wnd: isize) -> i32;
-    fn UpdateWindow(h_wnd: isize) -> i32;
     fn DestroyWindow(h_wnd: isize) -> i32;
     fn GetDlgItem(h_dlg: isize, n_id_control: i32) -> isize;
     fn MessageBoxW(h_wnd: isize, lp_text: *const u16, lp_caption: *const u16, u_type: u32) -> i32;
@@ -1030,6 +1029,24 @@ extern "system" {
     fn BeginPaint(h_wnd: isize, lp_paint: *mut PAINTSTRUCT) -> isize;
     fn EndPaint(h_wnd: isize, lp_paint: *const PAINTSTRUCT) -> i32;
     fn InvalidateRect(h_wnd: isize, lp_rect: *const RECT, b_erase: i32) -> i32;
+    fn RedrawWindow(
+        h_wnd: isize,
+        lprc_update: *const RECT,
+        hrgn_update: isize,
+        flags: u32,
+    ) -> i32;
+    fn BeginDeferWindowPos(n_num_windows: i32) -> isize;
+    fn DeferWindowPos(
+        h_win_pos_info: isize,
+        h_wnd: isize,
+        h_wnd_insert_after: isize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        u_flags: u32,
+    ) -> isize;
+    fn EndDeferWindowPos(h_win_pos_info: isize) -> i32;
     fn FillRect(h_dc: isize, lprc: *const RECT, hbr: isize) -> i32;
     fn GetAsyncKeyState(v_key: i32) -> i16;
     fn GetKeyState(n_virt_key: i32) -> i16;
@@ -1251,7 +1268,16 @@ const SW_SHOWNOACTIVATE: i32 = 4;
 const HWND_TOPMOST: isize = -1;
 const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOZORDER: u32 = 0x0004;
+const SWP_NOREDRAW: u32 = 0x0008;
 const SWP_NOACTIVATE: u32 = 0x0010;
+/// 只在移动控件时配合 `SWP_NOREDRAW` 用：不让系统把「挪开之后那块旧像素」复制回来
+const SWP_NOCOPYBITS: u32 = 0x0100;
+// RedrawWindow 的重绘标志（设置窗滚动时用它把页内容与全部子控件放进同一次绘制）
+const RDW_INVALIDATE: u32 = 0x0001;
+const RDW_ERASE: u32 = 0x0004;
+const RDW_ALLCHILDREN: u32 = 0x0080;
+const RDW_UPDATENOW: u32 = 0x0100;
+const RDW_ERASENOW: u32 = 0x0200;
 const SM_CXSCREEN: i32 = 0;
 const SM_CYSCREEN: i32 = 1;
 const SM_XVIRTUALSCREEN: i32 = 76;
@@ -8524,6 +8550,8 @@ unsafe fn layout_model_tiles(mode: LocalModelMode) {
             ShowWindow(h, SW_HIDE);
         }
     }
+    // 卡片位置/显隐变了要连页内容一起重绘，否则旧位置会留下卡片的残影（与滚动同一个坑）
+    settings_repaint_content();
 }
 
 /// 根据当前配置刷新「内置本地模型」卡片的选中态
@@ -10944,6 +10972,72 @@ unsafe fn settings_content_height(page: usize, tab: usize) -> i32 {
     (content_bottom - CONTENT_TOP).max(FOOTER_Y - CONTENT_TOP)
 }
 
+/// 只按滚动偏移 `y` 重排页内子控件，**不重绘任何东西**。
+///
+/// 两个细节决定滚动不再闪白/留残影：
+/// 1. 全部移动走 `BeginDeferWindowPos` / `DeferWindowPos` / `EndDeferWindowPos`，一次提交；
+/// 2. 每个移动都带 `SWP_NOREDRAW | SWP_NOCOPYBITS`。不带 `SWP_NOREDRAW` 时每次 `SetWindowPos`
+///    都会立刻让控件自己和父窗口把新旧位置各重绘一遍，快速滚轮时几十个控件逐帧重画，中间帧
+///    被留在屏幕上就是「白一下 + 页面残留上一帧的按钮」；不带 `SWP_NOCOPYBITS` 时系统还会把
+///    挪开前的旧像素复制回来盖在新位置，形成错位重影。
+///
+/// 调用方负责在移动结束后统一重绘（见 [`settings_repaint_content`]）。
+unsafe fn settings_position_ctrls(y: i32) {
+    let list = SETTINGS_PAGE_CTRLS
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    // 设置窗是 PER_MONITOR_AWARE_V2 窗口而主线程默认未感知 DPI：SetWindowPos 前必须切上下文，
+    // 否则 sc_settings 算好的物理坐标会被系统再按缩放乘一遍（与 layout_model_tiles 同理）。
+    let prev_dpi = set_thread_dpi_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let mut hdwp = BeginDeferWindowPos(list.len() as i32);
+    for e in list {
+        if e.page == PAGE_ALWAYS {
+            continue;
+        }
+        let (x, cy) = (
+            sc_settings(e.x - SIDEBAR_W),
+            sc_settings(e.y - CONTENT_TOP - y),
+        );
+        let (w, h) = (sc_settings(e.w), sc_settings(e.h));
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOCOPYBITS;
+        if hdwp != 0 {
+            let next = DeferWindowPos(hdwp, e.hwnd, 0, x, cy, w, h, flags);
+            if next != 0 {
+                hdwp = next;
+                continue;
+            }
+            // 批量提交失败：已经攒下的先落盘，剩下的直接一个个挪（同样不重绘）
+            EndDeferWindowPos(hdwp);
+            hdwp = 0;
+        }
+        SetWindowPos(e.hwnd, 0, x, cy, w, h, flags);
+    }
+    if hdwp != 0 {
+        EndDeferWindowPos(hdwp);
+    }
+    if prev_dpi != 0 {
+        set_thread_dpi_context(prev_dpi);
+    }
+}
+
+/// 把可滚动内容区（页内容 + 全部子控件）一次性重绘到当前滚动偏移。
+///
+/// `RDW_ALLCHILDREN | RDW_UPDATENOW`：页内容和控件在同一次绘制里落地，不会出现
+/// 「卡片已经滚上去了、按钮还停在下边」的错位；`RDW_ERASE` 顺带把旧像素整片擦掉。
+unsafe fn settings_repaint_content() {
+    let content = SETTINGS_CONTENT_HWND.load(Ordering::Relaxed);
+    if content == 0 {
+        return;
+    }
+    RedrawWindow(
+        content,
+        null(),
+        0,
+        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_ERASENOW,
+    );
+}
+
 /// 应用纵向滚动偏移：同步所有页内子控件的位置并重绘内容区。
 unsafe fn settings_apply_scroll(y: i32) {
     let content = SETTINGS_CONTENT_HWND.load(Ordering::Relaxed);
@@ -10956,33 +11050,14 @@ unsafe fn settings_apply_scroll(y: i32) {
     let content_h = settings_content_height(page, tab);
     let max_scroll = (content_h - viewport_h).max(0);
     let y = y.clamp(0, max_scroll);
+    // 已经滚到顶/底时滚轮还在继续发消息：偏移没变就什么都不做，
+    // 免得每个多余的滚轮事件都把整页重绘一遍（这也是快速滚轮时最刺眼的白闪来源）
+    if SETTINGS_SCROLL_Y.load(Ordering::Relaxed) == y {
+        return;
+    }
     SETTINGS_SCROLL_Y.store(y, Ordering::Relaxed);
-    let list = SETTINGS_PAGE_CTRLS
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    // 设置窗是 PER_MONITOR_AWARE_V2 窗口而主线程默认未感知 DPI：SetWindowPos 前必须切上下文，
-    // 否则 sc_settings 算好的物理坐标会被系统再按缩放乘一遍（与 layout_model_tiles 同理）。
-    let prev_dpi = set_thread_dpi_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    for e in list {
-        if e.page == PAGE_ALWAYS {
-            continue;
-        }
-        SetWindowPos(
-            e.hwnd,
-            0,
-            sc_settings(e.x - SIDEBAR_W),
-            sc_settings(e.y - CONTENT_TOP - y),
-            sc_settings(e.w),
-            sc_settings(e.h),
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
-    if prev_dpi != 0 {
-        set_thread_dpi_context(prev_dpi);
-    }
-    InvalidateRect(content, null(), 0);
-    UpdateWindow(content);
+    settings_position_ctrls(y);
+    settings_repaint_content();
 }
 
 unsafe fn settings_scroll_by(delta: i32) {
@@ -11005,10 +11080,7 @@ unsafe fn settings_dlg_item(hwnd: isize, id: i32) -> isize {
 /// 重绘设置窗固定区域与可滚动内容区。
 unsafe fn settings_redraw_all(hwnd: isize) {
     InvalidateRect(hwnd, null(), 0);
-    let content = SETTINGS_CONTENT_HWND.load(Ordering::Relaxed);
-    if content != 0 {
-        InvalidateRect(content, null(), 0);
-    }
+    settings_repaint_content();
 }
 
 /// 以未滚动的绝对逻辑坐标摆放页内控件（记录原始位置，滚动时按偏移重排）。
@@ -11033,7 +11105,8 @@ unsafe fn settings_place_ctrl(h: isize, x: i32, y: i32, w: i32, hgt: i32) {
         sc_settings(y - CONTENT_TOP - scroll),
         sc_settings(w),
         sc_settings(hgt),
-        SWP_NOZORDER | SWP_NOACTIVATE,
+        // 不在每次摆放时重绘：旧位置会留下残影，调用方负责 settings_repaint_content()
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOCOPYBITS,
     );
     if prev_dpi != 0 {
         set_thread_dpi_context(prev_dpi);
@@ -11051,6 +11124,11 @@ unsafe fn set_settings_page(hwnd: isize, page: usize) {
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
+    // 切页/切子页签一律回到顶部：先把控件按 scroll=0 摆好再显示。
+    // 顺序反过来（先 ShowWindow 再挪）会让刚显示的控件先在旧位置画一帧再跳到正确位置——
+    // 切页时就是整页闪一下、并留下上一页的残影。
+    SETTINGS_SCROLL_Y.store(0, Ordering::Relaxed);
+    settings_position_ctrls(0);
     for e in list {
         let h = e.hwnd;
         let p = e.page;
@@ -11077,9 +11155,6 @@ unsafe fn set_settings_page(hwnd: isize, page: usize) {
     if page == PAGE_INPUT as usize {
         sync_scheme_enabled(&ctrls);
     }
-    // 切页/切子页签回到顶部，并同步内容区控件位置与绘制
-    SETTINGS_SCROLL_Y.store(0, Ordering::Relaxed);
-    settings_apply_scroll(0);
     settings_redraw_all(hwnd);
 }
 
@@ -11220,6 +11295,7 @@ unsafe extern "system" fn wnd_proc_settings_content(
         0x0111 /* WM_COMMAND */
         | 0x002B /* WM_DRAWITEM */
         | 0x0138 /* WM_CTLCOLORSTATIC */
+        | 0x0135 /* WM_CTLCOLORBTN */
         | 0x0133 /* WM_CTLCOLOREDIT */ => {
             let parent = GetParent(hwnd);
             if parent != 0 {
@@ -11934,6 +12010,13 @@ unsafe extern "system" fn wnd_proc_settings(
         WM_CTLCOLOREDIT => {
             SetBkColor(w_param as isize, C_CARD());
             SetTextColor(w_param as isize, C_TEXT());
+            sres().br_white
+        }
+        // 自绘按钮在收到 WM_DRAWITEM 之前，由系统先按「父窗口给的背景刷」擦一遍底。
+        // 不处理这个消息就走默认的 COLOR_BTNFACE（浅灰近白）——快速滚轮 / 切页时几十个按钮
+        // 逐帧擦底色，看起来就是「白色闪一下」。这里给卡片底色，擦完与页面同色。
+        0x0135 /* WM_CTLCOLORBTN */ => {
+            SetBkColor(w_param as isize, C_CARD());
             sres().br_white
         }
         WM_SETCURSOR => {
