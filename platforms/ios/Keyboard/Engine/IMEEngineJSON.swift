@@ -88,6 +88,18 @@ enum IMEEngineJSON {
         try decoder.decode(UserWordList.self, from: data).words
     }
 
+    /// ime_engine_list_user_entries 的结果：
+    /// {"total":216,"words":[{"code":"nihao","text":"你好","count":5,"explicit":2,"manual":false},…]}
+    private struct UserEntryList: Decodable {
+        let total: Int?
+        let words: [IMEUserWord]
+    }
+
+    static func decodeUserEntryList(_ data: Data) throws -> IMEUserWordList {
+        let list = try decoder.decode(UserEntryList.self, from: data)
+        return IMEUserWordList(total: list.total ?? list.words.count, words: list.words)
+    }
+
     /// ime_engine_add_user_word / remove_user_word 的结果：{"ok":true} / {"ok":true,"removed":true}
     struct WordOpResult: Decodable, Equatable {
         let ok: Bool

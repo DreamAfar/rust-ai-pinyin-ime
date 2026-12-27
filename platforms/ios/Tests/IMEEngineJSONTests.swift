@@ -132,4 +132,29 @@ final class IMEEngineJSONTests: XCTestCase {
         XCTAssertEqual(decoded.candidates[1].text, "馄饨")
         XCTAssertEqual(decoded.candidates[1].pronunciationHint, "馄 (hun) 饨 (tun)")
     }
+
+    /// 词条管理列表：新接口带 total / manual / explicit；老引擎的 JSON 没有这些字段也要能解
+    func testDecodeUserEntryList() throws {
+        let data = Data(#"""
+        {"total": 2, "words": [
+          {"code": "nihao", "text": "你好", "count": 5, "explicit": 2, "manual": false},
+          {"code": "github", "text": "GitHub", "count": 1, "explicit": 1, "manual": true}
+        ]}
+        """#.utf8)
+        let list = try IMEEngineJSON.decodeUserEntryList(data)
+        XCTAssertEqual(list.total, 2)
+        XCTAssertEqual(list.words.count, 2)
+        XCTAssertFalse(list.words[0].manual)
+        XCTAssertEqual(list.words[0].explicitCount, 2)
+        XCTAssertEqual(list.words[0].text, "你好")
+        XCTAssertTrue(list.words[1].manual)
+
+        // 旧格式（只有 code/text/count）：manual 默认按手动、explicit 归零，total 取条数
+        let legacy = Data(#"{"words": [{"code": "pc", "text": "PC", "count": 3}]}"#.utf8)
+        let old = try IMEEngineJSON.decodeUserEntryList(legacy)
+        XCTAssertEqual(old.total, 1)
+        XCTAssertTrue(old.words[0].manual)
+        XCTAssertEqual(old.words[0].explicitCount, 0)
+        XCTAssertEqual(old.words[0].count, 3)
+    }
 }

@@ -253,6 +253,19 @@ final class RustEngine: IMEEngine {
         }
     }
 
+    func listUserEntries(limit: Int) -> IMEUserWordList {
+        let capped = UInt32(clamping: max(0, limit))
+        guard let data = take(ime_engine_list_user_entries(handle, capped)) else {
+            return IMEUserWordList(total: 0, words: [])
+        }
+        do {
+            return try IMEEngineJSON.decodeUserEntryList(data)
+        } catch {
+            assertionFailure("引擎返回的个人词条列表无法解码：\(error)")
+            return IMEUserWordList(total: 0, words: [])
+        }
+    }
+
     func predictNextWords(limit: Int) -> [String] {
         guard limit > 0,
               let data = take(ime_engine_predict_next(handle, UInt32(clamping: limit))),

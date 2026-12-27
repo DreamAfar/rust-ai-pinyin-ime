@@ -18,7 +18,7 @@ pub use decoder::{
 pub use lattice::{BilingualLattice, EdgeKind, LatticeEdge};
 pub use pinyin::{FuzzyPinyinConfig, PhonotacticDetector, ShuangpinScheme};
 pub use t9::T9SyllableOption;
-pub use user_dict::{FileStamp, UserDict};
+pub use user_dict::{FileStamp, UserDict, UserDictEntry};
 
 use ime_lexicon::CompiledLexicon;
 use std::collections::{HashMap, HashSet};
@@ -1298,6 +1298,19 @@ impl ImeCoreEngine {
             .collect();
         rows.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| b.2.cmp(&a.2)));
         rows.into_iter().map(|(c, t, n, _)| (c, t, n)).collect()
+    }
+
+    /// 列出全部个人词条（手动添加 + 打字学来的），按最近使用倒序。
+    ///
+    /// 词条管理列表用：`list_user_words` 只列手动添加的，键盘上看不到「打字学来的中文词」。
+    /// `limit` 为 0 表示不限；返回的条数可能少于 [`Self::user_dict_entry_count`]（被截断）。
+    pub fn list_user_dict_entries(&self, limit: usize) -> Vec<UserDictEntry> {
+        self.user_dict.entries_by_recency(limit)
+    }
+
+    /// 个人词条总条数（含打字学来的），与 [`Self::list_user_dict_entries`] 配合显示「还有多少没列出」
+    pub fn user_dict_entry_count(&self) -> usize {
+        self.user_dict.entry_count()
     }
 
     /// 清空全部个人记忆（词频、自造词、搭配、上文改选），保留系统词库

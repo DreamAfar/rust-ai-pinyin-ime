@@ -2500,7 +2500,7 @@ fn desktop_keys_and_set_english_c_abi() {
 #[test]
 fn t9_mode_decoding_syllable_lock_and_idle_predictions() {
     let engine = engine();
-    assert_eq!(ime_ffi_abi_version(), 9);
+    assert_eq!(ime_ffi_abi_version(), 10);
 
     // 1) 全键盘模式下数字键原样 pass，不影响原有行为
     assert_eq!(json(&engine.key(IME_KEY_CHAR, '6' as u32))["action"], "pass");
@@ -3969,4 +3969,47 @@ fn can_and_forget_nova_block_work_for_sentence_personal_memory() {
         "{\"ok\":false}"
     );
     assert_ne!(top_text(&view), top_text(&forgotten));
+}
+
+/// 键盘「词条管理」要列全部个人词条：打字学来的中文词 + 手动添加的词，各自带 manual 标记；
+/// 老的 list_user_words 保持「只列手动添加」，同步协议不变。
+#[test]
+fn list_user_entries_includes_words_learned_by_typing() {
+    let engine = engine();
+    let learned = pick_second_candidate(&engine, "shiyan");
+    assert_eq!(engine.add_user_word("github", "GitHub"), "{\"ok\":true}");
+
+    let list = json(&engine.list_user_entries(300));
+    let total = list["total"].as_u64().expect("total") as usize;
+    let words = list["words"].as_array().expect("words").clone();
+    assert_eq!(total, words.len(), "个人词库没到 300 条时列表即全量");
+    assert!(total >= 2, "学来的词与手动词都在里面");
+
+    let learned_row = words
+        .iter()
+        .find(|w| w["text"] == learned.as_str())
+        .expect("打字学来的中文词也要列出来（以前只在 manual 里过滤，看不到）");
+    assert_eq!(learned_row["manual"], false, "学来的词 manual=false");
+    assert!(learned_row["count"].as_u64().unwrap() >= 1, "带上屏次数");
+
+    let manual_row = words
+        .iter()
+        .find(|w| w["text"] == "GitHub")
+        .expect("手动添加的词");
+    assert_eq!(manual_row["manual"], true);
+    assert_eq!(manual_row["code"], "github", "英文词编码取词本身");
+
+    // 老接口语义不变：只列手动添加的（WebDAV 同步词条清单用它）
+    let legacy = json(&engine.list_user_words());
+    let legacy_words = legacy["words"].as_array().unwrap();
+    assert!(
+        legacy_words.iter().all(|w| w["text"] == "GitHub"),
+        "list_user_words 仍然只含手动条目"
+    );
+    assert!(legacy_words.iter().any(|w| w["text"] == "GitHub"));
+
+    // limit 只截断 words，不影响 total
+    let truncated = json(&engine.list_user_entries(1));
+    assert_eq!(truncated["words"].as_array().unwrap().len(), 1);
+    assert_eq!(truncated["total"].as_u64().unwrap() as usize, total);
 }

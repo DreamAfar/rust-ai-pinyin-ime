@@ -37,7 +37,8 @@ extern "C" {
 // 8：新增 ime_engine_reset_nova_tree（上屏/取消亦会自动清 Nova 前缀树）
 // 9：ime_engine_load_nova 增加 tree_cap 参数
 // 9：新增 ime_engine_can_forget_candidate（纯增量，兼容旧版，不升版本号）
-#define IME_FFI_ABI_VERSION 9
+// 10：新增 ime_engine_list_user_entries（全部个人词条：手动添加 + 打字学来的，键盘词条管理用）
+#define IME_FFI_ABI_VERSION 10
 
 typedef struct ime_engine ime_engine;
 
@@ -130,6 +131,11 @@ char *ime_engine_remove_user_word(ime_engine *engine, const char *code, const ch
 // 列出手动添加的全部个人词条（打字学来的不列），按最近使用倒序，返回
 //   {"words":[{"code":…,"text":…,"count":…},…]}
 char *ime_engine_list_user_words(ime_engine *engine);
+// 列出全部个人词条（手动添加 + 打字学来的），按最近使用倒序，`limit` 为 0 表示不限条数，返回
+//   {"total":216,"words":[{"code":…,"text":…,"count":…,"explicit":…,"manual":bool},…]}
+// total 是个人词库总条数（含被 limit 截掉的）；键盘「词条管理」用它把中文学习词也列出来。
+// 与 ime_engine_list_user_words 的区别：后者只列手动添加的（同步用），这个把打字学来的也带上。
+char *ime_engine_list_user_entries(ime_engine *engine, uint32_t limit);
 // 把当前整句预览上屏；没有输入时返回 pass。正在输入时一定返回 commit：解码不出整句时
 // （在已选定的片段里再次改选之后可能没有任何候选），上屏的是「已选定的词 + 剩余字母原样」，与 IME_KEY_ENTER 相同
 char *ime_engine_commit_full_sentence(ime_engine *engine);

@@ -14,7 +14,8 @@ protocol UserWordPanelDelegate: AnyObject {
     func userWordPanelDidTouchDown(_ panel: UserWordPanelView)
 }
 
-/// 个人词条面板：只占按键区（工具栏留在上面），列出**手动添加**的词条，上下滚动浏览。
+/// 个人词条面板：只占按键区（工具栏留在上面），列出**全部个人词条**
+/// （「添加词条」手动加的 + 打字学来的，后者包括中文输入记录），上下滚动浏览。
 ///
 /// 和常用语面板同一套交互：行上不放常驻按钮，左滑一次露出删除；
 /// 点一次变「确认删除」、再点才真删（键盘里弹不出确认框，误删没法撤销）。
@@ -22,7 +23,15 @@ protocol UserWordPanelDelegate: AnyObject {
 final class UserWordPanelView: UIView, UITableViewDataSource, UITableViewDelegate, UIGestureRecognizerDelegate {
     struct State: Equatable {
         var words: [IMEUserWord] = []
+        /// 个人词库总条数（`words` 只装了最近的一批，多出来的在页脚提示）
+        var total: Int = 0
         var landscape = false
+
+        init(words: [IMEUserWord] = [], total: Int = 0, landscape: Bool = false) {
+            self.words = words
+            self.total = total
+            self.landscape = landscape
+        }
     }
 
     weak var delegate: UserWordPanelDelegate?
@@ -36,6 +45,9 @@ final class UserWordPanelView: UIView, UITableViewDataSource, UITableViewDelegat
 
     private let tableView = UITableView(frame: .zero, style: .plain)
     private let emptyLabel = UILabel()
+    /// 列表底部的一行说明：词条多到被截断时才出现（「只列出最近 300 条，共 2160 条」）。
+    /// 放在表格尾部而不是页脚，页脚中间要给上滑收起的小横条留位置，长文字会压上去。
+    private let listFooterLabel = UILabel()
 
     private let footer = UIView()
     private let footerTopLine = UIView()
@@ -75,7 +87,13 @@ final class UserWordPanelView: UIView, UITableViewDataSource, UITableViewDelegat
         tableView.register(UserWordCell.self, forCellReuseIdentifier: UserWordCell.reuseIdentifier)
         addSubview(tableView)
 
-        emptyLabel.text = "还没有自定义词条\n点右下角「新增」添加"
+        listFooterLabel.font = .systemFont(ofSize: 12)
+        listFooterLabel.textColor = KeyboardTheme.secondaryText
+        listFooterLabel.textAlignment = .center
+        listFooterLabel.numberOfLines = 2
+        tableView.tableFooterView = listFooterLabel
+
+        emptyLabel.text = "还没有个人词条\n打字上屏学到的、和点「新增」加的都会列在这里"
         emptyLabel.textAlignment = .center
         emptyLabel.numberOfLines = 0
         emptyLabel.font = .systemFont(ofSize: 13, weight: .regular)
@@ -100,6 +118,9 @@ final class UserWordPanelView: UIView, UITableViewDataSource, UITableViewDelegat
 
         countLabel.font = .systemFont(ofSize: 12)
         countLabel.textColor = KeyboardTheme.secondaryText
+        // 页脚左侧「完成」与中间小横条之间只有 90pt 左右，词条上千时缩一点字号防截断
+        countLabel.adjustsFontSizeToFitWidth = true
+        countLabel.minimumScaleFactor = 0.8
         footer.addSubview(countLabel)
 
         // 这颗面板没有工具栏上的常驻按钮，收起来靠页脚这颗「完成」
@@ -173,11 +194,27 @@ final class UserWordPanelView: UIView, UITableViewDataSource, UITableViewDelegat
         footerTopLine.frame = CGRect(
             x: side, y: 0, width: max(0, bounds.width - side * 2),
             height: 1 / max(1, traitCollection.displayScale))
-        countLabel.frame = CGRect(x: side + 68, y: 0, width: 160, height: footerHeight)
+        countLabel.frame = CGRect(
+            x: side + 68, y: 0,
+            width: max(0, bounds.width / 2 - 24 - (side + 68)),
+            height: footerHeight)
         closeButton.frame = CGRect(x: side, y: 0, width: 60, height: footerHeight)
         addButton.frame = CGRect(
             x: bounds.width - side - 64, y: 0, width: 64, height: footerHeight)
-        countLabel.text = "共 \(state.words.count) 条"
+        countLabel.text = "共 \(state.total) 条"
+
+        // 被截断时在列表尾部说明只列了最近的一批（页脚中间是小横条，写长句会压上去）
+        let truncated = state.total > state.words.count
+        let listFooterHeight: CGFloat = truncated ? 32 : 0
+        listFooterLabel.text = truncated
+            ? "只列出最近 \(state.words.count) 条，共 \(state.total) 条"
+            : nil
+        if listFooterLabel.frame.height != listFooterHeight {
+            listFooterLabel.frame = CGRect(
+                x: side, y: 0, width: max(0, tableView.bounds.width - side * 2),
+                height: listFooterHeight)
+            tableView.tableFooterView = listFooterLabel
+        }
 
         // 小横条放在页脚正中（「完成」和「新增」之间），和上滑热点同一块区域
         let grabberWidth: CGFloat = 44
@@ -248,7 +285,7 @@ final class UserWordPanelView: UIView, UITableViewDataSource, UITableViewDelegat
 
 }
 
-/// 一行词条：主行是词本身（保留大小写），副行是编码。
+/// 一行词条：主行是词本身（保留大小写），副行是「编码 · 手动/学习 · 上屏次数」。
 final class UserWordCell: UITableViewCell {
     static let reuseIdentifier = "UserWordCell"
 
@@ -318,9 +355,13 @@ final class UserWordCell: UITableViewCell {
 
         titleLabel.text = word.text
         titleLabel.font = .systemFont(ofSize: landscape ? 13 : 14, weight: .medium)
-        subtitleLabel.text = "编码 \(word.code)"
+        // 副行：编码 + 来源（手动加的还是打字学来的）+ 上屏次数，学来的词据此和手动词条区分
+        var parts = ["编码 \(word.code)", word.manual ? "手动" : "学习"]
+        if word.count > 0 { parts.append("\(word.count) 次") }
+        let subtitle = parts.joined(separator: " · ")
+        subtitleLabel.text = subtitle
         subtitleLabel.font = .systemFont(ofSize: landscape ? 10.5 : 11)
-        accessibilityLabel = "\(word.text)，编码 \(word.code)"
+        accessibilityLabel = "\(word.text)，\(subtitle)"
         accessibilityHint = "点按插入。左滑露出删除按钮"
         accessibilityCustomActions = [
             UIAccessibilityCustomAction(name: "删除") { [weak self] _ in

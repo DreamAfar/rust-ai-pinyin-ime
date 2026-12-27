@@ -65,7 +65,8 @@ use std::time::{Duration, Instant, SystemTime};
 /// 7：新增 `ime_engine_add_user_word` / `ime_engine_remove_user_word` / `ime_engine_list_user_words`
 /// 8：新增 `ime_engine_reset_nova_tree`（上屏/取消亦会自动清 Nova 前缀树）
 /// 9：`ime_engine_load_nova` 增加 `tree_cap` 参数
-pub const IME_FFI_ABI_VERSION: i32 = 9;
+/// 10：新增 `ime_engine_list_user_entries`（全部个人词条：手动添加 + 打字学来的）
+pub const IME_FFI_ABI_VERSION: i32 = 10;
 
 pub const IME_KEY_CHAR: i32 = 0;
 pub const IME_KEY_SPACE: i32 = 1;
@@ -726,7 +727,8 @@ impl ImeEngine {
         format!("{{\"ok\":true,\"removed\":{removed}}}")
     }
 
-    /// 列出全部个人词条，按最近使用倒序。返回 `{"words":[{"code":...,"text":...,"count":...}]}`。
+    /// 列出手动添加的个人词条（打字学来的不列；WebDAV 同步的词条清单用它），按最近使用倒序。
+    /// 返回 `{"words":[{"code":...,"text":...,"count":...}]}`。
     pub fn list_user_words(&self) -> String {
         let session = self.session();
         let rows = session.core.list_user_words();
@@ -737,6 +739,29 @@ impl ImeEngine {
             })
             .collect();
         serde_json::json!({"words": items}).to_string()
+    }
+
+    /// 列出全部个人词条（手动添加 + 打字学来的），按最近使用倒序，`limit` 为 0 表示不限条数。
+    /// 返回 `{"total":216,"words":[{"code":...,"text":...,"count":...,"explicit":...,"manual":bool}]}`。
+    /// 键盘「词条管理」用它：以前只有 `list_user_words`（只含手动添加），打字学来的中文词在键盘上看不到。
+    pub fn list_user_entries(&self, limit: usize) -> String {
+        let session = self.session();
+        let total = session.core.user_dict_entry_count();
+        let items: Vec<serde_json::Value> = session
+            .core
+            .list_user_dict_entries(limit)
+            .into_iter()
+            .map(|row| {
+                serde_json::json!({
+                    "code": row.code_key,
+                    "text": row.text,
+                    "count": row.commit_count,
+                    "explicit": row.explicit_count,
+                    "manual": row.manual,
+                })
+            })
+            .collect();
+        serde_json::json!({"total": total, "words": items}).to_string()
     }
 
     /// 点击预编辑栏里的音节；再点一次同一个音节回到整句
@@ -2220,6 +2245,19 @@ pub unsafe extern "C" fn ime_engine_remove_user_word(
 pub unsafe extern "C" fn ime_engine_list_user_words(engine: *mut ime_engine) -> *mut c_char {
     // SAFETY: 调用方保证指针有效
     unsafe { call_json(engine, pass_json, |e| e.list_user_words()) }
+}
+
+/// 列出全部个人词条（手动添加 + 打字学来的），按最近使用倒序；`limit` 为 0 表示不限条数。
+///
+/// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_list_user_entries(
+    engine: *mut ime_engine,
+    limit: u32,
+) -> *mut c_char {
+    // SAFETY: 调用方保证指针有效
+    unsafe { call_json(engine, pass_json, |e| e.list_user_entries(limit as usize)) }
 }
 
 /// # Safety

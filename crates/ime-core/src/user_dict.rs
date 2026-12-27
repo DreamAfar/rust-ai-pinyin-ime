@@ -136,6 +136,25 @@ pub struct UserWordRecord {
     pub manual: bool,
 }
 
+/// 词条管理列表的一行（`UserDict::entries_by_recency` 的产物）。
+///
+/// 和 [`UserWordRecord`] 的区别：只带展示需要的字段，手动添加的和打字学来的都在，
+/// 客户端（键盘「词条管理」）据此区分「手动 / 学习」，不必反序列化整份词库。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserDictEntry {
+    /// 规范化后的编码（纯英文词条就是词本身的小写形式）
+    pub code_key: String,
+    pub text: String,
+    /// 累计上屏次数
+    pub commit_count: u32,
+    /// 其中主动改选的次数
+    pub explicit_count: u32,
+    /// `true` 表示在键盘「添加词条」里手动加的，`false` 是打字学来的
+    pub manual: bool,
+    /// 最近一次上屏的秒级时间戳（列表里显示「刚刚 / N 分钟前」用，0 表示旧词库没记）
+    pub last_updated_secs: u64,
+}
+
 /// 用户在某段上文下主动改选的结果（上文相关的纠正记忆）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContextChoice {
@@ -427,6 +446,38 @@ impl UserDict {
             let (prev, next) = key.split_once('\t').unwrap_or(("", ""));
             prev == text || next == text
         })
+    }
+
+    /// 全部个人词条（手动添加 + 打字学来的），按最近使用倒序；`limit` 为 0 表示不限条数。
+    ///
+    /// 词条管理列表用：以前只列 `manual`，导致「打字学来的中文词」在键盘上看不到，
+    /// 用户只能看到自己手动加过的英文词。
+    pub fn entries_by_recency(&self, limit: usize) -> Vec<UserDictEntry> {
+        let mut rows: Vec<&UserWordRecord> = self.records.values().collect();
+        rows.sort_by(|a, b| {
+            b.last_seq
+                .cmp(&a.last_seq)
+                .then_with(|| b.commit_count.cmp(&a.commit_count))
+                .then_with(|| b.text.cmp(&a.text))
+        });
+        if limit > 0 {
+            rows.truncate(limit);
+        }
+        rows.into_iter()
+            .map(|r| UserDictEntry {
+                code_key: r.code_key.clone(),
+                text: r.text.clone(),
+                commit_count: r.commit_count,
+                explicit_count: r.explicit_count,
+                manual: r.manual,
+                last_updated_secs: r.last_updated_secs,
+            })
+            .collect()
+    }
+
+    /// 个人词条总条数（手动 + 学习），列表被 `limit` 截断时用它告诉用户还有多少没列出来
+    pub fn entry_count(&self) -> usize {
+        self.records.len()
     }
 
     /// 纯英文词条（如 `nova`、`PC`、`GitHub`）的标准编码：统一取词本身的小写字母数字。
@@ -1183,6 +1234,36 @@ mod tests {
         assert_eq!(old.records["shiyan\t誓言"].commit_count, 2);
         let reloaded: UserDict = serde_json::from_str(&json).unwrap();
         assert_eq!(reloaded.explicit_choice_count("shiyan", "誓言"), 2);
+    }
+
+    /// 词条管理要能列出「打字学来的」中文词（不只是 `manual` 的手动词条），且按最近使用倒序、能限量
+    #[test]
+    fn test_entries_by_recency_lists_learned_words_newest_first() {
+        let mut udict = UserDict::new();
+        let t0 = 1_700_000_000;
+        udict.record_commit_at_ex("nihao", "你好", None, t0, false);
+        udict.record_commit_at_ex("zhongguo", "中国", None, t0 + 1, true);
+        // 「添加词条」手动加的词：record_commit 之后把 manual 置 true（与 ImeCoreEngine::add_user_word 一致）
+        udict.record_commit_at_ex("github", "GitHub", None, t0 + 3, true);
+        udict.records.get_mut("github\tGitHub").unwrap().manual = true;
+        // 再打一次「你好」，它应该被顶到最前面
+        udict.record_commit_at_ex("nihao", "你好", None, t0 + 2, false);
+
+        let all = udict.entries_by_recency(0);
+        assert_eq!(udict.entry_count(), all.len(), "不限条数时等于词库条数");
+        let texts: Vec<&str> = all.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, vec!["你好", "GitHub", "中国"], "按最后一次上屏的先后倒序");
+
+        let learned = all.iter().find(|e| e.text == "你好").unwrap();
+        assert!(!learned.manual, "打字学来的词条 manual 为 false");
+        assert_eq!(learned.commit_count, 2);
+        let manual = all.iter().find(|e| e.text == "GitHub").unwrap();
+        assert!(manual.manual, "「添加词条」加的是手动词条");
+
+        // 限量只截断列表，不影响总数
+        assert_eq!(udict.entries_by_recency(2).len(), 2);
+        assert_eq!(udict.entry_count(), 3);
+        assert_eq!(UserDict::new().entries_by_recency(0).len(), 0);
     }
 
     /// 每个测试一个独立的临时目录，结束时删掉

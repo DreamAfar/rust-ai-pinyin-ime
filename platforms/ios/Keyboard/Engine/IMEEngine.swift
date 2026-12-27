@@ -130,11 +130,42 @@ struct IMECandidateBlock: Decodable, Equatable {
     var alternatives: [IMECandidateAlternative] = []
 }
 
-/// 个人词条（键盘「添加词条」管理界面用）：编码、词文本（保留大小写）、上屏次数
+/// 个人词条（键盘「添加词条 / 词条管理」界面用）：编码、词文本（保留大小写）、上屏次数
 struct IMEUserWord: Decodable, Equatable {
     let code: String
     let text: String
     let count: Int
+    /// 是否在「添加词条」里手动加的；`false` 是打字学来的。旧引擎的 JSON 没有这个字段，按手动处理
+    var manual = true
+    /// 其中主动改选的次数（旧引擎没有，按 0）
+    var explicitCount = 0
+
+    private enum CodingKeys: String, CodingKey {
+        case code, text, count, manual, explicit
+    }
+
+    init(code: String, text: String, count: Int, manual: Bool = true, explicitCount: Int = 0) {
+        self.code = code
+        self.text = text
+        self.count = count
+        self.manual = manual
+        self.explicitCount = explicitCount
+    }
+
+    init(from decoder: Decoder) throws {
+        let box = try decoder.container(keyedBy: CodingKeys.self)
+        code = try box.decode(String.self, forKey: .code)
+        text = try box.decode(String.self, forKey: .text)
+        count = try box.decodeIfPresent(Int.self, forKey: .count) ?? 0
+        manual = try box.decodeIfPresent(Bool.self, forKey: .manual) ?? true
+        explicitCount = try box.decodeIfPresent(Int.self, forKey: .explicit) ?? 0
+    }
+}
+
+/// 词条管理列表的一份快照：`total` 是个人词库总条数（含被截掉的），`words` 是最近使用的若干条
+struct IMEUserWordList: Equatable {
+    var total: Int
+    var words: [IMEUserWord]
 }
 
 /// 界面渲染所需的全部状态，对应 Rust 侧 CandidateWindowViewModel 的 JSON。
@@ -232,8 +263,11 @@ protocol IMEEngine: AnyObject {
     /// 删除一条个人词条，返回是否真的删到了
     @discardableResult
     func removeUserWord(code: String, text: String) -> Bool
-    /// 列出全部个人词条（按最近使用倒序）
+    /// 列出手动添加的个人词条（按最近使用倒序）。同步用的词条清单，不包含打字学来的
     func listUserWords() -> [IMEUserWord]
+    /// 列出全部个人词条（手动添加 + 打字学来的），按最近使用倒序，`limit` 为最多返回条数。
+    /// 键盘「词条管理」用它，否则只看得到手动加的英文词、看不到打字学来的中文词
+    func listUserEntries(limit: Int) -> IMEUserWordList
     /// 把当前整句预览直接上屏。
     /// 引擎不处理标点：输入中途按标点时，由键盘先调用它上屏整句，再自己插入对应的中文标点
     /// （见 Tests/Fixtures/commit_with_punctuation.json：把 "," 当字符送进引擎只会并入拼音串）。
@@ -316,6 +350,11 @@ extension IMEEngine {
     @discardableResult
     func removeUserWord(code: String, text: String) -> Bool { false }
     func listUserWords() -> [IMEUserWord] { [] }
+    /// 默认退回「只列手动添加的」：旧引擎没有全量接口时行为与以前一致
+    func listUserEntries(limit: Int) -> IMEUserWordList {
+        let words = listUserWords()
+        return IMEUserWordList(total: words.count, words: words)
+    }
     func voiceVocabulary(limit: Int) -> [String] { [] }
     func correctVoiceTranscript(_ text: String) -> String { text }
     func loadNovaModel(model modelURL: URL, charmap charmapURL: URL, beamWidth: Int32, treeCap: Int32) throws {}

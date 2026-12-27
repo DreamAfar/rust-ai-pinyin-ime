@@ -3171,11 +3171,18 @@ extension KeyboardViewController {
 
     private func refreshUserWordPanel() {
         let engine = input.ensureEngine()
+        // 列全部个人词条（手动添加 + 打字学来的）：只列手动的话，用户只能看到自己加过的英文词，
+        // 中文输入记录学来的词一个都看不见。词库最多两万条，面板只列最近的一批
+        let list = engine.listUserEntries(limit: Self.userWordPanelLimit)
         rootView.userWordPanel.apply(.init(
-            words: engine.listUserWords(),
+            words: list.words,
+            total: list.total,
             landscape: rootView.landscape
         ))
     }
+
+    /// 词条管理面板最多列多少条（按最近使用倒序取前面的）
+    private static let userWordPanelLimit = 300
 
     /// 进入「添加词条」录入。`fromSettings` 为 true 表示从快捷设置磁贴进来（结束后回快捷设置），
     /// false 表示从词条管理面板的「新增」进来（结束后回面板）。
