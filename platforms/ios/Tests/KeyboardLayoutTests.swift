@@ -230,6 +230,22 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertEqual(secondDown.triggered, [.symbol("1")])
         XCTAssertTrue(tracker.end(id: 9).triggered.isEmpty)
         XCTAssertEqual(tracker.end(id: 10).triggered, [.letter("w")])
+
+        // 7. 快速连打误触回归：按在键帽下半部、指尖只往上漂了一点（没出键帽顶边）不算上划
+        //    位移已经超过旧的 0.38 键高阈值，但指尖仍在键内 —— 手指自然滚动不该把字母变成符号
+        let d = center(of: .letter("d"))
+        let dIndex = specs.firstIndex { $0.action == .letter("d") }!
+        let dLow = CGPoint(x: d.x, y: frames[dIndex].frame.maxY - 6)
+        _ = tracker.begin(id: 11, at: dLow)
+        let drifted = tracker.move(id: 11, to: CGPoint(x: dLow.x, y: dLow.y - 26))
+        XCTAssertNotEqual(drifted.preview?.action, .symbol(":"), "指尖没出键帽顶边，不该判成上划")
+        XCTAssertEqual(tracker.end(id: 11).triggered, [.letter("d")])
+
+        // 8. 斜着往斜上方滚去邻键（约 45°）不算上划：交回换键逻辑，不能吐出 d 的 ":"
+        _ = tracker.begin(id: 12, at: d)
+        let diagonal = tracker.move(id: 12, to: CGPoint(x: d.x + 26, y: d.y - 26))
+        XCTAssertNotEqual(diagonal.preview?.action, .symbol(":"), "斜向滑动不该被判成上划")
+        XCTAssertNotEqual(tracker.end(id: 12).triggered, [.symbol(":")])
     }
 
     func testPostureDetectsIPhoneDuoFoldedVsUnfolded() {

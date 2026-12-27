@@ -589,17 +589,36 @@ struct KeyboardTouchTracker {
 
     var swipeUpActivateDistance: CGFloat {
         let keyHeight = frames.first?.frame.height ?? 42
-        return max(14, (keyHeight * 0.38).rounded())
+        // 取键高的一半（不小于 20pt）。原来 0.38 太低：快速连打时手指在键帽里往上漂十几点
+        // 就会被判成上划，于是字母变成上划的数字/标点——用户报的「快速打字误触上滑」就是这条。
+        return max(20, (keyHeight * 0.5).rounded())
     }
 
     var swipeUpCancelDistance: CGFloat {
         max(8, (swipeUpActivateDistance * 0.55).rounded())
     }
 
+    /// 竖向/横向的位移比：纵向要明显压过横向（约 51° 以上）才算上划 / 下滑，
+    /// 斜着划向斜上方的邻键（快速连打最常见的轨迹）不算，交回换键逻辑
+    static let swipeVerticalDominanceRatio: CGFloat = 1.25
+
     /// 删除键上滑清空 / 下滑撤销的纵向阈值
     var deleteVerticalActivateDistance: CGFloat {
         let keyHeight = frames.first?.frame.height ?? 42
         return max(16, (keyHeight * Self.deleteVerticalActivateRatio).rounded())
+    }
+
+    /// 一次「真的要上划选符号」的判定：纵向位移够 + 明显偏竖直 + 指尖已经越过当前键帽的顶边。
+    /// 第三条是关键：只按位移判的话，手指在键帽**内部**往上漂十几点就会触发，
+    /// 快速连打时按在键下半部、拇指顺着往上滚一点就变成上划符号。
+    private func isDeliberateVerticalSwipe(_ state: TrackedTouch, point: CGPoint,
+                                           vertical: CGFloat, horizontal: CGFloat) -> Bool {
+        guard vertical >= swipeUpActivateDistance else { return false }
+        guard vertical >= abs(horizontal) * Self.swipeVerticalDominanceRatio else { return false }
+        guard state.keyIndex < frames.count else { return false }
+        let frame = frames[state.keyIndex].frame
+        // 向上滑：指尖要真的出了键帽顶边；向下滑：要出了底边。原地小抖动不算。
+        return vertical > 0 ? point.y <= frame.minY : point.y >= frame.maxY
     }
 
     func keyIndex(at point: CGPoint) -> Int? {
@@ -839,7 +858,7 @@ struct KeyboardTouchTracker {
                     return out
                 }
             } else {
-                if -dy >= swipeUpActivateDistance && -dy >= abs(dx) {
+                if isDeliberateVerticalSwipe(state, point: point, vertical: -dy, horizontal: dx) {
                     state.isSwipedUp = true
                     state.isSwipedDown = false
                     tracked[id] = state
@@ -869,7 +888,7 @@ struct KeyboardTouchTracker {
                     return out
                 }
             } else {
-                if dy >= swipeUpActivateDistance && dy >= abs(dx) {
+                if isDeliberateVerticalSwipe(state, point: point, vertical: dy, horizontal: dx) {
                     state.isSwipedDown = true
                     state.isSwipedUp = false
                     tracked[id] = state
