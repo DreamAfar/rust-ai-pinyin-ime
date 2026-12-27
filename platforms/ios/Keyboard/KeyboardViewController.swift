@@ -839,6 +839,8 @@ final class KeyboardViewController: UIInputViewController {
             // 换了输入框（或同一输入框在消失后重新获得焦点）：首帧前或异步收尾未完时不抢做磁盘/XPC
             let policy: RestorePolicy = (!isVisible || appearSetupPending) ? .deferAll : .immediate
             syncField(policy: policy)
+            // 换了输入框：顺手看一眼剪贴板（在宿主里复制完直接点另一个输入框是最常见的用法）
+            probePasteboardAndRefreshToolbar()
         } else if consumeSelfWriteEcho() {
             // 同一个输入框、而且刚才是键盘自己写的：正文变化是键盘造成的，
             // 上文副本与撤销日志都保持有效，这里只重画
