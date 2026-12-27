@@ -58,8 +58,11 @@ workflows:
           cargo -V
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim
           command -v xcodegen >/dev/null || brew install xcodegen
+          # Codemagic 的 macOS 镜像里没有预装 ninja（本机 Xcode 也用不到它）。
+          # build_llama.sh 缺 ninja 会退回 Unix Makefiles，能编但慢，所以这里补上
+          command -v ninja >/dev/null || brew install ninja
           cmake --version | head -1
-          ninja --version
+          ninja --version || echo "ninja 不可用，build_llama.sh 将退回 Unix Makefiles"
 
       - name: 编译 llama.cpp（缓存命中则跳过）
         script: |
@@ -201,6 +204,8 @@ workflows:
           cargo -V
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim
           command -v xcodegen >/dev/null || brew install xcodegen
+          command -v ninja >/dev/null || brew install ninja
+          cmake --version | head -1
 
       - name: 编译 llama.cpp（缓存命中则跳过）
         script: |
