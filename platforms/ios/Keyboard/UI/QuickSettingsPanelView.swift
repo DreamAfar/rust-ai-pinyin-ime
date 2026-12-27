@@ -57,8 +57,10 @@ protocol QuickSettingsPanelDelegate: AnyObject {
     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didSelectAIMode mode: IMESettings.AIMode)
     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didSelectKeyboardLayout layout: IMESettings.KeyboardLayoutMode)
     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didToggle item: QuickSettingsToggle)
-    func quickSettingsPanelDidTapScheme(_ panel: QuickSettingsPanelView)
     func quickSettingsPanelDidTapOpenApp(_ panel: QuickSettingsPanelView)
+    /// 输入方案子页面里选了某个方案（全拼 / 八种双拼；调用方负责保存并刷新键盘）
+    func quickSettingsPanel(_ panel: QuickSettingsPanelView,
+                            didSelectShuangpin scheme: IMESettings.ShuangpinScheme)
     /// 用户点了两次「清空记忆」确认：清空全部个人记忆（系统词库不受影响）
     func quickSettingsPanelDidTapClearMemory(_ panel: QuickSettingsPanelView)
     func quickSettingsPanelDidTouchDownLink(_ panel: QuickSettingsPanelView)
@@ -126,6 +128,8 @@ extension QuickSettingsPanelDelegate {
                             backgroundPercent: Int) {}
     func quickSettingsPanelDidOpenSpaceArcFanSettings(_ panel: QuickSettingsPanelView) {}
     func quickSettingsPanelDidFinishSpaceArcFanSettings(_ panel: QuickSettingsPanelView) {}
+    func quickSettingsPanel(_ panel: QuickSettingsPanelView,
+                            didSelectShuangpin scheme: IMESettings.ShuangpinScheme) {}
 }
 
 /// 点击工具栏齿轮后，在按键区原位展开的快捷配置面板（不改变键盘高度、不跳出宿主应用）。
@@ -139,7 +143,7 @@ extension QuickSettingsPanelDelegate {
 /// 一格只回答「这是什么、开没开」。
 final class QuickSettingsPanelView: UIView,
                                     CandidateSettingsViewDelegate, NovaInlineSettingsViewDelegate,
-                                    SpaceArcFanSettingsViewDelegate {
+                                    SpaceArcFanSettingsViewDelegate, InputSchemeSettingsViewDelegate {
     struct State: Equatable {
         var settings = IMESettings()
         var hasFullAccess = false
@@ -185,12 +189,15 @@ final class QuickSettingsPanelView: UIView,
     /// 当前分类的磁贴网格容器（每类 ≤ 8 格、一屏放得下，不需要横向翻页）
     private let gridView = UIView()
     private var tiles: [String: ToggleTileButton] = [:]
-    /// 面板内的子页面：点「候选设置」/「内联数量」磁贴后在原面板范围内切换显示，键盘高度不变
+    /// 面板内的子页面：点「输入方案」/「候选设置」/「内联数量」/「扇形设置」磁贴后
+    /// 在原面板范围内切换显示，键盘高度不变
     private enum Subpage: Equatable {
+        case inputScheme
         case candidateSettings
         case novaInlineSettings
         case spaceArcFanSettings
     }
+    private let inputSchemeSettingsView = InputSchemeSettingsView()
     private let candidateSettingsView = CandidateSettingsView()
     private let novaInlineSettingsView = NovaInlineSettingsView()
     private let spaceArcFanSettingsView = SpaceArcFanSettingsView()
@@ -231,6 +238,9 @@ final class QuickSettingsPanelView: UIView,
         addSubview(categoryBar)
         addSubview(gridView)
 
+        inputSchemeSettingsView.isHidden = true
+        inputSchemeSettingsView.delegate = self
+        addSubview(inputSchemeSettingsView)
         candidateSettingsView.isHidden = true
         candidateSettingsView.delegate = self
         addSubview(candidateSettingsView)
@@ -407,7 +417,8 @@ final class QuickSettingsPanelView: UIView,
                       isOn: false, dimmed: !nova.isReady, compact: compact)
         }
 
-        // 方案切换排在最前面：没有 App Group 权限时这是键盘内唯一能改输入方案的地方。
+        // 方案切换的子页面入口：没有 App Group 权限时这是键盘内唯一能改输入方案的地方，
+        // 点进去是「全拼 + 八种双拼」的九宫格选择页（不再二选一轮换）。
         // 标题直接写当前方案名（全拼 / 小鹤双拼 …）—— 去掉副标题之后，
         // 这里是唯一能看出「现在用的是哪个方案」的地方
         configure(.scheme, icon: "keyboard", title: s.shuangpin.title,
@@ -513,6 +524,8 @@ final class QuickSettingsPanelView: UIView,
 
         syncLinkHost()
         switch activeSubpage {
+        case .inputScheme:
+            inputSchemeSettingsView.apply(s, landscape: compact)
         case .candidateSettings:
             candidateSettingsView.apply(s, landscape: compact)
         case .novaInlineSettings:
@@ -610,7 +623,7 @@ final class QuickSettingsPanelView: UIView,
         case .mode(let mode):
             delegate?.quickSettingsPanel(self, didSelectAIMode: mode)
         case .scheme:
-            delegate?.quickSettingsPanelDidTapScheme(self)
+            showSubpage(.inputScheme)
         case .keyboardLayout:
             let next: IMESettings.KeyboardLayoutMode = state.settings.keyboardLayout == .qwerty ? .nineKey : .qwerty
             delegate?.quickSettingsPanel(self, didSelectKeyboardLayout: next)
@@ -788,6 +801,8 @@ final class QuickSettingsPanelView: UIView,
         categoryDivider.isHidden = subpageActive
         gridView.isHidden = subpageActive
 
+        inputSchemeSettingsView.frame = bounds
+        inputSchemeSettingsView.isHidden = activeSubpage != .inputScheme
         candidateSettingsView.frame = bounds
         candidateSettingsView.isHidden = activeSubpage != .candidateSettings
         novaInlineSettingsView.frame = bounds
@@ -797,13 +812,15 @@ final class QuickSettingsPanelView: UIView,
         layoutLinkHost()
     }
 
-    // MARK: - 子页面（候选设置 / 星语内联数量）
+    // MARK: - 子页面（输入方案 / 候选设置 / 星语内联数量 / 扇形设置）
 
     /// 点磁贴：在当前面板范围内切换为对应子页面（键盘高度不变）
     private func showSubpage(_ subpage: Subpage) {
         guard activeSubpage != subpage else { return }
         activeSubpage = subpage
         switch subpage {
+        case .inputScheme:
+            inputSchemeSettingsView.apply(state.settings, landscape: state.landscape)
         case .candidateSettings:
             candidateSettingsView.apply(state.settings, landscape: state.landscape)
         case .novaInlineSettings:
@@ -816,6 +833,8 @@ final class QuickSettingsPanelView: UIView,
         gridView.isHidden = true
         layoutLinkHost()
         switch subpage {
+        case .inputScheme:
+            break
         case .candidateSettings:
             delegate?.quickSettingsPanelDidOpenCandidateSettings(self)
         case .novaInlineSettings:
@@ -879,6 +898,19 @@ final class QuickSettingsPanelView: UIView,
 
     func spaceArcFanSettingsViewDidFinish(_ view: SpaceArcFanSettingsView) {
         delegate?.quickSettingsPanelDidFinishSpaceArcFanSettings(self)
+        resetToGrid()
+    }
+
+    // MARK: - 输入方案子页面
+
+    func inputSchemeSettingsView(_ view: InputSchemeSettingsView,
+                                 didSelect scheme: IMESettings.ShuangpinScheme) {
+        state.settings.shuangpin = scheme
+        state.settings.lastShuangpin = scheme == .none ? state.settings.lastShuangpin : scheme
+        delegate?.quickSettingsPanel(self, didSelectShuangpin: scheme)
+    }
+
+    func inputSchemeSettingsViewDidFinish(_ view: InputSchemeSettingsView) {
         resetToGrid()
     }
 

@@ -1591,25 +1591,38 @@ extension KeyboardViewController: KeyboardViewDelegate {
         render()
     }
 
-    private func cycleInputScheme() {
+    /// 快捷设置「输入方案」子页面选中方案后落盘并热应用（不重建键盘、不退出宿主 App）。
+    /// 也负责记住「上次用的双拼」，工具栏那个一键切换动作（全拼 ↔ 上次双拼）还靠它。
+    private func applyShuangpin(_ scheme: IMESettings.ShuangpinScheme) {
         panelNotice = nil
         settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
-        // 方案有九个，逐个轮换太累：这里在「全拼 ↔ 上次选过的双拼」之间切换，
-        // 具体用哪个双拼在 App 设置或下面这个面板的说明里选。
-        let scheme: IMESettings.ShuangpinScheme
-        if settings.shuangpin == .none {
-            scheme = settings.lastShuangpin == .none ? .xiaohe : settings.lastShuangpin
-        } else {
-            settings.lastShuangpin = settings.shuangpin
-            scheme = .none
-        }
+        guard settings.shuangpin != scheme else { return }
+        let previous = settings.shuangpin
         settings.shuangpin = scheme
+        if scheme != .none {
+            settings.lastShuangpin = scheme
+        } else if previous != .none {
+            settings.lastShuangpin = previous
+        }
         settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
         input.resetComposition()
         input.apply(settings)
         input.ensureEngine()
         panelNotice = "输入方案：\(scheme.title)"
         render()
+    }
+
+    /// 工具栏动作 / 手势里的一键切换：在「全拼 ↔ 上次选过的双拼」之间来回切。
+    /// 要选具体方案请进快捷设置的「输入方案」子页面（九种方案逐个轮换没法用）。
+    private func cycleInputScheme() {
+        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        let scheme: IMESettings.ShuangpinScheme
+        if settings.shuangpin == .none {
+            scheme = settings.lastShuangpin == .none ? .xiaohe : settings.lastShuangpin
+        } else {
+            scheme = .none
+        }
+        applyShuangpin(scheme)
     }
 
     private func cycleCandidateStyle() {
@@ -2698,11 +2711,13 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
         render()
     }
 
-    /// 快捷面板里直接切换输入方案。先读最新设置再改这一项，避免用键盘里的旧副本盖掉 App 端改过的其它设置。
-    func quickSettingsPanelDidTapScheme(_ panel: QuickSettingsPanelView) {
+    /// 快捷面板「输入方案」子页面里选中某个方案。先读最新设置再改这一项，避免用键盘里的旧副本盖掉其它设置。
+    /// 自签名安装没有 App Group 权限、主 App 的设置键盘读不到，这里是唯一能选全部双拼方案的入口。
+    func quickSettingsPanel(_ panel: QuickSettingsPanelView,
+                            didSelectShuangpin scheme: IMESettings.ShuangpinScheme) {
         guard panelAcceptsTouches else { return }
         feedback.keyDown()
-        cycleInputScheme()
+        applyShuangpin(scheme)
     }
 
     func quickSettingsPanelDidTapRestartModel(_ panel: QuickSettingsPanelView) {

@@ -636,6 +636,49 @@ final class KeyboardLayoutTests: XCTestCase {
         return search(panel)
     }
 
+    /// 快捷设置「输入方案」磁贴必须进九宫格选择页，而不是在两种方案之间轮换：
+    /// 自签名安装没有 App Group 权限、主 App 的设置键盘读不到，键盘内这里是唯一能选全部双拼方案的地方。
+    func testQuickSettingsInputSchemeSubpageSelectsAnyScheme() {
+        final class SchemeSpy: QuickSettingsPanelDelegate {
+            var picked: [IMESettings.ShuangpinScheme] = []
+            func quickSettingsPanel(_ panel: QuickSettingsPanelView,
+                                    didSelectShuangpin scheme: IMESettings.ShuangpinScheme) {
+                picked.append(scheme)
+            }
+        }
+
+        let panel = QuickSettingsPanelView(frame: CGRect(x: 0, y: 0, width: 390, height: 216))
+        var state = QuickSettingsPanelView.State()
+        state.settings.shuangpin = .none
+        panel.apply(state)
+        panel.layoutIfNeeded()
+        let spy = SchemeSpy()
+        panel.delegate = spy
+
+        // 点磁贴 → 进选择页
+        guard let tile = quickSettingsTile(IMESettings.ShuangpinScheme.none.title, in: panel) else {
+            return XCTFail("快捷设置面板缺少输入方案磁贴")
+        }
+        tile.sendActions(for: .touchUpInside)
+        panel.layoutIfNeeded()
+
+        // 九格齐全（全拼 + 八种双拼）
+        for scheme in IMESettings.ShuangpinScheme.pickerOrder {
+            XCTAssertNotNil(quickSettingsTile(scheme.title, in: panel), "输入方案选择页缺少 \(scheme.title)")
+        }
+
+        // 点一格里没有的方案，必须回调该方案
+        guard let gb = quickSettingsTile(IMESettings.ShuangpinScheme.gb.title, in: panel) else {
+            return XCTFail("输入方案选择页缺少国标双拼")
+        }
+        gb.sendActions(for: .touchUpInside)
+        XCTAssertEqual(spy.picked, [.gb])
+
+        // 再点当前已选中的方案不重复回调（避免每次都重置组合）
+        gb.sendActions(for: .touchUpInside)
+        XCTAssertEqual(spy.picked, [.gb])
+    }
+
     func testQuickSettingsPanelAndUnfoldedNineKeyRootViewLayout() {
         // 1) 快捷设置面板改为顶部分类胶囊 + 单页网格：切到对应分类后关键磁贴都能找到且点击回调正确
         for (size, isUnfolded, layoutMode) in [
@@ -672,7 +715,8 @@ final class KeyboardLayoutTests: XCTestCase {
                     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didSelectKeyboardLayout layout: IMESettings.KeyboardLayoutMode) {}
                     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didToggle item: QuickSettingsToggle) { toggled.append(item) }
                     func quickSettingsPanelDidTapOpenApp(_ panel: QuickSettingsPanelView) {}
-                    func quickSettingsPanelDidTapScheme(_ panel: QuickSettingsPanelView) {}
+                    func quickSettingsPanel(_ panel: QuickSettingsPanelView,
+                                            didSelectShuangpin scheme: IMESettings.ShuangpinScheme) {}
                     func quickSettingsPanelDidTapClearMemory(_ panel: QuickSettingsPanelView) {}
                     func quickSettingsPanelDidTouchDownLink(_ panel: QuickSettingsPanelView) {}
                 }
