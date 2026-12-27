@@ -161,7 +161,8 @@ workflows:
   ios-ipa-signed:
     name: iOS IPA (签名 + TestFlight)
     instance_type: mac_mini_m2
-    max_build_duration: 150
+    # Codemagic 限制上限就是 120 分钟，写更大反而通不过配置校验
+    max_build_duration: 120
     integrations:
       # 必须与 Codemagic「Team settings → Team integrations → Developer Portal」
       # 里创建的 App Store Connect API Key 的 Reference name 完全一致
