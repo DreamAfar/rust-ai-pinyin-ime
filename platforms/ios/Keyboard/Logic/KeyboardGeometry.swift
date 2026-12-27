@@ -928,8 +928,11 @@ struct KeyboardTouchTracker {
                 return out
             }
             let threshold = deleteVerticalActivateDistance
-            // 竖向要明显比横向陡（约 56°）才算数：斜着滑、或者按住后手往下沉，都不该触发清空 / 撤销
-            if -dy >= threshold, -dy > abs(dx) * 1.5 {
+            // 竖向要明显比横向陡（约 56°）才算数：斜着滑、或者按住后手往下沉，都不该触发清空 / 撤销。
+            // 与字母键上划同理，指尖还得真的出了键帽（上滑出顶边 / 下滑出底边）：
+            // 清空是破坏性动作，按住连删时手指在键帽里漂一点绝不能清空。
+            let keyFrame = frames[state.keyIndex].frame
+            if -dy >= threshold, -dy > abs(dx) * 1.5, point.y <= keyFrame.minY {
                 state.deleteSwipe = .up
                 tracked[id] = state
                 out.clearAll = true
@@ -937,7 +940,7 @@ struct KeyboardTouchTracker {
                 out.hidePreview = true
                 return out
             }
-            if dy >= threshold, dy > abs(dx) * 1.5 {
+            if dy >= threshold, dy > abs(dx) * 1.5, point.y >= keyFrame.maxY {
                 state.deleteSwipe = .down
                 tracked[id] = state
                 out.undoAll = true

@@ -61,7 +61,7 @@
 - Swift 键盘扩展、按键布局/手势/候选栏/预编辑栏/快捷设置/滑动与扇形菜单/同步页面、主 App 设置页、语音辅助（`Auxiliary/`）。
 - 通过 `ime-ffi` 的 C ABI 访问引擎（`Keyboard/Engine/RustEngine.swift`、`EngineFactory.swift`）。
 - 资源与沙盒约束：**自签名安装的键盘扩展没有 App Group 共享目录权限**，键盘运行所需的模型（gguf）、charmap、词库、动态框架必须内置在 `AIPinyinKeyboard.appex` 自己的 bundle 中；只有主 App 设置页可以依赖主 App 沙盒。
-- **上划选符号必须「出键帽」才算**：`KeyboardTouchTracker.isDeliberateVerticalSwipe` 是上划 / 下滑选符号的唯一判定口，三条同时满足才行——纵向位移 ≥ 半键高（`swipeUpActivateDistance = max(20, keyHeight * 0.5)`）、纵向 ≥ 横向 × `swipeVerticalDominanceRatio`(1.25)、指尖已越过当前键帽顶边（下滑则底边）。**只按位移判会误触**：快速连打时手指按在键帽下半部顺势上滚十几点就会把字母变成上划的数字/标点（用户报的「快速打字被识别成上滑」）。判定通过后仍锁定该键、滑进上一行也不换键；滑回键帽（< `swipeUpCancelDistance`）才取消。改动阈值必须同时更新 `testSwipeUpGesturesAndSlideDisambiguation` 的第 7/8 条（键内漂移、45° 斜滚都不许变符号）。
+- **上划选符号必须「出键帽」才算**：`KeyboardTouchTracker.isDeliberateVerticalSwipe` 是上划 / 下滑选符号的唯一判定口，三条同时满足才行——纵向位移 ≥ 半键高（`swipeUpActivateDistance = max(20, keyHeight * 0.5)`）、纵向 ≥ 横向 × `swipeVerticalDominanceRatio`(1.25)、指尖已越过当前键帽顶边（下滑则底边）。**只按位移判会误触**：快速连打时手指按在键帽下半部顺势上滚十几点就会把字母变成上划的数字/标点（用户报的「快速打字被识别成上滑」）。判定通过后仍锁定该键、滑进上一行也不换键；滑回键帽（< `swipeUpCancelDistance`）才取消。删除键的竖向手势（`moveBackspace`：上滑清空 / 下滑撤销）同样要求指尖出键帽顶/底边，阈值仍按 `deleteVerticalActivateRatio`(0.45 键高) + 纵向 1.5 倍横向。**默认字母键没有下滑动作**（`swipeDownAction` 默认为 nil，只有快捷设置「滑动设置」给某键配了下滑 `letterSwipeMap` 才有，键帽上才会出现下滑标签），没配的键下滑走「换键」逻辑——指尖往下离开键帽就切到下一行的键。改动阈值必须同时更新 `testSwipeUpGesturesAndSlideDisambiguation` 的第 7/8 条（键内漂移、45° 斜滚都不许变符号）。
 - **破坏性操作的统一交互约定**（剪贴板 / 常用语 / 词条管理，后续类似操作照此实现）：
   - 左滑**一次**露出按钮，按钮常驻，不再要求二次左滑；
   - 点「删除」后按钮原地变「确认删除」，**再点一次**才真正执行；
