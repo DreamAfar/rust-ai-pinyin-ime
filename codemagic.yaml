@@ -1,0 +1,285 @@
+# Codemagic 构建配置（iOS 安装包 .ipa）
+#
+# 用法：本文件必须在仓库根目录、名字固定为 codemagic.yaml。
+#   1. codemagic.io → Applications → Add application → 选 GitHub → 仓库 → 项目类型选 iOS
+#   2. 打开应用 → 选分支（ios-shuangpin-migration 之类含 platforms/ios/project.yml 的分支）
+#     → 右上角 "Check for configuration" 扫到本文件
+#   3. 点 "Start new build" → 选 workflow → 开始
+#
+# 两个 workflow 分工：
+#   ios-ipa-unsigned —— 未签名 ipa。不碰证书，只验证「Swift + Rust + xcodegen 编得过」，
+#                       对应 GitHub Actions 里 ios-ipa.yml 的编译闸门用途。
+#   ios-ipa-signed   —— 签名 ipa（App Store 分发）+ 可选传 TestFlight。
+#                       需要先配好 App Store Connect API Key 与证书，见文末说明。
+#
+# 与 GitHub Actions 的差异只有三处，其余步骤一一对应 ios-ipa.yml：
+#   1. 依赖/工具用 Codemagic 的 cache 而不是 actions/cache（缓存键靠 Codemagic 自己管）
+#   2. 签名交给 `xcode-project use-profiles` + `xcode-project build-ipa`
+#      （Codemagic 会按 bundle id 连带扩展一起取描述文件，App + 键盘扩展两份 profile 自动处理）
+#   3. 未签名那条自己 xcodebuild archive + ditto 打 zip，逻辑与 ios-ipa.yml 相同
+
+workflows:
+  # ── 未签名：编译闸门 ───────────────────────────────────────────────
+  ios-ipa-unsigned:
+    name: iOS IPA (unsigned, 编译闸门)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      # 部署目标是 iOS 26.0，必须 Xcode 26。可用版本以 Codemagic 的
+      # "Xcode versions" 页面为准，这里写成你 GitHub 上跑通的那个版本
+      xcode: 26.3
+      vars:
+        LEXICON_VERSION: '2026.12.05'
+        LEXICON_URL: 'https://github.com/hellomyworkid-tech/rust-ai-pinyin-ime/releases/download/lexicon-2026.12.05/merged_lexicon-2026.12.05.bin.xz'
+        # 解压后（键盘 mmap 的那个文件）的 SHA-256，与 platforms/ios/Shared/LexiconCatalog.swift 一致
+        LEXICON_SHA256: 'b8e2c7d1b90558c501c931c29c0698bb0b53b5cea90d9d25c2d3a9ffa035d52a'
+        NOVA_LITE_PLUGIN_URL: 'https://github.com/nova-ime/nova-model/releases/download/nova-1/nova-1-lite.novaplugin'
+        NOVA_LITE_PLUGIN_SHA256: 'a40a601db4da9eb63765c602923c8cc4dd00fbb4171413890bc9de6859d95206'
+        NOVA_LITE_GGUF_SHA256: '77e88db3a790baac8aad4b89c949b97cc134a18f65c6fe2198f769a9eed59bd6'
+        NOVA_GPT2_URL: 'https://github.com/nova-ime/nova-model/releases/download/v1/gpt2.gguf'
+        NOVA_GPT2_RAW_SHA256: 'b72e0c8728e05454677373c700aba7860c8595c589d73b39683e3de2671708e3'
+    cache:
+      cache_paths:
+        - $HOME/.cargo
+        - $HOME/Library/Caches/Homebrew
+        - $CM_BUILD_DIR/third_party/llama
+        - $CM_BUILD_DIR/data/compiled/merged_lexicon.bin
+        # Rust 的 target/ 体积能到几个 GB，超过 Codemagic 的缓存上限会被丢弃；
+        # 冷过一次之后再决定要不要留这一行
+        - $CM_BUILD_DIR/target
+    scripts:
+      - name: 打印工具链并补齐依赖
+        script: |
+          set -e
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          command -v cargo >/dev/null || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo -V
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          command -v xcodegen >/dev/null || brew install xcodegen
+          cmake --version | head -1
+          ninja --version
+
+      - name: 编译 llama.cpp（缓存命中则跳过）
+        script: |
+          set -e
+          if [ ! -f third_party/llama/ImeLlama.xcframework/Info.plist ]; then
+            bash scripts/build_llama.sh ios ios-sim xcframework
+          fi
+          # 不删中间产物的话，缓存会把几个 GB 的 build/ 一起收走
+          rm -rf third_party/llama/build
+          test -f third_party/llama/ImeLlama.xcframework/Info.plist
+          du -sh third_party/llama/ImeLlama.xcframework
+
+      - name: 取词库与星语模型并校验 SHA-256
+        script: |
+          set -e
+          mkdir -p data/compiled
+          if [ ! -f data/compiled/merged_lexicon.bin ]; then
+            curl -fL --retry 3 -o "$CM_BUILD_DIR/lexicon.bin.xz" "$LEXICON_URL"
+            # macOS 默认没有 xz 命令，用 python 的 lzma 解压
+            python3 - "$CM_BUILD_DIR/lexicon.bin.xz" data/compiled/merged_lexicon.bin <<'PY'
+          import lzma, shutil, sys
+          with lzma.open(sys.argv[1], 'rb') as src, open(sys.argv[2], 'wb') as dst:
+              shutil.copyfileobj(src, dst, 1 << 20)
+          PY
+            rm -f "$CM_BUILD_DIR/lexicon.bin.xz"
+          fi
+          actual="$(shasum -a 256 data/compiled/merged_lexicon.bin | cut -d' ' -f1)"
+          test "$actual" = "$LEXICON_SHA256" || { echo "error: 词库 SHA-256 不符（$actual）"; exit 1; }
+
+          # Nova Lite：.novaplugin 是 zip，里面 model.gguf 就是进程内整句要用的裸 GGUF
+          curl -fL --retry 3 -o "$CM_BUILD_DIR/nova-1-lite.novaplugin" "$NOVA_LITE_PLUGIN_URL"
+          test "$(shasum -a 256 "$CM_BUILD_DIR/nova-1-lite.novaplugin" | cut -d' ' -f1)" = "$NOVA_LITE_PLUGIN_SHA256" \
+            || { echo "error: Nova Lite 插件包 SHA-256 不符"; exit 1; }
+          python3 - "$CM_BUILD_DIR/nova-1-lite.novaplugin" "$CM_BUILD_DIR/nova-1-lite.gguf" "$NOVA_LITE_GGUF_SHA256" <<'PY'
+          import hashlib, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              data = z.read('model.gguf')
+          if hashlib.sha256(data).hexdigest() != sys.argv[3]:
+              raise SystemExit('error: 包内 model.gguf SHA-256 不符')
+          if data[:4] != b'GGUF':
+              raise SystemExit('error: 包内 model.gguf 不是 GGUF')
+          open(sys.argv[2], 'wb').write(data)
+          print('model.gguf', len(data), 'bytes')
+          PY
+          echo "NOVA_LITE_MODEL=$CM_BUILD_DIR/nova-1-lite.gguf" >> "$CM_ENV"
+
+          # 星语 v1 完整 gpt2.gguf（156 张量）：tree_lm 后端直读，iOS 只内置这一份
+          curl -fL --retry 3 -o "$CM_BUILD_DIR/gpt2.raw.gguf" "$NOVA_GPT2_URL"
+          test "$(shasum -a 256 "$CM_BUILD_DIR/gpt2.raw.gguf" | cut -d' ' -f1)" = "$NOVA_GPT2_RAW_SHA256" \
+            || { echo "error: gpt2.gguf SHA-256 不符"; exit 1; }
+          echo "NOVA_GPT2_MODEL=$CM_BUILD_DIR/gpt2.raw.gguf" >> "$CM_ENV"
+
+      - name: 编译 Rust 引擎并打包 ImeFFI.xcframework
+        script: |
+          set -e
+          export PATH="$HOME/.cargo/bin:$PATH"
+          zsh platforms/ios/scripts/build-rust.sh
+
+      - name: 生成 Xcode 工程
+        script: |
+          set -e
+          cd platforms/ios
+          xcodegen generate
+          ls -d AIPinyin.xcodeproj
+
+      - name: 归档（未签名）
+        script: |
+          set -e
+          xcodebuild archive \
+            -project platforms/ios/AIPinyin.xcodeproj \
+            -scheme AIPinyin \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/AIPinyin.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            | tee "$CM_BUILD_DIR/archive.log"
+
+      - name: 打成 ipa
+        script: |
+          set -e
+          APP="build/AIPinyin.xcarchive/Products/Applications/AIPinyin.app"
+          test -d "$APP" || { echo "error: 没有 $APP"; exit 1; }
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")"
+          BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")"
+          NAME="AIPinyin-${VERSION}-${BUILD}-Release-unsigned"
+          rm -rf build/ipa && mkdir -p build/ipa/Payload
+          cp -R "$APP" build/ipa/Payload/
+          # ipa 就是含 Payload/ 的 zip。用 ditto 保留符号链接与扩展属性
+          ( cd build/ipa && ditto -c -k --sequesterRsrc --keepParent Payload "$CM_BUILD_DIR/build/$NAME.ipa" )
+          unzip -l "build/$NAME.ipa" | grep -E 'PlugIns/|Frameworks/AIPinyinAux' \
+            || { echo "error: ipa 里没有键盘扩展或 AIPinyinAux.framework"; exit 1; }
+    artifacts:
+      - build/*.ipa
+      - $CM_BUILD_DIR/archive.log
+
+  # ── 签名：出可装机 ipa，可传 TestFlight ─────────────────────────────
+  ios-ipa-signed:
+    name: iOS IPA (签名 + TestFlight)
+    instance_type: mac_mini_m2
+    max_build_duration: 150
+    integrations:
+      # 必须与 Codemagic「Team settings → Team integrations → Developer Portal」
+      # 里创建的 App Store Connect API Key 的 Reference name 完全一致
+      app_store_connect: CodemagicASC
+    environment:
+      xcode: 26.3
+      # 只写主 App 的 bundle id；Codemagic 会把 com.zengji.aipinyin.* 一起匹配，
+      # 所以键盘扩展 com.zengji.aipinyin.keyboard 那份 profile 也会自动取到
+      ios_signing:
+        distribution_type: app_store # 传到 TestFlight/App Store；内部分发用 ad_hoc
+        bundle_identifier: com.zengji.aipinyin
+      vars:
+        LEXICON_VERSION: '2026.12.05'
+        LEXICON_URL: 'https://github.com/hellomyworkid-tech/rust-ai-pinyin-ime/releases/download/lexicon-2026.12.05/merged_lexicon-2026.12.05.bin.xz'
+        LEXICON_SHA256: 'b8e2c7d1b90558c501c931c29c0698bb0b53b5cea90d9d25c2d3a9ffa035d52a'
+        NOVA_LITE_PLUGIN_URL: 'https://github.com/nova-ime/nova-model/releases/download/nova-1/nova-1-lite.novaplugin'
+        NOVA_LITE_PLUGIN_SHA256: 'a40a601db4da9eb63765c602923c8cc4dd00fbb4171413890bc9de6859d95206'
+        NOVA_LITE_GGUF_SHA256: '77e88db3a790baac8aad4b89c949b97cc134a18f65c6fe2198f769a9eed59bd6'
+        NOVA_GPT2_URL: 'https://github.com/nova-ime/nova-model/releases/download/v1/gpt2.gguf'
+        NOVA_GPT2_RAW_SHA256: 'b72e0c8728e05454677373c700aba7860c8595c589d73b39683e3de2671708e3'
+    cache:
+      cache_paths:
+        - $HOME/.cargo
+        - $HOME/Library/Caches/Homebrew
+        - $CM_BUILD_DIR/third_party/llama
+        - $CM_BUILD_DIR/data/compiled/merged_lexicon.bin
+        - $CM_BUILD_DIR/target
+    scripts:
+      - name: 打印工具链并补齐依赖
+        script: |
+          set -e
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          command -v cargo >/dev/null || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo -V
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          command -v xcodegen >/dev/null || brew install xcodegen
+
+      - name: 编译 llama.cpp（缓存命中则跳过）
+        script: |
+          set -e
+          if [ ! -f third_party/llama/ImeLlama.xcframework/Info.plist ]; then
+            bash scripts/build_llama.sh ios ios-sim xcframework
+          fi
+          rm -rf third_party/llama/build
+          test -f third_party/llama/ImeLlama.xcframework/Info.plist
+
+      - name: 取词库与星语模型并校验 SHA-256
+        script: |
+          set -e
+          mkdir -p data/compiled
+          if [ ! -f data/compiled/merged_lexicon.bin ]; then
+            curl -fL --retry 3 -o "$CM_BUILD_DIR/lexicon.bin.xz" "$LEXICON_URL"
+            python3 - "$CM_BUILD_DIR/lexicon.bin.xz" data/compiled/merged_lexicon.bin <<'PY'
+          import lzma, shutil, sys
+          with lzma.open(sys.argv[1], 'rb') as src, open(sys.argv[2], 'wb') as dst:
+              shutil.copyfileobj(src, dst, 1 << 20)
+          PY
+            rm -f "$CM_BUILD_DIR/lexicon.bin.xz"
+          fi
+          actual="$(shasum -a 256 data/compiled/merged_lexicon.bin | cut -d' ' -f1)"
+          test "$actual" = "$LEXICON_SHA256" || { echo "error: 词库 SHA-256 不符（$actual）"; exit 1; }
+
+          curl -fL --retry 3 -o "$CM_BUILD_DIR/nova-1-lite.novaplugin" "$NOVA_LITE_PLUGIN_URL"
+          test "$(shasum -a 256 "$CM_BUILD_DIR/nova-1-lite.novaplugin" | cut -d' ' -f1)" = "$NOVA_LITE_PLUGIN_SHA256" \
+            || { echo "error: Nova Lite 插件包 SHA-256 不符"; exit 1; }
+          python3 - "$CM_BUILD_DIR/nova-1-lite.novaplugin" "$CM_BUILD_DIR/nova-1-lite.gguf" "$NOVA_LITE_GGUF_SHA256" <<'PY'
+          import hashlib, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              data = z.read('model.gguf')
+          if hashlib.sha256(data).hexdigest() != sys.argv[3]:
+              raise SystemExit('error: 包内 model.gguf SHA-256 不符')
+          if data[:4] != b'GGUF':
+              raise SystemExit('error: 包内 model.gguf 不是 GGUF')
+          open(sys.argv[2], 'wb').write(data)
+          print('model.gguf', len(data), 'bytes')
+          PY
+          echo "NOVA_LITE_MODEL=$CM_BUILD_DIR/nova-1-lite.gguf" >> "$CM_ENV"
+
+          curl -fL --retry 3 -o "$CM_BUILD_DIR/gpt2.raw.gguf" "$NOVA_GPT2_URL"
+          test "$(shasum -a 256 "$CM_BUILD_DIR/gpt2.raw.gguf" | cut -d' ' -f1)" = "$NOVA_GPT2_RAW_SHA256" \
+            || { echo "error: gpt2.gguf SHA-256 不符"; exit 1; }
+          echo "NOVA_GPT2_MODEL=$CM_BUILD_DIR/gpt2.raw.gguf" >> "$CM_ENV"
+
+      - name: 编译 Rust 引擎并打包 ImeFFI.xcframework
+        script: |
+          set -e
+          export PATH="$HOME/.cargo/bin:$PATH"
+          zsh platforms/ios/scripts/build-rust.sh
+
+      - name: 生成 Xcode 工程
+        script: |
+          set -e
+          cd platforms/ios
+          xcodegen generate
+          ls -d AIPinyin.xcodeproj || true
+
+      # 关键顺序：先 xcodegen 生成工程，再让 Codemagic 把描述文件写进工程。
+      # 反过来的话，xcodegen 重新生成会把 PROVISIONING_PROFILE_SPECIFIER 覆盖掉。
+      - name: 写入描述文件（App + 键盘扩展两份自动匹配）
+        script: |
+          set -e
+          xcode-project use-profiles
+
+      - name: 归档并导出签名 ipa
+        script: |
+          set -e
+          xcode-project build-ipa \
+            --project "$CM_BUILD_DIR/platforms/ios/AIPinyin.xcodeproj" \
+            --scheme AIPinyin \
+            --config Release
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log
+      - $HOME/Library/Developer/Xcode/DerivedData/**/Build/**/*.dSYM
+    publishing:
+      app_store_connect:
+        auth: integration
+        # 先留 false，确认签名产物能装再打开自动上传
+        submit_to_testflight: false
