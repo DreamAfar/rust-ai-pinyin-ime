@@ -49,13 +49,15 @@ enum NovaChipMetrics {
         return max(minimum, ceil(max(textWidth, shareWidth)) + horizontalPadding)
     }
 
-    /// 星语整句模式下短词内联备选的显示条件：整句只有一个词块、1-4 字、该词长合计数量 > 1、至少 1 个备选即内联。
+    /// 星语整句模式下短词内联备选的显示条件：整句只有一个词块、1-4 字、该词长合计数量 > 1、池里至少 1 项即内联。
+    /// 池子是调用方算好的（词块自带备选，或整段输入是英文词时的候选表，见 `NovaInlinePool`），
+    /// 不要在这里再读 `block.alternatives`：`ios` → `iOS` 那个英文块自带的备选是空的，
+    /// 中文读法只在候选表里，按旧口径会直接不内联、屏幕上只剩英文。
     /// 注意：经典候选栏 `CandidateCell.showsInlineAlternatives` 仍保持「2-3 个备选」口径，两者不再共用条件。
-    static func showsInlineAlternatives(block: IMECandidateBlock, blockCount: Int,
-                                        settings: IMESettings = IMESettings()) -> Bool {
-        guard blockCount == 1 else { return false }
-        return inlineAlternativeLimit(forTextLength: block.text.count, settings: settings) > 0
-            && !block.alternatives.isEmpty
+    static func showsInlineAlternatives(textLength: Int, blockCount: Int, poolCount: Int,
+                                       settings: IMESettings = IMESettings()) -> Bool {
+        guard blockCount == 1, poolCount > 0 else { return false }
+        return inlineAlternativeLimit(forTextLength: textLength, settings: settings) > 0
     }
 
     /// 星语整句模式某词长的内联显示合计数量（首选 + 备选，默认单字 8 / 双字 7 / 三字 5 / 四字 4），

@@ -64,27 +64,48 @@ final class InlineAlternativesTests: XCTestCase {
 
     // MARK: 星语整句模式短词内联备选
 
-    private func block(_ text: String, altCount: Int) -> IMECandidateBlock {
-        let alts = (0..<altCount).map { IMECandidateAlternative(text: "备\($0)", confidence: 0, from: nil) }
-        return IMECandidateBlock(text: text, start: 0, end: text.count, confidence: 0,
-                                 pinned: false, focused: false, corrected: false,
-                                 uncertain: false, alternatives: alts)
+    func testNovaShortBlockWithPoolShowsInline() {
+        // 单字 / 2 / 3 / 4 字词：整句只有一个词块、池里至少 1 项即内联常显
+        XCTAssertTrue(NovaChipMetrics.showsInlineAlternatives(textLength: 1, blockCount: 1, poolCount: 1))
+        XCTAssertTrue(NovaChipMetrics.showsInlineAlternatives(textLength: 2, blockCount: 1, poolCount: 1))
+        XCTAssertTrue(NovaChipMetrics.showsInlineAlternatives(textLength: 3, blockCount: 1, poolCount: 4))
+        XCTAssertTrue(NovaChipMetrics.showsInlineAlternatives(textLength: 4, blockCount: 1, poolCount: 3))
     }
 
-    func testNovaShortBlockWithAlternativesShowsInline() {
-        // 单字 / 2 / 3 / 4 字词：整句只有一个词块、至少 1 个备选即内联常显
-        XCTAssertTrue(NovaChipMetrics.showsInlineAlternatives(block: block("的", altCount: 1), blockCount: 1))
-        XCTAssertTrue(NovaChipMetrics.showsInlineAlternatives(block: block("你好", altCount: 1), blockCount: 1))
-        XCTAssertTrue(NovaChipMetrics.showsInlineAlternatives(block: block("房地产", altCount: 4), blockCount: 1))
-        XCTAssertTrue(NovaChipMetrics.showsInlineAlternatives(block: block("春暖花开", altCount: 3), blockCount: 1))
-    }
-
-    func testNovaInlineRejectsMultiBlockLongAndNoAlternatives() {
+    func testNovaInlineRejectsMultiBlockLongAndEmptyPool() {
         // 多词块整句不内联（点词块展开浮层）
-        XCTAssertFalse(NovaChipMetrics.showsInlineAlternatives(block: block("的", altCount: 2), blockCount: 2))
-        // 5 字以上、没有备选都不内联
-        XCTAssertFalse(NovaChipMetrics.showsInlineAlternatives(block: block("五个字的词组", altCount: 2), blockCount: 1))
-        XCTAssertFalse(NovaChipMetrics.showsInlineAlternatives(block: block("的", altCount: 0), blockCount: 1))
+        XCTAssertFalse(NovaChipMetrics.showsInlineAlternatives(textLength: 1, blockCount: 2, poolCount: 2))
+        // 5 字以上、池里没有备选都不内联
+        XCTAssertFalse(NovaChipMetrics.showsInlineAlternatives(textLength: 5, blockCount: 1, poolCount: 2))
+        XCTAssertFalse(NovaChipMetrics.showsInlineAlternatives(textLength: 1, blockCount: 1, poolCount: 0))
+    }
+
+    // MARK: 整段输入同时是英文词时的候选表备选池（小鹤 ios → iOS + 戳死/戳伤/啜菽）
+
+    func testNovaInlinePoolFillsChineseForWholeInputEnglish() {
+        let ios = [candidate("iOS"), candidate("戳死"), candidate("戳伤"), candidate("啜菽")]
+        XCTAssertTrue(NovaInlinePool.hasWholeInputAsciiCandidate(rawInput: "ios", candidates: ios))
+        // 英文是首选时，备选是候选表里的中文读法（顺序照引擎）
+        XCTAssertEqual(NovaInlinePool.candidates(ios).map(\.text), ["戳死", "戳伤", "啜菽"])
+        XCTAssertEqual(NovaInlinePool.candidates(ios).map(\.index), [1, 2, 3])
+
+        // 中文词频更高、英文落到备选：英文自动出现在备选第一位，不需要额外搬运
+        let chineseTop = [candidate("戳死"), candidate("iOS"), candidate("戳伤")]
+        XCTAssertTrue(NovaInlinePool.hasWholeInputAsciiCandidate(rawInput: "ios", candidates: chineseTop))
+        XCTAssertEqual(NovaInlinePool.candidates(chineseTop).map(\.text), ["iOS", "戳伤"])
+
+        // 纯英文多候选：与 PC 候选表一致，全显示
+        let rust = [candidate("Rust"), candidate("rustic"), candidate("rusty"), candidate("rust")]
+        XCTAssertTrue(NovaInlinePool.hasWholeInputAsciiCandidate(rawInput: "rust", candidates: rust))
+        XCTAssertEqual(NovaInlinePool.candidates(rust).map(\.text), ["rustic", "rusty", "rust"])
+
+        // 与整段输入无关的编码不受影响（保持原有词块备选口径）
+        XCTAssertFalse(NovaInlinePool.hasWholeInputAsciiCandidate(rawInput: "nihao", candidates: ios))
+        XCTAssertFalse(NovaInlinePool.hasWholeInputAsciiCandidate(rawInput: nil, candidates: ios))
+        XCTAssertEqual(NovaInlinePool.candidates([]).count, 0)
+        // 与首选同文的重复候选不再进备选
+        XCTAssertEqual(NovaInlinePool.candidates([candidate("iOS"), candidate("iOS"), candidate("戳死")]).map(\.text),
+                       ["戳死"])
     }
 
     func testNovaInlineAlternativeLimitByTextLength() {
@@ -112,10 +133,10 @@ final class InlineAlternativesTests: XCTestCase {
         // 合计 1 表示只显示首选、该词长不内联
         XCTAssertEqual(NovaChipMetrics.inlineAlternativeLimit(forTextLength: 3, settings: custom), 0)
         XCTAssertFalse(NovaChipMetrics.showsInlineAlternatives(
-            block: block("房地产", altCount: 4), blockCount: 1, settings: custom))
+            textLength: 3, blockCount: 1, poolCount: 4, settings: custom))
         XCTAssertEqual(NovaChipMetrics.inlineAlternativeLimit(forTextLength: 4, settings: custom), 5)
         XCTAssertTrue(NovaChipMetrics.showsInlineAlternatives(
-            block: block("春暖花开", altCount: 3), blockCount: 1, settings: custom))
+            textLength: 4, blockCount: 1, poolCount: 3, settings: custom))
     }
 
     func testNovaInlineAndProbabilitySettingsDecodeClampAndRoundTrip() throws {

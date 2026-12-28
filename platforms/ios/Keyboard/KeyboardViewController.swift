@@ -264,6 +264,8 @@ final class KeyboardViewController: UIInputViewController {
     private var novaShortAlternativesAutoOpened = false
     /// 点音节改字时，展示下标 → pager 候选下标的 1:1 映射
     private var novaLocalCandidateIndices: [Int] = []
+    /// 词块竖条用候选表兜底时，竖条下标 → pager 候选下标的映射（整段输入同时是英文词时用）
+    private var novaStripBlockCandidateIndices: [Int] = []
     /// 编码行与候选栏共用栅格、滚动联动，只绑一次
     private var novaScrollSyncBound = false
     /// 本地模型上一次状态回调时是否已加载：只在「刚加载好」那一下请求按 AI 重排
@@ -1053,7 +1055,8 @@ final class KeyboardViewController: UIInputViewController {
         rootView.keyboard.apply(config)
 
         // 候选样式由快捷设置切换：经典候选栏 / 星语整句词块行，两者同框不同时可见。
-        // 整条编码的首选是「原样英文」时例外地按经典候选栏渲染（见 `isNovaStyleOnScreen`）。
+        // 星语样式始终渲染；「整条编码首选是原样英文」（`ios` → `iOS`）时不再退回经典候选栏，
+        // 而是把候选表补成内联备选，英文与中文同屏（见 `novaInlineChoices(for:)`）。
         let novaStyleOnScreen = isNovaStyleOnScreen
         rootView.setCandidateStyle(novaStyleOnScreen ? .nova : .classic)
         // 候选词 / 编码字号：下发到各候选视图，并按新字号重算顶部条与键盘高度
@@ -2425,22 +2428,12 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
 
     // MARK: 星语整句候选
 
-    /// 这一屏是否真的按「星语整句词块行」渲染。
-    ///
-    /// 星语样式只画首选这一个整句（`novaBlocks()` 取 `candidateBlocks.first`），遇到
-    /// 「整条编码的首选就是原样英文」（小鹤 `ios` → `iOS`、`api` → `API`、`rust` → `Rust`）时，
-    /// 既没有中文词块可分词，引擎给出的中文候选（`戳死`/`戳伤`…，排在候选 2–4 位）也没有
-    /// 绘制位置，屏幕上只剩一个英文词。这类输入退回经典候选栏：`iOS` 与中文备选同排可见，
-    /// 与 PC 传统候选列表一致。判定只看「首选文本 == 原始按键（忽略大小写）且全 ASCII」，
-    /// 中文首选（`ios` → 汉字）不受影响。
+    /// 这一屏是否真的按「星语整句词块行」渲染：只看设置。
+    /// 以前还有一条例外——「整条编码的首选是原样英文」（`ios` → `iOS`）时退回经典候选栏，
+    /// 理由是这个英文块自带备选为空、中文候选没有绘制位置；现在改为留在星语样式、
+    /// 把候选表补成内联备选（见 `novaInlineChoices(for:)`），英文与中文同屏可见。
     private var isNovaStyleOnScreen: Bool {
-        guard settings.candidateStyle == .nova else { return false }
-        let view = input.view
-        guard let top = view.visibleCandidates.first?.text, !top.isEmpty,
-              let code = view.rawInput, !code.isEmpty,
-              top.lowercased() == code.lowercased(),
-              top.unicodeScalars.allSatisfy({ $0.isASCII }) else { return true }
-        return false
+        settings.candidateStyle == .nova
     }
 
     /// 当前首选整句的词块。引擎没给词块时退化成一个整句块，面板不至于空白。
@@ -2454,24 +2447,50 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
                                   uncertain: false, alternatives: [])]
     }
 
-    /// 星语整句模式下短词的内联备选：整句只有一个词块、1-4 字、至少 1 个备选就内联；
+    /// 内联备选的一项：来自词块备选（Nova 池，走 `pickNovaChoiceAndCommit`）
+    /// 或来自候选表（整段输入同时是一个英文词时的中文读法，走 `selectCandidate`）。
+    /// `candidateIndex` 非 nil 表示候选表下标（pager 下标）。
+    private struct NovaInlineChoice {
+        let alternative: IMECandidateAlternative
+        let candidateIndex: Int?
+    }
+
+    /// 星语整句模式下短词的内联备选：整句只有一个词块、1-4 字、该词长合计数量 > 1、池里至少 1 项就内联；
     /// 显示数量按词长封顶（合计默认单字 8、双字 7、三字 5、四字 4，即备选上限 7/6/4/3 个），
     /// 可在快捷设置「内联数量」页按词长调节。多词块整句仍需点词块展开，避免把整句挤成一屏。
-    /// 备选优先取引擎给出的完整内联池 `novaInlineAlts`（浮层备选按 6 个/页切片，单字 7 个备选不够用）；
-    /// 旧引擎没有该字段时回退到首选词块自带的 alternatives。经典候选栏不走这里，口径不变。
-    private func novaInlineAlternatives(for blocks: [IMECandidateBlock]) -> [IMECandidateAlternative] {
-        guard settings.inlineAlternatives, let first = blocks.first,
-              NovaChipMetrics.showsInlineAlternatives(block: first, blockCount: blocks.count,
-                                                      settings: settings) else {
-            return []
+    ///
+    /// 池子两种来源（优先级从高到低）：
+    /// 1. **候选表**：当前页存在「文本就是整段输入、全 ASCII」的候选时（小鹤 `ios` → `iOS`、
+    ///    `rust` → `Rust`）。这类首选是英文块、自带备选为空，中文读法（`戳死`/`戳伤`/`啜菽`）
+    ///    只在候选表里；英文与中文都要显示，首选仍是候选 0（中文词频高时中文即首选、英文落进备选）。
+    /// 2. **词块自带**：引擎的完整内联池 `novaInlineAlts`（浮层备选按 6 个/页切片，单字 7 个备选不够用），
+    ///    旧引擎没有该字段时回退到首选词块自带的 alternatives。经典候选栏不走这里，口径不变。
+    private func novaInlineChoices(for blocks: [IMECandidateBlock]) -> [NovaInlineChoice] {
+        guard settings.inlineAlternatives, blocks.count == 1, let first = blocks.first else { return [] }
+        let choices: [NovaInlineChoice]
+        if NovaInlinePool.hasWholeInputAsciiCandidate(rawInput: input.view.rawInput,
+                                                     candidates: input.pager.candidates) {
+            choices = NovaInlinePool.candidates(input.pager.candidates).map {
+                NovaInlineChoice(alternative: IMECandidateAlternative(text: $0.text, confidence: 0, from: nil),
+                                 candidateIndex: $0.index)
+            }
+        } else {
+            let pool = (input.view.novaInlineAlts?.isEmpty == false)
+                ? (input.view.novaInlineAlts ?? [])
+                : first.alternatives
+            choices = pool.map { NovaInlineChoice(alternative: $0, candidateIndex: nil) }
         }
+        guard NovaChipMetrics.showsInlineAlternatives(textLength: first.text.count,
+                                                     blockCount: blocks.count,
+                                                     poolCount: choices.count,
+                                                     settings: settings) else { return [] }
         let limit = NovaChipMetrics.inlineAlternativeLimit(forTextLength: first.text.count,
                                                            settings: settings)
-        guard limit > 0 else { return [] }
-        let pool = (input.view.novaInlineAlts?.isEmpty == false)
-            ? (input.view.novaInlineAlts ?? [])
-            : first.alternatives
-        return Array(pool.prefix(limit))
+        return Array(choices.prefix(limit))
+    }
+
+    private func novaInlineAlternatives(for blocks: [IMECandidateBlock]) -> [IMECandidateAlternative] {
+        novaInlineChoices(for: blocks).map(\.alternative)
     }
 
     /// 音节 ↔ 词块对齐数据：音节 chip 的实际宽度 + 词块覆盖关系
@@ -2557,19 +2576,25 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
     }
 
     /// 点短词内联备选：直接上屏该备选（和经典候选栏 didPickAlternative 同一路径）。
-    /// 内联只在单块短词时出现，候选下标即首选整句下标 0。
-    /// 下标对应 `novaInlineAlternatives(for:)` 截断后的列表（可能来自完整内联池，超过词块自带的 6 个备选）。
+    /// 内联只在单块短词时出现，下标对应 `novaInlineChoices(for:)` 截断后的列表。
+    /// 来自候选表的项（整段输入同时是英文词时的中文读法）用 `selectCandidate` 整段替换，
+    /// 与经典候选栏、编码竖条的单字备选同一条路径；否则按词块备选替换。
     func novaPanel(_ panel: NovaCandidatePanelView, didPickInlineAlternative index: Int) {
         let blocks = novaBlocks()
         guard blocks.count == 1, let block = blocks.first else { return }
-        let inlineAlts = novaInlineAlternatives(for: blocks)
-        guard inlineAlts.indices.contains(index) else { return }
-        let alt = inlineAlts[index]
-        guard let engineIndex = input.pager.engineIndex(at: 0) else { return }
+        let choices = novaInlineChoices(for: blocks)
+        guard choices.indices.contains(index) else { return }
+        let choice = choices[index]
         feedback.keyDown()
+        if let candidateIndex = choice.candidateIndex {
+            input.selectCandidate(at: candidateIndex)
+            render()
+            return
+        }
+        guard let engineIndex = input.pager.engineIndex(at: 0) else { return }
         input.pickNovaChoiceAndCommit(
             visibleIndex: engineIndex, start: block.start, end: block.end,
-            from: alt.from ?? block.start, text: alt.text)
+            from: choice.alternative.from ?? block.start, text: choice.alternative.text)
         render()
     }
 
@@ -2582,11 +2607,26 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         let blocks = novaBlocks()
         guard blocks.indices.contains(index) else { return }
         let block = blocks[index]
-        let pool = input.engine?.novaBlockAltPool(start: block.start, end: block.end) ?? []
-        guard !pool.isEmpty else { return }
+        var pool = input.engine?.novaBlockAltPool(start: block.start, end: block.end) ?? []
+        var candidateIndices: [Int] = []
+        if pool.isEmpty,
+           NovaInlinePool.hasWholeInputAsciiCandidate(rawInput: input.view.rawInput,
+                                                      candidates: input.pager.candidates) {
+            // 整段输入同时是英文词时，英文块（`iOS`）没有任何词块备选，点它以前是「没反应」；
+            // 这里改用候选表（中文读法 / 其它英文词）填竖条，点选走 selectCandidate 整段替换。
+            let candidates = NovaInlinePool.candidates(input.pager.candidates)
+            pool = candidates.map { IMECandidateAlternative(text: $0.text, confidence: 0, from: nil) }
+            candidateIndices = candidates.map(\.index)
+        }
+        guard !pool.isEmpty else {
+            // 没有备选也要清空映射，避免上一次用候选表兜底的残留下标被误用
+            novaStripBlockCandidateIndices = []
+            return
+        }
         feedback.keyDown()
         novaSyllableSnapshot = nil
         novaStripMode = .block(index)
+        novaStripBlockCandidateIndices = candidateIndices
         let panel = rootView.novaBar
         let (alignment, widths) = novaAlignmentAndWidths()
         panel.show(blocks, landscape: rootView.landscape, openedBlock: index,
@@ -2601,8 +2641,10 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         }
         let strip = rootView.novaVerticalStrip
         strip.delegate = self
+        // 候选表兜底时没有置信度，别画一个假的 0%
         strip.show(pool, anchor: rootView.novaBar.frame.minX + anchorX,
-                   inset: rootView.novaBar.horizontalInset)
+                   inset: rootView.novaBar.horizontalInset,
+                   hideConfidence: !candidateIndices.isEmpty)
     }
 
     /// 收起竖条备选栏，恢复内联备选并清除音节 / 词块高亮
@@ -2610,6 +2652,7 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         let mode = novaStripMode
         novaStripMode = nil
         novaSyllableSnapshot = nil
+        novaStripBlockCandidateIndices = []
         rootView.novaVerticalStripIfLoaded?.close()
         rootView.strip.highlightSyllables(nil)
         if case .syllable(let index) = mode {
@@ -2673,6 +2716,14 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
             dismissNovaVerticalStrip()
             render()
         case .block(let blockIndex):
+            // 整段输入同时是英文词时竖条由候选表兜底（英文块没有词块备选）：整段替换上屏
+            if novaStripBlockCandidateIndices.indices.contains(alternativeIndex) {
+                feedback.keyDown()
+                input.selectCandidate(at: novaStripBlockCandidateIndices[alternativeIndex])
+                dismissNovaVerticalStrip()
+                render()
+                return
+            }
             let blocks = novaBlocks()
             guard blocks.indices.contains(blockIndex) else {
                 dismissNovaVerticalStrip()
