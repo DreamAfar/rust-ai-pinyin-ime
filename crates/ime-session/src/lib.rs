@@ -705,13 +705,59 @@ fn reorder_whole_input_english(
     true
 }
 
+/// 整串输入就是「内置英文词」（`ios` → `iOS`、`api` → `API`）时，把它固定排到首位。
+///
+/// [`reorder_whole_input_english`] 管的是相反方向（手动词条英文让位给中文）；内置英文词本来
+/// 由词图直接排在首位，所以不需要它。但两件事会让内置英文词掉下首位：①双拼把 `ios` 切成
+/// 多段（`io` + `s`）时整串英文边不再占优，首位变成「戳死」这类中文读法；②Nova 整句把
+/// 中文读法提权（实测首选变成 100% 的「戳死」，`iOS` 只剩 0% 躲在备选里）。用户打的既然
+/// 是英文词本身（`[英文]` 标签、规范大小写），它就必须回到首位；中文读法照旧留在候选表与
+/// 备选池里，只是不抢首选。
+///
+/// 判据只看「候选表里有没有覆盖整串输入的 `[英文]` 候选」，**不依赖音节切分与当前首位**，
+/// 所以两种候选模式、有无 Nova 都成立。返回 `true` 表示发生了换位。
+fn promote_whole_input_builtin_english(candidates: &mut Vec<Candidate>, input: &str) -> bool {
+    let code = input.trim_matches('\'');
+    if code.is_empty() || !code.chars().all(|ch| ch.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let total = input.len();
+    // 首位已经是覆盖整串输入的 ASCII 候选（手动词条 `GitHub`、内置 `iOS`、原样的 `github`）：
+    // 说明排序已经合理（个人记忆/词库自己排出来的），不要用另一个内置写法把它顶掉——
+    // 否则 `github` 这种同词的小写条目会把用户教过的 `GitHub` 挤到次选。
+    if candidates.first().is_some_and(|c| {
+        c.consumed_len == total
+            && c.text.is_ascii()
+            && c.text.chars().any(|ch| ch.is_ascii_alphabetic())
+    }) {
+        return false;
+    }
+    let Some(idx) = candidates.iter().position(|c| {
+        c.tag == "[英文]"
+            && c.consumed_len == total
+            && c.text.is_ascii()
+            // 只要「规范大小写」的内置词（`iOS`/`API`/`Rust`/`GitHub`）：`[英文]` 标签同样用在
+            // 原样英文串（`keepassxcdeuujuku` 这种全小写整串兜底）上，把它提到首位会挤掉
+            // 真正该显示的混输/中文整句首选。
+            && c.text.chars().any(|ch| ch.is_ascii_uppercase())
+            && c.text.eq_ignore_ascii_case(code)
+    }) else {
+        return false;
+    };
+    if idx == 0 {
+        return false;
+    }
+    let promoted = candidates.remove(idx);
+    candidates.insert(0, promoted);
+    true
+}
+
 /// 传统候选模式下，把「整串输入就是一个英文词」的其它英文候选前置到首块备选
-/// （`[附录：见 `append_whole_input_ascii_alts`]` 的姊妹函数）。
+/// （`append_whole_input_ascii_alts` 的姊妹函数）。
 ///
 /// 为什么需要两份：整句（星语）模式走 `nova_focus_alts` 池，由 `build_view_model` 覆盖到块备选；
-/// 而 iOS 键盘**从不把引擎切到 Sentence**（`ime_engine_configure` 根本没有 `candidate_mode` 字段，
-/// 星语面板是客户端按 `candidateStyle` 自己画的），池在传统模式下恒为空，块备选来自
-/// `fallback_blocks_from_candidate` 的同音字。不补这一步，`pc` 被裁决成中文优先后 iOS 备选里
+/// 传统模式（PC 传统候选栏、iOS 选「经典候选」时）池恒为空，块备选来自
+/// `fallback_blocks_from_candidate` 的同音字。不补这一步，`pc` 被裁决成中文优先后备选里
 /// 只有「炮泡抛」，看不到用户自己加的 `PC`。
 ///
 /// 条件与池版完全一致：候选表存在「文本 == 整串输入且全 ASCII」的候选（`ios`/`pc`/`rust`），
@@ -2803,6 +2849,12 @@ impl KeySession {
                 if self.english_passthrough_mode {
                     return KeyAction::PassThrough;
                 }
+                // 非 ASCII 字符不进拼音缓冲区：`£`/`¥`/`°` 这类符号面板或非英文布局直接敲出来的
+                // 字符，以及粘贴路径送进来的汉字，都会被核心解码器按字节切音节时截到字符中间而 panic。
+                // 直接放行交给宿主原样写入（与英文直通态同一语义）。
+                if !ch.is_ascii() {
+                    return KeyAction::PassThrough;
+                }
                 // 打字时间线诊断：记录按键（句子第一键会初始化计时）。
                 typing_log::key_pressed(&ch.to_string(), &self.input_buffer);
                 self.pending_ghost_text = None;
@@ -4113,6 +4165,8 @@ impl KeySession {
             // 整串编码的首选就是「原样英文词」（小鹤 `ios` → `iOS`）：用户打的是英文，
             // 中文读法只是同一串键的另一种读法；模型整句只会往中文重排（见
             // `top_is_whole_input_english_word`），与混输同理不让它抢首选。
+            // 判据只看规则首选：这里放行 repick 也不会让英文丢掉首选——Nova 合并之后的
+            // `promote_whole_input_builtin_english` 会把覆盖整串的 `[英文]` 候选强制置顶。
             let whole_input_is_english_word = l1_candidates
                 .first()
                 .is_some_and(|c| top_is_whole_input_english_word(&self.input_buffer, &c.text));
@@ -4434,6 +4488,10 @@ impl KeySession {
                 context,
                 self.whole_input_english_policy,
             );
+            // 整串输入本身就是内置英文词（`ios` → `iOS`）时，它必须排首位：音节切分成
+            // `io` + `s` 或多段、Nova 整句把中文读法提权，都会把它挤下去（实测首选变成
+            // 100% 的「戳死」、`iOS` 只剩 0% 在备选里）。放在 Nova 提权之后，才盖得住。
+            promote_whole_input_builtin_english(&mut l2.candidates, &self.input_buffer);
         }
         if let Some(first) = l2.candidates.first() {
             self.last_full_sentence = first.text.clone();
@@ -10778,6 +10836,48 @@ mod tests {
         );
     }
 
+    /// 整串输入就是内置英文词时，两种候选模式都必须首选英文，中文读法留在候选表里。
+    #[test]
+    fn whole_input_builtin_english_stays_first_in_both_modes() {
+        for mode in [CandidateMode::Traditional, CandidateMode::Sentence] {
+            let mut s = session_with(ShuangpinScheme::Xiaohe);
+            s.candidate_mode = mode;
+            type_keys(&mut s, "ios");
+            let vm = s.build_view_model();
+            assert_eq!(
+                vm.visible_candidates.first().map(|c| c.text.as_str()),
+                Some("iOS"),
+                "{mode:?} 下 ios 应首选 iOS"
+            );
+            assert!(
+                vm.visible_candidates.iter().any(|c| c.text == "戳死"),
+                "{mode:?} 下中文读法要留在候选表里"
+            );
+        }
+    }
+
+    /// 内置英文词覆盖整串输入时必须回到首位；手动词条（`PC`）不参与这条规则。
+    #[test]
+    fn builtin_whole_input_english_is_promoted_to_top() {
+        let mut cands = vec![
+            ranked("戳死", "[词库]", 8.0, 3),
+            ranked("戳伤", "[词库]", 9.0, 3),
+            ranked("iOS", "[英文]", 9.5, 3),
+        ];
+        assert!(promote_whole_input_builtin_english(&mut cands, "ios"));
+        assert_eq!(cands[0].text, "iOS");
+        assert_eq!(cands.len(), 3, "中文读法不能丢");
+        // 已在首位：不动
+        assert!(!promote_whole_input_builtin_english(&mut cands, "ios"));
+        // 手动词条走智能裁决，不在这里被强行置顶
+        let mut manual = vec![
+            ranked("跑", "[词库]", 11.0, 2),
+            ranked("PC", "[记忆·2次]", 1.0, 2),
+        ];
+        assert!(!promote_whole_input_builtin_english(&mut manual, "pc"));
+        assert_eq!(manual[0].text, "跑");
+    }
+
     /// iOS 竖条备选（`nova_block_alt_pool`）与 PC 焦点池必须同口径：块覆盖整串输入时，
     /// 整串英文候选（手动词条 `PC`）排在最前，即便规则首选是中文「跑」。
     #[test]
@@ -11172,9 +11272,11 @@ mod tests {
         );
 
         let mut sp = strict_session(lexicon, ShuangpinScheme::Xiaohe);
-        type_str(&mut sp, "ui");
-        assert_eq!(sp.last_syllable_spans.len(), 1, "小鹤 ui 应解码为 1 个音节");
-        assert_eq!(sp.last_syllable_spans[0].pinyin, "shi");
+        // 用 `iu`（小鹤 = chu）而不是 `ui`：`ui` 与内置英文词 `UI` 同形，会被
+        // `promote_whole_input_builtin_english` 提到首位，span 的 pinyin 就取自英文候选了。
+        type_str(&mut sp, "iu");
+        assert_eq!(sp.last_syllable_spans.len(), 1, "小鹤 iu 应解码为 1 个音节");
+        assert_eq!(sp.last_syllable_spans[0].pinyin, "chu");
     }
 
     /// 回归「短词没有备选 / 首选被模型改掉」：
