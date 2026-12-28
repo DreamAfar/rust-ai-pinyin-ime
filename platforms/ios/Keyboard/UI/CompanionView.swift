@@ -6,19 +6,34 @@ import UIKit
 /// 设计边界：
 /// - 只覆盖顶部 50pt 走道，不改 preferredHeight，不参与键区触摸。
 /// - `hitTest` 只认猫身体那一小块矩形，其余触摸全部透传给候选栏 / 工具栏。
-/// - 行为由低频 Timer 决策（走一段 / 停留 / 打盹），位移用 UIView 短动画；
-///   不常驻 CADisplayLink，隐藏或内存紧张时 stop() 释放动画与计时器。
-/// - 素材来自 PawCursor 的 cat0…cat13.png（抠白底后内置在 appex bundle 中）。
+/// - 动画素材是 PawCursor 同一套程序化姿态系统（Idle / Locomotion / Settle / Sleep /
+///   Wake / Purr / Pet / Startle）预渲染出的逐帧雪碧图，每帧 128×128；运行时只切
+///   `contentsRect`，不常驻 CADisplayLink，隐藏或内存紧张时 stop() 释放当前雪碧图。
+/// - 行为由低频 Timer 决策（走一段 / 停留 / 打盹），停顿或打盹结束自动回到待机帧。
 final class CompanionView: UIView {
     private enum State {
-        case idle, walking, napping, petted, reacting
+        case idle, walking, napping, waking, petted, reacting
     }
 
+    private enum ReactionKind {
+        case happy, hop, startled
+    }
+
+    /// name -> (帧数, 播放帧率)
+    private static let animations: [String: (frames: Int, fps: Double)] = [
+        "cat_idle": (24, 6),
+        "cat_walk_r": (10, 12),
+        "cat_walk_l": (10, 12),
+        "cat_settle": (14, 15),
+        "cat_sleep": (18, 5),
+        "cat_wake": (14, 15),
+        "cat_purr": (24, 10),
+        "cat_pet": (18, 12),
+        "cat_startle": (12, 20),
+    ]
+
     private let catContainer = UIView()
-    private let imageView = UIImageView()
-    private let shadow = UIView()
-    private let leftEye = CAShapeLayer()
-    private let rightEye = CAShapeLayer()
+    private let spriteLayer = CALayer()
     private let bubble = UILabel()
 
     private var state: State = .idle
@@ -27,11 +42,24 @@ final class CompanionView: UIView {
     private var visible = false
     private var facing: CGFloat = 1
     private var x: CGFloat = 90
-    private var catSize = CGSize(width: 27, height: 32)
+    private var catSize = CGSize(width: 32, height: 32)
     private var barInset: CGFloat = 0
     private var behaviorTimer: Timer?
     private var reactionWork: DispatchWorkItem?
     private var bubbleWork: DispatchWorkItem?
+    private var napWakeWork: DispatchWorkItem?
+
+    // 逐帧动画状态
+    private var animationTimer: Timer?
+    private var animationName = ""
+    private var animationCompletion: (() -> Void)?
+    private var animationFrame = 0
+    private var animationFrameCount = 0
+    private var animationFPS: Double = 6
+    private var animationLoops = true
+
+    // 走动位移状态（用于打断时从 presentation layer 接管当前位置）
+    private var walkTargetX: CGFloat?
 
     var onCompanionTap: (() -> Void)?
 
@@ -56,27 +84,13 @@ final class CompanionView: UIView {
         catContainer.isUserInteractionEnabled = false
         addSubview(catContainer)
 
-        shadow.backgroundColor = UIColor.black.withAlphaComponent(0.18)
-        shadow.layer.cornerRadius = 2
-        catContainer.addSubview(shadow)
-
-        imageView.contentMode = .scaleAspectFit
-        imageView.isUserInteractionEnabled = false
-        imageView.image = loadCatImage()
-        catContainer.addSubview(imageView)
-
-        for eye in [leftEye, rightEye] {
-            eye.strokeColor = UIColor(red: 0.42, green: 0.23, blue: 0.13, alpha: 1).cgColor
-            eye.lineWidth = 1.6
-            eye.lineCap = .round
-            eye.fillColor = nil
-            let path = UIBezierPath()
-            path.move(to: CGPoint(x: 0, y: 0))
-            path.addQuadCurve(to: CGPoint(x: 6, y: 0), controlPoint: CGPoint(x: 3, y: 3))
-            eye.path = path.cgPath
-            eye.isHidden = true
-            catContainer.layer.addSublayer(eye)
-        }
+        spriteLayer.contentsGravity = .resizeAspect
+        spriteLayer.contentsScale = UIScreen.main.scale
+        spriteLayer.magnificationFilter = .linear
+        spriteLayer.minificationFilter = .linear
+        spriteLayer.isOpaque = false
+        spriteLayer.backgroundColor = UIColor.clear.cgColor
+        catContainer.layer.addSublayer(spriteLayer)
 
         bubble.font = .systemFont(ofSize: 11, weight: .semibold)
         bubble.textColor = UIColor(red: 1, green: 0.55, blue: 0.37, alpha: 1)
@@ -94,8 +108,18 @@ final class CompanionView: UIView {
         addGestureRecognizer(tap)
     }
 
-    private func loadCatImage() -> UIImage? {
+    private func loadSheet(_ name: String) -> UIImage? {
         // 兼容 Xcode group（根目录）与 folder reference（Companion/ 子目录）两种资源添加方式
+        for path in ["Companion/\(name)", name] {
+            if let file = Bundle.main.path(forResource: path, ofType: "png"),
+               let img = UIImage(contentsOfFile: file) {
+                return img
+            }
+        }
+        return nil
+    }
+
+    private func loadFallbackImage() -> UIImage? {
         for path in ["Companion/cat1", "cat1"] {
             if let file = Bundle.main.path(forResource: path, ofType: "png"),
                let img = UIImage(contentsOfFile: file) {
@@ -156,6 +180,8 @@ final class CompanionView: UIView {
 
     private func start() {
         guard enabled, visible, behaviorTimer == nil else { return }
+        state = .idle
+        play("cat_idle", loops: true)
         let timer = Timer.scheduledTimer(withTimeInterval: 2.2, repeats: true) { [weak self] _ in
             self?.chooseBehavior()
         }
@@ -170,17 +196,97 @@ final class CompanionView: UIView {
         behaviorTimer = nil
         reactionWork?.cancel()
         reactionWork = nil
+        napWakeWork?.cancel()
+        napWakeWork = nil
         clearBubble()
+        freezeWalkPosition()
         catContainer.layer.removeAllAnimations()
         catContainer.transform = .identity
-        imageView.layer.removeAllAnimations()
-        imageView.transform = .identity
-        setEyesHidden(true)
+        stopAnimation()
+        spriteLayer.contents = nil
         if bounds.width > 0, bounds.height > 0 {
             catContainer.center = CGPoint(x: x + catSize.width / 2,
                                           y: bounds.height - catSize.height / 2)
         }
         state = .idle
+    }
+
+    // MARK: - 逐帧动画
+
+    private func play(_ name: String, loops: Bool, completion: (() -> Void)? = nil) {
+        if name == animationName, animationTimer != nil, loops == animationLoops, completion == nil {
+            return
+        }
+        guard let info = Self.animations[name], let sheet = loadSheet(name)?.cgImage else {
+            showFallbackFrame()
+            return
+        }
+        animationTimer?.invalidate()
+        animationTimer = nil
+        animationName = name
+        animationFrameCount = info.frames
+        animationFPS = info.fps
+        animationLoops = loops
+        animationFrame = 0
+        animationCompletion = completion
+        spriteLayer.contents = sheet
+        showCurrentFrame()
+        scheduleAnimationTimer()
+    }
+
+    private func showFallbackFrame() {
+        guard let image = loadFallbackImage()?.cgImage else { return }
+        spriteLayer.contentsRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        spriteLayer.contents = image
+    }
+
+    private func scheduleAnimationTimer() {
+        guard animationFrameCount > 1, animationFPS > 0 else { return }
+        let interval = 1.0 / animationFPS
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            self?.advanceFrame()
+        }
+        timer.tolerance = interval * 0.15
+        RunLoop.main.add(timer, forMode: .common)
+        animationTimer = timer
+    }
+
+    private func showCurrentFrame() {
+        guard animationFrameCount > 0 else { return }
+        let w = 1.0 / CGFloat(animationFrameCount)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        spriteLayer.contentsRect = CGRect(x: w * CGFloat(animationFrame), y: 0, width: w, height: 1)
+        CATransaction.commit()
+    }
+
+    private func advanceFrame() {
+        guard animationFrameCount > 1 else { return }
+        let next = animationFrame + 1
+        if next < animationFrameCount {
+            animationFrame = next
+            showCurrentFrame()
+            return
+        }
+        if animationLoops {
+            animationFrame = 0
+            showCurrentFrame()
+            return
+        }
+        animationFrame = animationFrameCount - 1
+        animationTimer?.invalidate()
+        animationTimer = nil
+        let done = animationCompletion
+        animationCompletion = nil
+        done?()
+    }
+
+    private func stopAnimation() {
+        animationTimer?.invalidate()
+        animationTimer = nil
+        animationCompletion = nil
+        animationName = ""
+        animationFrameCount = 0
     }
 
     // MARK: - 布局与触摸边界
@@ -192,17 +298,13 @@ final class CompanionView: UIView {
         // 这里按可用高度压一下猫的身高，保证气泡完整可见
         let maxHeight = max(14, bounds.height - 18)
         let height = min(preferredHeight, maxHeight)
-        let size = imageView.image?.size ?? CGSize(width: 216, height: 253)
-        let width = size.width > 0 ? height * size.width / size.height : height * 0.85
-        catSize = CGSize(width: width, height: height)
+        // 雪碧图每帧是 128×128 正方形，猫本体在画布内留了透明边距
+        catSize = CGSize(width: height, height: height)
         catContainer.bounds = CGRect(origin: .zero, size: catSize)
-        imageView.frame = catContainer.bounds
-        shadow.frame = CGRect(x: 3, y: height - 3, width: width - 6, height: 4)
-        leftEye.position = CGPoint(x: width * 0.27, y: height * 0.40)
-        rightEye.position = CGPoint(x: width * 0.58, y: height * 0.40)
-        bubble.frame = CGRect(x: -18, y: -16, width: width + 36, height: 16)
+        spriteLayer.frame = catContainer.bounds
+        bubble.frame = CGRect(x: -18, y: -16, width: catSize.width + 36, height: 16)
         clampPosition()
-        catContainer.center = CGPoint(x: x + width / 2, y: bounds.height - height / 2)
+        catContainer.center = CGPoint(x: x + catSize.width / 2, y: bounds.height - catSize.height / 2)
     }
 
     private func clampPosition() {
@@ -213,7 +315,7 @@ final class CompanionView: UIView {
     }
 
     /// 只拦截猫身体那一小块矩形；其余位置返回 nil，让事件透传给候选栏 / 工具栏。
-    override func hitTest(_ point: CGPoint, with: UIEvent?) -> UIView? {
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard enabled, !isHidden, isUserInteractionEnabled else { return nil }
         let body = catContainer.frame.insetBy(dx: -2, dy: -2)
         return body.contains(point) ? self : nil
@@ -246,74 +348,76 @@ final class CompanionView: UIView {
         guard abs(target - x) > 2 else { pauseBriefly(); return }
         state = .walking
         facing = target > x ? 1 : -1
-        imageView.transform = CGAffineTransform(scaleX: facing, y: 1)
-        setEyesHidden(true)
-        bubble.alpha = 0
-        startGait()
+        clearBubble()
+        play(facing > 0 ? "cat_walk_r" : "cat_walk_l", loops: true)
+        walkTargetX = target
         UIView.animate(withDuration: duration, delay: 0,
                        options: [.curveLinear, .beginFromCurrentState, .allowUserInteraction],
                        animations: { self.catContainer.center.x = target + self.catSize.width / 2 },
                        completion: { [weak self] finished in
-            guard let self, finished else { return }
+            guard let self, finished, self.state == .walking else { return }
+            self.walkTargetX = nil
             self.x = target
-            self.stopGait()
-            if self.state == .walking { self.state = .idle }
+            self.state = .idle
+            self.play("cat_idle", loops: true)
         })
     }
 
-    /// 步态只作用在 imageView 上，位移作用在 catContainer.center 上，二者互不打断。
-    private func startGait() {
-        imageView.layer.removeAllAnimations()
-        let base = CGAffineTransform(scaleX: facing, y: 1)
-        UIView.animate(withDuration: 0.12, delay: 0,
-                       options: [.repeat, .autoreverse, .allowUserInteraction],
-                       animations: {
-            self.imageView.transform = base.translatedBy(x: 0, y: -3).rotated(by: self.facing * 0.06)
-        })
-    }
-
-    private func stopGait() {
-        imageView.layer.removeAllAnimations()
-        imageView.transform = CGAffineTransform(scaleX: facing, y: 1)
-    }
-
-    /// 只清姿态动画，不动 catContainer.center 的位移
-    private func resetPose() {
-        catContainer.layer.removeAnimation(forKey: "transform")
-        catContainer.transform = .identity
+    /// 打断走动时把 x 对齐到动画当前的真实位置，避免下一次 layout 瞬移回起点。
+    private func freezeWalkPosition() {
+        guard walkTargetX != nil else { return }
+        if let presentation = catContainer.layer.presentation() {
+            x = presentation.position.x - catSize.width / 2
+        } else if let target = walkTargetX {
+            x = target
+        }
+        walkTargetX = nil
+        catContainer.layer.removeAllAnimations()
+        clampPosition()
+        if bounds.width > 0, bounds.height > 0 {
+            catContainer.center = CGPoint(x: x + catSize.width / 2,
+                                          y: bounds.height - catSize.height / 2)
+        }
     }
 
     private func pauseBriefly() {
         state = .idle
-        stopGait()
-        resetPose()
-        setEyesHidden(false)
-        UIView.animate(withDuration: 0.55, delay: 0,
-                       options: [.autoreverse, .allowUserInteraction],
-                       animations: { self.catContainer.transform = CGAffineTransform(scaleX: 1.03, y: 0.96) },
-                       completion: { [weak self] finished in
-            guard let self, finished else { return }
-            self.catContainer.transform = .identity
-            self.setEyesHidden(true)
-        })
+        play("cat_idle", loops: true)
     }
 
     private func nap() {
         state = .napping
-        stopGait()
-        resetPose()
-        setEyesHidden(false)
-        showBubble("z z", duration: 2.2)
-        UIView.animate(withDuration: 1.4, delay: 0,
-                       options: [.repeat, .autoreverse, .allowUserInteraction],
-                       animations: { self.catContainer.transform = CGAffineTransform(scaleX: 1.04, y: 0.94) })
+        clearBubble()
+        play("cat_settle", loops: false) { [weak self] in
+            guard let self, self.state == .napping else { return }
+            self.play("cat_sleep", loops: true)
+        }
+        napWakeWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.wakeFromNap() }
+        napWakeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + TimeInterval.random(in: 7...12), execute: work)
+    }
+
+    private func wakeFromNap(completion: (() -> Void)? = nil) {
+        guard state == .napping else { completion?(); return }
+        napWakeWork?.cancel()
+        napWakeWork = nil
+        state = .waking
+        play("cat_wake", loops: false) { [weak self] in
+            guard let self else { return }
+            if self.state == .waking {
+                self.state = .idle
+                self.play("cat_idle", loops: true)
+            }
+            completion?()
+        }
     }
 
     // MARK: - 触摸互动
 
     @objc private func handleTap() {
         onCompanionTap?()
-        react(bubbleText: "喵~", kind: .hop)
+        react(bubbleText: "喵~", kind: .happy)
     }
 
     @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
@@ -321,20 +425,14 @@ final class CompanionView: UIView {
         case .began:
             cancelReaction()
             state = .petted
-            stopGait()
-            facing = 1
-            imageView.transform = .identity
-            setEyesHidden(false)
             showBubble("♡ 呼噜~", duration: 0)
-            UIView.animate(withDuration: 0.45, delay: 0,
-                           options: [.repeat, .autoreverse, .allowUserInteraction],
-                           animations: { self.catContainer.transform = CGAffineTransform(rotationAngle: 0.07) })
+            // Purr 会原地转满一整圈：正面、侧面、背面各角度都看得到
+            play("cat_purr", loops: true)
         case .ended, .cancelled:
             guard state == .petted else { return }
-            resetPose()
-            setEyesHidden(true)
             clearBubble()
             state = .idle
+            play("cat_idle", loops: true)
         default:
             break
         }
@@ -344,20 +442,33 @@ final class CompanionView: UIView {
 
     func onKeyTap() {
         guard enabled, !isHidden else { return }
+        if state == .napping {
+            wakeFromNap()
+            return
+        }
+        if state == .waking { return }
         cancelReaction()
-        stopGait()
-        setEyesHidden(true)
         state = .walking
         let left = barInset + 46
         let right = max(left, bounds.width - barInset - (isComposing ? 84 : 48) - catSize.width)
         let target = min(max(x + facing * CGFloat.random(in: 10...18), left), right)
+        guard abs(target - x) > 1 else {
+            state = .idle
+            play("cat_idle", loops: true)
+            return
+        }
+        facing = target > x ? 1 : -1
+        play(facing > 0 ? "cat_walk_r" : "cat_walk_l", loops: true)
+        walkTargetX = target
         UIView.animate(withDuration: 0.22, delay: 0,
                        options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction],
                        animations: { self.catContainer.center.x = target + self.catSize.width / 2 },
                        completion: { [weak self] finished in
-            guard let self, finished else { return }
+            guard let self, finished, self.state == .walking else { return }
+            self.walkTargetX = nil
             self.x = target
-            if self.state == .walking { self.state = .idle }
+            self.state = .idle
+            self.play("cat_idle", loops: true)
         })
     }
 
@@ -371,40 +482,30 @@ final class CompanionView: UIView {
         react(bubbleText: "!", kind: .startled)
     }
 
-    private enum ReactionKind { case hop, startled }
-
     private func react(bubbleText: String, kind: ReactionKind) {
         cancelReaction()
         state = .reacting
-        stopGait()
-        resetPose()
-        setEyesHidden(true)
-        showBubble(bubbleText, duration: 0.9)
-        let duration: TimeInterval = kind == .hop ? 0.45 : 0.48
-        UIView.animate(withDuration: duration, delay: 0,
-                       options: [.curveEaseOut, .allowUserInteraction],
-                       animations: {
-            switch kind {
-            case .hop:
-                self.catContainer.transform = CGAffineTransform(translationX: 0, y: -10)
-                    .rotated(by: -0.14).scaledBy(x: 0.95, y: 1.08)
-            case .startled:
-                self.catContainer.transform = CGAffineTransform(translationX: -7, y: 1)
-                    .rotated(by: -0.24).scaledBy(x: 1.07, y: 0.93)
-            }
-        }, completion: { [weak self] _ in
-            guard let self else { return }
-            UIView.animate(withDuration: 0.2, delay: 0, options: [.allowUserInteraction],
-                           animations: { self.catContainer.transform = .identity },
-                           completion: { [weak self] _ in self?.state = .idle })
-        })
+        showBubble(bubbleText, duration: 1.1)
+        let sheet: String
+        switch kind {
+        case .happy: sheet = "cat_pet"      // 眯眼笑、歪头蹭、飘爱心
+        case .hop: sheet = "cat_startle"    // 炸毛小跳
+        case .startled: sheet = "cat_startle"
+        }
+        play(sheet, loops: false) { [weak self] in
+            guard let self, self.state == .reacting else { return }
+            self.state = .idle
+            self.play("cat_idle", loops: true)
+        }
     }
 
     private func cancelReaction() {
         reactionWork?.cancel()
         reactionWork = nil
+        napWakeWork?.cancel()
+        napWakeWork = nil
         clearBubble()
-        resetPose()
+        freezeWalkPosition()
         state = .idle
     }
 
@@ -421,11 +522,6 @@ final class CompanionView: UIView {
         let work = DispatchWorkItem(block: block)
         reactionWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-    }
-
-    private func setEyesHidden(_ hidden: Bool) {
-        leftEye.isHidden = hidden
-        rightEye.isHidden = hidden
     }
 
     private func showBubble(_ text: String, duration: TimeInterval) {
