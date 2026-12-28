@@ -12,24 +12,29 @@ import UIKit
 /// - 行为由低频 Timer 决策（走一段 / 停留 / 打盹），停顿或打盹结束自动回到待机帧。
 final class CompanionView: UIView {
     private enum State {
-        case idle, walking, napping, waking, petted, reacting
+        case idle, walking, turning, napping, waking, petted, reacting
     }
 
     private enum ReactionKind {
         case happy, hop, startled
     }
 
-    /// name -> (帧数, 播放帧率)
+    /// name -> (帧数, 播放帧率)。每帧 104×104（四周留透明边距防 contentsRect 采样串帧），
+    /// 由 displayLink 按时间戳推进帧号，帧率只决定观感，不影响卡顿节奏。
     private static let animations: [String: (frames: Int, fps: Double)] = [
-        "cat_idle": (24, 6),
-        "cat_walk_r": (10, 12),
-        "cat_walk_l": (10, 12),
-        "cat_settle": (14, 15),
-        "cat_sleep": (18, 5),
-        "cat_wake": (14, 15),
-        "cat_purr": (24, 10),
-        "cat_pet": (18, 12),
-        "cat_startle": (12, 20),
+        "cat_idle": (48, 12),
+        "cat_walk_r": (15, 18),
+        "cat_walk_l": (15, 18),
+        "cat_turn_r": (10, 20),
+        "cat_turn_l": (10, 20),
+        "cat_turn_r_front": (12, 22),
+        "cat_turn_l_front": (12, 22),
+        "cat_settle": (20, 21),
+        "cat_sleep": (36, 10),
+        "cat_wake": (20, 21),
+        "cat_purr": (48, 20),
+        "cat_pet": (24, 16),
+        "cat_startle": (16, 26),
     ]
 
     private let catContainer = UIView()
@@ -44,18 +49,20 @@ final class CompanionView: UIView {
     private var x: CGFloat = 90
     private var catSize = CGSize(width: 32, height: 32)
     private var barInset: CGFloat = 0
+    private var stripHeight: CGFloat = 18
     private var behaviorTimer: Timer?
     private var reactionWork: DispatchWorkItem?
     private var bubbleWork: DispatchWorkItem?
     private var napWakeWork: DispatchWorkItem?
 
-    // 逐帧动画状态
-    private var animationTimer: Timer?
+    // 逐帧动画状态（CADisplayLink 按时间戳推进，避免 Timer 抖动造成的跳帧/闪烁）
+    private var displayLink: CADisplayLink?
+    private var animationStartTime: CFTimeInterval = 0
     private var animationName = ""
     private var animationCompletion: (() -> Void)?
     private var animationFrame = 0
     private var animationFrameCount = 0
-    private var animationFPS: Double = 6
+    private var animationFPS: Double = 12
     private var animationLoops = true
 
     // 走动位移状态（用于打断时从 presentation layer 接管当前位置）
@@ -134,7 +141,8 @@ final class CompanionView: UIView {
     func setEnabled(_ on: Bool) {
         guard enabled != on else { return }
         enabled = on
-        isUserInteractionEnabled = on
+        // 组字态小猫只在编码栏里走，不拦截音节 chip / 候选栏的点按
+        isUserInteractionEnabled = on && !isComposing
         if on {
             start()
         } else {
@@ -151,6 +159,13 @@ final class CompanionView: UIView {
     func setComposing(_ composing: Bool) {
         guard isComposing != composing else { return }
         isComposing = composing
+        isUserInteractionEnabled = enabled && !composing
+        setNeedsLayout()
+    }
+
+    func setStripHeight(_ height: CGFloat) {
+        guard abs(stripHeight - height) > 0.1 else { return }
+        stripHeight = height
         setNeedsLayout()
     }
 
@@ -205,8 +220,7 @@ final class CompanionView: UIView {
         stopAnimation()
         spriteLayer.contents = nil
         if bounds.width > 0, bounds.height > 0 {
-            catContainer.center = CGPoint(x: x + catSize.width / 2,
-                                          y: bounds.height - catSize.height / 2)
+            catContainer.center = CGPoint(x: x + catSize.width / 2, y: catCenterY())
         }
         state = .idle
     }
@@ -214,41 +228,37 @@ final class CompanionView: UIView {
     // MARK: - 逐帧动画
 
     private func play(_ name: String, loops: Bool, completion: (() -> Void)? = nil) {
-        if name == animationName, animationTimer != nil, loops == animationLoops, completion == nil {
+        if name == animationName, displayLink != nil, loops == animationLoops, completion == nil {
             return
         }
         guard let info = Self.animations[name], let sheet = loadSheet(name)?.cgImage else {
+            stopAnimation()
             showFallbackFrame()
             return
         }
-        animationTimer?.invalidate()
-        animationTimer = nil
+        displayLink?.invalidate()
+        displayLink = nil
         animationName = name
         animationFrameCount = info.frames
         animationFPS = info.fps
         animationLoops = loops
         animationFrame = 0
         animationCompletion = completion
+        animationStartTime = CACurrentMediaTime()
         spriteLayer.contents = sheet
         showCurrentFrame()
-        scheduleAnimationTimer()
+        let link = CADisplayLink(target: self, selector: #selector(animationTick(_:)))
+        if #available(iOS 15.0, *) {
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 60, preferred: 60)
+        }
+        link.add(to: .main, forMode: .common)
+        displayLink = link
     }
 
     private func showFallbackFrame() {
         guard let image = loadFallbackImage()?.cgImage else { return }
         spriteLayer.contentsRect = CGRect(x: 0, y: 0, width: 1, height: 1)
         spriteLayer.contents = image
-    }
-
-    private func scheduleAnimationTimer() {
-        guard animationFrameCount > 1, animationFPS > 0 else { return }
-        let interval = 1.0 / animationFPS
-        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
-            self?.advanceFrame()
-        }
-        timer.tolerance = interval * 0.15
-        RunLoop.main.add(timer, forMode: .common)
-        animationTimer = timer
     }
 
     private func showCurrentFrame() {
@@ -260,30 +270,44 @@ final class CompanionView: UIView {
         CATransaction.commit()
     }
 
-    private func advanceFrame() {
-        guard animationFrameCount > 1 else { return }
-        let next = animationFrame + 1
-        if next < animationFrameCount {
-            animationFrame = next
-            showCurrentFrame()
+    @objc private func animationTick(_ link: CADisplayLink) {
+        guard animationFrameCount > 1, animationFPS > 0 else { return }
+        let now = link.timestamp
+        var elapsed = now - animationStartTime
+        if elapsed < 0 { elapsed = 0 }
+        let raw = Int(floor(elapsed * animationFPS + 0.0001))
+        if raw < animationFrameCount {
+            if raw != animationFrame {
+                animationFrame = raw
+                showCurrentFrame()
+            }
             return
         }
         if animationLoops {
-            animationFrame = 0
-            showCurrentFrame()
+            // 用累计时间取模保持相位连续，不在每轮重设起点，避免循环处轻微顿挫
+            let cycle = Double(animationFrameCount) / animationFPS
+            let cycles = floor(elapsed / cycle)
+            animationStartTime += cycles * cycle
+            let phase = max(0, now - animationStartTime)
+            let wrapped = Int(floor(phase * animationFPS + 0.0001)) % animationFrameCount
+            if wrapped != animationFrame {
+                animationFrame = max(0, wrapped)
+                showCurrentFrame()
+            }
             return
         }
         animationFrame = animationFrameCount - 1
-        animationTimer?.invalidate()
-        animationTimer = nil
+        showCurrentFrame()
+        displayLink?.invalidate()
+        displayLink = nil
         let done = animationCompletion
         animationCompletion = nil
         done?()
     }
 
     private func stopAnimation() {
-        animationTimer?.invalidate()
-        animationTimer = nil
+        displayLink?.invalidate()
+        displayLink = nil
         animationCompletion = nil
         animationName = ""
         animationFrameCount = 0
@@ -293,24 +317,44 @@ final class CompanionView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let preferredHeight: CGFloat = isComposing ? 29 : 32
-        // 气泡画在猫顶上方 16pt：横屏顶部条只有 40pt 高，32pt 的猫会把气泡顶出视图被裁剪，
-        // 这里按可用高度压一下猫的身高，保证气泡完整可见
-        let maxHeight = max(14, bounds.height - 18)
-        let height = min(preferredHeight, maxHeight)
-        // 雪碧图每帧是 128×128 正方形，猫本体在画布内留了透明边距
+        let height: CGFloat
+        let centerY: CGFloat
+        if isComposing {
+            // 组字态：小猫缩小后待在顶部编码栏（音节条）里，不占候选行、不遮候选词
+            height = max(16, min(stripHeight + 4, 24))
+            centerY = stripHeight / 2
+            bubble.frame = CGRect(x: -18, y: height + 1, width: height + 36, height: 16)
+        } else {
+            // 空闲态：32pt 走道；气泡画在猫顶上方 16pt，横屏顶部条只有 40pt 高，按可用高度压一下
+            let maxHeight = max(14, bounds.height - 18)
+            height = min(32, maxHeight)
+            centerY = bounds.height - height / 2
+            bubble.frame = CGRect(x: -18, y: -16, width: height + 36, height: 16)
+        }
+        // 雪碧图每帧是 104×104 正方形，猫本体在画布内留了透明边距
         catSize = CGSize(width: height, height: height)
         catContainer.bounds = CGRect(origin: .zero, size: catSize)
         spriteLayer.frame = catContainer.bounds
-        bubble.frame = CGRect(x: -18, y: -16, width: catSize.width + 36, height: 16)
         clampPosition()
-        catContainer.center = CGPoint(x: x + catSize.width / 2, y: bounds.height - catSize.height / 2)
+        catContainer.center = CGPoint(x: x + catSize.width / 2, y: centerY)
+    }
+
+    /// 可走动区间：空闲时避让左右工具按钮；组字态沿编码栏整条走
+    private func walkLimits() -> (left: CGFloat, right: CGFloat) {
+        let leftInset: CGFloat = isComposing ? 8 : 46
+        let rightReserve: CGFloat = isComposing ? 8 : 48
+        let left = barInset + leftInset
+        let right = max(left, bounds.width - barInset - rightReserve - catSize.width)
+        return (left, right)
+    }
+
+    private func catCenterY() -> CGFloat {
+        if isComposing { return stripHeight / 2 }
+        return bounds.height - catSize.height / 2
     }
 
     private func clampPosition() {
-        let left = barInset + 46
-        let rightReserve: CGFloat = isComposing ? 84 : 48  // 组字态额外避让右侧展开键
-        let right = max(left, bounds.width - barInset - rightReserve - catSize.width)
+        let (left, right) = walkLimits()
         x = min(max(x, left), right)
     }
 
@@ -336,10 +380,9 @@ final class CompanionView: UIView {
     }
 
     private func walkRandom() {
-        let left = barInset + 46
-        let right = max(left, bounds.width - barInset - (isComposing ? 84 : 48) - catSize.width)
+        let (left, right) = walkLimits()
         let dir: CGFloat = Bool.random() ? 1 : -1
-        let distance = CGFloat.random(in: 45...115)
+        let distance = CGFloat.random(in: isComposing ? 28...72 : 45...115)
         let target = min(max(x + dir * distance, left), right)
         walk(to: target, duration: TimeInterval.random(in: 0.9...1.9))
     }
@@ -349,7 +392,13 @@ final class CompanionView: UIView {
         state = .walking
         facing = target > x ? 1 : -1
         clearBubble()
-        play(facing > 0 ? "cat_walk_r" : "cat_walk_l", loops: true)
+        // 从正面待机平滑转身到 3/4 侧面步态，再切循环步态；末尾转身回正面待机
+        let turnIn = facing > 0 ? "cat_turn_r" : "cat_turn_l"
+        let walkSheet = facing > 0 ? "cat_walk_r" : "cat_walk_l"
+        play(turnIn, loops: false) { [weak self] in
+            guard let self, self.state == .walking else { return }
+            self.play(walkSheet, loops: true)
+        }
         walkTargetX = target
         UIView.animate(withDuration: duration, delay: 0,
                        options: [.curveLinear, .beginFromCurrentState, .allowUserInteraction],
@@ -358,8 +407,13 @@ final class CompanionView: UIView {
             guard let self, finished, self.state == .walking else { return }
             self.walkTargetX = nil
             self.x = target
-            self.state = .idle
-            self.play("cat_idle", loops: true)
+            self.state = .turning
+            let turnOut = self.facing > 0 ? "cat_turn_r_front" : "cat_turn_l_front"
+            self.play(turnOut, loops: false) { [weak self] in
+                guard let self, self.state == .turning else { return }
+                self.state = .idle
+                self.play("cat_idle", loops: true)
+            }
         })
     }
 
@@ -375,8 +429,7 @@ final class CompanionView: UIView {
         catContainer.layer.removeAllAnimations()
         clampPosition()
         if bounds.width > 0, bounds.height > 0 {
-            catContainer.center = CGPoint(x: x + catSize.width / 2,
-                                          y: bounds.height - catSize.height / 2)
+            catContainer.center = CGPoint(x: x + catSize.width / 2, y: catCenterY())
         }
     }
 
@@ -449,26 +502,33 @@ final class CompanionView: UIView {
         if state == .waking { return }
         cancelReaction()
         state = .walking
-        let left = barInset + 46
-        let right = max(left, bounds.width - barInset - (isComposing ? 84 : 48) - catSize.width)
-        let target = min(max(x + facing * CGFloat.random(in: 10...18), left), right)
-        guard abs(target - x) > 1 else {
+        let (left, right) = walkLimits()
+        var dir = facing
+        if dir > 0 && x >= right - 0.5 { dir = -1 }
+        else if dir < 0 && x <= left + 0.5 { dir = 1 }
+        facing = dir
+        let target = min(max(x + dir * CGFloat.random(in: 10...18), left), right)
+        guard abs(target - x) > 0.5 else {
             state = .idle
             play("cat_idle", loops: true)
             return
         }
-        facing = target > x ? 1 : -1
         play(facing > 0 ? "cat_walk_r" : "cat_walk_l", loops: true)
         walkTargetX = target
-        UIView.animate(withDuration: 0.22, delay: 0,
+        UIView.animate(withDuration: 0.24, delay: 0,
                        options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction],
                        animations: { self.catContainer.center.x = target + self.catSize.width / 2 },
                        completion: { [weak self] finished in
             guard let self, finished, self.state == .walking else { return }
             self.walkTargetX = nil
             self.x = target
-            self.state = .idle
-            self.play("cat_idle", loops: true)
+            self.state = .turning
+            let turnOut = self.facing > 0 ? "cat_turn_r_front" : "cat_turn_l_front"
+            self.play(turnOut, loops: false) { [weak self] in
+                guard let self, self.state == .turning else { return }
+                self.state = .idle
+                self.play("cat_idle", loops: true)
+            }
         })
     }
 

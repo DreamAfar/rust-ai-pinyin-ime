@@ -136,6 +136,14 @@ targets:
         buildPhase: resources
       - path: Resources/Companion/cat_walk_r.png
         buildPhase: resources
+      - path: Resources/Companion/cat_turn_l.png
+        buildPhase: resources
+      - path: Resources/Companion/cat_turn_r.png
+        buildPhase: resources
+      - path: Resources/Companion/cat_turn_l_front.png
+        buildPhase: resources
+      - path: Resources/Companion/cat_turn_r_front.png
+        buildPhase: resources
       - path: Resources/Companion/cat_settle.png
         buildPhase: resources
       - path: Resources/Companion/cat_sleep.png

@@ -114,10 +114,13 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         // 首次创建时 CompanionView 的 visible 还是 false，必须立刻按当前界面状态同步一次，
         // 否则要等到下一次 updateVisibility()（比如第一次组字）才会显示
         view.setVisible(companionShouldBeVisible)
+        view.setStripHeight(currentStripHeight)
+        insertSubview(view, belowSubview: preview)
+        setNeedsLayout()
     }
 
-    /// 小猫只在空闲工具栏的走道里出现：组字态的候选行、任何盖住顶栏的面板、语音态、
-    /// 展开九宫格与扇形状态胶囊都让它退场（组字态猫会压住候选词并抢占候选点选）
+    /// 小猫在空闲时走空闲工具栏，组字时走顶部编码栏（音节条）；任何盖住顶栏的面板、
+    /// 语音态、展开九宫格与扇形状态胶囊都让它退场
     private var companionShouldBeVisible: Bool {
         if showsSyncConfig || isLetterSwipeConfigMode { return false }
         let showGrid = isComposing && isGridExpanded && !unfoldedNineKey
@@ -133,7 +136,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             && !showSettings && !showGrid && !showSymbols && !showEditor && !showUserWordEditor
         let showUserWords = toolPanel == .userWords && !isComposing && !showVoice
             && !showSettings && !showGrid && !showSymbols && !showUserWordEditor
-        return !isComposing && !unfoldedNineKey && !showVoice && !showSettings && !showSymbols
+        return !unfoldedNineKey && !showVoice && !showSettings && !showSymbols
             && !showGrid && !showT9Panel && !showClipboard && !showPhrase && !showUserWords
             && !showEditor && !showUserWordEditor && arcFanStatusContent == nil
     }
@@ -690,6 +693,10 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         toolbar.horizontalInset = barInset
         companionIfLoaded?.frame = toolbar.frame
         companionIfLoaded?.horizontalInset = barInset
+        companionIfLoaded?.setStripHeight(stripHeight)
+        // 组字时懒加载出来的音节条 / 候选栏会排在 preview 下方、小猫上方；每次布局把小猫
+        // 重新插回 preview 前，保证编码栏里的小猫不被后创建的视图盖住
+        if let companion = companionIfLoaded { insertSubview(companion, belowSubview: preview) }
         stripIfLoaded?.horizontalInset = barInset
         barIfLoaded?.horizontalInset = barInset
         novaBarIfLoaded?.horizontalInset = barInset
