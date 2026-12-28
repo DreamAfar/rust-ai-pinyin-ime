@@ -80,33 +80,12 @@ final class InlineAlternativesTests: XCTestCase {
         XCTAssertFalse(NovaChipMetrics.showsInlineAlternatives(textLength: 1, blockCount: 1, poolCount: 0))
     }
 
-    // MARK: 整段输入同时是英文词时的候选表备选池（小鹤 ios → iOS + 戳死/戳伤/啜菽）
-
-    func testNovaInlinePoolFillsChineseForWholeInputEnglish() {
-        let ios = [candidate("iOS"), candidate("戳死"), candidate("戳伤"), candidate("啜菽")]
-        XCTAssertTrue(NovaInlinePool.hasWholeInputAsciiCandidate(rawInput: "ios", candidates: ios))
-        // 英文是首选时，备选是候选表里的中文读法（顺序照引擎）
-        XCTAssertEqual(NovaInlinePool.candidates(ios).map(\.text), ["戳死", "戳伤", "啜菽"])
-        XCTAssertEqual(NovaInlinePool.candidates(ios).map(\.index), [1, 2, 3])
-
-        // 中文词频更高、英文落到备选：英文自动出现在备选第一位，不需要额外搬运
-        let chineseTop = [candidate("戳死"), candidate("iOS"), candidate("戳伤")]
-        XCTAssertTrue(NovaInlinePool.hasWholeInputAsciiCandidate(rawInput: "ios", candidates: chineseTop))
-        XCTAssertEqual(NovaInlinePool.candidates(chineseTop).map(\.text), ["iOS", "戳伤"])
-
-        // 纯英文多候选：与 PC 候选表一致，全显示
-        let rust = [candidate("Rust"), candidate("rustic"), candidate("rusty"), candidate("rust")]
-        XCTAssertTrue(NovaInlinePool.hasWholeInputAsciiCandidate(rawInput: "rust", candidates: rust))
-        XCTAssertEqual(NovaInlinePool.candidates(rust).map(\.text), ["rustic", "rusty", "rust"])
-
-        // 与整段输入无关的编码不受影响（保持原有词块备选口径）
-        XCTAssertFalse(NovaInlinePool.hasWholeInputAsciiCandidate(rawInput: "nihao", candidates: ios))
-        XCTAssertFalse(NovaInlinePool.hasWholeInputAsciiCandidate(rawInput: nil, candidates: ios))
-        XCTAssertEqual(NovaInlinePool.candidates([]).count, 0)
-        // 与首选同文的重复候选不再进备选
-        XCTAssertEqual(NovaInlinePool.candidates([candidate("iOS"), candidate("iOS"), candidate("戳死")]).map(\.text),
-                       ["戳死"])
-    }
+    // MARK: 整段输入同时是英文词时的备选池（小鹤 ios → iOS + 戳死/戳伤/啜菽）
+    //
+    // 这段逻辑已下沉到引擎（`ime-session::append_whole_input_ascii_alts`）：
+    // 引擎把候选表里其余的整串英文候选补进焦点备选池，宿主只按「内联数量」截断。
+    // 对应的回归测试在 `crates/ime-session/src/lib.rs`
+    // （`whole_input_manual_english_yields_to_common_chinese` 等）。
 
     func testNovaInlineAlternativeLimitByTextLength() {
         // 默认首选 + 备选合计 8 / 7 / 5 / 4 个 → 备选上限 7 / 6 / 4 / 3 个

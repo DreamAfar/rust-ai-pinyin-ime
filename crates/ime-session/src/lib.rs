@@ -194,6 +194,31 @@ impl LocalModelMode {
     }
 }
 
+/// 整串输入同时能解成中文、又能命中英文词（用户手动词条 / 内置英文词）时的排序策略。
+///
+/// 只影响「整串输入就是一个英文词」这一种形态，不参与长句混输；英文候选永远留在候选表里
+/// （通常退到次选、进备选池），不会消失。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WholeInputEnglishPolicy {
+    /// 智能（默认）：左侧上文是汉字或空 → 中文在前；上文是 ASCII 字母/数字 → 英文在前
+    #[default]
+    Smart,
+    /// 一律中文在前，英文退到次选
+    ChineseFirst,
+    /// 一律英文在前（旧行为）
+    EnglishFirst,
+}
+
+impl WholeInputEnglishPolicy {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Smart => "智能（跟上下文）",
+            Self::ChineseFirst => "中文优先",
+            Self::EnglishFirst => "英文优先",
+        }
+    }
+}
+
 /// 输入法全局持久化设置（保存于 `%LOCALAPPDATA%\RustAiPinyinIME\ime_config.json`）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImePersistentConfig {
@@ -227,6 +252,9 @@ pub struct ImePersistentConfig {
     /// 选中文本时输入符号包裹选区）。默认开启，仅 Windows 设置页持久化。
     #[serde(default = "default_true")]
     pub paired_symbols: bool,
+    /// 整串输入既能出中文、又能出英文时的排序策略（默认智能：跟上下文，无上文时中文在前）
+    #[serde(default)]
+    pub whole_input_english_policy: WholeInputEnglishPolicy,
 }
 
 fn default_true() -> bool {
@@ -598,6 +626,83 @@ fn top_is_whole_input_english_word(input: &str, top: &str) -> bool {
         && !text.is_empty()
         && text.chars().all(|ch| ch.is_ascii_alphanumeric())
         && text.eq_ignore_ascii_case(code)
+}
+
+/// 整串输入同时能出中文、又能出英文时，英文候选是不是「个人词库的手动词条」。
+///
+/// 手动词条在晶格里是全场最便宜的英文边（`MANUAL_ENGLISH_EDGE_COST = 1.0`），所以它必然
+/// 压过同码中文（打 `pc` 首选 `PC`、`跑` 退到第 2）。内置英文词（`iOS`/`API`/`Rust`）不走
+/// 这条裁决——用户已确认「打 ios 就该首选 iOS」。
+fn is_manual_english_candidate(c: &Candidate) -> bool {
+    c.text.is_ascii()
+        && c.text.chars().any(|ch| ch.is_ascii_alphabetic())
+        && c.tag.starts_with("[记忆")
+}
+
+/// 左侧上文是否更像英文：最后一个非空白字符是 ASCII 字母/数字。
+fn context_prefers_english(context: &str) -> bool {
+    context
+        .chars()
+        .rev()
+        .find(|ch| !ch.is_whitespace())
+        .is_some_and(|ch| ch.is_ascii_alphanumeric())
+}
+
+/// 整串英文词 vs 同码中文的排序决策（策略见 [`WholeInputEnglishPolicy`]）。
+///
+/// 三条同时成立才动手：
+/// 1. 首位是「整串手动词条英文」——用户自己加的 `PC`/`MB`（`[记忆·N次]`），
+///    内置英文词（`iOS`/`API`/`Rust`）带的是 `[英文]` 标签，不进来；
+/// 2. `chinese_reading` 为真：这串编码本身有中文解读（规则解码首选就是整串中文，
+///    `pc` → 跑、`mb` → 民）。`api` 这种规则首选是内置英文词的编码它为假，所以完全不动；
+/// 3. 首位不是上文纠正记忆（`[记忆·上文]`：用户在这个上文末尾明确改选过这个英文词）。
+///
+/// 只在候选表内部换位（最佳中文提到首位、英文就地退到次选），不丢候选、不改文本：
+/// 英文仍留在表里并进备选池（见 [`Self::append_whole_input_ascii_alts`]），
+/// 用户改选一次后靠上文记忆固定下来。
+/// 返回 `true` 表示发生了重排（供测试断言）。
+fn reorder_whole_input_english(
+    candidates: &mut Vec<Candidate>,
+    input_len: usize,
+    chinese_reading: bool,
+    context: &str,
+    policy: WholeInputEnglishPolicy,
+) -> bool {
+    if policy == WholeInputEnglishPolicy::EnglishFirst || !chinese_reading || candidates.len() < 2 {
+        return false;
+    }
+    let Some(top) = candidates.first() else {
+        return false;
+    };
+    if top.consumed_len != input_len
+        || !is_manual_english_candidate(top)
+        || top.tag == "[记忆·上文]"
+    {
+        return false;
+    }
+    let chinese_first = match policy {
+        WholeInputEnglishPolicy::ChineseFirst => true,
+        WholeInputEnglishPolicy::Smart => !context_prefers_english(context),
+        WholeInputEnglishPolicy::EnglishFirst => false,
+    };
+    if !chinese_first {
+        return false;
+    }
+    let zh = candidates
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, c)| {
+            c.consumed_len == input_len && c.text.chars().any(|ch| (ch as u32) >= 0x2E80)
+        })
+        .min_by(|a, b| a.1.l1_cost.total_cmp(&b.1.l1_cost))
+        .map(|(i, _)| i);
+    let Some(idx) = zh else {
+        return false;
+    };
+    let rival = candidates.remove(idx);
+    candidates.insert(0, rival);
+    true
 }
 
 /// 查词库里「文本 + 全拼音节键」对应条目的原始词频权重（未经长度折扣）。
@@ -1390,6 +1495,8 @@ pub struct KeySession {
     /// 候选栏显示模式（由持久化配置同步）。整句模式下光标移到句中音节时保留整句候选与
     /// 词块，只按星语规则切换焦点块并展开该块的备选，而不是把候选列表换成局部音节候选。
     pub candidate_mode: CandidateMode,
+    /// 整串输入既能出中文、又能出英文时的排序策略（由持久化配置同步）。
+    pub whole_input_english_policy: WholeInputEnglishPolicy,
     pub english_passthrough_mode: bool,
     pub input_buffer: String,
     /// 当前拼音光标在 `input_buffer` 中的字节位置 (`0..=input_buffer.len()`)
@@ -1490,6 +1597,7 @@ impl KeySession {
             nova_notify: None,
             local_model_mode: LocalModelMode::Off,
             candidate_mode: CandidateMode::Traditional,
+            whole_input_english_policy: WholeInputEnglishPolicy::default(),
             english_passthrough_mode: false,
             input_buffer: String::new(),
             cursor_pos: 0,
@@ -3790,7 +3898,7 @@ impl KeySession {
             .unwrap_or(&self.committed_history);
         let is_t9 = self.is_t9_composing();
         let lexicon = &self.core.lexicon;
-        let l1 = if is_t9 {
+        let mut l1 = if is_t9 {
             self.core.decode_t9_with_pins_and_anchors(
                 &self.input_buffer,
                 self.active_scene,
@@ -3807,6 +3915,18 @@ impl KeySession {
                 &self.pinned_segments,
             )
         };
+        // 整串英文词 vs 同码中文的排序裁决（两端共用：PC 与 iOS 都走 KeySession）。
+        // 手动词条（用户自己加的 `PC`/`MB`）不再无条件压过常用中文：默认中文在前、英文退到次选
+        // 并保留在候选表里；智能模式按左侧上文语言决定（汉字/空 → 中文，ASCII → 英文）。
+        // 内置英文词（`iOS`/`API`/`Rust`）不参与，行为不变。
+        // 规则解码首选是否为「整串中文」：决定后面「手动词条英文 vs 同码中文」的裁决方向。
+        // 内置英文词（`iOS`/`API`/`Rust`）由词库直接解出、规则首选本身就是英文，这里为 false，
+        // 于是它们完全不参与裁决；只有这串编码确实有中文解读（`pc` → 跑、`mb` → 民）时才让中文优先。
+        // 真正的裁决在 AI 重排之后做（手动词条是那一步才被提到首位的，见下方 4.x 调用）。
+        let decode_top_is_chinese = l1.candidates.first().is_some_and(|c| {
+            c.consumed_len == self.input_buffer.len()
+                && c.text.chars().any(|ch| (ch as u32) >= 0x2E80)
+        });
         // Nova 整句生成需要的逐音节信息直接取自规则首选：双拼下 `code_key` 是按键、`pinyin` 是全拼。
         // 只在整句刚好覆盖全部输入、且每个音节都有全拼信息时才生成，避免半音节/英文混输被误约束。
         // 用户锁定词块后**仍然要走 Nova**：锁词前禁用整句生成虽能避免模型把用户改选的字
@@ -4220,6 +4340,20 @@ impl KeySession {
                     l2.candidates.insert(0, item);
                 }
             }
+        }
+        // 整串英文词 vs 同码中文的最终裁决（两端共用：PC 与 iOS 都走 KeySession）。
+        // 必须放在 AI 重排之后：用户手动词条（`PC`/`MB`）是那一步才被提到首位的，
+        // 在解码结果上裁决根本看不到它（解码表里只有「跑」「民」这些中文和内置英文词）。
+        // 规则解码首选是中文 → 中文前置、英文退到次选并留在候选表/备选池里；
+        // 内置英文词（`iOS`/`API`）不参与；用户在上文里明确改选过的词（`[记忆·上文]`）不推翻。
+        if self.pinned_segments.is_empty() {
+            reorder_whole_input_english(
+                &mut l2.candidates,
+                self.input_buffer.len(),
+                decode_top_is_chinese,
+                context,
+                self.whole_input_english_policy,
+            );
         }
         if let Some(first) = l2.candidates.first() {
             self.last_full_sentence = first.text.clone();
@@ -4775,10 +4909,80 @@ impl KeySession {
         if self.emoji_candidates_enabled && self.pinned_segments.is_empty() {
             emoji::insert_emoji_candidates(&mut self.current_candidates, self.input_buffer.len());
         }
+        // 整串输入就是一个英文词时（`ios` → `iOS`、`pc` → `PC`），把候选表里其余的整串英文
+        // 候选补进星语备选池：英文词块天生没有模型备选，不补的话 PC 星语面板的备选列和 iOS
+        // 内联备选都是空的（「iOS 有英文备选、PC 没有」就是这么来的）。补在池里而不是直接写块
+        // 的 `alternatives`，是因为 `build_view_model` 会用池覆盖焦点/总览块的备选。
+        self.append_whole_input_ascii_alts();
         // 打字时间线诊断：候选就绪（区分按键触发的规则候选 / Nova 异步修正）。
         if let Some(top) = self.current_candidates.first() {
             typing_log::candidates_ready(&top.text);
         }
+    }
+
+    /// 整串输入就是一个英文词时，把候选表里其余的整串英文候选放进星语备选池的**最前面**。
+    ///
+    /// 命中条件：当前候选表存在「文本 == 整串输入且全 ASCII」的候选（`ios`、`pc`、`rust`）。
+    /// 命中后把同样覆盖整串的其它英文候选（`rust` 的 `rustic`/`rusty`/`rust`、手动词条 `PC`）
+    /// 按候选表顺序插到池首，跳过同文与重复；中文候选（同音字/词库备选）原顺序跟在后面。
+    ///
+    /// 插到池首而不是池尾：这些英文候选是「整串编码的另一种读法」，优先级高于碰巧同码的
+    /// 单字同音字。`pc` 被裁决成中文优先后，池尾排队的话宿主按设置只显示前 7 个备选，
+    /// `PC` 永远不会出现（用户加的词等于白加）。
+    /// 只在整句（星语）模式做——传统候选模式直接显示候选表。
+    fn append_whole_input_ascii_alts(&mut self) {
+        if self.candidate_mode != CandidateMode::Sentence {
+            return;
+        }
+        let code = self.input_buffer.trim_matches('\'').to_string();
+        if code.is_empty() || !code.chars().all(|ch| ch.is_ascii_alphanumeric()) {
+            return;
+        }
+        let total = self.input_buffer.len();
+        let has_whole = self.current_candidates.iter().any(|c| {
+            c.consumed_len == total && c.text.is_ascii() && c.text.eq_ignore_ascii_case(&code)
+        });
+        if !has_whole {
+            return;
+        }
+        let mut head: Vec<CandidateBlockAlternative> = Vec::new();
+        let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // 只跳过「首选本身」（`ios` 的 `iOS`）：与首选同文的候选不该在备选里重复一遍。
+        // 不能改成「跳过与键入编码同文」——中文优先时首选是「跑」，而被裁决让位的
+        // 手动词条 `PC` 恰恰与编码同文，那样它永远进不了备选（用户加的词等于白加）。
+        if let Some(top) = self.current_candidates.first() {
+            used.insert(top.text.clone());
+        }
+        for c in &self.current_candidates {
+            if c.consumed_len != total
+                || !c.text.is_ascii()
+                || !c.text.chars().any(|ch| ch.is_ascii_alphabetic())
+            {
+                continue;
+            }
+            if used.insert(c.text.clone()) {
+                head.push(CandidateBlockAlternative {
+                    text: c.text.clone(),
+                    confidence: 0.0,
+                    from: Some(0),
+                });
+            }
+        }
+        if head.is_empty() {
+            return;
+        }
+        // 池里可能已经有这些英文候选（词库备选阶段也会收手动词条），顺序却排在同音字后面：
+        // 重排整个池，把整串英文候选提到最前面，其余项保持原顺序跟在后面。
+        let mut tail: Vec<CandidateBlockAlternative> = Vec::new();
+        for alt in std::mem::take(&mut self.nova_focus_alts) {
+            if alt.text.is_empty() || !used.insert(alt.text.clone()) {
+                continue;
+            }
+            tail.push(alt);
+        }
+        head.append(&mut tail);
+        head.truncate(NOVA_ALT_POOL_MAX);
+        self.nova_focus_alts = head;
     }
 
     /// 把「只覆盖了前几个音节的单字」收成连续的一块，多出来的挪到候选表末尾。
@@ -4894,6 +5098,7 @@ impl KeySession {
         cfg.normalize_model_mode();
         self.local_model_mode = cfg.local_model_mode;
         self.candidate_mode = cfg.candidate_mode;
+        self.whole_input_english_policy = cfg.whole_input_english_policy;
         if cfg.local_model_mode != LocalModelMode::NovaGpt2 {
             // 切到 Qwen / 关闭时，彻底卸载 Nova 调度器，避免旧后台结果与缓存继续改候选。
             if let Some(nova) = self.nova.take() {
@@ -9585,6 +9790,118 @@ mod tests {
         assert!(!top_is_whole_input_english_word("ios", "iosx"));
         assert!(!top_is_whole_input_english_word("nihao", "你好"));
         assert!(!top_is_whole_input_english_word("", "iOS"));
+    }
+
+    /// 整串英文词 vs 同码中文的裁决：用户手动词条不再无条件首选。
+    fn ranked(text: &str, tag: &str, cost: f32, consumed: usize) -> Candidate {
+        let mut c = cand(text, tag);
+        c.l1_cost = cost;
+        c.consumed_len = consumed;
+        c
+    }
+
+    #[test]
+    fn whole_input_manual_english_yields_to_common_chinese() {
+        // `pc` 小鹤 = `pao`：手动词条 PC 在 AI 重排阶段被提到首位，而规则解码首选是中文「跑」。
+        let mut cands = vec![
+            ranked("PC", "[记忆·2次]", 1.0, 2),
+            ranked("跑", "[词库]", 11.02, 2),
+            ranked("炮", "[词库]", 12.49, 2),
+        ];
+        // 无上文（行首）：中文优先，英文退到次选但仍在候选表里
+        assert!(reorder_whole_input_english(
+            &mut cands,
+            2,
+            true,
+            "",
+            WholeInputEnglishPolicy::Smart
+        ));
+        assert_eq!(cands[0].text, "跑");
+        assert_eq!(cands[1].text, "PC");
+        assert_eq!(cands.len(), 3, "英文候选不能被丢弃，只是换位");
+    }
+
+    #[test]
+    fn whole_input_manual_english_wins_after_english_context() {
+        let mut cands = vec![
+            ranked("PC", "[记忆·2次]", 1.0, 2),
+            ranked("跑", "[词库]", 11.02, 2),
+        ];
+        // 上文最后一个非空白字符是 ASCII 字母：判为英文场景，保持英文首选
+        assert!(!reorder_whole_input_english(
+            &mut cands,
+            2,
+            true,
+            "install on my ",
+            WholeInputEnglishPolicy::Smart
+        ));
+        assert_eq!(cands[0].text, "PC");
+        // 显式「中文优先」时不看上下文，一律中文在前
+        assert!(reorder_whole_input_english(
+            &mut cands,
+            2,
+            true,
+            "install on my ",
+            WholeInputEnglishPolicy::ChineseFirst
+        ));
+        assert_eq!(cands[0].text, "跑");
+        // 「英文优先」保持旧行为
+        assert!(!reorder_whole_input_english(
+            &mut cands,
+            2,
+            true,
+            "",
+            WholeInputEnglishPolicy::EnglishFirst
+        ));
+        assert_eq!(cands[0].text, "跑");
+    }
+
+    #[test]
+    fn whole_input_policy_skips_builtin_english_and_rare_chinese() {
+        // 内置英文词（iOS/API/Rust）不参与裁决：规则解码首选就是它，`chinese_reading` 为假
+        let mut builtin = vec![
+            ranked("iOS", "[英文]", 1.0, 3),
+            ranked("戳死", "[词库]", 6.2, 3),
+        ];
+        assert!(!reorder_whole_input_english(
+            &mut builtin,
+            3,
+            false,
+            "",
+            WholeInputEnglishPolicy::Smart
+        ));
+        assert_eq!(builtin[0].text, "iOS");
+        // 这串编码没有常用中文解读（规则首选是英文，`api` 的「阿批」只是冷僻同音），
+        // 手动词条英文仍保持首选
+        let mut rare = vec![
+            ranked("API", "[记忆·1次]", 1.0, 3),
+            ranked("阿批", "[词库]", 12.76, 3),
+        ];
+        assert!(!reorder_whole_input_english(
+            &mut rare,
+            3,
+            false,
+            "",
+            WholeInputEnglishPolicy::Smart
+        ));
+        assert_eq!(rare[0].text, "API");
+    }
+
+    /// 用户在某个上文下明确改选过这个英文词（`[记忆·上文]`）时，中文不再把它顶下去。
+    #[test]
+    fn whole_input_context_memory_keeps_manual_english_on_top() {
+        let mut cands = vec![
+            ranked("PC", "[记忆·上文]", 1.0, 2),
+            ranked("跑", "[词库]", 11.02, 2),
+        ];
+        assert!(!reorder_whole_input_english(
+            &mut cands,
+            2,
+            true,
+            "我在用",
+            WholeInputEnglishPolicy::ChineseFirst
+        ));
+        assert_eq!(cands[0].text, "PC");
     }
 
     /// 双拼旧词库记录是按原始按键写入的（如 `hzxr -> 候选`），

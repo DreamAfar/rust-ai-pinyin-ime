@@ -50,9 +50,9 @@ enum NovaChipMetrics {
     }
 
     /// 星语整句模式下短词内联备选的显示条件：整句只有一个词块、1-4 字、该词长合计数量 > 1、池里至少 1 项即内联。
-    /// 池子是调用方算好的（词块自带备选，或整段输入是英文词时的候选表，见 `NovaInlinePool`），
-    /// 不要在这里再读 `block.alternatives`：`ios` → `iOS` 那个英文块自带的备选是空的，
-    /// 中文读法只在候选表里，按旧口径会直接不内联、屏幕上只剩英文。
+    /// 池子是引擎算好的（`ime-session` 的焦点备选池：模型备选 + 词库同音字，整段输入是英文词时
+    /// 还会补上候选表里其余的整串英文候选）。不要在这里再读 `block.alternatives` 的长度做判据：
+    /// `ios` → `iOS` 那个英文块自带的备选是空的，按旧口径会直接不内联、屏幕上只剩英文。
     /// 注意：经典候选栏 `CandidateCell.showsInlineAlternatives` 仍保持「2-3 个备选」口径，两者不再共用条件。
     static func showsInlineAlternatives(textLength: Int, blockCount: Int, poolCount: Int,
                                        settings: IMESettings = IMESettings()) -> Bool {

@@ -4630,6 +4630,18 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                 "activate" => {
                     resp.eaten = true;
                     need_ui_sync = true;
+                    // 个人词库热重载：user_dict.json 可能被别的进程改过（体验台 / 另一个
+                    // 输入法实例 / 同步写盘）。不重载的话用户刚加的词条永远不出现，只能重启。
+                    // `reload_user_dict_if_changed` 先比文件时间+长度，再决定是否真读（约 15ms）；
+                    // 自己的写入由写盘线程更新 stamp，不会被当成外部改动。
+                    match st.session.core.reload_user_dict_if_changed() {
+                        Ok(true) => {
+                            st.session.refresh_candidates();
+                            eprintln!("[userdict] 个人词库已被外部修改，已热重载");
+                        }
+                        Ok(false) => {}
+                        Err(e) => eprintln!("[userdict] 个人词库重载失败：{e}"),
+                    }
                 }
                 "deactivate" => {
                     // 只允许当前组合所属宿主取消组合：其它后台进程/旧窗口的 deactivate
