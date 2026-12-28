@@ -699,7 +699,7 @@ final class KeyboardViewController: UIInputViewController {
             let settingsStart = KeyboardTrace.now
             self.ensureSettingsLoaded()
             self.rootView.setCompanionEnabled(self.settings.companionEnabled)
-            self.rootView.companionIfLoaded?.onAppear()
+            self.rootView.companionAppear()
             // 首帧之后、设置也读好之后再查剪贴板（冷启动路径上不查）：常见用法是先在别的应用里
             // 复制、再切回来打字，这里查一次，工具栏的「粘贴」键一呼出就在；放在设置之后是为了
             // 万一要重绘也按用户真实配置（`toolbarClipboard` 等）画，不用默认值闪一下
@@ -763,7 +763,7 @@ final class KeyboardViewController: UIInputViewController {
         lastStatusWasOverride = false
         memoryTicker?.invalidate()
         memoryTicker = nil
-        rootView.companionIfLoaded?.onDisappear()
+        rootView.companionDisappear()
         stopAutoSyncTimer()
         voiceStorage?.cancel()
         rootView.keyboard.cancelActiveTouches()
@@ -1151,7 +1151,7 @@ final class KeyboardViewController: UIInputViewController {
         } else {
             if hadActiveComposition {
                 hadActiveComposition = false
-                rootView.companionIfLoaded?.onCommit()
+                rootView.companionCommit()
                 if pendingDeferredRestore == nil, pendingCompositions.mayHaveEntries, let docID = documentID {
                     pendingCompositions.remove(for: docID, matchingIsT9: settings.keyboardLayout == .nineKey)
                 }
@@ -1537,7 +1537,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
             render()
         case .backspace:
             input.backspace()
-            rootView.companionIfLoaded?.onDelete()
+            rootView.companionDelete()
         case .space:
             input.space()
         case .returnKey:
@@ -2156,7 +2156,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
     func keyboardViewDidTouchDownKey(_ keyboardView: KeyboardView) {
         ensureSettingsLoaded()
         feedback.keyDown()
-        rootView.companionIfLoaded?.onKeyTap()
+        rootView.companionKeyTap()
     }
 
     func keyboardView(_ keyboardView: KeyboardView, didChangeTrackpadActive active: Bool) {
@@ -2180,7 +2180,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
         ensureSettingsLoaded()
         if input.slideDelete(steps) {
             feedback.deleteStep()
-            rootView.companionIfLoaded?.onDelete()
+            rootView.companionDelete()
         }
     }
 
@@ -2193,7 +2193,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
         ensureSettingsLoaded()
         if input.clearAll() {
             feedback.deleteBurst()
-            rootView.companionIfLoaded?.onDelete()
+            rootView.companionDelete()
         }
     }
 
@@ -2201,7 +2201,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
         ensureSettingsLoaded()
         if input.undoLastDeletion() {
             feedback.deleteBurst()
-            rootView.companionIfLoaded?.onDelete()
+            rootView.companionDelete()
         }
     }
 

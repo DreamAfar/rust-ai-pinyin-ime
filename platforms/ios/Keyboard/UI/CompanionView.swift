@@ -7,10 +7,25 @@ import UIKit
 /// - 只覆盖顶部 50pt 走道，不改 preferredHeight，不参与键区触摸。
 /// - `hitTest` 只认猫身体那一小块矩形，其余触摸全部透传给候选栏 / 工具栏。
 /// - 动画素材是 PawCursor 同一套程序化姿态系统（Idle / Locomotion / Settle / Sleep /
-///   Wake / Purr / Pet / Startle）预渲染出的逐帧雪碧图，每帧 128×128；运行时只切
-///   `contentsRect`，不常驻 CADisplayLink，隐藏或内存紧张时 stop() 释放当前雪碧图。
+///   Wake / Purr / Pet / Startle）预渲染出的逐帧雪碧图，每帧 104×104；运行时只切
+///   `contentsRect`，隐藏或内存紧张时 stop() 释放当前雪碧图。
 /// - 行为由低频 Timer 决策（走一段 / 停留 / 打盹），停顿或打盹结束自动回到待机帧。
 final class CompanionView: UIView {
+    /// 毛色：橘猫（PawCursor coat 1）与小黑猫（coat 0），两者共用同一套姿态动画。
+    enum Coat {
+        case orange, black
+
+        var sheetPrefix: String { self == .black ? "cat_black_" : "cat_" }
+        var startFraction: CGFloat { self == .black ? 0.68 : 0.28 }
+        var initialDelay: TimeInterval { self == .black ? 1.5 : 0.8 }
+        var behaviorInterval: TimeInterval { self == .black ? 2.6 : 2.2 }
+
+        func sheetName(for animation: String) -> String {
+            guard self == .black, animation.hasPrefix("cat_") else { return animation }
+            return sheetPrefix + String(animation.dropFirst(4))
+        }
+    }
+
     private enum State {
         case idle, walking, turning, napping, waking, petted, reacting
     }
@@ -40,6 +55,9 @@ final class CompanionView: UIView {
     private let catContainer = UIView()
     private let spriteLayer = CALayer()
     private let bubble = UILabel()
+    private let coat: Coat
+    private let startFraction: CGFloat
+    private var didPlaceInitially = false
 
     private var state: State = .idle
     private var enabled = false
@@ -70,8 +88,10 @@ final class CompanionView: UIView {
 
     var onCompanionTap: (() -> Void)?
 
-    override init(frame: CGRect) {
-        super.init(frame: frame)
+    init(coat: Coat) {
+        self.coat = coat
+        self.startFraction = coat.startFraction
+        super.init(frame: .zero)
         isUserInteractionEnabled = false
         backgroundColor = .clear
         clipsToBounds = true
@@ -117,7 +137,8 @@ final class CompanionView: UIView {
 
     private func loadSheet(_ name: String) -> UIImage? {
         // 兼容 Xcode group（根目录）与 folder reference（Companion/ 子目录）两种资源添加方式
-        for path in ["Companion/\(name)", name] {
+        let actual = coat.sheetName(for: name)
+        for path in ["Companion/\(actual)", actual] {
             if let file = Bundle.main.path(forResource: path, ofType: "png"),
                let img = UIImage(contentsOfFile: file) {
                 return img
@@ -197,13 +218,13 @@ final class CompanionView: UIView {
         guard enabled, visible, behaviorTimer == nil else { return }
         state = .idle
         play("cat_idle", loops: true)
-        let timer = Timer.scheduledTimer(withTimeInterval: 2.2, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: coat.behaviorInterval, repeats: true) { [weak self] _ in
             self?.chooseBehavior()
         }
         timer.tolerance = 0.4
         behaviorTimer = timer
-        // 第一次出现稍等一下再动，避免刚弹出键盘就乱跑
-        scheduleReaction(delay: 0.8) { [weak self] in self?.chooseBehavior() }
+        // 第一次出现稍等一下再动，避免刚弹出键盘就乱跑；黑猫错开节奏，两只不会同步动作
+        scheduleReaction(delay: coat.initialDelay) { [weak self] in self?.chooseBehavior() }
     }
 
     func stop() {
@@ -340,6 +361,11 @@ final class CompanionView: UIView {
         catSize = CGSize(width: height, height: height)
         catContainer.bounds = CGRect(origin: .zero, size: catSize)
         spriteLayer.frame = catContainer.bounds
+        if !didPlaceInitially, bounds.width > 0 {
+            didPlaceInitially = true
+            let (left, right) = walkLimits()
+            x = left + (right - left) * startFraction
+        }
         clampPosition()
         catContainer.center = CGPoint(x: x + catSize.width / 2, y: centerY)
         layoutBubble(catHeight: height, centerY: centerY)

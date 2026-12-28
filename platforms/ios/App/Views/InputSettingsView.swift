@@ -168,7 +168,7 @@ struct InputSettingsView: View {
                 Toggle(isOn: settings.binding(\.companionEnabled)) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("候选栏显示小猫")
-                        Text("在顶部候选栏里踱步、停留、打盹，点一下或长按摸头会互动。仅自用趣味功能，默认关闭")
+                        Text("在顶部候选栏里踱步、停留、打盹，橘猫和小黑猫会一起跟着你，点一下或长按摸头会互动。仅自用趣味功能，默认关闭")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
