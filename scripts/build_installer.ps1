@@ -137,9 +137,13 @@ try {
             Write-Warning "构建目录没有 nova_tree_shim.dll，本次安装包将缺少完整 GPT 支持（只有 llama/HTTP 回退）。请按 deps\README.md 准备依赖后重跑。"
         } else {
             $dllTime = (Get-Item $treeShim).LastWriteTime
+            # 头文件也要算进「源码」：改过 tree_lm.h / nova_tree_shim.h 的 ABI 不同，
+            # 只比 cpp/def 会把 ABI 不匹配的旧垫片当「源码未变、可复用」放进安装包。
             $newestSrc = @(
                 (Join-Path $RootDir "crates\ime-llm\shim\nova_tree_shim.cpp"),
-                (Join-Path $RootDir "crates\ime-llm\shim\nova_tree_shim.def")
+                (Join-Path $RootDir "crates\ime-llm\shim\nova_tree_shim.def"),
+                (Join-Path $RootDir "crates\ime-llm\shim\nova_tree_shim.h"),
+                (Join-Path $RootDir "crates\ime-llm\shim\vendor\tree_lm.h")
             ) | Where-Object { Test-Path $_ } | ForEach-Object { (Get-Item $_).LastWriteTime } |
                 Sort-Object -Descending | Select-Object -First 1
             if ($dllTime -lt $newestSrc) {

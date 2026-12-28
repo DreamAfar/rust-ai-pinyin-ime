@@ -1,4 +1,4 @@
-# Build nova_tree_shim.dll: a narrow C ABI over Nova's tree_lm GGUF reader.
+﻿# Build nova_tree_shim.dll: a narrow C ABI over Nova's tree_lm GGUF reader.
 #
 # Required inputs (auto-detected when installed side by side with this repo):
 #   - NovaLmDir: directory containing tree_lm.h (nova-macos/nova-lm)

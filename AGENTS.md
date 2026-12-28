@@ -260,6 +260,7 @@ NOVA 的 `crates/ime-tsf-win` 对共享 crate 只有以下 4 处缺口，已在�
 - **`llama-dlopen` 兜底已启用**：`crates/ime-tsf-win` 的 `ime-llm` 依赖开 `features = ["llama-dlopen", "nova-tree"]`；`crates/ime-llm/shim/ime_llm_shim_win.cpp`（运行时 `LoadLibraryA` 加载 llama.dll / ggml.dll）、`ime_llm_shim.def`、`scripts/build_windows_nova_shim.ps1` 与 `llama.rs` 的 Windows `sys` 模块均已并入。加载顺序：`NovaTreeScorer`（tree_lm）优先 → `NovaLlmScorer`（llama.cpp 垫片）兜底 → HTTP。
 - **打包脚本**：`scripts/build_installer.ps1` / `build_installer.bat` / `installer.iss` 是一键入口（编译 x64 + x86 TSF、构建两个垫片、组装目录、zip、Inno Setup setup.exe；旧 `package_release.ps1` 功能重复且停留在 32 位 MinGW 旧路径，已删除）。
 - **全局版 exe 命名**：统一为 `RustAI拼音输入法.exe`（`build_installer.ps1`、`installer.iss` 的 `MyAppExeName`；`ime_installer.rs` 同时兼容旧名 `_全局版.exe` 以便升级覆盖）。
+- **带中文注释的 `.ps1` 必须存成 UTF-8 with BOM**：Windows PowerShell 5.1 读无 BOM 的脚本会按系统 ANSI（GBK）解码，行尾的全角标点（`：`、`，`、`。` 的末字节 0x9A/0x8C/0x82 是 GBK 前导字节）会把**紧跟的换行吞掉**，下一行被并进注释——表现是 `$VendorDir = Join-Path $ShimDir "vendor"` 之类整行静默消失，随后抛 `无法将参数绑定到参数"Path"，因为该参数是空值`。`build_nova_tree_shim.ps1` 曾因此在打包时被判「tree_lm 垫片无法重新编译」。新增/改写脚本用 `[System.IO.File]::WriteAllText($p, $t, [System.Text.UTF8Encoding]::new($true))`；纯 ASCII 脚本可不用 BOM。
 - **仍未合并**：NOVA 分支的调试小工具（`scripts/dev_reload.ps1`、`click_settings.py`、`shot_win.py`、`type_keys.py`、`bmp_*.py`）与 32 位 `i686-pc-windows-msvc` 之外的旧 MinGW 路径细节，需要时再从 `ios-nova-inprocess` 取。
 
 ---
