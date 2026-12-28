@@ -705,6 +705,63 @@ fn reorder_whole_input_english(
     true
 }
 
+/// 传统候选模式下，把「整串输入就是一个英文词」的其它英文候选前置到首块备选
+/// （`[附录：见 `append_whole_input_ascii_alts`]` 的姊妹函数）。
+///
+/// 为什么需要两份：整句（星语）模式走 `nova_focus_alts` 池，由 `build_view_model` 覆盖到块备选；
+/// 而 iOS 键盘**从不把引擎切到 Sentence**（`ime_engine_configure` 根本没有 `candidate_mode` 字段，
+/// 星语面板是客户端按 `candidateStyle` 自己画的），池在传统模式下恒为空，块备选来自
+/// `fallback_blocks_from_candidate` 的同音字。不补这一步，`pc` 被裁决成中文优先后 iOS 备选里
+/// 只有「炮泡抛」，看不到用户自己加的 `PC`。
+///
+/// 条件与池版完全一致：候选表存在「文本 == 整串输入且全 ASCII」的候选（`ios`/`pc`/`rust`），
+/// 跳过首选文本、去重、保持候选表顺序，其余备选原顺序跟在后面。
+fn prepend_whole_input_ascii_blocks(
+    input_buffer: &str,
+    candidates: &[Candidate],
+    blocks: &mut [Vec<CandidateBlockView>],
+) {
+    let code = input_buffer.trim_matches('\'');
+    if code.is_empty() || !code.chars().all(|ch| ch.is_ascii_alphanumeric()) {
+        return;
+    }
+    let total = input_buffer.len();
+    let has_whole = candidates
+        .iter()
+        .any(|c| c.consumed_len == total && c.text.is_ascii() && c.text.eq_ignore_ascii_case(code));
+    if !has_whole {
+        return;
+    }
+    let Some(first_block) = blocks.first_mut().and_then(|b| b.first_mut()) else {
+        return;
+    };
+    let mut used: std::collections::HashSet<String> =
+        first_block.alternatives.iter().map(|a| a.text.clone()).collect();
+    used.insert(first_block.text.clone());
+    let mut head: Vec<CandidateBlockAlternative> = Vec::new();
+    for c in candidates {
+        if c.consumed_len != total
+            || !c.text.is_ascii()
+            || !c.text.chars().any(|ch| ch.is_ascii_alphabetic())
+        {
+            continue;
+        }
+        if used.insert(c.text.clone()) {
+            head.push(CandidateBlockAlternative {
+                text: c.text.clone(),
+                confidence: 0.0,
+                from: Some(0),
+            });
+        }
+    }
+    if head.is_empty() {
+        return;
+    }
+    head.append(&mut first_block.alternatives);
+    head.truncate(NOVA_ALT_POOL_MAX);
+    first_block.alternatives = head;
+}
+
 /// 查词库里「文本 + 全拼音节键」对应条目的原始词频权重（未经长度折扣）。
 fn lexicon_raw_weight(lexicon: &CompiledLexicon, text: &str, syllables: &str) -> Option<f64> {
     let key = syllables.trim_matches('\'');
@@ -3898,7 +3955,7 @@ impl KeySession {
             .unwrap_or(&self.committed_history);
         let is_t9 = self.is_t9_composing();
         let lexicon = &self.core.lexicon;
-        let mut l1 = if is_t9 {
+        let l1 = if is_t9 {
             self.core.decode_t9_with_pins_and_anchors(
                 &self.input_buffer,
                 self.active_scene,
@@ -5945,6 +6002,15 @@ impl KeySession {
             }
         }
 
+        // 传统模式（iOS 只用客户端的星语样式渲染，引擎一直停在 Traditional）：
+        // 把整串英文候选前置到首块备选，与 PC 星语面板（Sentence 池）保持同一份结果。
+        if self.candidate_mode != CandidateMode::Sentence {
+            prepend_whole_input_ascii_blocks(
+                &self.input_buffer,
+                &self.current_candidates,
+                &mut candidate_blocks,
+            );
+        }
         CandidateWindowViewModel {
             visible: true,
             preedit_text: preedit,
