@@ -430,6 +430,8 @@ struct IMESettings: Codable, Equatable {
     var singleCharFirstPage = false
     /// 未打字时在键盘顶栏显示下一词联想条（默认关闭，开启后在直板全键盘/九宫格空闲态也可直接点选续词）
     var portraitIdleNextWordBar = false
+    /// 候选栏里显示可互动的小猫（自用趣味功能，默认关闭，不影响输入第一优先级）
+    var companionEnabled = false
     /// 折叠屏展开内屏（如 iPhone Duo）时自动采用左右两侧分离式键盘，方便双手拇指输入
     var splitUnfoldedKeyboard = true
     /// 直板机（及折叠屏合盖外屏）横屏时采用左右两侧分离式键盘
@@ -508,6 +510,7 @@ struct IMESettings: Codable, Equatable {
         datetimeCandidates = c.value(.datetimeCandidates) ?? d.datetimeCandidates
         singleCharFirstPage = c.value(.singleCharFirstPage) ?? d.singleCharFirstPage
         portraitIdleNextWordBar = c.value(.portraitIdleNextWordBar) ?? d.portraitIdleNextWordBar
+        companionEnabled = c.value(.companionEnabled) ?? d.companionEnabled
         splitUnfoldedKeyboard = c.value(.splitUnfoldedKeyboard) ?? d.splitUnfoldedKeyboard
         splitLandscapeKeyboard = c.value(.splitLandscapeKeyboard) ?? d.splitLandscapeKeyboard
         keyboardLayout = c.value(.keyboardLayout) ?? d.keyboardLayout

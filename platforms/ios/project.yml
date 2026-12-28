@@ -126,6 +126,9 @@ targets:
       # Keyboard/ 里有 PrivacyInfo.xcprivacy（键盘扩展的隐私清单）
       - Keyboard
       - Shared
+      # 候选栏小猫素材（自用趣味功能，PawCursor cat1.png 抠白底；随扩展 bundle 内置，不依赖 App Group）
+      - path: Resources/Companion/cat1.png
+        buildPhase: resources
       # 完整词库由 scripts/build-rust.sh 拷到这里（不进版本库）；键盘用只读 mmap 打开它。
       # 只打进调试构建：词库来自雾凇拼音（GPL-3.0-only），Release 构建不打（见下面 configs 里的
       # EXCLUDED_SOURCE_FILE_NAMES），由 App 第一次打开时下载（Shared/LexiconCatalog.swift）。

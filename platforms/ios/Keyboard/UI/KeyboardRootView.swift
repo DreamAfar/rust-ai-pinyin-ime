@@ -25,6 +25,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     /// 冷启动唤起键盘时固定处于空闲态（只显示工具栏 + 字母按键区），首帧不创建任何 UIScrollView / UICollectionView / SwiftUI 视图树。
     private(set) var stripIfLoaded: CompositionStripView?
     private(set) var barIfLoaded: CandidateBarView?
+    private(set) var companionIfLoaded: CompanionView?
     /// 星语整句词块行与备选浮层（候选样式 = nova 时替代经典候选栏）
     private(set) var novaBarIfLoaded: NovaCandidatePanelView?
     private(set) var novaOverlayIfLoaded: NovaChoiceOverlayView?
@@ -90,6 +91,25 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         onCreateBar?(created)
         setNeedsLayout()
         return created
+    }
+
+    /// 候选栏活动小猫：仅自用趣味功能，默认不创建（开关关闭时零开销）
+    var companion: CompanionView {
+        if let existing = companionIfLoaded { return existing }
+        let created = CompanionView()
+        companionIfLoaded = created
+        insertSubview(created, belowSubview: preview)
+        setNeedsLayout()
+        return created
+    }
+
+    func setCompanionEnabled(_ on: Bool) {
+        if !on {
+            guard let existing = companionIfLoaded else { return }
+            existing.setEnabled(false)
+            return
+        }
+        companion.setEnabled(true)
     }
 
     var novaBar: NovaCandidatePanelView {
@@ -642,6 +662,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         letterSwipeConfigIfLoaded?.frame = bounds
         syncConfigIfLoaded?.frame = CGRect(x: 0, y: 0, width: width, height: syncHeight)
         toolbar.horizontalInset = barInset
+        companionIfLoaded?.frame = toolbar.frame
+        companionIfLoaded?.horizontalInset = barInset
         stripIfLoaded?.horizontalInset = barInset
         barIfLoaded?.horizontalInset = barInset
         novaBarIfLoaded?.horizontalInset = barInset
@@ -732,6 +754,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             syncConfigIfLoaded?.isHidden = false
             keyboard.isHidden = false
             keyboard.isUserInteractionEnabled = true
+            companionIfLoaded?.setVisible(false)
             setArcFanStatus(nil)
             return
         }
@@ -755,6 +778,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             letterSwipeConfigIfLoaded?.isHidden = false
             keyboard.isHidden = false
             keyboard.isUserInteractionEnabled = true
+            companionIfLoaded?.setVisible(false)
             setArcFanStatus(nil)
             return
         }
@@ -823,10 +847,22 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         if keyboard.isHidden || showVoice { preview.hide() }
         // 键盘被面板盖住时别让扇形状态胶囊悬在面板上面
         if keyboard.isHidden { setArcFanStatus(nil) }
+        // 候选栏小猫只在空闲工具栏 / 普通候选栏出现，任何盖住顶栏的面板、语音态、展开九宫格都让位
+        let petVisible = !showVoice && !showSettings && !showSymbols && !showGrid
+            && !showT9Panel && !showClipboard && !showPhrase && !showUserWords
+            && !showEditor && !showUserWordEditor && !unfoldedNineKey
+            && arcFanStatusContent == nil
+        companionIfLoaded?.setVisible(petVisible)
+        companionIfLoaded?.setComposing(isComposing)
     }
 
     /// 内存紧张时释放当前不可见的重型面板（UICollectionView 与 SwiftUI 宿主），降低扩展常驻内存
     func releaseHiddenPanels() {
+        if let existing = companionIfLoaded, existing.isHidden {
+            existing.stop()
+            existing.removeFromSuperview()
+            companionIfLoaded = nil
+        }
         if let existing = novaOverlayIfLoaded, existing.isHidden {
             existing.removeFromSuperview()
             novaOverlayIfLoaded = nil

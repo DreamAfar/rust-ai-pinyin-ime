@@ -10,6 +10,8 @@ enum QuickSettingsToggle: CaseIterable {
     case candidateDatetime
     /// 词组输入时把首音节高频单字提前插进第一页（默认关闭）
     case singleCharFirstPage
+    /// 候选栏里显示可互动的小猫（自用趣味功能，默认关闭）
+    case companion
     case typoCorrection
     case keyClickSound
     case haptics
@@ -464,6 +466,8 @@ final class QuickSettingsPanelView: UIView,
                   isOn: s.datetimeCandidates, dimmed: false, compact: compact)
         configure(.toggle(.singleCharFirstPage), icon: "character", title: "单字提前",
                   isOn: s.singleCharFirstPage, dimmed: false, compact: compact)
+        configure(.toggle(.companion), icon: "pawprint", title: "候选小猫",
+                  isOn: s.companionEnabled, dimmed: false, compact: compact)
         configure(.toggle(.typoCorrection), icon: "character.textbox", title: "拼写纠错",
                   isOn: s.fuzzy.typoCorrection, dimmed: false, compact: compact)
         // 按键音 / 触感在没开完全访问时是「开着但不生效」：颜色照旧点亮，整格压暗提示这一点
@@ -714,7 +718,8 @@ final class QuickSettingsPanelView: UIView,
                     .toggle(.inlineAlternatives), .novaInlineSettings,
                     .toggle(.candidateProbability), .toggle(.pairedSymbols),
                     .toggle(.emoji), .toggle(.typoCorrection),
-                    .toggle(.candidateDatetime), .toggle(.singleCharFirstPage)]
+                    .toggle(.candidateDatetime), .toggle(.singleCharFirstPage),
+                    .toggle(.companion)]
         case .keyboard:
             var items: [Item] = [.keyboardLayout, .toggle(.splitKeyboard)]
             // 「输入编码 / 拼音编码」只在双拼下有区别：全拼本来敲的就是完整拼音，放这格只会误导。

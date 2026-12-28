@@ -698,6 +698,8 @@ final class KeyboardViewController: UIInputViewController {
             self.appearSetupPending = false
             let settingsStart = KeyboardTrace.now
             self.ensureSettingsLoaded()
+            self.rootView.setCompanionEnabled(self.settings.companionEnabled)
+            self.rootView.companionIfLoaded?.onAppear()
             // 首帧之后、设置也读好之后再查剪贴板（冷启动路径上不查）：常见用法是先在别的应用里
             // 复制、再切回来打字，这里查一次，工具栏的「粘贴」键一呼出就在；放在设置之后是为了
             // 万一要重绘也按用户真实配置（`toolbarClipboard` 等）画，不用默认值闪一下
@@ -761,6 +763,7 @@ final class KeyboardViewController: UIInputViewController {
         lastStatusWasOverride = false
         memoryTicker?.invalidate()
         memoryTicker = nil
+        rootView.companionIfLoaded?.onDisappear()
         stopAutoSyncTimer()
         voiceStorage?.cancel()
         rootView.keyboard.cancelActiveTouches()
@@ -1062,6 +1065,7 @@ final class KeyboardViewController: UIInputViewController {
                               encoding: settings.syllableFontSize)
         // 候选概率显示开关：控制星语词块与备选是否显示置信度百分比
         rootView.setShowsCandidateProbability(settings.showCandidateProbability)
+        rootView.setCompanionEnabled(settings.companionEnabled)
 
         rootView.isComposing = composing
         if composing {
@@ -1147,6 +1151,7 @@ final class KeyboardViewController: UIInputViewController {
         } else {
             if hadActiveComposition {
                 hadActiveComposition = false
+                rootView.companionIfLoaded?.onCommit()
                 if pendingDeferredRestore == nil, pendingCompositions.mayHaveEntries, let docID = documentID {
                     pendingCompositions.remove(for: docID, matchingIsT9: settings.keyboardLayout == .nineKey)
                 }
@@ -2150,6 +2155,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
     func keyboardViewDidTouchDownKey(_ keyboardView: KeyboardView) {
         ensureSettingsLoaded()
         feedback.keyDown()
+        rootView.companionIfLoaded?.onKeyTap()
     }
 
     func keyboardView(_ keyboardView: KeyboardView, didChangeTrackpadActive active: Bool) {
@@ -2171,7 +2177,10 @@ extension KeyboardViewController: KeyboardViewDelegate {
 
     func keyboardView(_ keyboardView: KeyboardView, didSlideDelete steps: Int) {
         ensureSettingsLoaded()
-        if input.slideDelete(steps) { feedback.deleteStep() }
+        if input.slideDelete(steps) {
+            feedback.deleteStep()
+            rootView.companionIfLoaded?.onDelete()
+        }
     }
 
     func keyboardViewDidBeginDeleteSlide(_ keyboardView: KeyboardView) {
@@ -2181,12 +2190,18 @@ extension KeyboardViewController: KeyboardViewDelegate {
 
     func keyboardViewDidRequestClearAll(_ keyboardView: KeyboardView) {
         ensureSettingsLoaded()
-        if input.clearAll() { feedback.deleteBurst() }
+        if input.clearAll() {
+            feedback.deleteBurst()
+            rootView.companionIfLoaded?.onDelete()
+        }
     }
 
     func keyboardViewDidRequestUndoAll(_ keyboardView: KeyboardView) {
         ensureSettingsLoaded()
-        if input.undoLastDeletion() { feedback.deleteBurst() }
+        if input.undoLastDeletion() {
+            feedback.deleteBurst()
+            rootView.companionIfLoaded?.onDelete()
+        }
     }
 
     func keyboardViewDidEndDeleteSession(_ keyboardView: KeyboardView) {
@@ -2771,6 +2786,9 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
         case .singleCharFirstPage:
             settings.singleCharFirstPage.toggle()
             panelNotice = settings.singleCharFirstPage ? "单字提前：开启" : "单字提前：关闭"
+        case .companion:
+            settings.companionEnabled.toggle()
+            panelNotice = settings.companionEnabled ? "候选小猫：开启" : "候选小猫：关闭"
         case .typoCorrection:
             guard settings.keyboardLayout != .nineKey else { return }
             settings.fuzzy.typoCorrection.toggle()
