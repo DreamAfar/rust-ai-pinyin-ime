@@ -1,0 +1,135 @@
+
+running 130 tests
+test paired_punctuation::tests::closing_key_steps_over_auto_inserted_half ... ok
+test paired_punctuation::tests::disabled_leaves_punctuation_untouched_and_clears_stack ... ok
+test paired_punctuation::tests::every_quote_press_reopens_a_fresh_pair ... ok
+test paired_punctuation::tests::opening_marks_are_paired ... ok
+test paired_punctuation::tests::quote_closing_key_steps_over_with_corner_style ... ok
+test paired_punctuation::tests::selection_takes_precedence_over_step_over ... ok
+test paired_punctuation::tests::selection_wraps_in_one_shot_and_keeps_stack ... ok
+test paired_punctuation::tests::stack_depth_is_capped ... ok
+test paired_punctuation::tests::step_over_declines_across_editors ... ok
+test paired_punctuation::tests::step_over_declines_when_host_removed_the_closing_half ... ok
+test paired_punctuation::tests::multi_char_punctuation_is_never_paired ... ok
+test paired_punctuation::tests::typing_opening_mark_auto_closes_and_centers ... ok
+test punctuation::tests::test_context_tracker_passthrough_and_reset ... ok
+test punctuation::tests::test_half_width_mode_and_composing_apostrophe_guard ... ok
+test punctuation::tests::test_smart_colon_and_dot_for_time_decimal_ip_url_and_paths ... ok
+test punctuation::tests::test_smart_url_comma_underscore_parens_and_quotes ... ok
+test emoji::tests::the_table_maps_common_words ... ok
+test emoji::tests::fuzzy_and_misread_candidates_never_get_emoji ... ok
+test emoji::tests::unknown_words_and_raw_letters_get_nothing ... ok
+test emoji::tests::english_words_get_emoji_case_insensitively ... ok
+test emoji::tests::emoji_follow_the_word_and_never_take_the_top ... ok
+test tests::apply_pins_shrinks_picked_syllable_to_single_char_block_and_refreshes_tail ... ok
+test tests::live_nova_sentence_choice_end_to_end ... ignored
+test tests::merge_user_word_blocks_keeps_user_word_as_one_block ... ok
+test tests::mixed_nova_input_splits_pinyin_and_literal_chars ... ok
+test tests::nova_can_repick_matches_xingyu_short_input_rule ... ok
+test tests::nova_candidate_syllable_spans_use_key_coordinates ... ok
+test tests::nova_dedup_keeps_non_matching_order ... ok
+test tests::nova_dedup_removes_lexicon_duplicate_of_same_text ... ok
+test tests::classic_mode_tab_still_picks_first_ascii_candidate ... ok
+test tests::nova_commit_keeps_shuangpin_sentence_tail ... ok
+test tests::nova_quick_replacement_pins_block ... ok
+test tests::nova_block_alt_pool_prepends_whole_input_english ... ok
+test tests::nova_notify_survives_scheduler_rebuild ... ok
+test tests::fallback_blocks_offer_inline_alternative_counts ... ok
+test tests::pick_nova_choice_commits_when_covering_whole_input ... ok
+test tests::nova_short_word_keeps_lexicon_top_and_attaches_model_alts ... ok
+test tests::nova_single_char_overview_alt_pool_pages_and_survives_recompute ... ok
+test tests::regression_click_syllable_focus_and_mid_sentence_repick ... ignored, Nova 引擎数据未接入当前分支
+test tests::block_alt_pool_refreshes_after_pick_and_keeps_original_word ... ok
+test tests::forget_nova_block_deletes_only_that_blocks_memory ... ok
+test tests::merged_user_word_block_drops_subblock_single_char_alternatives ... ok
+test tests::regression_focus_alts_refill_confidence_after_cursor_move_and_page ... ignored, Nova 引擎数据未接入当前分支
+test tests::regression_block_end_keeps_single_char_alternatives ... ok
+test tests::semicolon_scheme_preedit_keeps_the_semicolon_key ... ignored, Nova 引擎数据未接入当前分支
+test tests::installing_nova_generator_promotes_model_sentence_to_front ... ok
+test tests::regression_nova_keeps_common_word_phrase_over_low_freq_whole_word ... ok
+test tests::sentence_focus_alt_pool_holds_48_and_pages_to_8 ... ok
+test tests::regression_explicit_focus_invalid_after_pinyin_edit ... ok
+test tests::forget_candidate_and_clear_memory_take_effect ... ok
+test tests::regression_explicit_focus_cleared_on_end_and_reset ... ok
+test tests::sentence_cursor_midword_lists_syllable_chars_first ... ok
+test tests::mixed_input_pin_keeps_neighboring_words_split ... ok
+test tests::regression_explicit_focus_cleared_when_arrow_leaves_syllable ... ok
+test tests::shuangpin_commit_records_full_pinyin_key ... ok
+test tests::shuangpin_legacy_key_records_decode_to_full_pinyin_spans ... ignored, Nova 引擎数据未接入当前分支
+test tests::mixed_input_pick_alternative_uses_syllable_coordinates ... ok
+test tests::shuangpin_whole_sentence_key_single_char_memory_is_ignored ... ok
+test tests::single_syllable_span_fills_pinyin_for_nova_spans ... ok
+test tests::nova_multi_syllable_generator_is_submitted_with_full_pinyin_spans ... ok
+test tests::shuangpin_english_user_word_uses_word_code_and_recalls ... ok
+test tests::sentence_mode_left_arrow_focuses_block_left_of_cursor ... ok
+test tests::sentence_shift_tab_from_block_focus_enters_first_char ... ok
+test tests::sentence_tab_focuses_word_blocks_in_order ... ok
+test tests::add_user_word_recalls_english_and_chinese ... ok
+test tests::test_emoji_candidates_follow_words_and_commit_without_learning ... ok
+test tests::test_first_syllable_chars_available_for_manual_composition ... ok
+test tests::test_legacy_cloud_config_load_from_migrates_to_local_only ... ok
+test tests::test_is_composing_and_cancel_composition ... ok
+test tests::test_lexicon_exact_word_not_pushed_down_by_nova_homophone ... ignored, Nova 引擎数据未接入当前分支
+test tests::manual_english_words_mixed_with_xiaohe_and_uppercase ... ok
+test tests::test_nova_still_scores_after_pin ... ignored, Nova 引擎数据未接入当前分支
+test tests::test_local_model_mode_migrates_legacy_switches_and_keeps_exclusive ... ok
+test tests::test_nova_alternatives_paging ... ok
+test tests::test_persistent_config_roundtrip_with_explicit_path ... ok
+test tests::test_pinned_manual_choice_is_not_overwritten_by_nova_sentence ... ignored, Nova 引擎数据未接入当前分支
+test tests::test_partial_single_chars_form_one_block ... ok
+test tests::test_explicitly_chosen_words_get_a_stronger_prior ... ok
+test tests::shuangpin_history_regressions_stay_fixed ... ok
+test tests::shuangpin_custom_word_is_recalled_after_commit ... ok
+test tests::mixed_input_tab_focus_uses_syllable_coordinates ... ok
+test tests::test_select_visible_candidate_and_global_index ... ok
+test tests::test_set_page_size_repaginates ... ok
+test tests::picked_block_turns_green_and_focus_advances_to_next_block ... ok
+test tests::test_shuangpin_candidates_match_full_pinyin ... ignored, Nova 引擎数据未接入当前分支
+test tests::test_set_scene_directly ... ok
+test tests::test_shuangpin_first_syllable_has_full_homophone_set ... ok
+test tests::test_shuangpin_does_not_recall_more_syllables_than_keys ... ok
+test tests::test_jianpin_recall_carries_the_memory_of_the_full_pinyin_record ... ok
+test tests::test_shuangpin_matches_full_pinyin_with_syllable_boundaries ... ignored, Nova 引擎数据未接入当前分支
+test tests::test_shuangpin_preedit_display_raw_keys_vs_pinyin ... ok
+test tests::sentence_shift_tab_focuses_syllables_with_char_alternatives ... ok
+test tests::test_classifier_collocation_completion_commit_and_memory_isolation ... ok
+test tests::test_shuangpin_trailing_initial_completes_words ... ignored, Nova 引擎数据未接入当前分支
+test tests::test_shuangpin_long_sentence_keeps_composable_first_syllable ... ok
+test tests::test_select_candidate_partial_pins_segment_like_digit_key ... ok
+test tests::test_shuangpin_prefix_recall_does_not_exceed_typed_syllables ... ok
+test tests::nova_respects_user_word_and_keeps_blocks_split_after_pick ... ok
+test tests::test_shishenm_and_ssm_longer_memory_association_never_pollutes_short_key ... ok
+test tests::test_keyboard_pick_on_a_syllable_still_moves_to_the_first_unchosen_one ... ok
+test tests::test_touch_pick_reaching_the_end_commits_when_everything_is_chosen ... ok
+test tests::test_sentence_before_pins_never_outlives_its_input ... ok
+test tests::test_shuangpin_three_syllable_full_length_wins_over_prefix ... ok
+test tests::test_tsf_key_session_workflow_and_ghost_text ... ok
+test tests::test_space_commits_under_the_abbreviation_do_not_hide_the_taught_full_pinyin_record ... ok
+test tests::manual_english_words_participate_in_sentence_and_alt_pool ... ok
+test tests::uppercase_input_does_not_produce_chinese_candidates ... ok
+test tests::view_model_always_shows_every_typed_key ... ignored, Nova 引擎数据未接入当前分支
+test tests::view_model_pads_tail_when_top_candidate_covers_prefix_only ... ignored, Nova 引擎数据未接入当前分支
+test tests::view_model_stays_complete_while_typing_and_deleting ... ignored, Nova 引擎数据未接入当前分支
+test tests::whole_input_context_memory_keeps_manual_english_on_top ... ok
+test tests::whole_input_english_word_is_recognised ... ok
+test tests::whole_input_manual_english_wins_after_english_context ... ok
+test tests::whole_input_manual_english_yields_to_common_chinese ... ok
+test tests::whole_input_policy_skips_builtin_english_and_rare_chinese ... ok
+test tests::test_touch_backspace_on_tapped_syllable_deletes_within_that_syllable_and_snapshot_restores ... ok
+test tests::traditional_mode_user_word_block_keeps_lexicon_alternatives ... ok
+test tests::test_only_choices_that_differ_from_what_was_shown_count_as_explicit ... ok
+test tests::touch_syllable_pick_puts_four_single_chars_before_words ... ok
+test tests::test_t9_middle_syllable_lock_preserves_prefix_and_advances_sidebar_focus ... ok
+test tests::test_user_dict_is_written_once_when_the_composition_ends ... ok
+test tests::test_touch_pick_on_a_tapped_syllable_returns_to_the_sentence ... ok
+test tests::test_host_context_replaces_committed_history ... ok
+test tests::test_up_down_selection_user_memory_and_fuzzy_error_correction ... ok
+test tests::test_context_memory_remembers_an_explicit_override_for_that_context_only ... ok
+test tests::test_touch_typing_on_tapped_syllable_overwrites_that_syllable ... ok
+test tests::test_prefix_pick_keeps_trailing_jie_and_yue_as_intact_syllables ... ok
+test tests::test_shuangpin_xiaohe_matches_full_pinyin_and_learns_full_pinyin_key ... ok
+test tests::test_pinyin_cursor_navigation_typo_edit_and_syllable_selection ... ok
+test tests::test_shuangpin_keeps_every_representable_candidate ... ok
+
+test result: ok. 116 passed; 0 failed; 14 ignored; 0 measured; 0 filtered out; finished in 15.22s
+

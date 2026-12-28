@@ -1,0 +1,12 @@
+[package]
+name = "wxlex"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+ime-lexicon = { path = "../../crates/ime-lexicon" }
+
+[profile.release]
+opt-level = 3

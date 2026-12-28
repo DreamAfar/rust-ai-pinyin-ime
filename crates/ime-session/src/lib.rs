@@ -2601,10 +2601,17 @@ impl KeySession {
         // 时直接上屏该备选；否则只固定它覆盖的那一段继续组句。
         // 混输候选的文本带空格、英文词占多个字符却只有一个音节，所以按音节数比，
         // 不能按文本字数比（否则整句备选永远走不到直接上屏分支）。
+        // 还有一类：备选就是「整串输入的英文写法」（`ios` → `iOS`）。双拼把 `ios` 切成
+        // `io` + `s` 两段时，`iOS` 只算 1 个音节，按音节数比会被判成「只覆盖首块」，
+        // 点了就变成「iOS + 是」（用户实测：选备选 iOS 之后多出一个「是」词块）。
+        // 这种「文本 == 整串输入（忽略大小写）的 ASCII 词」一律按整串上屏。
+        let alt_is_whole_input_word = alt_text.is_ascii()
+            && alt_text.chars().any(|ch| ch.is_ascii_alphabetic())
+            && alt_text.eq_ignore_ascii_case(self.input_buffer.trim_matches('\''));
         let covers_whole = if total_syls > 0 {
-            from == 0 && alt_syls == total_syls
+            from == 0 && (alt_syls == total_syls || alt_is_whole_input_word)
         } else {
-            from == 0 && alt_len == char_len
+            from == 0 && (alt_len == char_len || alt_is_whole_input_word)
         };
         if covers_whole {
             let code = self.input_buffer.clone();
@@ -10876,6 +10883,47 @@ mod tests {
         ];
         assert!(!promote_whole_input_builtin_english(&mut manual, "pc"));
         assert_eq!(manual[0].text, "跑");
+    }
+
+    /// 备选就是「整串输入的英文写法」时，点它必须整串上屏：双拼把 `ios` 切成 `io` + `s`
+    /// 两段时 `iOS` 只算 1 个音节，按音节数比会被当成「只覆盖首块」，点了就变成
+    /// 「iOS + 是」两个词块（用户实测），而不是把整串换成 iOS。
+    #[test]
+    fn picking_whole_input_english_alternative_commits_the_whole_input() {
+        let mut session = new_test_session();
+        session.set_shuangpin(ShuangpinScheme::Xiaohe);
+        session.input_buffer = "ios".to_string();
+        session.cursor_pos = session.input_buffer.len();
+        session.current_candidates = vec![Candidate {
+            text: "戳死".to_string(),
+            preedit: "ios".to_string(),
+            consumed_len: session.input_buffer.len(),
+            l1_cost: 0.0,
+            final_score: 0.0,
+            ai_boosted: false,
+            tag: "[Nova test]".to_string(),
+            pronunciation_hint: None,
+            segments: vec!["戳".to_string(), "死".to_string()],
+            segment_spans: vec![
+                SegmentSpan::plain(0, 2, "戳", "chuo"),
+                SegmentSpan::plain(2, 3, "死", "si"),
+            ],
+            syllable_spans: vec![
+                SegmentSpan::plain(0, 2, "戳", "chuo"),
+                SegmentSpan::plain(2, 3, "死", "si"),
+            ],
+            l1_colloc_bonus: 0.0,
+            l1_inferred_colloc_bonus: 0.0,
+            l1_reading_penalty: 0.0,
+        }];
+        // 点在首块（音节区间 0..1）、备选文本是整串输入 `ios` 的英文写法
+        match session.pick_nova_choice(0, 0, 1, 0, "iOS") {
+            KeyAction::EatAndCommit { committed_text, .. } => {
+                assert_eq!(committed_text, "iOS");
+            }
+            _ => panic!("点整串英文备选应直接上屏 iOS"),
+        }
+        assert!(session.input_buffer.is_empty(), "整串上屏后输入应清空");
     }
 
     /// iOS 竖条备选（`nova_block_alt_pool`）与 PC 焦点池必须同口径：块覆盖整串输入时，

@@ -1,0 +1,21 @@
+warning: unused field `authors` in `workspace.package`
+  --> Cargo.toml:18:1
+   |
+18 | authors = ["Rust AI Pinyin IME Contributors"]
+   | ^^^^^^^
+   |
+   = note: `cargo::unused_workspace_package_fields` is set to `warn` by default
+help: consider removing the field `workspace.package.authors`
+warning: unused field `repository` in `workspace.package`
+  --> Cargo.toml:19:1
+   |
+19 | repository = "https://github.com/hellomyworkid-tech/rust-ai-pinyin-ime"
+   | ^^^^^^^^^^
+   |
+help: consider removing the field `workspace.package.repository`
+warning: workspace (manifest) generated 2 warnings
+    Blocking waiting for file lock on package cache
+   Compiling ime-core v0.2.0 (D:\WorkSpace\rust-ai-pinyin-ime\crates\ime-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 10.43s
+     Running unittests src\lib.rs (target\debug\build\ime-core/648c6a17dfe746df\out\ime_core-648c6a17dfe746df.exe)
+[ime-core] 个人词库写入失败（C:\Users\ABC\AppData\Local\Temp\ime-core-persist-retry-20648\later\user_dict.json）：系统找不到指定的路径。 (os error 3)。之后每次上屏仍会重试，写成功之前不再重复报告

@@ -1,0 +1,11 @@
+AI: disabled (规则重排基线)
+scheme=pinyin ctx=true cases=2000
+INPROC Nova tree_lm scorer installed from "D:\\WorkSpace\\rust-ai-pinyin-ime\\platforms\\ios\\Resources\\nova-1-gpt2.gguf"
+Nova: http://127.0.0.1:18434/v1 / nova-1-lite / beam=20 / timeout=60000ms / prefix="" / model_path="D:\\WorkSpace\\rust-ai-pinyin-ime\\platforms\\ios\\Resources\\nova-1-gpt2.gguf" / charmap="D:\\WorkSpace\\rust-ai-pinyin-ime\\crates\\ime-ai\\assets\\nova-gpt2-charmap.tsv"
+500 / 2000  90.9s
+1000 / 2000  227.2s
+1500 / 2000  372.6s
+[nova] 整句打分为空（char=0 word=0），reset 后重试一次
+2000 / 2000  453.2s
+done: 2000 cases in 453.2s, ai notified 0, ai timeouts 0
+last-key latency: min=3 p50=116 p95=405 avg=146 max=801 ms (n=2000)

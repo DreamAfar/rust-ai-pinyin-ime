@@ -750,11 +750,17 @@ impl ImeCoreEngine {
         // 同时补齐从 `start_pos` 出发的更长完整单音节（如 `xian`）的全部同音单字，避免长句下仅剩前 4 个单字。
         // 只在被切下的部分本身是合法零声母音节（`an`/`e`/`ao`…）时才这样做：`henan` 里点 `he`
         // 剩下的 `n` 是下一个音节的声母，不能把 `he` 当成被切短的 `hen`
-        let full_single_syl_end = if in_uppercase_english {
+        let full_single_syl_end = if in_uppercase_english
+            || !input.is_char_boundary(start_pos)
+            || !input.is_char_boundary(end_clamped)
+        {
             None
         } else {
             ((end_clamped + 1)..=(start_pos + 6).min(input.len()))
                 .rev()
+                // 输入里可能混进非 ASCII 字符（`£`/`¥`/`°` 这类在英文键盘布局或符号面板上
+                // 直接敲出来的字符）：缓冲区按字节推进，截到字符中间会 panic。只取字符边界。
+                .filter(|&cand_end| input.is_char_boundary(cand_end))
                 .find(|&cand_end| {
                     crate::pinyin::is_unapostrophed_single_syllable(&input[start_pos..cand_end])
                         && crate::pinyin::is_unapostrophed_single_syllable(&input[end_clamped..cand_end])
