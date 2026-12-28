@@ -66,7 +66,7 @@ final class CompanionView: UIView {
         catContainer.addSubview(imageView)
 
         for eye in [leftEye, rightEye] {
-            eye.strokeColor = UIColor(red: 0.42, g: 0.23, b: 0.13, alpha: 1).cgColor
+            eye.strokeColor = UIColor(red: 0.42, green: 0.23, blue: 0.13, alpha: 1).cgColor
             eye.lineWidth = 1.6
             eye.lineCap = .round
             eye.fillColor = nil
@@ -79,7 +79,7 @@ final class CompanionView: UIView {
         }
 
         bubble.font = .systemFont(ofSize: 11, weight: .semibold)
-        bubble.textColor = UIColor(red: 1, g: 0.55, b: 0.37, alpha: 1)
+        bubble.textColor = UIColor(red: 1, green: 0.55, blue: 0.37, alpha: 1)
         bubble.textAlignment = .center
         bubble.alpha = 0
         bubble.isUserInteractionEnabled = false
