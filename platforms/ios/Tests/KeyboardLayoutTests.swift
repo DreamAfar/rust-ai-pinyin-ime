@@ -1041,8 +1041,10 @@ final class KeyboardLayoutTests: XCTestCase {
     func testBackspaceSwipeDownRequestsUndoOnceThroughRenderLoop() {
         final class Bridge: KeyboardViewDelegate {
             var undoCount = 0
+            var clearCount = 0
             var deleted = 0
             func keyboardViewDidRequestUndoAll(_ keyboardView: KeyboardView) { undoCount += 1 }
+            func keyboardViewDidRequestClearAll(_ keyboardView: KeyboardView) { clearCount += 1 }
             func keyboardView(_ keyboardView: KeyboardView, didSlideDelete steps: Int) {
                 if steps < 0 { deleted += -steps }
             }
@@ -1093,15 +1095,55 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertEqual(bridge.undoCount, 2, "斜向下滑越过键帽底边应触发撤销")
         keyboardView.dispatchTouchEnd(id: "diag")
 
-        // 按住左滑删除，然后顺势往下带：整批撤销（左滑已进入滑动删除态，竖向仍要能触发；
-        // 否则「按住删了一串想撤回来」只能抬手重按，而重按那一下又只还一个字）
-        let deletedBeforeSlideUndo = bridge.deleted
-        keyboardView.dispatchTouchBegin(id: "slideUndo", at: start)
-        keyboardView.dispatchTouchMove(id: "slideUndo", to: CGPoint(x: start.x - 30, y: start.y + 4))
-        XCTAssertGreaterThan(bridge.deleted, deletedBeforeSlideUndo, "左滑先删字")
+        // 方向锁定：左滑删除开始后，本次触摸只认横向。真机左滑必然带十几点下沉，
+        // 旧实现允许「左滑途中顺势下滑撤销」并拿累计 dy 比每帧 dx，指尖越过键帽底边就翻成撤销
+        // —— 用户报的「左滑歪一点就变成下滑撤销」。
+        let deletedBeforeSlideLock = bridge.deleted
+        keyboardView.dispatchTouchBegin(id: "slideLock", at: start)
+        keyboardView.dispatchTouchMove(id: "slideLock", to: CGPoint(x: start.x - 30, y: start.y + 4))
+        XCTAssertGreaterThan(bridge.deleted, deletedBeforeSlideLock, "左滑先删字")
         XCTAssertEqual(bridge.undoCount, 2, "只横滑还不能撤销")
-        keyboardView.dispatchTouchMove(id: "slideUndo", to: CGPoint(x: start.x - 32, y: start.y + 60))
-        XCTAssertEqual(bridge.undoCount, 3, "左滑删除后顺势下滑要撤销整批")
-        keyboardView.dispatchTouchEnd(id: "slideUndo")
+        let deletedAfterSlideLock = bridge.deleted
+        keyboardView.dispatchTouchMove(id: "slideLock", to: CGPoint(x: start.x - 32, y: start.y + 60))
+        XCTAssertEqual(bridge.undoCount, 2, "横向已锁定，左滑途中往下带不能再翻成撤销")
+        XCTAssertEqual(bridge.deleted, deletedAfterSlideLock, "锁定横向后纵向位移不该产生删除 / 还原")
+        keyboardView.dispatchTouchEnd(id: "slideLock")
+
+        // 反向同理：右滑还原途中往上带不能被抢成「上滑清空」
+        keyboardView.dispatchTouchBegin(id: "restoreLock", at: start)
+        keyboardView.dispatchTouchMove(id: "restoreLock", to: CGPoint(x: start.x - 40, y: start.y))
+        keyboardView.dispatchTouchMove(id: "restoreLock", to: CGPoint(x: start.x + 20, y: start.y))
+        XCTAssertEqual(bridge.clearCount, 0, "只横滑不能清空")
+        keyboardView.dispatchTouchMove(id: "restoreLock", to: CGPoint(x: start.x + 22, y: start.y - 60))
+        XCTAssertEqual(bridge.clearCount, 0, "横向已锁定，右滑还原途中往上带不能被判成清空")
+        XCTAssertEqual(bridge.undoCount, 2)
+        keyboardView.dispatchTouchEnd(id: "restoreLock")
+    }
+
+    /// 字母键下滑：指尖跨过键帽底边时不能被「换键」抢走（否则变成下一行键的字母）。
+    /// 没配下滑动作的键，向下滑仍然是换键。
+    func testLetterSwipeDownIsNotStolenByRowSwitch() {
+        let bounds = CGRect(x: 0, y: 0, width: 402, height: 216)
+        let rows = KeyboardLayout.rows(for: .letters, chineseMode: true, showsGlobe: false)
+        var metrics = KeyboardGeometry.Metrics.portrait
+        metrics.rowGap = max(4, (bounds.height / CGFloat(rows.count) * 0.2).rounded())
+        let frames = KeyboardGeometry.layout(rows: rows, in: bounds, metrics: metrics)
+        var specs = rows.flatMap { $0 }
+        let sIndex = specs.firstIndex { $0.action == .letter("s") }!
+        specs[sIndex] = specs[sIndex].withSwipes(up: specs[sIndex].swipeUpAction, down: .literal("哈"))
+        var tracker = KeyboardTouchTracker(specs: specs, frames: frames)
+
+        let s = CGPoint(x: frames[sIndex].frame.midX, y: frames[sIndex].frame.midY)
+        _ = tracker.begin(id: 1, at: s)
+        // 逐帧往下走：第一帧只走 6pt，远不到半个键高，就已被换键逻辑判到下一行
+        var sawDownPreview = false
+        var step: CGFloat = 6
+        while step <= frames[sIndex].frame.height + 12 {
+            let out = tracker.move(id: 1, to: CGPoint(x: s.x, y: s.y + step))
+            if out.preview?.action == .literal("哈") { sawDownPreview = true }
+            step += 6
+        }
+        XCTAssertTrue(sawDownPreview, "指尖出了键帽底边就该判成下滑，先出下滑气泡")
+        XCTAssertEqual(tracker.end(id: 1).triggered, [.literal("哈")], "下滑松手要提交下滑动作，不能吐出下一行字母")
     }
 }

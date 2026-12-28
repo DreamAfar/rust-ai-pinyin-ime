@@ -490,6 +490,10 @@ struct KeyboardTouchTracker {
     static let deleteSlideDominanceRatio: CGFloat = 1.5
     /// 删除键竖向滑多少（相对键高）触发上滑清空 / 下滑撤销
     static let deleteVerticalActivateRatio: CGFloat = 0.45
+    /// 竖向手势相对**横向总位移**要陡多少倍（约 56°）才算上滑清空 / 下滑撤销。
+    /// 必须用累计横向位移比，而不是每帧位移：真机左滑删除时每帧 dx 只有几 pt，
+    /// 而累计 dy 一路涨到二十几 pt，拿「累计 dy vs 每帧 dx」比必然翻成撤销。
+    static let deleteVerticalDominanceRatio: CGFloat = 1.5
     /// 滑动速度对删除量的放大上限：同样一段位移，划得越快删得越多
     static let deleteSlideMaxBoost: CGFloat = 2.5
     /// 低于这个速度（pt/s）不加速，到这个速度吃满放大倍数
@@ -562,8 +566,6 @@ struct KeyboardTouchTracker {
         var deleteLastTime: TimeInterval?
         /// 还没攒够一个字符的位移余量
         var deleteRemainder: CGFloat = 0
-        /// 横向滑动里净删掉的字数（删除为负、还原为正）：只有净删过才允许顺势下滑撤销
-        var deleteNetSteps = 0
         /// 空格弧滑判向状态（连续同号帧确认）
         var arcFanResolver = SpaceArcFanResolver()
         /// 扇形菜单已弹出的方向
@@ -901,6 +903,13 @@ struct KeyboardTouchTracker {
                     out.preview = preview(for: state.keyIndex, swipedUp: false, swipedDown: true)
                     return out
                 }
+                // 朝下方直滑途中，不切到下一行的键（与上划对称）。
+                // 少了这道守卫，指尖刚跨过键帽底边（纵向往往还没到半个键高）就先被换键逻辑
+                // 跳到下一行的键、anchor 被重置，之后再也判不出下滑 —— 用户报的
+                // 「字母键下滑变成普通字母输入」。
+                if dy > 4 && dy >= abs(dx) {
+                    return out
+                }
             }
         }
 
@@ -919,40 +928,40 @@ struct KeyboardTouchTracker {
     }
 
     /// 删除键按住后的滑动：上滑清空、下滑撤销、横向按位移与速度删除 / 还原。
-    /// 竖向一旦触发就锁住（不会既清空又删除）；横向进入滑动删除后停掉长按连删，免得两种删除叠加。
+    ///
+    /// **一次手势只认一个轴，先判出的方向锁死到抬手**（用户要求「朝一个方向移动了就屏蔽其它方向」）：
+    /// - 竖向（上滑清空 / 下滑撤销）只在还没进入横滑时判：要比**横向总位移**陡 1.5 倍（约 56°），
+    ///   且指尖真的出了键帽顶 / 底边。旧实现允许「左滑删字途中顺势下滑撤销」，还拿累计 dy 去比
+    ///   每帧 dx —— 真机左滑必然带十几点下沉、越过键帽底边就翻成撤销，这就是
+    ///   「左滑歪一点就变成下滑撤销」的直接来源。
+    /// - 横向进入滑动删除 / 还原后，本次触摸只做横向，上下分量一律丢弃。
+    /// - 竖向触发后同样锁死（不会既清空又删除）。
     private mutating func moveBackspace(id: AnyHashable, to point: CGPoint, at time: TimeInterval?) -> Outcome {
         var out = Outcome()
         guard var state = tracked[id] else { return out }
-        let dx = point.x - state.anchorPoint.x
-        let dy = point.y - state.anchorPoint.y
-
-        // 已经在横向滑动删除 / 还原时，从这里开始只认横向。
-        // 例外：左滑删除途中允许顺势下滑撤销（用户按住往下带就是要撤掉刚删的那一串）；
-        // 右滑还原途中不允许——正往回带的时候往下沉一下把整批倒回来，两个相反的操作挨在一起太危险。
+        // 已经触发清空 / 撤销：这一下不再产生别的动作，直到抬手
         if state.deleteSwipe != .none {
-            // 已经触发清空 / 撤销：这一下不再产生别的动作，直到抬手
             return out
         }
-        let keyFrame = frames[state.keyIndex].frame
-        // 上滑清空是破坏性动作：横滑删除途中一律不判（按住左滑时手指常带一点上飘，
-        // 误清空的代价太大）。竖向要明显比横向陡（约 56°），指尖还得真的出了键帽顶边。
-        if !state.deleteSliding, -dy >= deleteVerticalActivateDistance,
-           -dy > abs(dx) * 1.5, point.y <= keyFrame.minY {
-            state.deleteSwipe = .up
-            tracked[id] = state
-            out.clearAll = true
-            out.stopBackspaceRepeat = true
-            out.hidePreview = true
-            return out
-        }
-        // 下滑撤销不破坏内容：按住左滑删完顺势往下带，就是要把刚删的那一串撤回来，
-        // 所以横向已经删过字（净删除）时仍然生效。右滑还原途中（净还原）不判：
-        // 正往回带的时候往下沉一下把整批倒回来，两个相反的操作挨在一起。
-        // 出键帽底边 + 0.45 键高这道要求照旧，斜着滑不会误触。
-        // 已在横滑时占优只看这一帧的走向：左滑总量一直变大，用总量判会变成「滑得越长越撤销不了」。
-        if !state.deleteSliding || state.deleteNetSteps < 0 {
-            let sideways = state.deleteSliding ? abs(point.x - state.deleteLastX) : abs(dx)
-            if dy >= deleteVerticalActivateDistance, dy > sideways * 1.5, point.y >= keyFrame.maxY {
+        if !state.deleteSliding {
+            let dx = point.x - state.anchorPoint.x
+            let dy = point.y - state.anchorPoint.y
+            let keyFrame = frames[state.keyIndex].frame
+            // 上滑清空是破坏性动作：必须明显比横向总位移陡，指尖还得真的出了键帽顶边
+            if -dy >= deleteVerticalActivateDistance,
+               -dy > abs(dx) * Self.deleteVerticalDominanceRatio,
+               point.y <= keyFrame.minY {
+                state.deleteSwipe = .up
+                tracked[id] = state
+                out.clearAll = true
+                out.stopBackspaceRepeat = true
+                out.hidePreview = true
+                return out
+            }
+            // 下滑撤销：同样要陡 + 出键帽底边，斜着滑不会误触
+            if dy >= deleteVerticalActivateDistance,
+               dy > abs(dx) * Self.deleteVerticalDominanceRatio,
+               point.y >= keyFrame.maxY {
                 state.deleteSwipe = .down
                 tracked[id] = state
                 out.undoAll = true
@@ -960,11 +969,8 @@ struct KeyboardTouchTracker {
                 out.hidePreview = true
                 return out
             }
-        }
-
-        if !state.deleteSliding {
-            // 横向要明显占优（约 56°以内）才算横滑：斜着往下 / 往上滑是竖向手势的路径，
-            // 提前锁成横滑会让「下滑撤销」「上滑清空」永远触发不了（真机上手指不可能只走一个轴）。
+            // 横向要明显占优（约 34°以内）才算横滑：斜着往下 / 往上滑是竖向手势的路径，
+            // 这里让给竖向判定，免得左滑起手就被锁成横滑、之后再也撤不了销。
             guard abs(dx) >= Self.deleteSlideActivateDistance,
                   abs(dx) > abs(dy) * Self.deleteSlideDominanceRatio else { return out }
             state.deleteSliding = true
@@ -977,6 +983,7 @@ struct KeyboardTouchTracker {
             out.hidePreview = true
         }
 
+        // 横向已锁定：只认 x，真机左滑带的下沉 / 上飘一律丢弃（这里绝不能再判竖向）
         let segment = point.x - state.deleteLastX
         var seconds: CGFloat = 0
         if let time, let last = state.deleteLastTime, time > last {
@@ -1000,7 +1007,6 @@ struct KeyboardTouchTracker {
             state.deleteRemainder -= CGFloat(steps) * Self.deleteSlideStepWidth
             // 一次事件里累计的还原量再兜一道：手指抖动 / 帧率抖动下也别一口气吐好几个字
             out.deleteSteps = steps > 0 ? min(steps, Self.deleteSlideMaxRestorePerEvent) : steps
-            state.deleteNetSteps += out.deleteSteps
         }
         tracked[id] = state
         return out
