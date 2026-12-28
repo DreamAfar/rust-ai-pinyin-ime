@@ -66,7 +66,7 @@ use std::time::{Duration, Instant, SystemTime};
 /// 8：新增 `ime_engine_reset_nova_tree`（上屏/取消亦会自动清 Nova 前缀树）
 /// 9：`ime_engine_load_nova` 增加 `tree_cap` 参数
 /// 10：新增 `ime_engine_list_user_entries`（全部个人词条：手动添加 + 打字学来的）
-pub const IME_FFI_ABI_VERSION: i32 = 10;
+pub const IME_FFI_ABI_VERSION: i32 = 11;
 
 pub const IME_KEY_CHAR: i32 = 0;
 pub const IME_KEY_SPACE: i32 = 1;
@@ -3090,6 +3090,31 @@ mod tests {
         assert!(local_llm_generate(Path::new("/nonexistent/model.gguf"), "hello", &GenerateOptions::default()).is_err());
         // 取消无在途任务时安全无副作用
         cancel_local_llm_generate();
+    }
+
+    /// 头文件的 `IME_FFI_ABI_VERSION` 与 Rust 常量必须同步：iOS / macOS 客户端拿头文件宏
+    /// 比对 `ime_ffi_abi_version()`，只改一边会让键盘**创建引擎直接失败**——
+    /// 表现为「只能打英文、模型加载失败」，很难从症状反推出是版本号没同步。
+    #[test]
+    fn abi_version_matches_the_header() {
+        let header = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("include/ime_ffi.h"),
+        )
+        .expect("ime_ffi.h");
+        let declared: i32 = header
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("#define IME_FFI_ABI_VERSION ")
+                    .map(|n| n.trim().to_string())
+            })
+            .expect("头文件里找不到 IME_FFI_ABI_VERSION")
+            .parse()
+            .expect("头文件里的 ABI 版本不是整数");
+        assert_eq!(
+            declared, IME_FFI_ABI_VERSION,
+            "头文件与 Rust 的 ABI 版本必须同时修改"
+        );
     }
 
     #[test]

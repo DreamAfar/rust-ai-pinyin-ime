@@ -1286,6 +1286,12 @@ final class KeyboardViewController: UIInputViewController {
 
     /// 还没有完整词库时，状态栏提示去 App 里下载（比 AI 选词的状态要紧）
     private var lexiconNote: String? {
+        // 引擎根本没建起来（ABI 版本不符、词库打不开、内存不够…）：这时什么都打不了，
+        // 只剩英文直通。必须把原因显示出来，否则现场表现只是「变成英文键盘」。
+        if let failure = EngineFactory.lastFailure {
+            // 状态栏一行放不下整段原因，保留开头即可辨认；完整原因在诊断页与 trace 日志里
+            return failure.count > 30 ? String(failure.prefix(30)) + "…" : failure
+        }
         guard input.engine != nil else { return nil }
         switch input.engineLexicon {
         case .downloaded, .bundledFull: return nil
@@ -1295,6 +1301,9 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private var diagnosticsLexiconLabel: String {
+        if let failure = EngineFactory.lastFailure {
+            return "未加载（\(failure)）"
+        }
         switch input.engineLexicon {
         case .downloaded: return "完整词库（已下载）"
         case .bundledFull: return "完整词库（内置）"

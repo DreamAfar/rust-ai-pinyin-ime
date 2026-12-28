@@ -87,21 +87,31 @@ enum EngineFactory {
         return engine
     }
 
+    /// 上一次建引擎失败的原因（ABI 版本不符、词库打不开……）。键盘状态栏与诊断页据此提示：
+    /// 引擎起不来时只剩 `PassthroughEngine`（只能打英文），不说明原因的话用户只看到
+    /// 「变成英文键盘 + 模型加载失败」，没法判断是词库、ABI 还是内存。
+    static private(set) var lastFailure: String?
+
     private static func createEngine(source: LexiconSource?) -> IMEEngine {
         guard let source else {
             #if DEBUG
             // 调试构建里找不到词库（工程的构建检查本应拦住）：用假引擎，界面照样能调
+            lastFailure = "没有找到中文词库（Debug 构建用假引擎）"
             return MockEngine()
             #else
             // 还没下载完整词库，包里也没有基础词库
             log.error("没有可用的词库")
+            lastFailure = "没有中文词库，打开 AI 拼音 App 下载"
             return PassthroughEngine()
             #endif
         }
         do {
-            return try RustEngine(lexiconURL: source.url, userDictionaryURL: userDictionaryURL)
+            let engine = try RustEngine(lexiconURL: source.url, userDictionaryURL: userDictionaryURL)
+            lastFailure = nil
+            return engine
         } catch {
             log.fault("引擎创建失败：\(error.localizedDescription, privacy: .public)")
+            lastFailure = error.localizedDescription
             return PassthroughEngine()
         }
     }
