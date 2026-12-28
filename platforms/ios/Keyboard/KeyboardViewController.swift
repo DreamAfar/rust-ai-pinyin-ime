@@ -1702,6 +1702,9 @@ extension KeyboardViewController: KeyboardViewDelegate {
         settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
         settings.candidateStyle = settings.candidateStyle == .nova ? .classic : .nova
         settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        // 候选样式同时决定引擎的候选栏模式（星语 = 整句面板），必须下发给引擎：
+        // 不 apply 的话切到星语后引擎仍在传统模式、内联池恒空，备选还是旧的同音字。
+        input.apply(settings)
         panelNotice = "候选样式：\(settings.candidateStyle.title)"
         render()
     }

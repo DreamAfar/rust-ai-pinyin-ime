@@ -43,7 +43,7 @@ use ime_lexicon::CompiledLexicon;
 use ime_llm::{GenerateOptions, LlmOptions, LlmScorer, NovaLlmScorer};
 #[cfg(feature = "nova-tree")]
 use ime_llm::NovaTreeScorer;
-use ime_session::{CompositionSnapshot, KeyAction, KeySession, LocalModelMode, VirtualKey};
+use ime_session::{CandidateMode, CompositionSnapshot, KeyAction, KeySession, LocalModelMode, VirtualKey};
 use serde::Deserialize;
 use std::env;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -193,6 +193,28 @@ struct SettingsIn {
     t9_mode: Option<bool>,
     /// 双拼方案：none（全拼）/ xiaohe / ziranma / mspy / sogou / ziguang / abc / pyjj（缺省保持当前）
     shuangpin: Option<String>,
+    /// 候选栏模式：traditional（传统候选列表，默认）/ sentence（整句 / 星语面板）。
+    /// iOS 按 `IMESettings.candidateStyle` 下发，两端因此走同一份 `build_view_model`：
+    /// 只有 sentence 才会填 `nova_focus_alts` 池与 `nova_inline_alts`（缺省保持当前）
+    candidate_mode: Option<CandidateModeIn>,
+}
+
+/// `ime_engine_configure` 的 `candidate_mode`：大小写都认，另收星语别名。
+#[derive(Debug, Clone, Copy, Deserialize)]
+enum CandidateModeIn {
+    #[serde(alias = "traditional")]
+    Traditional,
+    #[serde(alias = "sentence", alias = "star", alias = "nova")]
+    Sentence,
+}
+
+impl From<CandidateModeIn> for CandidateMode {
+    fn from(value: CandidateModeIn) -> Self {
+        match value {
+            CandidateModeIn::Traditional => CandidateMode::Traditional,
+            CandidateModeIn::Sentence => CandidateMode::Sentence,
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1039,6 +1061,16 @@ impl ImeEngine {
         if let Some(enabled) = settings.emoji {
             policy_changed |= session.emoji_candidates_enabled != enabled;
             session.emoji_candidates_enabled = enabled;
+        }
+        // 候选栏模式：iOS 按候选样式下发（星语 → sentence），两端因此共用同一份视图模型。
+        // 切换时按新模式重算一次候选，池（`nova_focus_alts` / `nova_inline_alts`）与
+        // 整句面板的词块备选才会立刻按新口径生成，不必等下一次击键。
+        if let Some(mode) = settings.candidate_mode {
+            let mode = CandidateMode::from(mode);
+            if session.candidate_mode != mode {
+                session.candidate_mode = mode;
+                policy_changed = true;
+            }
         }
         if let Some(touch_edit) = settings.touch_syllable_editing {
             session.touch_syllable_editing = touch_edit;
@@ -3060,6 +3092,70 @@ mod tests {
         cancel_local_llm_generate();
     }
 
+    #[test]
+    fn candidate_mode_setting_reaches_the_view_model() {
+        let engine = engine();
+        assert_eq!(engine.session().candidate_mode, CandidateMode::Traditional);
+        engine
+            .configure(r#"{"candidate_mode":"sentence"}"#)
+            .expect("sentence");
+        assert_eq!(engine.session().candidate_mode, CandidateMode::Sentence);
+        // 小写与星语别名同样认（iOS 下发的就是小写串）
+        engine
+            .configure(r#"{"candidate_mode":"traditional"}"#)
+            .expect("traditional");
+        assert_eq!(engine.session().candidate_mode, CandidateMode::Traditional);
+        engine
+            .configure(r#"{"candidate_mode":"nova"}"#)
+            .expect("nova alias");
+        assert_eq!(engine.session().candidate_mode, CandidateMode::Sentence);
+    }
+
+    /// iOS 现在按候选样式下发 `candidate_mode`，所以它读到的池必须和 PC 星语面板一致：
+    /// 整句模式填 `nova_inline_alts`（英文在池首），传统模式只剩块备选。
+    #[test]
+    fn sentence_mode_fills_the_inline_pool_for_whole_input_english() {
+        let engine = engine();
+        engine
+            .configure(r#"{"shuangpin":"xiaohe","candidate_mode":"sentence"}"#)
+            .expect("configure");
+        engine.add_user_word("pc", "PC");
+        type_letters(&engine, "pc");
+
+        let view = engine.session().build_view_model();
+        let first = view
+            .visible_candidates
+            .first()
+            .map(|c| c.text.clone())
+            .unwrap_or_default();
+        assert_eq!(first, "跑", "整串手动词条英文要让位给常用中文");
+        let pool: Vec<String> = view.nova_inline_alts.iter().map(|a| a.text.clone()).collect();
+        assert_eq!(
+            pool.first().map(|s| s.as_str()),
+            Some("PC"),
+            "英文候选仍要留在备选池首位：{pool:?}"
+        );
+
+        // 传统模式：池清空，英文改走块备选（PC 传统候选栏 / iOS 经典样式走的就是这条）
+        engine
+            .configure(r#"{"candidate_mode":"traditional"}"#)
+            .expect("traditional");
+        let view = engine.session().build_view_model();
+        assert!(view.nova_inline_alts.is_empty(), "传统模式不该有内联池");
+        let block_alts: Vec<String> = view
+            .candidate_blocks
+            .first()
+            .and_then(|blocks| blocks.first())
+            .map(|b| b.alternatives.iter().map(|a| a.text.clone()).collect())
+            .unwrap_or_default();
+        assert_eq!(
+            block_alts.first().map(|s| s.as_str()),
+            Some("PC"),
+            "传统模式也要把整串英文前置到块备选：{block_alts:?}"
+        );
+    }
+
+    #[test]
     fn view_json_exposes_nova_blocks_with_alternatives() {
         let mut vm = ime_session::CandidateWindowViewModel::default();
         vm.candidate_blocks = vec![vec![ime_session::CandidateBlockView {

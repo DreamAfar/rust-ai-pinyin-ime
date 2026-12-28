@@ -316,10 +316,14 @@ final class RustEngine: IMEEngine {
         let f = settings.fuzzy
         let t9Mode = settings.keyboardLayout == .nineKey
         let shuangpin = settings.shuangpin.rawValue
+        // 候选样式决定引擎的候选栏模式：星语 → sentence（与 PC 星语面板同一份视图模型，
+        // 才会填 nova_focus_alts / nova_inline_alts），经典候选栏 → traditional。
+        let candidateMode = settings.candidateStyle == .nova ? "sentence" : "traditional"
         let json = """
         {"fuzzy":{"z_zh":\(f.zZh),"c_ch":\(f.cCh),"s_sh":\(f.sSh),"n_l":\(f.nL),"f_h":\(f.fH),\
         "in_ing":\(f.inIng),"en_eng":\(f.enEng),"an_ang":\(f.anAng),"typo_correction":\(f.typoCorrection)},\
-        "emoji":\(settings.emojiCandidates),"t9_mode":\(t9Mode),"shuangpin":"\(shuangpin)"}
+        "emoji":\(settings.emojiCandidates),"t9_mode":\(t9Mode),"shuangpin":"\(shuangpin)",\
+        "candidate_mode":"\(candidateMode)"}
         """
         let status = ime_engine_configure(handle, json)
         assert(status == 0, "引擎不接受设置：\(json)")

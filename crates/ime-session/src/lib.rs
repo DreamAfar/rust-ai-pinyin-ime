@@ -3940,6 +3940,29 @@ impl KeySession {
             alts.retain(|a| !a.text.is_empty() && dedup.insert(a.text.clone()));
         }
         alts.truncate(NOVA_ALT_POOL_MAX);
+        // 块覆盖整串输入时，把整串英文候选（手动词条 `PC`、内置 `iOS`/`Rust`…）提到池首，
+        // 与整句模式的 `nova_focus_alts` 完全同一口径：iOS 竖条备选、PC 焦点池、传统模式
+        // 看到的备选顺序必须一致，否则同样打 `pc` 两端首个备选词不同。
+        if start_syl == 0 && end_syl == total_syls {
+            let head = self.whole_input_ascii_heads();
+            if !head.is_empty() {
+                let mut used: std::collections::HashSet<String> =
+                    head.iter().map(|a| a.text.clone()).collect();
+                if !first_text.is_empty() {
+                    used.insert(first_text);
+                }
+                let mut tail: Vec<CandidateBlockAlternative> = Vec::new();
+                for alt in alts.drain(..) {
+                    if alt.text.is_empty() || !used.insert(alt.text.clone()) {
+                        continue;
+                    }
+                    tail.push(alt);
+                }
+                alts = head;
+                alts.append(&mut tail);
+                alts.truncate(NOVA_ALT_POOL_MAX);
+            }
+        }
         alts
     }
 
@@ -4977,36 +5000,28 @@ impl KeySession {
         }
     }
 
-    /// 整串输入就是一个英文词时，把候选表里其余的整串英文候选放进星语备选池的**最前面**。
+    /// 整串输入就是一个英文词时，候选表里其余「覆盖整串输入的英文候选」按候选表顺序。
     ///
     /// 命中条件：当前候选表存在「文本 == 整串输入且全 ASCII」的候选（`ios`、`pc`、`rust`）。
-    /// 命中后把同样覆盖整串的其它英文候选（`rust` 的 `rustic`/`rusty`/`rust`、手动词条 `PC`）
-    /// 按候选表顺序插到池首，跳过同文与重复；中文候选（同音字/词库备选）原顺序跟在后面。
-    ///
-    /// 插到池首而不是池尾：这些英文候选是「整串编码的另一种读法」，优先级高于碰巧同码的
-    /// 单字同音字。`pc` 被裁决成中文优先后，池尾排队的话宿主按设置只显示前 7 个备选，
-    /// `PC` 永远不会出现（用户加的词等于白加）。
-    /// 只在整句（星语）模式做——传统候选模式直接显示候选表。
-    fn append_whole_input_ascii_alts(&mut self) {
-        if self.candidate_mode != CandidateMode::Sentence {
-            return;
-        }
+    /// 返回值已去重、并排除首选本身（`ios` 的 `iOS` 不该在备选里重复一遍）；空表示不适用。
+    /// 抽成独立函数是因为两处都要用它：整句模式的焦点池（`append_whole_input_ascii_alts`）
+    /// 与传统模式 / iOS 竖条备选池（`nova_block_alt_pool`）——两端口径必须一致。
+    /// 只跳过「首选本身」，不能改成「跳过与键入编码同文」——中文优先时首选是「跑」，而被
+    /// 裁决让位的手动词条 `PC` 恰恰与编码同文，那样它永远进不了备选（用户加的词等于白加）。
+    fn whole_input_ascii_heads(&self) -> Vec<CandidateBlockAlternative> {
         let code = self.input_buffer.trim_matches('\'').to_string();
         if code.is_empty() || !code.chars().all(|ch| ch.is_ascii_alphanumeric()) {
-            return;
+            return Vec::new();
         }
         let total = self.input_buffer.len();
         let has_whole = self.current_candidates.iter().any(|c| {
             c.consumed_len == total && c.text.is_ascii() && c.text.eq_ignore_ascii_case(&code)
         });
         if !has_whole {
-            return;
+            return Vec::new();
         }
         let mut head: Vec<CandidateBlockAlternative> = Vec::new();
         let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
-        // 只跳过「首选本身」（`ios` 的 `iOS`）：与首选同文的候选不该在备选里重复一遍。
-        // 不能改成「跳过与键入编码同文」——中文优先时首选是「跑」，而被裁决让位的
-        // 手动词条 `PC` 恰恰与编码同文，那样它永远进不了备选（用户加的词等于白加）。
         if let Some(top) = self.current_candidates.first() {
             used.insert(top.text.clone());
         }
@@ -5025,8 +5040,28 @@ impl KeySession {
                 });
             }
         }
+        head
+    }
+
+    /// 把 `whole_input_ascii_heads()` 提到星语焦点池（`nova_focus_alts`）最前面。
+    ///
+    /// 插到池首而不是池尾：这些英文候选是「整串编码的另一种读法」，优先级高于碰巧同码的
+    /// 单字同音字。`pc` 被裁决成中文优先后，池尾排队的话宿主按设置只显示前 7 个备选，
+    /// `PC` 永远不会出现（用户加的词等于白加）。
+    /// 只用整句（星语）模式：传统候选模式直接显示候选表（块备选由
+    /// `prepend_whole_input_ascii_blocks` 处理）。
+    fn append_whole_input_ascii_alts(&mut self) {
+        if self.candidate_mode != CandidateMode::Sentence {
+            return;
+        }
+        let mut head = self.whole_input_ascii_heads();
         if head.is_empty() {
             return;
+        }
+        let mut used: std::collections::HashSet<String> =
+            head.iter().map(|a| a.text.clone()).collect();
+        if let Some(top) = self.current_candidates.first() {
+            used.insert(top.text.clone());
         }
         // 池里可能已经有这些英文候选（词库备选阶段也会收手动词条），顺序却排在同音字后面：
         // 重排整个池，把整串英文候选提到最前面，其余项保持原顺序跟在后面。
@@ -10740,6 +10775,32 @@ mod tests {
         assert!(
             texts.iter().any(|t| *t == "立沙新区"),
             "手动添加的中文词在双拼下应被召回，实际候选={texts:?}"
+        );
+    }
+
+    /// iOS 竖条备选（`nova_block_alt_pool`）与 PC 焦点池必须同口径：块覆盖整串输入时，
+    /// 整串英文候选（手动词条 `PC`）排在最前，即便规则首选是中文「跑」。
+    #[test]
+    fn nova_block_alt_pool_prepends_whole_input_english() {
+        let mut s = session_with(ShuangpinScheme::Xiaohe);
+        assert!(s.core.add_user_word("pc", "PC"));
+        type_keys(&mut s, "pc");
+        assert_eq!(s.candidate_mode, CandidateMode::Traditional);
+        assert_eq!(
+            s.current_candidates.first().map(|c| c.text.as_str()),
+            Some("跑"),
+            "整串手动词条英文要让位给常用中文"
+        );
+        let total = s.last_syllable_spans.len();
+        let pool: Vec<String> = s
+            .nova_block_alt_pool(0, total)
+            .into_iter()
+            .map(|a| a.text)
+            .collect();
+        assert_eq!(
+            pool.first().map(|t| t.as_str()),
+            Some("PC"),
+            "整串英文候选要提到竖条备选池首：{pool:?}"
         );
     }
 

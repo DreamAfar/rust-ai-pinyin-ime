@@ -38,7 +38,9 @@ extern "C" {
 // 9：ime_engine_load_nova 增加 tree_cap 参数
 // 9：新增 ime_engine_can_forget_candidate（纯增量，兼容旧版，不升版本号）
 // 10：新增 ime_engine_list_user_entries（全部个人词条：手动添加 + 打字学来的，键盘词条管理用）
-#define IME_FFI_ABI_VERSION 10
+// 11：ime_engine_configure 新增 "candidate_mode"（traditional / sentence）：iOS 按候选样式下发，
+//     两端因此共用同一份视图模型，sentence 才有 nova_focus_alts / nova_inline_alts
+#define IME_FFI_ABI_VERSION 11
 
 typedef struct ime_engine ime_engine;
 
@@ -195,6 +197,9 @@ bool ime_engine_ai_pending(const ime_engine *engine);
 //    "ghost_text":false,         是否开启上屏后 Tab 续写预测（默认 false）
 //    "t9_mode":false,            九宫格（T9 2–9 数字键）中文拼音模式（默认 false）
 //    "shuangpin":"none"          双拼方案：none（全拼）/ xiaohe / ziranma / mspy / sogou / ziguang / abc / pyjj
+//    "candidate_mode":"traditional"  候选栏模式：traditional = 传统候选列表（默认）/ sentence = 整句（星语）面板
+//                                  iOS 按 IMESettings.candidateStyle 下发（nova → sentence），两端共用同一份
+//                                  视图模型；只有 sentence 才会填 nova_focus_alts 池与 nova_inline_alts
 //   }
 // 成功返回 0，JSON 解析失败返回 -1（设置保持不变）。
 int32_t ime_engine_configure(ime_engine *engine, const char *settings_json);
