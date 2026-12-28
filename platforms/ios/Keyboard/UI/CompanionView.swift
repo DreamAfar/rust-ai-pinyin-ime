@@ -169,14 +169,17 @@ final class CompanionView: UIView {
         behaviorTimer?.invalidate()
         behaviorTimer = nil
         reactionWork?.cancel()
-        bubbleWork?.cancel()
         reactionWork = nil
-        bubbleWork = nil
+        clearBubble()
         catContainer.layer.removeAllAnimations()
         catContainer.transform = .identity
+        imageView.layer.removeAllAnimations()
         imageView.transform = .identity
         setEyesHidden(true)
-        bubble.alpha = 0
+        if bounds.width > 0, bounds.height > 0 {
+            catContainer.center = CGPoint(x: x + catSize.width / 2,
+                                          y: bounds.height - catSize.height / 2)
+        }
         state = .idle
     }
 
@@ -184,7 +187,11 @@ final class CompanionView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let height: CGFloat = isComposing ? 29 : 32
+        let preferredHeight: CGFloat = isComposing ? 29 : 32
+        // 气泡画在猫顶上方 16pt：横屏顶部条只有 40pt 高，32pt 的猫会把气泡顶出视图被裁剪，
+        // 这里按可用高度压一下猫的身高，保证气泡完整可见
+        let maxHeight = max(14, bounds.height - 18)
+        let height = min(preferredHeight, maxHeight)
         let size = imageView.image?.size ?? CGSize(width: 216, height: 253)
         let width = size.width > 0 ? height * size.width / size.height : height * 0.85
         catSize = CGSize(width: width, height: height)
@@ -250,7 +257,7 @@ final class CompanionView: UIView {
             guard let self, finished else { return }
             self.x = target
             self.stopGait()
-            self.state = .idle
+            if self.state == .walking { self.state = .idle }
         })
     }
 
@@ -284,9 +291,10 @@ final class CompanionView: UIView {
         UIView.animate(withDuration: 0.55, delay: 0,
                        options: [.autoreverse, .allowUserInteraction],
                        animations: { self.catContainer.transform = CGAffineTransform(scaleX: 1.03, y: 0.96) },
-                       completion: { [weak self] _ in
-            self?.catContainer.transform = .identity
-            self?.setEyesHidden(true)
+                       completion: { [weak self] finished in
+            guard let self, finished else { return }
+            self.catContainer.transform = .identity
+            self.setEyesHidden(true)
         })
     }
 
@@ -325,7 +333,7 @@ final class CompanionView: UIView {
             guard state == .petted else { return }
             resetPose()
             setEyesHidden(true)
-            bubble.alpha = 0
+            clearBubble()
             state = .idle
         default:
             break
@@ -349,7 +357,7 @@ final class CompanionView: UIView {
                        completion: { [weak self] finished in
             guard let self, finished else { return }
             self.x = target
-            self.state = .idle
+            if self.state == .walking { self.state = .idle }
         })
     }
 
@@ -395,8 +403,18 @@ final class CompanionView: UIView {
     private func cancelReaction() {
         reactionWork?.cancel()
         reactionWork = nil
+        clearBubble()
         resetPose()
         state = .idle
+    }
+
+    /// 撤掉当前气泡：长按摸头的「♡ 呼噜~」是常驻气泡，被键击等其他动作打断时必须主动清掉
+    private func clearBubble() {
+        bubbleWork?.cancel()
+        bubbleWork = nil
+        bubble.layer.removeAllAnimations()
+        bubble.alpha = 0
+        bubble.transform = .identity
     }
 
     private func scheduleReaction(delay: TimeInterval, block: @escaping () -> Void) {

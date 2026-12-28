@@ -1537,6 +1537,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
             render()
         case .backspace:
             input.backspace()
+            rootView.companionIfLoaded?.onDelete()
         case .space:
             input.space()
         case .returnKey:

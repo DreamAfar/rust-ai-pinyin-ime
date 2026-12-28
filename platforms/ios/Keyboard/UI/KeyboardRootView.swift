@@ -109,7 +109,33 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             existing.setEnabled(false)
             return
         }
-        companion.setEnabled(true)
+        let view = companion
+        view.setEnabled(true)
+        // 首次创建时 CompanionView 的 visible 还是 false，必须立刻按当前界面状态同步一次，
+        // 否则要等到下一次 updateVisibility()（比如第一次组字）才会显示
+        view.setVisible(companionShouldBeVisible)
+    }
+
+    /// 小猫只在空闲工具栏的走道里出现：组字态的候选行、任何盖住顶栏的面板、语音态、
+    /// 展开九宫格与扇形状态胶囊都让它退场（组字态猫会压住候选词并抢占候选点选）
+    private var companionShouldBeVisible: Bool {
+        if showsSyncConfig || isLetterSwipeConfigMode { return false }
+        let showGrid = isComposing && isGridExpanded && !unfoldedNineKey
+        let showVoice = isVoiceActive && !isComposing
+        let showSettings = !isComposing && isSettingsExpanded && !showVoice
+        let showSymbols = isSymbolPanelVisible && !showSettings && !showGrid && !showVoice
+        let showT9Panel = unfoldedNineKey && !showSettings && !showSymbols && !showGrid
+        let showEditor = showsPhraseEditor
+        let showUserWordEditor = showsUserWordEditor
+        let showClipboard = toolPanel == .clipboard && !isComposing && !showVoice && !showSettings
+            && !showGrid && !showSymbols && !showUserWordEditor
+        let showPhrase = toolPanel == .phrase && !isComposing && !isEditingPhrase && !showVoice
+            && !showSettings && !showGrid && !showSymbols && !showEditor && !showUserWordEditor
+        let showUserWords = toolPanel == .userWords && !isComposing && !showVoice
+            && !showSettings && !showGrid && !showSymbols && !showUserWordEditor
+        return !isComposing && !unfoldedNineKey && !showVoice && !showSettings && !showSymbols
+            && !showGrid && !showT9Panel && !showClipboard && !showPhrase && !showUserWords
+            && !showEditor && !showUserWordEditor && arcFanStatusContent == nil
     }
 
     var novaBar: NovaCandidatePanelView {
@@ -702,6 +728,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         arcFanStatusContent = content
         arcFanStatus.setContent(content)
         toolbar.setStatusSuppressed(content != nil)
+        // 胶囊出现 / 消失时同步小猫显隐：setArcFanStatus 不经过 updateVisibility()
+        companionIfLoaded?.setVisible(companionShouldBeVisible)
         setNeedsLayout()
     }
 
@@ -847,12 +875,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         if keyboard.isHidden || showVoice { preview.hide() }
         // 键盘被面板盖住时别让扇形状态胶囊悬在面板上面
         if keyboard.isHidden { setArcFanStatus(nil) }
-        // 候选栏小猫只在空闲工具栏 / 普通候选栏出现，任何盖住顶栏的面板、语音态、展开九宫格都让位
-        let petVisible = !showVoice && !showSettings && !showSymbols && !showGrid
-            && !showT9Panel && !showClipboard && !showPhrase && !showUserWords
-            && !showEditor && !showUserWordEditor && !unfoldedNineKey
-            && arcFanStatusContent == nil
-        companionIfLoaded?.setVisible(petVisible)
+        // 候选栏小猫只在空闲工具栏出现，任何盖住顶栏的面板、语音态、展开九宫格都让位
+        companionIfLoaded?.setVisible(companionShouldBeVisible)
         companionIfLoaded?.setComposing(isComposing)
     }
 
