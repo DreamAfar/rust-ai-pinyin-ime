@@ -13,6 +13,7 @@ use ime_ai::{
     OpenAiCompatibleConfig, UserMemory,
 };
 
+pub mod datetime;
 pub mod emoji;
 pub mod paired_punctuation;
 pub mod punctuation;
@@ -220,7 +221,7 @@ impl WholeInputEnglishPolicy {
 }
 
 /// 输入法全局持久化设置（保存于 `%LOCALAPPDATA%\RustAiPinyinIME\ime_config.json`）
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImePersistentConfig {
     /// 设置页选择的本地模型模式；旧配置会按 `ai_config.enabled` / `nova_config.enabled` 迁移。
     #[serde(default)]
@@ -255,6 +256,33 @@ pub struct ImePersistentConfig {
     /// 整串输入既能出中文、又能出英文时的排序策略（默认智能：跟上下文，无上文时中文在前）
     #[serde(default)]
     pub whole_input_english_policy: WholeInputEnglishPolicy,
+    /// 词组输入时是否把首音节高频单字提前插进第一页（老排版）。默认关闭：候选完全按分数排序
+    #[serde(default)]
+    pub single_char_first_page: bool,
+    /// 候选里显示当前时间/日期/星期（打 shijian / riqi / xingqi / jintian 等时在对应词后动态插入）。
+    /// 默认开启，不进个人词库；仅 Windows 设置页持久化。
+    #[serde(default = "default_true")]
+    pub datetime_candidates: bool,
+}
+
+impl Default for ImePersistentConfig {
+    fn default() -> Self {
+        Self {
+            local_model_mode: LocalModelMode::default(),
+            ai_config: OpenAiCompatibleConfig::default(),
+            nova_config: NovaConfig::default(),
+            fuzzy_config: FuzzyPinyinConfig::default(),
+            shuangpin: ShuangpinScheme::default(),
+            candidate_layout: CandidateLayout::default(),
+            candidate_mode: CandidateMode::default(),
+            candidate_appearance: CandidateAppearance::default(),
+            status_bar_pos: None,
+            paired_symbols: true,
+            whole_input_english_policy: WholeInputEnglishPolicy::default(),
+            datetime_candidates: true,
+            single_char_first_page: false,
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -611,6 +639,50 @@ const NOVA_REPICK_MIN_SYLLABLES: usize = 3;
 /// 正确写法由词库 + 用户词频决定，模型不覆盖首选；有上文或够长时模型照常 repick。
 fn nova_can_repick(syllable_count: usize, has_left_context: bool) -> bool {
     syllable_count >= NOVA_REPICK_MIN_SYLLABLES || has_left_context
+}
+
+/// 1-2 音节 + 有上文时，模型要比规则首选领先这么多（平均每字对数概率，nats）才允许改首选。
+/// 「权利 / 权力」这类同音词在同分附近来回跳时，模型只领先 0.1~0.2 不值得让首位跳一次；
+/// 星语原版没有这道门槛（有无上文就无条件 repick），这里用阈值换稳定性。
+const NOVA_SHORT_CONTEXT_MARGIN: f64 = 1.0;
+
+/// 实验用：`IME_NOVA_SHORT_CONTEXT_MARGIN` 覆盖上面的门槛，便于做阈值扫描，不写进产品配置。
+fn nova_short_context_margin() -> f64 {
+    static MARGIN: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *MARGIN.get_or_init(|| {
+        std::env::var("IME_NOVA_SHORT_CONTEXT_MARGIN")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|m| *m >= 0.0 && *m <= 8.0)
+            .unwrap_or(NOVA_SHORT_CONTEXT_MARGIN)
+    })
+}
+
+/// 短输入（1-2 音节）在有上文时的提权门槛：模型首选必须明显好过「当前规则首选」。
+/// 3 音节及以上、或没有上文时不加门槛（沿用星语 `can_repick` 的原语义）。
+/// 规则首选不在模型前 4 个候选里时视为模型强烈不认同，直接放行。
+fn nova_short_context_margin_ok(
+    syllable_count: usize,
+    has_left_context: bool,
+    hits: &[ime_ai::NovaCandidate],
+    rule_top: Option<&str>,
+    margin: f64,
+) -> bool {
+    if syllable_count >= NOVA_REPICK_MIN_SYLLABLES || !has_left_context {
+        return true;
+    }
+    let rule_top = match rule_top {
+        Some(text) => text,
+        None => return true,
+    };
+    let first = match hits.first() {
+        Some(h) => h,
+        None => return false,
+    };
+    match hits.iter().find(|h| h.text == rule_top) {
+        Some(rule_hit) => first.score - rule_hit.score >= margin,
+        None => true,
+    }
 }
 
 /// 整串编码的首选是不是「原样英文词」：小鹤 `ios` → `iOS`、`api` → `API`、`rust` → `Rust`。
@@ -1667,6 +1739,12 @@ pub struct KeySession {
     pub context_memory_enabled: bool,
     /// 是否在常用词候选后面跟上对应的表情（见 [`emoji`]）。默认关闭（Windows 版行为不变），iOS 键盘打开
     pub emoji_candidates_enabled: bool,
+    /// 是否在「时间 / 日期 / 星期 / 今天…」这些词后面跟着当前的时间日期（见 [`datetime`]）。
+    /// 默认关闭；iOS 键盘与 Windows 服务打开
+    pub datetime_candidates_enabled: bool,
+    /// 词组输入时是否把首音节高频单字提前插进第一页（老排版：前 3 个整词 + 2 个单字）。
+    /// 默认关闭：候选完全按分数排序，不再为单字预留第一页位置
+    pub single_char_first_page: bool,
     /// 触屏的音节选字与改写方式（iOS 键盘打开，Windows 版默认关闭）：
     /// - 点了某个音节后直接按字母键，会删掉被选中的这个音节，在原位置改写新输入的拼音；
     /// - 在点的音节上选了字之后回到整句，不再自动跳到别的未选音节；由用户看整句候选决定上屏，还是接着点别的音节。
@@ -1733,6 +1811,8 @@ impl KeySession {
             ghost_text_enabled: true,
             context_memory_enabled: false,
             emoji_candidates_enabled: false,
+            datetime_candidates_enabled: false,
+            single_char_first_page: false,
             touch_syllable_editing: false,
             touch_edit_range: None,
             t9_mode: false,
@@ -3643,10 +3723,10 @@ impl KeySession {
     }
 
     /// 这条候选对应的全部个人记忆键 `(code, text)`。删词与「能不能删」共用同一套计算，
-    /// 避免两处判断漂移：表情 / 无编码 / 无法归一化的候选返回空列表。
+    /// 避免两处判断漂移：表情 / 时间日期 / 无编码 / 无法归一化的候选返回空列表。
     fn candidate_memory_keys(&self, cand: &Candidate) -> Vec<(String, String)> {
-        // 表情只上屏、从不记入个人词库
-        if cand.tag == emoji::EMOJI_TAG {
+        // 表情、时间 / 日期只上屏、从不记入个人词库
+        if cand.tag == emoji::EMOJI_TAG || datetime::is_datetime_tag(&cand.tag) {
             return Vec::new();
         }
         // [联想补全] 记的是补全词自己的完整全拼，不是当前输入串
@@ -4179,7 +4259,14 @@ impl KeySession {
                 .is_some_and(|c| top_is_whole_input_english_word(&self.input_buffer, &c.text));
             let nova_can_repick = !has_literal
                 && !whole_input_is_english_word
-                && nova_can_repick(spans.len(), has_left_context);
+                && nova_can_repick(spans.len(), has_left_context)
+                && nova_short_context_margin_ok(
+                    spans.len(),
+                    has_left_context,
+                    &hits,
+                    l1_candidates.first().map(|c| c.text.as_str()),
+                    nova_short_context_margin(),
+                );
             // 去重：Nova 生成的整句很可能与词库候选同文本（如「你在干嘛」）。
             // 先把这些文本从 L1 池移除，再用 Nova 版本插入，避免「输入法一份 + 模型一份」
             // 的重复候选；Nova 版本携带字级词块与提权后的 l1_cost，是更该展示的那一份。
@@ -4230,9 +4317,10 @@ impl KeySession {
                 protected_memory_text
                     .as_deref()
                     .is_some_and(|word| word != text)
-                    || lexicon_exact_word
+                    || (lexicon_exact_word
                         .as_ref()
                         .is_some_and(|word| word.as_str() != text)
+                        && !has_left_context)
                     || weak_rival_text.as_deref() == Some(text)
             };
             for (rank, hit) in hits.into_iter().take(4).enumerate() {
@@ -4326,7 +4414,9 @@ impl KeySession {
                             .or_else(|| {
                                 lexicon_exact_word
                                     .as_ref()
-                                    .filter(|word| word.as_str() != generated.text.as_str())
+                                    .filter(|word| {
+                                        !has_left_context && word.as_str() != generated.text.as_str()
+                                    })
                                     .cloned()
                             })
                             .or(protected_rule_text)
@@ -5048,11 +5138,24 @@ impl KeySession {
 
         self.current_candidates = l2.candidates;
         self.last_ai_hint = l2.active_semantic_hint;
-        // 单字块整理：必须在 AI 重排之后做，重排会按 final_score 重排整张表
-        self.regroup_partial_single_chars();
+        // 单字块整理：必须在 AI 重排之后做，重排会按 final_score 重排整张表。
+        // 仅在「词组第一页预留单字」开关打开时执行；默认关闭，候选保持纯按分数排序。
+        if self.single_char_first_page {
+            self.regroup_partial_single_chars();
+        }
         // 表情放在 AI 重排之后：不进打分池；句中逐段选词（有固定的词块）时不插
         if self.emoji_candidates_enabled && self.pinned_segments.is_empty() {
             emoji::insert_emoji_candidates(&mut self.current_candidates, self.input_buffer.len());
+        }
+        // 时间 / 日期候选：同表情一样在 AI 重排之后插入，不进打分池、不被 Nova 提权覆盖；
+        // 旧候选表每次 recompute 都从 l2 重建，Nova 异步回来重算时时间戳会跟着刷新。
+        // 九宫格（数字键）和句中逐段选词时不插。
+        if self.datetime_candidates_enabled && self.pinned_segments.is_empty() && !is_t9 {
+            datetime::insert_datetime_candidates(
+                &mut self.current_candidates,
+                &self.input_buffer,
+                self.core.shuangpin,
+            );
         }
         // 整串输入就是一个英文词时（`ios` → `iOS`、`pc` → `PC`），把候选表里其余的整串英文
         // 候选补进星语备选池：英文词块天生没有模型备选，不补的话 PC 星语面板的备选列和 iOS
@@ -5256,6 +5359,9 @@ impl KeySession {
         self.local_model_mode = cfg.local_model_mode;
         self.candidate_mode = cfg.candidate_mode;
         self.whole_input_english_policy = cfg.whole_input_english_policy;
+        self.datetime_candidates_enabled = cfg.datetime_candidates;
+        self.single_char_first_page = cfg.single_char_first_page;
+        self.core.decoder_config.single_char_first_page = cfg.single_char_first_page;
         if cfg.local_model_mode != LocalModelMode::NovaGpt2 {
             // 切到 Qwen / 关闭时，彻底卸载 Nova 调度器，避免旧后台结果与缓存继续改候选。
             if let Some(nova) = self.nova.take() {
@@ -5266,6 +5372,15 @@ impl KeySession {
         let mut llm_cfg = cfg.ai_config.clone();
         llm_cfg.sanitize_local_only();
         self.ai.cloud_client.config = llm_cfg;
+        if !self.input_buffer.is_empty() {
+            self.recompute_candidates();
+        }
+    }
+
+    /// 设置「词组输入时单字提前到第一页」开关（同时同步给解码器 `DecoderConfig`），组合中立即重算候选
+    pub fn set_single_char_first_page(&mut self, enabled: bool) {
+        self.single_char_first_page = enabled;
+        self.core.decoder_config.single_char_first_page = enabled;
         if !self.input_buffer.is_empty() {
             self.recompute_candidates();
         }
@@ -5344,8 +5459,8 @@ impl KeySession {
         if self.is_t9_raw_digit_fallback(&chosen.text, &chosen.segment_spans) {
             return KeyAction::EatAndUpdateUi(self.build_view_model());
         }
-        if chosen.tag == emoji::EMOJI_TAG {
-            // 表情只上屏，不记进个人词库，也不学搭配
+        if chosen.tag == emoji::EMOJI_TAG || datetime::is_datetime_tag(&chosen.tag) {
+            // 表情、时间 / 日期只上屏，不记进个人词库，也不学搭配
             self.reset_input_state();
             self.append_history(&chosen.text);
             let ghost = self.predict_ghost();
@@ -6359,6 +6474,8 @@ mod tests {
         let ai = DualModeAiOrchestrator::default();
         let mut session = KeySession::new(core, ai);
         session.active_scene = AppScene::CodeEditor;
+        // 本用例第 7a 条断言的是「词组第一页预留单字」老排版（页内含 在/再），显式打开该开关
+        session.set_single_char_first_page(true);
 
         // 1. 测试句中拼音输错回退修改：将 "wozaiyongrustxieapi" 故意输错成 "wozaiyongrustxirapi" (xie -> xir)
         for ch in "wozaiyongrustxirapi".chars() {
@@ -7174,6 +7291,8 @@ mod tests {
     #[test]
     fn test_partial_single_chars_form_one_block() {
         let mut session = new_test_session();
+        // 这条测的是「词组第一页预留单字」开关打开后的收块排版
+        session.set_single_char_first_page(true);
         session.set_shuangpin(ime_core::ShuangpinScheme::Xiaohe);
         type_str(&mut session, "xmui"); // xian'shi
         let n = session.input_buffer.len();
@@ -7212,6 +7331,38 @@ mod tests {
         assert!(
             texts[..8].contains(&"先") && texts[..8].contains(&"现"),
             "第一页应有「先」「现」: {texts:?}"
+        );
+    }
+
+    /// 默认关闭「词组第一页预留单字」：第一页完全按分数排，不强行插单字；打开开关后恢复老排版
+    #[test]
+    fn test_single_char_first_page_defaults_off_and_can_be_toggled() {
+        let mut session = new_test_session();
+        assert!(!session.single_char_first_page);
+        assert!(!session.core.decoder_config.single_char_first_page);
+        session.set_shuangpin(ime_core::ShuangpinScheme::Xiaohe);
+        type_str(&mut session, "xmui"); // xian'shi
+        let page_size = session.page_size;
+        let page1: Vec<String> = session
+            .current_candidates
+            .iter()
+            .take(page_size)
+            .map(|c| c.text.clone())
+            .collect();
+        assert!(
+            page1.iter().all(|t| t.chars().count() >= 2),
+            "默认关闭时第一页不应强行插入单字: {page1:?}"
+        );
+        session.set_single_char_first_page(true);
+        assert!(session.core.decoder_config.single_char_first_page);
+        let texts: Vec<String> = session
+            .current_candidates
+            .iter()
+            .map(|c| c.text.clone())
+            .collect();
+        assert!(
+            texts[..8].iter().any(|t| t == "先") && texts[..8].iter().any(|t| t == "现"),
+            "打开开关后第一页应有「先」「现」: {texts:?}"
         );
     }
 
@@ -7861,6 +8012,95 @@ mod tests {
         session.pinned_segments.insert(0, (3, "贸".to_string()));
         session.recompute_candidates();
         assert!(session.current_candidates.iter().all(|c| c.tag != emoji::EMOJI_TAG));
+    }
+
+    #[test]
+    fn test_datetime_candidates_follow_words_and_commit_without_learning() {
+        // 默认关闭：Windows 版的候选不变
+        let mut session = new_test_session();
+        type_str(&mut session, "shijian");
+        assert!(session.current_candidates.iter().all(|c| !datetime::is_datetime_tag(&c.tag)));
+        session.cancel_composition();
+
+        session.datetime_candidates_enabled = true;
+        type_str(&mut session, "shijian");
+        let texts: Vec<String> = session.current_candidates.iter().map(|c| c.text.clone()).collect();
+        let word = texts.iter().position(|t| t == "时间").expect("候选里应有「时间」");
+        assert!(datetime::is_datetime_tag(&session.current_candidates[word + 1].tag), "{texts:?}");
+        assert!(datetime::is_datetime_tag(&session.current_candidates[word + 2].tag), "{texts:?}");
+        let tag = session.current_candidates[word + 1].tag.clone();
+        let first = session.current_candidates[word + 1].text.clone();
+        // 时间 `09:05`（5 个字符）或日期 `2026-12-28`（两个减号）：不写死当天的钟点
+        if tag == datetime::TIME_TAG {
+            assert!(first.len() == 5 && first.chars().nth(2) == Some(':'), "{first}");
+        } else {
+            assert_eq!(first.chars().filter(|c| *c == '-').count(), 2, "{first}");
+        }
+        assert!(!datetime::is_datetime_tag(&session.current_candidates[0].tag), "首选永远是词");
+
+        // 选中时间/日期：只上屏，个人词库里没有它
+        let action = session.select_candidate(word + 1);
+        match action {
+            KeyAction::EatAndCommit { committed_text, .. } => assert_eq!(committed_text, first),
+            other => panic!("应上屏时间日期：{other:?}"),
+        }
+        assert!(!session.is_composing());
+        assert_eq!(session.core.user_dict.user_boost("shijian", &first), 0.0);
+        assert_eq!(session.core.user_dict.explicit_choice_count("shijian", &first), 0);
+
+        // 空格照常上屏首选的词
+        type_str(&mut session, "shijian");
+        let top = session.current_candidates[0].text.clone();
+        match session.process_key(VirtualKey::Space) {
+            KeyAction::EatAndCommit { committed_text, .. } => assert_eq!(committed_text, top),
+            other => panic!("空格应上屏首选：{other:?}"),
+        }
+
+        // 双拼（小鹤）：`uijm` 也命中「时间」
+        session.set_shuangpin(ShuangpinScheme::Xiaohe);
+        type_str(&mut session, "uijm");
+        assert!(session.current_candidates.iter().any(|c| datetime::is_datetime_tag(&c.tag)));
+        session.cancel_composition();
+        session.set_shuangpin(ShuangpinScheme::None);
+
+        // 句中逐段选词（有固定词块）时不插
+        type_str(&mut session, "shijian");
+        session.pinned_segments.insert(0, (3, "时".to_string()));
+        session.recompute_candidates();
+        assert!(session.current_candidates.iter().all(|c| !datetime::is_datetime_tag(&c.tag)));
+    }
+
+    #[test]
+    fn test_persistent_config_datetime_candidates_defaults_on_and_applies_to_session() {
+        // 新装（无配置文件）默认开启
+        let cfg = ImePersistentConfig::default();
+        assert!(cfg.datetime_candidates);
+        // 老配置（没有该字段）按 true 读入
+        let legacy: ImePersistentConfig =
+            serde_json::from_str(r#"{"shuangpin":"Xiaohe"}"#).unwrap();
+        assert!(legacy.datetime_candidates);
+        // 显式关闭可持久化并同步到会话
+        let off: ImePersistentConfig =
+            serde_json::from_str(r#"{"datetime_candidates":false}"#).unwrap();
+        assert!(!off.datetime_candidates);
+        let mut session = new_test_session();
+        session.apply_persistent_config(&off);
+        assert!(!session.datetime_candidates_enabled);
+        session.apply_persistent_config(&ImePersistentConfig::default());
+        assert!(session.datetime_candidates_enabled);
+
+        // 「词组第一页预留单字」默认关闭（新装 & 老配置），显式 true 可开启并同步到解码器
+        assert!(!ImePersistentConfig::default().single_char_first_page);
+        assert!(!legacy.single_char_first_page);
+        let on_char: ImePersistentConfig =
+            serde_json::from_str(r#"{"single_char_first_page":true}"#).unwrap();
+        assert!(on_char.single_char_first_page);
+        session.apply_persistent_config(&on_char);
+        assert!(session.single_char_first_page);
+        assert!(session.core.decoder_config.single_char_first_page);
+        session.apply_persistent_config(&ImePersistentConfig::default());
+        assert!(!session.single_char_first_page);
+        assert!(!session.core.decoder_config.single_char_first_page);
     }
 
     #[test]
@@ -9941,6 +10181,69 @@ mod tests {
         // 有左侧上文：哪怕单字/2 字词也允许 repick（星语 can_repick 的 context 分支）
         assert!(nova_can_repick(1, true), "单字有上文应允许 repick");
         assert!(nova_can_repick(2, true), "2 字词有上文应允许 repick");
+    }
+
+    /// 1-2 音节 + 有上文时的提权门槛：模型要明显好过规则首选才改首位。
+    /// 「权利 / 权力」这类同音词只差零点几 nat 时，宁可不动（少一次跳变），
+    /// 真正被上文决定的（差值大的）才让模型 repick。
+    #[test]
+    fn nova_short_context_margin_gates_weak_model_preference() {
+        let hit = |text: &str, score: f64| NovaCandidate {
+            text: text.to_string(),
+            score,
+            full_score: score * 2.0,
+            syllables: vec!["quan".into(), "li".into()],
+            blocks: Vec::new(),
+        };
+        let weak = vec![hit("权力", -3.9), hit("权利", -4.4)]; // 差 0.5 nat
+        let strong = vec![hit("权力", -1.0), hit("权利", -4.4)]; // 差 3.4 nat
+        // 规则首选是「权利」：弱偏好时保持词库首位
+        assert!(!nova_short_context_margin_ok(
+            2,
+            true,
+            &weak,
+            Some("权利"),
+            1.0
+        ));
+        // 强偏好时允许改首位
+        assert!(nova_short_context_margin_ok(
+            2,
+            true,
+            &strong,
+            Some("权利"),
+            1.0
+        ));
+        // 3 音节及以上、或无上文：不设门槛（沿用星语 can_repick 原语义）
+        assert!(nova_short_context_margin_ok(
+            3,
+            true,
+            &weak,
+            Some("权利"),
+            1.0
+        ));
+        assert!(nova_short_context_margin_ok(
+            2,
+            false,
+            &weak,
+            Some("权利"),
+            1.0
+        ));
+        // 模型前 4 个候选里没有规则首选：视为模型强烈不认同，放行
+        assert!(nova_short_context_margin_ok(
+            2,
+            true,
+            &[hit("权力", -3.9)][..],
+            Some("全力"),
+            1.0
+        ));
+        // 模型没有任何结果：不允许提权
+        assert!(!nova_short_context_margin_ok(
+            2,
+            true,
+            &[],
+            Some("权利"),
+            1.0
+        ));
     }
 
     /// 整串首选是「原样英文词」时不让 Nova 抢首选：小鹤 `ios` 同时有中文读法

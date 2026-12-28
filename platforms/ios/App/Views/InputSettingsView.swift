@@ -135,6 +135,26 @@ struct InputSettingsView: View {
                 }
                 .accessibilityIdentifier("toggle-emojiCandidates")
 
+                Toggle(isOn: settings.binding(\.datetimeCandidates)) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("候选里显示时间和日期")
+                        Text("打 shijian、riqi、xingqi，「时间」「日期」「星期」后面跟着当前时间、日期、星期几")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityIdentifier("toggle-datetimeCandidates")
+
+                Toggle(isOn: settings.binding(\.singleCharFirstPage)) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("词组候选第一页预留单字")
+                        Text("词组输入时把首音节高频单字提前插进第一页（前 3 个整词 + 2 个单字）。默认关闭，候选完全按分数排序")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityIdentifier("toggle-singleCharFirstPage")
+
                 Toggle(isOn: settings.binding(\.portraitIdleNextWordBar)) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("空闲态显示下一词联想")

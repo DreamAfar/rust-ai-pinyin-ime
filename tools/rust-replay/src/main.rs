@@ -215,6 +215,17 @@ fn main() {
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(80);
+    // 首位抖动口径（NOVA_EVAL_JITTER=1）：记录末键按下后、模型结果回来之前用户先看到的
+    // 规则首位（pre），与模型结果写入并刷新后的最终首位（post），两者不同即记一次跳变；
+    // 再额外重复刷新两次看首位会不会继续动（同一会话反复刷新的稳定性）。
+    let report_jitter = env::var("NOVA_EVAL_JITTER").map(|v| v == "1").unwrap_or(false);
+    let mut jitter_n = 0usize;
+    let mut jitter_jumps = 0usize;
+    let mut jitter_fix = 0usize; // 跳变把错的改对
+    let mut jitter_break = 0usize; // 跳变把对的改错
+    let mut jitter_neither = 0usize; // 跳变前后都不对
+    let mut repeat_flap_cases = 0usize;
+    let mut repeat_flaps = 0usize;
     let mut out = BufWriter::new(File::create(output).expect("create output"));
     let mut timeouts = 0usize;
     let mut notified = 0usize;
@@ -267,6 +278,16 @@ fn main() {
                 session.process_key(VirtualKey::Char(*ch));
             }
         }
+        // 末键按下后的第一帧：模型结果还没回来，用户先看到的是规则首位。
+        let pre_top: Option<String> = if report_jitter {
+            session
+                .build_view_model()
+                .visible_candidates
+                .first()
+                .map(|c| strip_ws(&c.text))
+        } else {
+            None
+        };
         // 逐键模式：末键投递后必须等「末键自己的结果」。中间帧的 notify 会累积、pending
         // 会在帧间隙短暂变 false，两者都会误判成末键就绪（取到过期缓存 →「七千五大」）。
         // 用 last_written_key 做确定性判断：末键投递瞬间记录当前 key，等它变成不同的值，
@@ -342,11 +363,66 @@ fn main() {
             session.build_view_model()
         };
         // 末键延迟：优先用「结果写入缓存 → UI 唤醒」的 notify 时间（产品真实体感），
-        // 没有 notify（被 generation 跳过）时回退到候选就绪时间。
+        // 没有 notify（被 generation 跳过）时回退到候选就绪时间。必须在下面的重复刷新之前量，
+        // 否则会把抖动统计的额外重排算进延迟。
         if let Some(ms) = notify_ready_latency {
             last_key_latencies.push(ms);
         } else if let Some(t0) = last_key_pressed {
             last_key_latencies.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        let top = vm
+            .visible_candidates
+            .first()
+            .map(|c| strip_ws(&c.text))
+            .unwrap_or_default();
+        if report_jitter {
+            if let Some(pre) = pre_top.as_deref() {
+                jitter_n += 1;
+                if pre != top {
+                    jitter_jumps += 1;
+                    let gold = strip_ws(&case.sentence);
+                    match (pre == gold, top == gold) {
+                        (false, true) => jitter_fix += 1,
+                        (true, false) => jitter_break += 1,
+                        _ => jitter_neither += 1,
+                    }
+                }
+            }
+            // 同一会话再刷新两次：候选已经定型，首位若还在动说明缓存/重排不稳定。
+            let mut flaps = 0usize;
+            let mut cur = top.clone();
+            for _ in 0..2 {
+                let vm2 = if waited {
+                    session.refresh_candidates_after_ai()
+                } else {
+                    session.build_view_model()
+                };
+                let t2 = vm2
+                    .visible_candidates
+                    .first()
+                    .map(|c| strip_ws(&c.text))
+                    .unwrap_or_default();
+                if t2 != cur {
+                    flaps += 1;
+                    cur = t2;
+                }
+            }
+            if flaps > 0 {
+                repeat_flap_cases += 1;
+            }
+            repeat_flaps += flaps;
+            writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{}",
+                case.id,
+                top,
+                pre_top.as_deref().unwrap_or(""),
+                (pre_top.as_deref().map(|p| p != top).unwrap_or(false)) as usize,
+                flaps
+            )
+            .expect("write result");
+        } else {
+            writeln!(out, "{}\t{}", case.id, top).expect("write result");
         }
         nova_scheduler = session.nova.take();
         // 与产品端 finish() 的 reset_tree_async 对齐：tree_lm 前缀节点跨句累积会让
@@ -355,17 +431,24 @@ fn main() {
         if let Some(nova) = nova_scheduler.as_ref() {
             nova.reset_tree();
         }
-        let top = vm
-            .visible_candidates
-            .first()
-            .map(|c| strip_ws(&c.text))
-            .unwrap_or_default();
-        writeln!(out, "{}\t{}", case.id, top).expect("write result");
         if (idx + 1) % 500 == 0 {
             eprintln!("{} / {}  {:.1?}", idx + 1, cases.len(), started.elapsed());
         }
     }
     out.flush().expect("flush");
+    if report_jitter && jitter_n > 0 {
+        eprintln!(
+            "jitter: n={} jumps={} ({:.1}%) fix={} break={} neither={} | repeat-refresh flaps={} ({} cases)",
+            jitter_n,
+            jitter_jumps,
+            100.0 * jitter_jumps as f64 / jitter_n as f64,
+            jitter_fix,
+            jitter_break,
+            jitter_neither,
+            repeat_flaps,
+            repeat_flap_cases
+        );
+    }
     eprintln!(
         "done: {} cases in {:.1?}, ai notified {}, ai timeouts {}",
         cases.len(),

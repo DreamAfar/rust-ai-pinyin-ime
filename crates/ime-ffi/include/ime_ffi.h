@@ -189,6 +189,9 @@ bool ime_engine_ai_pending(const ime_engine *engine);
 //    "context_memory":true,      用户在某段上文下主动改选过的词，下次同样的上文直接排首位（默认开）
 //    "emoji":true,               常用词候选（中文词，和英文词库里的 ok、lol 等）后面跟上对应的表情
 //                                （默认开；表情候选的 tag 是 "[表情]"，选中只上屏表情）
+//    "datetime":true,            打 shijian / riqi / xingqi / jintian 等整串编码时，在「时间」「日期」「星期」
+//                                「今天」「明天」等词后面跟当前的时间、日期、星期几（默认开；tag 是
+//                                "[时间]" / "[日期]" / "[星期]"，选中只上屏，不进个人词库）
 //    "memory_blocks_model":false, 个人记忆首选是否连本地模型也不问（默认否：记忆与模型分数一起裁决）
 //    "chooser_memory":"taught",  个人记忆首选遇到宿主选词器时：blocked = 不问，contested = 候选里至少两个词
 //                                  都有近期个人记忆才问，always = 有上文就问，taught = 首选曾被主动改选过、

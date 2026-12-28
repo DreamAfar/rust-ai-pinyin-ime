@@ -424,6 +424,10 @@ struct IMESettings: Codable, Equatable {
     var haptics = true
     /// 常用词候选后面跟上对应的表情（打 mao，「猫」后面是 🐈 🐱），和系统键盘一样
     var emojiCandidates = true
+    /// 「时间 / 日期 / 星期 / 今天…」后面跟当前的日期时间（打 shijian，「时间」后面是 09:05），和系统键盘一样
+    var datetimeCandidates = true
+    /// 词组输入时把首音节高频单字提前插进第一页（老排版：前 3 个整词 + 2 个单字）。默认关闭，候选完全按分数排序
+    var singleCharFirstPage = false
     /// 未打字时在键盘顶栏显示下一词联想条（默认关闭，开启后在直板全键盘/九宫格空闲态也可直接点选续词）
     var portraitIdleNextWordBar = false
     /// 折叠屏展开内屏（如 iPhone Duo）时自动采用左右两侧分离式键盘，方便双手拇指输入
@@ -501,6 +505,8 @@ struct IMESettings: Codable, Equatable {
         keyClickSound = c.value(.keyClickSound) ?? d.keyClickSound
         haptics = c.value(.haptics) ?? d.haptics
         emojiCandidates = c.value(.emojiCandidates) ?? d.emojiCandidates
+        datetimeCandidates = c.value(.datetimeCandidates) ?? d.datetimeCandidates
+        singleCharFirstPage = c.value(.singleCharFirstPage) ?? d.singleCharFirstPage
         portraitIdleNextWordBar = c.value(.portraitIdleNextWordBar) ?? d.portraitIdleNextWordBar
         splitUnfoldedKeyboard = c.value(.splitUnfoldedKeyboard) ?? d.splitUnfoldedKeyboard
         splitLandscapeKeyboard = c.value(.splitLandscapeKeyboard) ?? d.splitLandscapeKeyboard

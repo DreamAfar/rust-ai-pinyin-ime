@@ -1506,7 +1506,8 @@ pub(super) fn append_prefix_and_fallback_candidates(
             .any(|e| !e.is_fuzzy && e.end < n && e.syllable_count < best_unpinned_syl_cnt);
     // 双拼模式不延后整词：双拼整词按键数少（如小鹤 `bwzj` = 被赞），把完整整词压到首音节单字后面
     // 会让 2 键前缀单字（被/备/北…）反超覆盖整串的整词，违背「整串整词优先于前缀单字」。
-    let deferred_beam_full: Vec<Candidate> = if has_full_pinyin_at_start
+    let deferred_beam_full: Vec<Candidate> = if ctx.config.single_char_first_page
+        && has_full_pinyin_at_start
         && !has_strict_prefix_words
         && !char_edges.is_empty()
         && candidates.len() > 3
@@ -1565,7 +1566,7 @@ pub(super) fn append_prefix_and_fallback_candidates(
             continue;
         }
         let is_full_syl_word = edge.end >= n || !has_strict_prefix_words;
-        if has_full_pinyin_at_start && is_full_syl_word && full_word_count >= 3 {
+        if ctx.config.single_char_first_page && has_full_pinyin_at_start && is_full_syl_word && full_word_count >= 3 {
             deferred_full_words.push(edge);
             continue;
         }
@@ -1732,7 +1733,8 @@ pub(super) fn apply_post_ranking_policies(
             // 而紧随其后的是单字前缀候选（`consumed_len < n`），
             // 则将顺延到第 4 位的同音整词移到前 2 个单字候选之后（第 2 页首位），
             // 保证第 1 页同时包含前 3 个整词与前 2 个首音节高频单字（如 `zaijia` 第 1 页同时有「在」「再」）。
-            if candidates.len() > 4
+            if config.single_char_first_page
+                && candidates.len() > 4
                 && candidates[3].consumed_len == n
                 && candidates[4].consumed_len < n
             {

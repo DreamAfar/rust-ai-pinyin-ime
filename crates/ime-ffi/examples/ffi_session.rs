@@ -3,7 +3,8 @@
 //!
 //! 用法：
 //!   cargo run --release -q -p ime-ffi [--features llama] --example ffi_session -- \
-//!       [--lexicon <文件>] [--model <gguf>] [--rounds N] [--fresh] [--skew N] [--teach N] [--verbose] \
+//!       [--lexicon <文件>] [--model <gguf>] [--nova <gguf> --charmap <tsv> [--beam N] [--tree-cap N]] \
+//!       [--rounds N] [--fresh] [--skew N] [--teach N] [--verbose] \
 //!       [--old-policy] [--no-context-memory] \
 //!       [--chooser-model <gguf> [--chooser-noise P] [--chooser-seed N] [--chooser-policy blocked|contested|always|taught]] \
 //!       <用例.tsv> [<用例2.tsv> ...]
@@ -47,6 +48,11 @@ struct Case {
 struct Options {
     lexicon: PathBuf,
     model: Option<PathBuf>,
+    /// 走 iOS 键盘的真实路径（`ImeEngine::load_nova`：Nova 整句生成 + tree_lm 后端）
+    nova: Option<PathBuf>,
+    charmap: Option<PathBuf>,
+    beam: usize,
+    tree_cap: i32,
     rounds: usize,
     fresh: bool,
     verbose: bool,
@@ -65,6 +71,10 @@ fn parse_args() -> Options {
     let mut options = Options {
         lexicon: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/compiled/merged_lexicon.bin"),
         model: None,
+        nova: None,
+        charmap: None,
+        beam: 20,
+        tree_cap: 0,
         rounds: 4,
         fresh: false,
         verbose: false,
@@ -83,6 +93,10 @@ fn parse_args() -> Options {
         match arg.as_str() {
             "--lexicon" => options.lexicon = PathBuf::from(args.next().expect("--lexicon 需要路径")),
             "--model" => options.model = Some(PathBuf::from(args.next().expect("--model 需要路径"))),
+            "--nova" => options.nova = Some(PathBuf::from(args.next().expect("--nova 需要路径"))),
+            "--charmap" => options.charmap = Some(PathBuf::from(args.next().expect("--charmap 需要路径"))),
+            "--beam" => options.beam = args.next().and_then(|v| v.parse().ok()).expect("--beam 需要数字"),
+            "--tree-cap" => options.tree_cap = args.next().and_then(|v| v.parse().ok()).expect("--tree-cap 需要数字"),
             "--rounds" => options.rounds = args.next().and_then(|v| v.parse().ok()).expect("--rounds 需要数字"),
             "--fresh" => options.fresh = true,
             "--verbose" => options.verbose = true,
@@ -106,8 +120,20 @@ fn parse_args() -> Options {
         eprintln!("--fresh 只用于默认的多轮方式：--teach 和 --skew 量的就是个人记忆，始终用同一个引擎");
         std::process::exit(2);
     }
+    if options.nova.is_some() && options.charmap.is_none() {
+        eprintln!("--nova 需要同时给 --charmap <charmap.tsv>");
+        std::process::exit(2);
+    }
+    if options.charmap.is_some() && options.nova.is_none() {
+        eprintln!("--charmap 只和 --nova 一起用");
+        std::process::exit(2);
+    }
     if options.model.is_some() && options.chooser_model.is_some() {
         eprintln!("--model 和 --chooser-model 不能一起用：引擎里装了本地模型就只用它打分，不会问宿主选词器");
+        std::process::exit(2);
+    }
+    if options.nova.is_some() && (options.model.is_some() || options.chooser_model.is_some()) {
+        eprintln!("--nova 和 --model / --chooser-model 不能一起用：引擎里同一时刻只装一个后端");
         std::process::exit(2);
     }
     options
@@ -234,6 +260,13 @@ fn open_engine(options: &Options) -> std::sync::Arc<ImeEngine> {
     if let Some(model) = &options.chooser_model {
         install_simulated_chooser(&engine, options, model);
     }
+    if let Some(model) = &options.nova {
+        let charmap = options.charmap.as_ref().expect("--nova 需要 --charmap");
+        if let Err(message) = engine.load_nova(model, charmap, options.beam, options.tree_cap) {
+            eprintln!("加载 Nova 模型失败: {message}");
+            std::process::exit(1);
+        }
+    }
     if let Some(model) = &options.model {
         if let Err(message) = engine.load_llm(model, 0) {
             eprintln!("加载模型失败: {message}");
@@ -290,14 +323,20 @@ struct Outcome {
     waited: Duration,
 }
 
-fn run_case(engine: &ImeEngine, case: &Case, has_model: bool) -> Outcome {
+/// `wait_nova` 为真时（装了 Nova）等 `nova_result_pending` 变回 false（结果已写入缓存）；
+/// 否则按 `has_model`（候选打分器 / 宿主选词器）等 `ai_result_pending` 变回 false。
+fn run_case(engine: &ImeEngine, case: &Case, has_model: bool, wait_nova: bool) -> Outcome {
     engine.reset();
     engine.set_context(Some(&case.context));
     for ch in case.pinyin.chars() {
         engine.key(IME_KEY_CHAR, ch as u32);
     }
     let start = Instant::now();
-    if has_model {
+    if wait_nova {
+        while engine.nova_result_pending() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_micros(500));
+        }
+    } else if has_model {
         while engine.ai_result_pending() && start.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_micros(500));
         }
@@ -383,7 +422,7 @@ fn run_rounds(options: &Options, engine: &mut std::sync::Arc<ImeEngine>, cases: 
             if options.fresh {
                 *engine = open_engine(options);
             }
-            let outcome = run_case(engine, case, has_model);
+            let outcome = run_case(engine, case, has_model, options.nova.is_some());
             waited_total += outcome.waited;
             if outcome.correct {
                 correct += 1;
@@ -568,11 +607,11 @@ fn run_teach(options: &Options, engine: &ImeEngine, cases: &[Case], has_model: b
         if group.iter().any(|c| c.pinyin != group[0].pinyin) {
             eprintln!("第 {} 组里拼音不一致：--teach {size} 和用例文件的分组对不上", tally.groups + 1);
         }
-        let first = run_case(engine, &group[0], has_model);
+        let first = run_case(engine, &group[0], has_model, options.nova.is_some());
         let class = TeachClass::of(&first);
         let mut later = Vec::with_capacity(group.len() - 1);
         for case in &group[1..] {
-            let outcome = run_case(engine, case, has_model);
+            let outcome = run_case(engine, case, has_model, options.nova.is_some());
             if !outcome.correct {
                 let kind = if is_reversal(&group[0].target, &case.target) { "·反向" } else { "" };
                 wrong_lines.push(format!("  [{}{kind}]{}", class.label(), describe_wrong(case, &outcome)));
@@ -615,7 +654,7 @@ fn run_skewed(options: &Options, engine: &ImeEngine, cases: &[Case], has_model: 
     let mut wrong_lines = Vec::new();
     for group in groups.iter().filter(|g| g.len() >= 2) {
         for repeat in 0..options.skew {
-            let outcome = run_case(engine, group[0], has_model);
+            let outcome = run_case(engine, group[0], has_model, options.nova.is_some());
             // 第一遍可能要靠用户改选，之后的才算「习惯」
             if repeat > 0 {
                 habit_n += 1;
@@ -623,14 +662,14 @@ fn run_skewed(options: &Options, engine: &ImeEngine, cases: &[Case], has_model: 
             }
         }
         for case in &group[1..] {
-            let outcome = run_case(engine, case, has_model);
+            let outcome = run_case(engine, case, has_model, options.nova.is_some());
             rare_n += 1;
             rare_ok += outcome.correct as usize;
             if !outcome.correct {
                 wrong_lines.push(format!("  [不常用]{}", describe_wrong(case, &outcome)));
             }
         }
-        let outcome = run_case(engine, group[0], has_model);
+        let outcome = run_case(engine, group[0], has_model, options.nova.is_some());
         back_n += 1;
         back_ok += outcome.correct as usize;
         if !outcome.correct {
@@ -650,14 +689,15 @@ fn run_skewed(options: &Options, engine: &ImeEngine, cases: &[Case], has_model: 
 
 fn main() {
     let options = parse_args();
-    let has_model = options.model.is_some() || options.chooser_model.is_some();
+    let has_model = options.model.is_some() || options.nova.is_some() || options.chooser_model.is_some();
     let stem = |path: &Path| path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     println!(
         "模型：{}，{}",
-        match (&options.model, &options.chooser_model) {
-            (Some(model), _) => stem(model),
-            (None, Some(_)) => "引擎里不装（由下面的宿主选词器选词）".to_string(),
-            (None, None) => "无（只有规则重排）".to_string(),
+        match (&options.nova, &options.model, &options.chooser_model) {
+            (Some(nova), _, _) => format!("{}（Nova 整句，走 ImeEngine::load_nova）", stem(nova)),
+            (_, Some(model), _) => stem(model),
+            (_, _, Some(_)) => "引擎里不装（由下面的宿主选词器选词）".to_string(),
+            (None, None, None) => "无（只有规则重排）".to_string(),
         },
         if options.fresh { "每个用例换新引擎（无个人记忆）" } else { "同一个引擎连续输入（个人记忆累积）" }
     );

@@ -10,3 +10,8 @@ ime-core = { path = "../ime-core" }
 ime-ai = { path = "../ime-ai" }
 serde.workspace = true
 serde_json.workspace = true
+
+# 时间 / 日期候选（datetime.rs）在 Unix（iOS / macOS / Linux）取本地时区要用 localtime_r；
+# Windows 走 kernel32 的 GetLocalTime，不需要额外依赖。
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

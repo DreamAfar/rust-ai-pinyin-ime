@@ -1035,10 +1035,19 @@ impl ImeCoreEngine {
         } else {
             // 1) 精确匹配的多字词组排在单字之前：
             //    - 若词组覆盖到整句末尾 (`e.end >= n`，如 `fan |zhong li` 下的「重力」「中立」「钟离」，或 `|zai jia` 下的「在家」「再加」「宅家」)，
-            //      首屏先取前 3 个，紧接着穿插前 2 个最高频单字（保证第 1 页同时有词组与常用单字），随后立即补齐其余同音多字词；
+            //      仅当 `single_char_first_page` 打开时首屏先取前 3 个、再穿插前 2 个最高频单字（保证第 1 页同时有词组与常用单字），随后补齐其余同音多字词；
+            //      关闭时完全按分数排，不预留单字位；
             //    - 若词组是长句中的局部前缀词 (`e.end < n`，如 `nizaifansipaichayixia` 下的「你在」「你再」「拟在」)，最多取 12 个。
+            let promote_single = self.decoder_config.single_char_first_page;
             for e in multi_syl_words.iter().filter(|e| !e.is_fuzzy) {
                 if e.end >= n {
+                    if !promote_single {
+                        if full_span_taken + deferred_full_span.len() < 13 {
+                            ordered_edges.push(e.clone());
+                            full_span_taken += 1;
+                        }
+                        continue;
+                    }
                     if full_span_taken < 3 {
                         ordered_edges.push(e.clone());
                         full_span_taken += 1;

@@ -1708,6 +1708,70 @@ fn emoji_candidates_are_on_by_default_and_can_be_turned_off() {
     engine.reset();
 }
 
+fn is_datetime_tag(tag: Option<&str>) -> bool {
+    matches!(tag, Some("[时间]") | Some("[日期]") | Some("[星期]"))
+}
+
+/// 默认打开：打 shijian / riqi / xingqi，「时间」「日期」「星期」后面跟当前时间、日期、星期几；
+/// 首选永远是词；选中只上屏、不进个人词库；`{"datetime":false}` 关掉
+#[test]
+fn datetime_candidates_are_on_by_default_and_can_be_turned_off() {
+    let engine = engine();
+    let view = type_letters(&engine, "shijian");
+    let candidates = view["view"]["visible_candidates"].as_array().unwrap().clone();
+    let word = candidates.iter().position(|c| c["text"] == "时间").expect("候选里应有「时间」");
+    assert_eq!(candidates[word + 1]["tag"], "[时间]", "{candidates:?}");
+    let picked = candidates[word + 1]["text"].as_str().unwrap().to_string();
+    assert_eq!(picked.len(), 5, "{picked}");
+    assert_eq!(picked.chars().nth(2), Some(':'), "{picked}");
+    assert_eq!(candidates[word + 2]["tag"], "[时间]");
+    assert!(!is_datetime_tag(candidates[0]["tag"].as_str()), "首选永远是词");
+    let top = candidates[0]["text"].as_str().unwrap().to_string();
+    let envelope = json(&engine.select_candidate(word + 1));
+    assert_eq!(envelope["text"], picked);
+    // 选中时间日期不进个人词表：再打 shijian 首选还是词
+    let view = type_letters(&engine, "shijian");
+    assert_eq!(view["view"]["visible_candidates"][0]["text"], top);
+    engine.reset();
+
+    // 日期：2026-12-28 这种格式
+    let view = type_letters(&engine, "riqi");
+    let candidates = view["view"]["visible_candidates"].as_array().unwrap().clone();
+    let word = candidates.iter().position(|c| c["text"] == "日期").expect("候选里应有「日期」");
+    let date = candidates[word + 1]["text"].as_str().unwrap();
+    assert_eq!(candidates[word + 1]["tag"], "[日期]", "{candidates:?}");
+    assert_eq!(date.len(), 10, "{date}");
+    assert_eq!(date.chars().filter(|c| *c == '-').count(), 2, "{date}");
+    assert_eq!(candidates[word + 2]["tag"], "[日期]");
+    engine.reset();
+
+    // 星期：星期一 / 周一
+    let view = type_letters(&engine, "xingqi");
+    let candidates = view["view"]["visible_candidates"].as_array().unwrap().clone();
+    let word = candidates.iter().position(|c| c["text"] == "星期").expect("候选里应有「星期」");
+    assert_eq!(candidates[word + 1]["tag"], "[星期]", "{candidates:?}");
+    assert!(candidates[word + 1]["text"].as_str().unwrap().starts_with("星期"));
+    assert!(candidates[word + 2]["text"].as_str().unwrap().starts_with('周'));
+    engine.reset();
+
+    assert!(engine.configure(r#"{"datetime":false}"#).is_ok());
+    let view = type_letters(&engine, "shijian");
+    assert!(view["view"]["visible_candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| !is_datetime_tag(c["tag"].as_str())));
+    engine.reset();
+    assert!(engine.configure(r#"{"datetime":true}"#).is_ok());
+    let view = type_letters(&engine, "xingqi");
+    assert!(view["view"]["visible_candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["tag"] == "[星期]"));
+    engine.reset();
+}
+
 #[test]
 fn chooser_memory_setting_accepts_the_four_policies_and_rejects_others() {
     let engine = engine();

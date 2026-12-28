@@ -234,6 +234,10 @@ pub struct DecoderConfig {
     pub auto_space_cjk_ascii: bool,
     /// 是否启用中英重叠短词的“黄金第二候选位”保底
     pub golden_second_slot_english: bool,
+    /// 词组输入时是否把首音节高频单字提前插进第一页（老排版：前 3 个同音整词后紧跟 2 个单字）。
+    /// 默认关闭：候选完全按分数排序，不再为单字在第一页预留位置。
+    #[serde(default)]
+    pub single_char_first_page: bool,
 }
 
 impl Default for DecoderConfig {
@@ -242,6 +246,7 @@ impl Default for DecoderConfig {
             beam_size: 28,
             auto_space_cjk_ascii: true,
             golden_second_slot_english: true,
+            single_char_first_page: false,
         }
     }
 }

@@ -185,6 +185,10 @@ struct SettingsIn {
     chooser_memory: Option<ChooserMemoryPolicy>,
     /// 常用词候选后面跟上对应的表情（默认开）
     emoji: Option<bool>,
+    /// 「时间 / 日期 / 星期 / 今天…」后面跟当前的日期、时间、星期（默认开）
+    datetime: Option<bool>,
+    /// 词组输入时把首音节高频单字提前插进第一页（默认 false：完全按分数排）
+    single_char_first_page: Option<bool>,
     /// 触屏音节改写模式（iOS 默认 true；桌面端可设为 false）
     touch_syllable_editing: Option<bool>,
     /// 上屏后 Tab 续写预测（默认 false）
@@ -480,6 +484,8 @@ impl ImeEngine {
         session.context_memory_enabled = true;
         // 像系统键盘那样，常用词候选后面跟上对应的表情（打 mao，「猫」后面是 🐈 🐱）
         session.emoji_candidates_enabled = true;
+        // 打 shijian / riqi / xingqi / jintian 时，「时间」「日期」「星期」「今天」后面跟当前的时间、日期、星期
+        session.datetime_candidates_enabled = true;
         // 触屏的音节选字：点音节选完字回到整句，不自动跳到别的音节；点着选定的音节按退格撤销那里的选字
         session.touch_syllable_editing = true;
         // 宿主选词器（Apple 端侧模型）给不出分数，没法和个人记忆一起裁决：用户主动改选过的词不让它换掉，
@@ -1062,6 +1068,15 @@ impl ImeEngine {
             policy_changed |= session.emoji_candidates_enabled != enabled;
             session.emoji_candidates_enabled = enabled;
         }
+        if let Some(enabled) = settings.datetime {
+            policy_changed |= session.datetime_candidates_enabled != enabled;
+            session.datetime_candidates_enabled = enabled;
+        }
+        if let Some(enabled) = settings.single_char_first_page {
+            policy_changed |= session.single_char_first_page != enabled;
+            session.single_char_first_page = enabled;
+            session.core.decoder_config.single_char_first_page = enabled;
+        }
         // 候选栏模式：iOS 按候选样式下发（星语 → sentence），两端因此共用同一份视图模型。
         // 切换时按新模式重算一次候选，池（`nova_focus_alts` / `nova_inline_alts`）与
         // 整句面板的词块备选才会立刻按新口径生成，不必等下一次击键。
@@ -1328,7 +1343,17 @@ impl ImeEngine {
             };
             // 树节点跨句子累积会让 flush 越来越慢（要 attend 全部旧节点）；回收在
             // worker 的 begin 里按余量触发，并在上屏 / 取消时异步清树，不会打断在途任务。
-            let threads: i32 = if cfg!(target_os = "ios") { 1 } else { 0 };
+            // 线程数：iOS 固定 1；其他平台默认 0=自动（shim 按逻辑核），评测工具可用
+            // IME_NOVA_THREADS 指定物理核数（16 逻辑核全开严重过订阅，逐键延迟差 5~10 倍）。
+            let threads: i32 = if cfg!(target_os = "ios") {
+                1
+            } else {
+                env::var("IME_NOVA_THREADS")
+                    .ok()
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .filter(|t| *t > 0)
+                    .unwrap_or(0)
+            };
             match NovaTreeScorer::load(model_path, threads, cap) {
                 Ok(scorer) => {
                     eprintln!(
@@ -1485,7 +1510,8 @@ impl ImeEngine {
         // 与 nova-eval 的 GPT-2 charmap 评测口径一致：前缀留空。
         // NovaConfig::default() 的「下面是一句通顺的中文：」是 Qwen 整句重排用的引导串，
         // 套到 GPT-2 逐字 beam 上会把概率分布带偏，候选变差。
-        config.prompt_prefix.clear();
+        // 评测工具（ffi_session）可用 IME_NOVA_PROMPT_PREFIX 覆盖，和 rust-replay 回放同口径。
+        config.prompt_prefix = env::var("IME_NOVA_PROMPT_PREFIX").unwrap_or_default();
 
         let generator = NovaGenerator::new(config, &self.lexicon_snapshot()?)
             .map_err(|e| format!("创建 Nova 生成器失败: {e}"))?
@@ -1581,6 +1607,17 @@ impl ImeEngine {
     /// 评测工具和测试用它来等结果；界面不需要它，等回调即可
     pub fn ai_result_pending(&self) -> bool {
         self.session().ai.inprocess_result_pending()
+    }
+
+    /// Nova 整句结果是否仍在后台计算（没装 Nova 时恒为 false）。和 [`Self::ai_result_pending`]
+    /// 对应：评测工具（ffi_session）用它等模型结果，结果写入缓存后变回 false，
+    /// 此时 [`Self::refresh_after_ai`] 就能取到模型排过的候选。
+    pub fn nova_result_pending(&self) -> bool {
+        self.session()
+            .nova
+            .as_ref()
+            .map(|nova| nova.result_pending())
+            .unwrap_or(false)
     }
 
     /// 安装（`Some`）或卸载（`None`）宿主选词器。回调在引擎的后台线程或调用本接口的线程上执行，

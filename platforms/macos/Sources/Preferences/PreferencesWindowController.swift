@@ -129,6 +129,7 @@ private struct GeneralSettingsTab: View {
                         Toggle("使用 - / = 键翻页", isOn: $settings.input.minusEqualPaging)
                         Toggle("使用 , / . 键翻页（关闭时输入中按逗号/句号直接上屏标点）", isOn: $settings.input.commaPeriodPaging)
                         Toggle("候选词附带 Emoji 表情", isOn: $settings.input.emojiCandidates)
+                        Toggle("候选里显示时间 / 日期（打 shijian、riqi、xingqi 等）", isOn: $settings.input.datetimeCandidates)
                         Toggle("按应用记住各自的中英文状态", isOn: $settings.input.perAppEnglishMemory)
                     }
                     .padding(8)

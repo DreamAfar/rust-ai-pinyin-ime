@@ -180,6 +180,8 @@ struct MacSettings: Codable, Equatable {
         var commaPeriodPaging: Bool = false
         var minusEqualPaging: Bool = true
         var emojiCandidates: Bool = true
+        /// 「时间 / 日期 / 星期 / 今天…」后面跟当前的日期时间（打 shijian，「时间」后面是 09:05）
+        var datetimeCandidates: Bool = true
         var contextMemory: Bool = true
         var perAppEnglishMemory: Bool = true
         var autoEnglishBundleIDs: [String] = InputBehavior.defaultAutoEnglishBundleIDs
@@ -194,6 +196,7 @@ struct MacSettings: Codable, Equatable {
             commaPeriodPaging = c.safeValue(.commaPeriodPaging) ?? d.commaPeriodPaging
             minusEqualPaging = c.safeValue(.minusEqualPaging) ?? d.minusEqualPaging
             emojiCandidates = c.safeValue(.emojiCandidates) ?? d.emojiCandidates
+            datetimeCandidates = c.safeValue(.datetimeCandidates) ?? d.datetimeCandidates
             contextMemory = c.safeValue(.contextMemory) ?? d.contextMemory
             perAppEnglishMemory = c.safeValue(.perAppEnglishMemory) ?? d.perAppEnglishMemory
             autoEnglishBundleIDs = c.safeValue(.autoEnglishBundleIDs) ?? d.autoEnglishBundleIDs

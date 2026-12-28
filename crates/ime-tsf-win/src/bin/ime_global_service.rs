@@ -2467,6 +2467,10 @@ const ID_CHK_N_L: isize = 1023;
 const ID_CHK_F_H: isize = 1024;
 /// 成对符号自动补全（中文标点模式输入单边引号/括号补出一对、光标居中，选中文本时包裹选区）
 const ID_CHK_PAIRED_SYMBOLS: isize = 1027;
+/// 候选里显示当前时间/日期/星期（动态候选，不写入个人词库）
+const ID_CHK_DATETIME: isize = 1028;
+/// 词组输入时把首音节高频单字提前插到第一页（默认关闭：完全按分数排）
+const ID_CHK_SINGLE_CHAR_FIRST_PAGE: isize = 1029;
 /// 输入方案分段按钮：全拼 / 双拼（选双拼后下方方案栏可选）
 const ID_BTN_SCHEME_FULL: isize = 1025;
 const ID_BTN_SCHEME_SP: isize = 1026;
@@ -2632,6 +2636,8 @@ struct SettingsControls {
     chk_n_l: isize,
     chk_f_h: isize,
     chk_paired_symbols: isize,
+    chk_datetime: isize,
+    chk_single_char_first_page: isize,
     btn_scheme_full: isize,
     btn_scheme_sp: isize,
     /// 双拼方案按钮，顺序同 `ShuangpinScheme::ALL`
@@ -9450,8 +9456,8 @@ unsafe fn paint_page_input(hdc: isize, r: &SettingsRes) {
         fill_rect_color(hdc, IN_L, y, IN_R, y + 1, C_BORDER());
     }
 
-    // 栏 4：按键纠错 + 成对符号（2 个开关）
-    s_card(hdc, 502, 646);
+    // 栏 4：按键纠错 + 成对符号 + 动态时间日期 + 单字提前（4 个开关）
+    s_card(hdc, 502, 754);
     s_text(hdc, r.f_heading, C_TEXT(), IN_L, 512, IN_R, 532, "按键纠错", T_LINE);
     // 两个开关之间的分隔线（对齐上方模糊音卡片的分隔样式）
     fill_rect_color(hdc, IN_L, 584, IN_R, 585, C_BORDER());
@@ -9870,6 +9876,8 @@ fn is_toggle_id(id: isize) -> bool {
             | ID_CHK_N_L
             | ID_CHK_F_H
             | ID_CHK_PAIRED_SYMBOLS
+            | ID_CHK_DATETIME
+            | ID_CHK_SINGLE_CHAR_FIRST_PAGE
             | ID_CHK_SHOW_PREEDIT
             | ID_CHK_NOVA_SHOW_SHARE
             | ID_CHK_SYNC_SETTINGS
@@ -10331,6 +10339,8 @@ unsafe fn populate_settings_controls(ctrls: &SettingsControls, cfg: &ImePersiste
     set_toggle(ctrls.chk_n_l, f.n_l);
     set_toggle(ctrls.chk_f_h, f.f_h);
     set_toggle(ctrls.chk_paired_symbols, cfg.paired_symbols);
+    set_toggle(ctrls.chk_datetime, cfg.datetime_candidates);
+    set_toggle(ctrls.chk_single_char_first_page, cfg.single_char_first_page);
     apply_scheme_ui(ctrls, cfg.shuangpin);
     // 候选与界面：外观暂存 + 控件回填
     let app = cfg.candidate_appearance.clone();
@@ -10586,6 +10596,8 @@ unsafe fn read_settings_controls_into_cfg(ctrls: &SettingsControls, cfg: &mut Im
     cfg.fuzzy_config.n_l = get_toggle(ctrls.chk_n_l);
     cfg.fuzzy_config.f_h = get_toggle(ctrls.chk_f_h);
     cfg.paired_symbols = get_toggle(ctrls.chk_paired_symbols);
+    cfg.datetime_candidates = get_toggle(ctrls.chk_datetime);
+    cfg.single_char_first_page = get_toggle(ctrls.chk_single_char_first_page);
     cfg.shuangpin = get_scheme_from_ctrls(ctrls);
     cfg.candidate_layout = if get_toggle(ctrls.cand.layout_v) {
         CandidateLayout::Vertical
@@ -10999,7 +11011,7 @@ unsafe fn settings_content_height(page: usize, tab: usize) -> i32 {
         }
     }
     let painted = match page as u8 {
-        PAGE_INPUT => 646,
+        PAGE_INPUT => 754,
         PAGE_CAND => {
             if tab == CAND_TAB_NOVA as usize {
                 558
@@ -11557,6 +11569,28 @@ unsafe extern "system" fn wnd_proc_settings(
                 PAGE_INPUT,
             );
 
+            // 动态时间日期候选：1 个开关
+            let chk_datetime = btn(
+                "候选里显示时间日期\n打 shijian / riqi / xingqi / jintian 等时，在「时间」「日期」「星期」等词后显示当前时间、日期、星期（只上屏，不写入个人词库）",
+                IN_L,
+                642,
+                IN_R - IN_L,
+                44,
+                ID_CHK_DATETIME,
+                PAGE_INPUT,
+            );
+
+            // 单字提前：1 个开关
+            let chk_single_char_first_page = btn(
+                "词组候选第一页预留单字\n打开后打词组时，在前 3 个同音整词后固定插入首音节最高的 2 个单字（如 zaijia → 在家 再加 宅家 在 再）；关闭时完全按分数排序",
+                IN_L,
+                694,
+                IN_R - IN_L,
+                44,
+                ID_CHK_SINGLE_CHAR_FIRST_PAGE,
+                PAGE_INPUT,
+            );
+
             // ---- 第 2 页：候选与界面（5 个子页签） ----
             // 子页签条：控件本身永远显示，组内控件按当前页签显隐
             let mut cand = CandCtrls::default();
@@ -12004,6 +12038,8 @@ unsafe extern "system" fn wnd_proc_settings(
                 chk_n_l: fuzzy_hwnds[2],
                 chk_f_h: fuzzy_hwnds[3],
                 chk_paired_symbols,
+                chk_datetime,
+                chk_single_char_first_page,
                 chk_typo,
                 btn_scheme_full,
                 btn_scheme_sp,
@@ -14369,6 +14405,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut session = TsfKeySession::new(core, ai);
     // 全局版关闭演示用的 Ghost Text 续写，避免在真实应用里劫持 Tab 键（表单切换、代码缩进等）
     session.ghost_text_enabled = false;
+    // 动态时间日期候选开关由 apply_persistent_config 从持久化配置同步（默认开启）
     // 启动时必须把持久化配置同步进会话（尤其 local_model_mode）：只装 Nova 生成器而不设模式，
     // 会话会停在默认 Off，Nova 整句被当成补充候选排在词库后面，首屏显示错的首选。
     session.apply_persistent_config(&persistent_cfg);

@@ -469,6 +469,8 @@ final class KeyboardView: UIView {
             case .splitKeyboard: return "分离"
             case .idlePrediction: return "联想"
             case .emoji: return "表情"
+            case .candidateDatetime: return "日期"
+            case .singleCharFirstPage: return "单字"
             case .typoCorrection: return "纠错"
             case .keyClickSound: return "按键"
             case .haptics: return "触感"

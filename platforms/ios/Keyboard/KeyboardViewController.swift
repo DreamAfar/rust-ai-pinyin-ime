@@ -2765,6 +2765,12 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
             settings.portraitIdleNextWordBar.toggle()
         case .emoji:
             settings.emojiCandidates.toggle()
+        case .candidateDatetime:
+            settings.datetimeCandidates.toggle()
+            panelNotice = settings.datetimeCandidates ? "时间日期：显示" : "时间日期：关闭"
+        case .singleCharFirstPage:
+            settings.singleCharFirstPage.toggle()
+            panelNotice = settings.singleCharFirstPage ? "单字提前：开启" : "单字提前：关闭"
         case .typoCorrection:
             guard settings.keyboardLayout != .nineKey else { return }
             settings.fuzzy.typoCorrection.toggle()

@@ -322,7 +322,7 @@ final class RustEngine: IMEEngine {
         let json = """
         {"fuzzy":{"z_zh":\(f.zZh),"c_ch":\(f.cCh),"s_sh":\(f.sSh),"n_l":\(f.nL),"f_h":\(f.fH),\
         "in_ing":\(f.inIng),"en_eng":\(f.enEng),"an_ang":\(f.anAng),"typo_correction":\(f.typoCorrection)},\
-        "emoji":\(settings.emojiCandidates),"t9_mode":\(t9Mode),"shuangpin":"\(shuangpin)",\
+        "emoji":\(settings.emojiCandidates),"datetime":\(settings.datetimeCandidates),"single_char_first_page":\(settings.singleCharFirstPage),"t9_mode":\(t9Mode),"shuangpin":"\(shuangpin)",\
         "candidate_mode":"\(candidateMode)"}
         """
         let status = ime_engine_configure(handle, json)

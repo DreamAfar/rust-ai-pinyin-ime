@@ -1231,6 +1231,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut session = TsfKeySession::new(core, ai);
     session.active_scene = AppScene::CodeEditor;
+    // 打 shijian / riqi / xingqi / jintian 等时，「时间」「日期」「星期」「今天」后面跟当前的时间、日期、星期
+    session.datetime_candidates_enabled = true;
 
     // 默认预填第 0 组演示：超长中英硬件混输句
     apply_preset_to_session(&mut session, 0);

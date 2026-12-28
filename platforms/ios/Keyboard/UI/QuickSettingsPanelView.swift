@@ -4,7 +4,12 @@ import UIKit
 enum QuickSettingsToggle: CaseIterable {
     case splitKeyboard
     case idlePrediction
+    /// 常用词候选后面跟对应表情（候选表情）
     case emoji
+    /// 时间 / 日期 / 星期 / 今天等词后面跟当前的日期时间（时间日期）
+    case candidateDatetime
+    /// 词组输入时把首音节高频单字提前插进第一页（默认关闭）
+    case singleCharFirstPage
     case typoCorrection
     case keyClickSound
     case haptics
@@ -455,6 +460,10 @@ final class QuickSettingsPanelView: UIView,
                   isOn: splitOn, dimmed: false, compact: compact)
         configure(.toggle(.emoji), icon: "face.smiling", title: "候选表情",
                   isOn: s.emojiCandidates, dimmed: false, compact: compact)
+        configure(.toggle(.candidateDatetime), icon: "calendar", title: "时间日期",
+                  isOn: s.datetimeCandidates, dimmed: false, compact: compact)
+        configure(.toggle(.singleCharFirstPage), icon: "character", title: "单字提前",
+                  isOn: s.singleCharFirstPage, dimmed: false, compact: compact)
         configure(.toggle(.typoCorrection), icon: "character.textbox", title: "拼写纠错",
                   isOn: s.fuzzy.typoCorrection, dimmed: false, compact: compact)
         // 按键音 / 触感在没开完全访问时是「开着但不生效」：颜色照旧点亮，整格压暗提示这一点
@@ -692,7 +701,7 @@ final class QuickSettingsPanelView: UIView,
     }
 
     /// 某个分类下要显示的项（顺序就是 4 列网格的平铺顺序）。
-    /// 每类控制在 ≤ 8 格、一屏放得下；跨类高频项（候选样式 / 候选设置 / 空闲联想）
+    /// 每类控制在 ≤ 12 格（4 列最多 3 行，一屏放得下）；跨类高频项（候选样式 / 候选设置 / 空闲联想）
     /// 在「常用」再放一份快捷入口，读的是同一份设置，itemKey 相同、复用同一颗磁贴。
     private func items(for category: QuickSettingsCategory) -> [Item] {
         switch category {
@@ -704,7 +713,8 @@ final class QuickSettingsPanelView: UIView,
             return [.toggle(.candidateStyle), .candidateSettings,
                     .toggle(.inlineAlternatives), .novaInlineSettings,
                     .toggle(.candidateProbability), .toggle(.pairedSymbols),
-                    .toggle(.emoji), .toggle(.typoCorrection)]
+                    .toggle(.emoji), .toggle(.typoCorrection),
+                    .toggle(.candidateDatetime), .toggle(.singleCharFirstPage)]
         case .keyboard:
             var items: [Item] = [.keyboardLayout, .toggle(.splitKeyboard)]
             // 「输入编码 / 拼音编码」只在双拼下有区别：全拼本来敲的就是完整拼音，放这格只会误导。

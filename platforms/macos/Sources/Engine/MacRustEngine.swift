@@ -280,6 +280,7 @@ final class MacRustEngine {
             "scene": scene.rawValue,
             "context_memory": settings.input.contextMemory,
             "emoji": settings.input.emojiCandidates,
+            "datetime": settings.input.datetimeCandidates,
             "touch_syllable_editing": false,
             "ghost_text": false,
             "chooser_memory": "taught",
