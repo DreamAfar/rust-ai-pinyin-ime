@@ -323,13 +323,18 @@ final class CompanionView: UIView {
             // 组字态：小猫缩小后待在顶部编码栏（音节条）里，不占候选行、不遮候选词
             height = max(16, min(stripHeight + 4, 24))
             centerY = stripHeight / 2
-            bubble.frame = CGRect(x: -18, y: height + 1, width: height + 36, height: 16)
         } else {
-            // 空闲态：32pt 走道；气泡画在猫顶上方 16pt，横屏顶部条只有 40pt 高，按可用高度压一下
-            let maxHeight = max(14, bounds.height - 18)
-            height = min(32, maxHeight)
-            centerY = bounds.height - height / 2
-            bubble.frame = CGRect(x: -18, y: -16, width: height + 36, height: 16)
+            // 空闲态：雪碧图每帧 104×104，猫本体只占 y=17…96（约 76%），
+            // 按 1.25 倍铺开才能让猫的头顶和脚底真正填满工具栏高度（左右仍留透明边距）。
+            // 长按呼噜时 Purr 动画会站起来转圈（本体高 91/104），稍微收小一点避免头顶被裁。
+            let scale: CGFloat = state == .petted ? 1.12 : 1.25
+            height = max(20, bounds.height * scale)
+            if state == .petted {
+                centerY = bounds.height / 2 + height * 0.0096
+            } else {
+                // 让猫本体（y 17…96 / 104）的垂直中心落在工具栏正中
+                centerY = bounds.height / 2 - height * 0.0433
+            }
         }
         // 雪碧图每帧是 104×104 正方形，猫本体在画布内留了透明边距
         catSize = CGSize(width: height, height: height)
@@ -337,20 +342,50 @@ final class CompanionView: UIView {
         spriteLayer.frame = catContainer.bounds
         clampPosition()
         catContainer.center = CGPoint(x: x + catSize.width / 2, y: centerY)
+        layoutBubble(catHeight: height, centerY: centerY)
     }
 
-    /// 可走动区间：空闲时避让左右工具按钮；组字态沿编码栏整条走
+    /// 气泡：空闲态放在猫身侧（不占顶部、不给大字留空），优先朝屏幕中间并避让两侧按钮；
+    /// 组字态小猫在编码栏里，气泡仍放在猫下方。
+    private func layoutBubble(catHeight: CGFloat, centerY: CGFloat) {
+        if isComposing {
+            bubble.frame = CGRect(x: -18, y: catHeight + 1, width: catHeight + 36, height: 16)
+            return
+        }
+        let bubbleW: CGFloat = 58
+        let bubbleH: CGFloat = 16
+        let catCenterX = x + catHeight / 2
+        let bodyLeft = x + catHeight * 0.24
+        let bodyRight = x + catHeight * 0.76
+        var absX = catCenterX <= bounds.midX ? bodyRight + 2 : bodyLeft - 2 - bubbleW
+        // 两侧是工具按钮，气泡尽量收在中间安全带里
+        let safeLeft = barInset + 88
+        let safeRight = bounds.width - barInset - 180
+        if safeRight - safeLeft >= bubbleW {
+            absX = max(safeLeft, min(absX, safeRight - bubbleW))
+        } else {
+            absX = max(4, min(absX, max(4, bounds.width - 4 - bubbleW)))
+        }
+        let absY = min(max(2, centerY - bubbleH / 2 + 1), max(2, bounds.height - bubbleH - 2))
+        let containerTop = centerY - catHeight / 2
+        bubble.frame = CGRect(x: absX - x, y: absY - containerTop, width: bubbleW, height: bubbleH)
+    }
+
+    /// 可走动区间：空闲时避让左右工具按钮（按可见猫身而不是整张雪碧图留边）；
+    /// 组字态沿编码栏整条走
     private func walkLimits() -> (left: CGFloat, right: CGFloat) {
-        let leftInset: CGFloat = isComposing ? 8 : 46
+        let leftReserve: CGFloat = isComposing ? 8 : 44
         let rightReserve: CGFloat = isComposing ? 8 : 48
-        let left = barInset + leftInset
-        let right = max(left, bounds.width - barInset - rightReserve - catSize.width)
+        let leftVisible: CGFloat = isComposing ? 0.24 : 0.16
+        let rightVisible: CGFloat = isComposing ? 0.78 : 0.82
+        let left = barInset + leftReserve - catSize.width * leftVisible
+        let right = max(left, bounds.width - barInset - rightReserve - catSize.width * rightVisible)
         return (left, right)
     }
 
     private func catCenterY() -> CGFloat {
         if isComposing { return stripHeight / 2 }
-        return bounds.height - catSize.height / 2
+        return bounds.height / 2 - catSize.height * 0.0433
     }
 
     private func clampPosition() {
@@ -361,7 +396,12 @@ final class CompanionView: UIView {
     /// 只拦截猫身体那一小块矩形；其余位置返回 nil，让事件透传给候选栏 / 工具栏。
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard enabled, !isHidden, isUserInteractionEnabled else { return nil }
-        let body = catContainer.frame.insetBy(dx: -2, dy: -2)
+        // 雪碧图四周有透明边距，按可见猫身（而不是整张 104×104 画布）判定触摸
+        let body = catContainer.frame.inset(by: UIEdgeInsets(
+            top: catSize.height * 0.10,
+            left: catSize.width * 0.15,
+            bottom: catSize.height * 0.04,
+            right: catSize.width * 0.15))
         return body.contains(point) ? self : nil
     }
 
@@ -481,11 +521,13 @@ final class CompanionView: UIView {
             showBubble("♡ 呼噜~", duration: 0)
             // Purr 会原地转满一整圈：正面、侧面、背面各角度都看得到
             play("cat_purr", loops: true)
+            setNeedsLayout()
         case .ended, .cancelled:
             guard state == .petted else { return }
             clearBubble()
             state = .idle
             play("cat_idle", loops: true)
+            setNeedsLayout()
         default:
             break
         }
@@ -566,7 +608,9 @@ final class CompanionView: UIView {
         napWakeWork = nil
         clearBubble()
         freezeWalkPosition()
+        let wasPetted = state == .petted
         state = .idle
+        if wasPetted { setNeedsLayout() }
     }
 
     /// 撤掉当前气泡：长按摸头的「♡ 呼噜~」是常驻气泡，被键击等其他动作打断时必须主动清掉

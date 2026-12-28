@@ -26,6 +26,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     private(set) var stripIfLoaded: CompositionStripView?
     private(set) var barIfLoaded: CandidateBarView?
     private(set) var companionIfLoaded: CompanionView?
+    /// 候选栏小猫开关（面板/语音等让位时仍保持开启，切回空闲态继续显示）
+    private var companionEnabled = false
     /// 星语整句词块行与备选浮层（候选样式 = nova 时替代经典候选栏）
     private(set) var novaBarIfLoaded: NovaCandidatePanelView?
     private(set) var novaOverlayIfLoaded: NovaChoiceOverlayView?
@@ -104,19 +106,28 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     }
 
     func setCompanionEnabled(_ on: Bool) {
+        companionEnabled = on
         if !on {
-            guard let existing = companionIfLoaded else { return }
-            existing.setEnabled(false)
+            if let existing = companionIfLoaded { existing.setEnabled(false) }
+            applyCompanionVisibility()
             return
         }
         let view = companion
         view.setEnabled(true)
-        // 首次创建时 CompanionView 的 visible 还是 false，必须立刻按当前界面状态同步一次，
-        // 否则要等到下一次 updateVisibility()（比如第一次组字）才会显示
-        view.setVisible(companionShouldBeVisible)
         view.setStripHeight(currentStripHeight)
         insertSubview(view, belowSubview: preview)
+        // 首次创建时 CompanionView 的 visible 还是 false，必须立刻按当前界面状态同步一次，
+        // 否则要等到下一次 updateVisibility()（比如第一次组字）才会显示
+        applyCompanionVisibility()
         setNeedsLayout()
+    }
+
+    /// 同步小猫显隐 / 组字态，并让空闲工具栏里的状态文字与联想词给小猫让位
+    private func applyCompanionVisibility() {
+        let visible = companionShouldBeVisible
+        companionIfLoaded?.setVisible(visible)
+        companionIfLoaded?.setComposing(isComposing)
+        toolbar.setCompanionHidesStatus(companionEnabled && visible)
     }
 
     /// 小猫在空闲时走空闲工具栏，组字时走顶部编码栏（音节条）；任何盖住顶栏的面板、
@@ -736,7 +747,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         arcFanStatus.setContent(content)
         toolbar.setStatusSuppressed(content != nil)
         // 胶囊出现 / 消失时同步小猫显隐：setArcFanStatus 不经过 updateVisibility()
-        companionIfLoaded?.setVisible(companionShouldBeVisible)
+        applyCompanionVisibility()
         setNeedsLayout()
     }
 
@@ -789,7 +800,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             syncConfigIfLoaded?.isHidden = false
             keyboard.isHidden = false
             keyboard.isUserInteractionEnabled = true
-            companionIfLoaded?.setVisible(false)
+            applyCompanionVisibility()
             setArcFanStatus(nil)
             return
         }
@@ -813,7 +824,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             letterSwipeConfigIfLoaded?.isHidden = false
             keyboard.isHidden = false
             keyboard.isUserInteractionEnabled = true
-            companionIfLoaded?.setVisible(false)
+            applyCompanionVisibility()
             setArcFanStatus(nil)
             return
         }
@@ -883,8 +894,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         // 键盘被面板盖住时别让扇形状态胶囊悬在面板上面
         if keyboard.isHidden { setArcFanStatus(nil) }
         // 候选栏小猫只在空闲工具栏出现，任何盖住顶栏的面板、语音态、展开九宫格都让位
-        companionIfLoaded?.setVisible(companionShouldBeVisible)
-        companionIfLoaded?.setComposing(isComposing)
+        applyCompanionVisibility()
     }
 
     /// 内存紧张时释放当前不可见的重型面板（UICollectionView 与 SwiftUI 宿主），降低扩展常驻内存

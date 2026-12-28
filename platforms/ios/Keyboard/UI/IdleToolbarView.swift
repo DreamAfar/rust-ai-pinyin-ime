@@ -47,6 +47,9 @@ final class IdleToolbarView: UIView {
     private var panelNotice: String?
     /// 扇形菜单状态胶囊浮在状态槽位上时，暂时藏掉工具栏自己的状态文字（收起后恢复）
     private var isStatusSuppressed = false
+    /// 候选栏小猫开启并占着工具栏时，收起状态文字与空闲联想词，避免和猫叠在一起；
+    /// 快捷设置面板展开后的标题 / 提示不受影响
+    private var hidesStatusForCompanion = false
     private var idlePredictions: [String] = []
     /// 仅在开启「空闲态显示下一词联想」且有词可展时按需创建，关闭状态下零冷启动视图开销
     private var predictionScrollView: TouchCancellingScrollView?
@@ -246,9 +249,10 @@ final class IdleToolbarView: UIView {
 
     private func updateMiddleVisibility() {
         let showPredictions = !isPanelOpen && !idlePredictions.isEmpty
+        let hideForCompanion = hidesStatusForCompanion && !isPanelOpen
         // 扇形菜单胶囊浮上来时连状态文字一起藏掉，避免两层字叠在顶部条正中
-        statusLabel.isHidden = showPredictions || isStatusSuppressed
-        predictionScrollView?.isHidden = !showPredictions || isStatusSuppressed
+        statusLabel.isHidden = showPredictions || isStatusSuppressed || hideForCompanion
+        predictionScrollView?.isHidden = !showPredictions || isStatusSuppressed || hideForCompanion
     }
 
     /// 扇形菜单状态胶囊出现 / 消失时调用：藏掉 / 恢复工具栏状态文字与联想词。
@@ -256,6 +260,15 @@ final class IdleToolbarView: UIView {
         guard suppressed != isStatusSuppressed else { return }
         isStatusSuppressed = suppressed
         updateMiddleVisibility()
+        setNeedsLayout()
+    }
+
+    /// 候选栏小猫可见时把工具栏中间区域让给小猫（面板展开后的标题不受影响）。
+    func setCompanionHidesStatus(_ hide: Bool) {
+        guard hide != hidesStatusForCompanion else { return }
+        hidesStatusForCompanion = hide
+        updateMiddleVisibility()
+        setNeedsLayout()
     }
 
     private func applyAppearance() {
