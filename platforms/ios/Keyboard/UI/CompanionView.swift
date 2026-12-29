@@ -27,7 +27,7 @@ final class CompanionView: UIView {
     }
 
     private enum State {
-        case idle, walking, turning, napping, waking, petted, reacting, chasing, pouncing, acting, entrance
+        case idle, walking, turning, napping, waking, petted, reacting, chasing, pouncing, acting, entrance, panicking
     }
 
     private enum ReactionKind {
@@ -92,6 +92,8 @@ final class CompanionView: UIView {
     private var animationFrameCount = 0
     private var animationFPS: Double = 12
     private var animationLoops = true
+    /// 播放速度倍率（快速打字小跑 / 长按连删惊慌小碎步时临时加快，其他动作默认 1）
+    private var animationSpeed: Double = 1
 
     // 走动位移状态（用于打断时从 presentation layer 接管当前位置）
     private var walkTargetX: CGFloat?
@@ -113,6 +115,15 @@ final class CompanionView: UIView {
     private var composingTargetX: CGFloat = 0
     private var needsComposingSnap = false
     private var lastTickTimestamp: CFTimeInterval = 0
+    // 连续快速打字检测 + 停顿后坐下舔爪
+    private var lastComposingTailValue: CGFloat?
+    private var lastComposingTailChangeTime: CFTimeInterval = 0
+    private var composingBurstCount = 0
+    private var composingFastUntil: CFTimeInterval = 0
+    private var composingGroomWork: DispatchWorkItem?
+    private var composingGroomGeneration = 0
+    private var composingIsGrooming = false
+    private var composingIdleGroomed = false
 
     var onCompanionTap: (() -> Void)?
 
@@ -251,6 +262,7 @@ final class CompanionView: UIView {
             pendingEntranceWake = false
             isUserInteractionEnabled = false
             cancelReaction()
+            resetComposingFollowState()
             walkTargetX = nil
             catContainer.layer.removeAllAnimations()
             state = .idle
@@ -258,6 +270,8 @@ final class CompanionView: UIView {
             if enabled, visible { play("cat_idle", loops: true) }
         } else {
             isUserInteractionEnabled = enabled
+            cancelComposingGroom()
+            resetComposingFollowState()
             composingTailX = nil
             composingTargetX = 0
             needsComposingSnap = false
@@ -274,8 +288,36 @@ final class CompanionView: UIView {
     /// 记录新的尾巴，displayLink 每帧驱动小猫朝它走；首次进入组字态直接贴过去。
     func setComposingTail(_ tailX: CGFloat) {
         guard isComposing else { return }
+        if let last = lastComposingTailValue, abs(tailX - last) > 0.5 {
+            let now = CACurrentMediaTime()
+            let gap = now - lastComposingTailChangeTime
+            if gap < 0.30, lastComposingTailChangeTime > 0 {
+                composingBurstCount += 1
+            } else {
+                composingBurstCount = 1
+            }
+            if composingBurstCount >= 2 {
+                composingFastUntil = now + 0.38
+            }
+            lastComposingTailChangeTime = now
+            composingIdleGroomed = false
+            cancelComposingGroom()
+        }
+        lastComposingTailValue = tailX
         composingTailX = tailX
         if needsComposingSnap { setNeedsLayout() }
+    }
+
+    private func resetComposingFollowState() {
+        composingGroomWork?.cancel()
+        composingGroomWork = nil
+        composingGroomGeneration += 1
+        composingIsGrooming = false
+        composingIdleGroomed = false
+        lastComposingTailValue = nil
+        lastComposingTailChangeTime = 0
+        composingBurstCount = 0
+        composingFastUntil = 0
     }
 
     func setStripHeight(_ height: CGFloat) {
@@ -339,6 +381,7 @@ final class CompanionView: UIView {
         reactionWork = nil
         napWakeWork?.cancel()
         napWakeWork = nil
+        resetComposingFollowState()
         clearBubble()
         freezeWalkPosition()
         cancelToolbarChase()
@@ -355,8 +398,16 @@ final class CompanionView: UIView {
 
     // MARK: - 逐帧动画
 
-    private func play(_ name: String, loops: Bool, completion: (() -> Void)? = nil) {
+    private func play(_ name: String, loops: Bool, speed: Double = 1, completion: (() -> Void)? = nil) {
+        let targetSpeed = max(Double(speed), 0.01)
         if name == animationName, displayLink != nil, loops == animationLoops, completion == nil {
+            if abs(animationSpeed - targetSpeed) > 0.001 {
+                // 同一段动画只改速度：按已播进度重算起点，保持当前帧相位连续不跳帧
+                let now = CACurrentMediaTime()
+                let spent = max(0, now - animationStartTime) * animationSpeed
+                animationStartTime = now - spent / targetSpeed
+                animationSpeed = targetSpeed
+            }
             return
         }
         guard let info = Self.animations[name], let sheet = loadSheet(name)?.cgImage else {
@@ -372,6 +423,7 @@ final class CompanionView: UIView {
         animationName = name
         animationFrameCount = info.frames
         animationFPS = info.fps
+        animationSpeed = targetSpeed
         animationLoops = loops
         animationFrame = 0
         animationCompletion = completion
@@ -427,8 +479,7 @@ final class CompanionView: UIView {
         advanceComposingFollow(dt: dt)
         advanceToolbarChase(dt: dt)
         guard animationFrameCount > 1, animationFPS > 0 else { return }
-        var elapsed = now - animationStartTime
-        if elapsed < 0 { elapsed = 0 }
+        let elapsed = max(0, now - animationStartTime) * max(animationSpeed, 0.01)
         let raw = Int(floor(elapsed * animationFPS + 0.0001))
         if raw < animationFrameCount {
             if raw != animationFrame {
@@ -441,8 +492,7 @@ final class CompanionView: UIView {
             // 用累计时间取模保持相位连续，不在每轮重设起点，避免循环处轻微顿挫
             let cycle = Double(animationFrameCount) / animationFPS
             let cycles = floor(elapsed / cycle)
-            animationStartTime += cycles * cycle
-            let phase = max(0, now - animationStartTime)
+            let phase = max(0, elapsed - cycles * cycle)
             let wrapped = Int(floor(phase * animationFPS + 0.0001)) % animationFrameCount
             if wrapped != animationFrame {
                 animationFrame = max(0, wrapped)
@@ -465,6 +515,7 @@ final class CompanionView: UIView {
         animationCompletion = nil
         animationName = ""
         animationFrameCount = 0
+        animationSpeed = 1
         lastTickTimestamp = 0
     }
 
@@ -479,11 +530,13 @@ final class CompanionView: UIView {
     /// 不依赖 UIView.animate，避免和键盘频繁布局打断；到达后切回待机帧。
     private func advanceComposingFollow(dt: CGFloat) {
         guard isComposing, enabled, visible, !isHidden, let tailX = composingTailX else { return }
-        // 正在播放专属动作（比如删除后转晕跌倒）时不抢着切走路，动作结束再追上编码末尾
-        if state == .acting { return }
+        // 正在播放专属动作（转晕跌倒 / 开心反应）或长按连删惊慌时，不抢着切走路，动作结束再追上编码末尾
+        if state == .acting || state == .panicking || state == .reacting { return }
         let desired = composingDesiredX(tailX: tailX)
         composingTargetX = desired
         let diff = desired - x
+        let now = CACurrentMediaTime()
+        let fastTyping = now < composingFastUntil
         if abs(diff) <= 0.4 {
             if state == .walking {
                 x = desired
@@ -491,18 +544,60 @@ final class CompanionView: UIView {
                 state = .idle
                 play("cat_idle", loops: true)
             }
+            if state == .idle, !composingIsGrooming {
+                scheduleComposingGroom()
+            }
             return
         }
+        cancelComposingGroom()
         let dir: CGFloat = diff > 0 ? 1 : -1
-        let step = min(abs(diff), 280 * dt)
+        let moveSpeed: CGFloat = fastTyping ? 430 : 280
+        let playSpeed: Double = fastTyping ? 1.8 : 1.0
+        let step = min(abs(diff), moveSpeed * dt)
         x += dir * step
         facing = dir
         catContainer.center.x = x + catSize.width / 2
         let sheet = dir > 0 ? "cat_walk_r" : "cat_walk_l"
-        if state != .walking || animationName != sheet {
+        if state != .walking || animationName != sheet || abs(animationSpeed - playSpeed) > 0.05 {
             state = .walking
-            play(sheet, loops: true)
+            play(sheet, loops: true, speed: playSpeed)
         }
+    }
+
+    /// 停下打字后延迟一下，小猫坐下舔爪 / 踩奶一遍；期间继续打字会立刻打断并追上去
+    private func scheduleComposingGroom() {
+        guard composingGroomWork == nil, !composingIsGrooming, !composingIdleGroomed else { return }
+        composingGroomGeneration += 1
+        let generation = composingGroomGeneration
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.composingGroomGeneration == generation else { return }
+            self.composingGroomWork = nil
+            guard self.isComposing, self.enabled, self.visible, !self.isHidden,
+                  self.state == .idle, !self.composingIsGrooming, let tail = self.composingTailX else { return }
+            let desired = self.composingDesiredX(tailX: tail)
+            guard abs(desired - self.x) <= 0.6 else { return }
+            self.composingIsGrooming = true
+            self.composingIdleGroomed = true
+            let sheet = Bool.random() ? "cat_wash" : "cat_knead"
+            self.play(sheet, loops: false) { [weak self] in
+                guard let self, self.composingIsGrooming else { return }
+                self.composingIsGrooming = false
+                self.play("cat_idle", loops: true)
+            }
+        }
+        composingGroomWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.65, execute: work)
+    }
+
+    private func cancelComposingGroom() {
+        guard composingGroomWork != nil || composingIsGrooming else { return }
+        composingGroomGeneration += 1
+        composingGroomWork?.cancel()
+        composingGroomWork = nil
+        guard composingIsGrooming else { return }
+        composingIsGrooming = false
+        state = .idle
+        play("cat_idle", loops: true)
     }
 
     // MARK: - 逗猫：点工具栏空白 → 追指针 → 飞扑跳跃
@@ -1016,6 +1111,109 @@ final class CompanionView: UIView {
         performIdleAction("cat_stumble")
     }
 
+    /// 普通按住删除键连删：每删一下更慌，原地小碎步 + 抖动；速度随连删次数加快
+    func onRepeatDelete(count: Int) {
+        guard enabled, visible, !isHidden, count > 0 else { return }
+        if state != .panicking {
+            cancelReaction()
+            state = .panicking
+            // 极小幅度的原地抖动，配合原地小碎步表现「慌」
+            let shake = CABasicAnimation(keyPath: "transform.translation.x")
+            shake.fromValue = -1.2
+            shake.toValue = 1.2
+            shake.duration = 0.055
+            shake.autoreverses = true
+            shake.repeatCount = .infinity
+            catContainer.layer.add(shake, forKey: "panic.jitter")
+        }
+        let urgency = min(1.0, CGFloat(count) / 8.0)
+        let speed = 1.25 + Double(urgency) * 1.35
+        let sheet = facing > 0 ? "cat_walk_r" : "cat_walk_l"
+        play(sheet, loops: true, speed: speed)
+        showBubble(count >= 5 ? "!!!" : "!!", duration: 0.38)
+    }
+
+    /// 松开长按删除：删得少喘口气，删得多直接转晕跌倒
+    func onEndRepeatDelete(count: Int) {
+        guard state == .panicking else { return }
+        catContainer.layer.removeAnimation(forKey: "panic.jitter")
+        clearBubble()
+        if count >= 6 {
+            performIdleAction("cat_stumble")
+            return
+        }
+        state = .reacting
+        play("cat_idle", loops: true, speed: 2.4)
+        showBubble("哈…哈", duration: 0.9)
+        scheduleReaction(delay: 0.9) { [weak self] in
+            guard let self, self.state == .reacting else { return }
+            self.state = .idle
+            self.play("cat_idle", loops: true)
+        }
+    }
+
+    /// 删除键下滑撤销：开心地把字「叼回来」
+    func onUndo() {
+        guard enabled, visible, !isHidden else { return }
+        react(bubbleText: "叼回来~", kind: .happy)
+    }
+
+    /// 中英切换 / Shift：复用正面转身帧做个小转身
+    func onTurn() {
+        guard enabled, visible, !isHidden, !isComposing else { return }
+        if state == .entrance || state == .panicking { return }
+        cancelReaction()
+        state = .turning
+        let sheet = facing > 0 ? "cat_turn_r_front" : "cat_turn_l_front"
+        play(sheet, loops: false) { [weak self] in
+            guard let self, self.state == .turning else { return }
+            self.state = .idle
+            self.play("cat_idle", loops: true)
+        }
+    }
+
+    /// 空格弧滑扇形菜单弹出：好奇歪头「?」
+    func onCurious() {
+        guard enabled, visible, !isHidden else { return }
+        cancelReaction()
+        state = .reacting
+        showBubble("?", duration: 0.8)
+        let tilt: CGFloat = facing > 0 ? 0.16 : -0.16
+        UIView.animate(withDuration: 0.16, delay: 0, options: [.curveEaseOut, .allowUserInteraction], animations: {
+            self.catContainer.transform = CGAffineTransform(rotationAngle: tilt)
+        }, completion: { [weak self] _ in
+            guard let self, self.state == .reacting else { return }
+            UIView.animate(withDuration: 0.22, delay: 0.55, options: [.curveEaseInOut, .allowUserInteraction], animations: {
+                self.catContainer.transform = .identity
+            })
+        })
+        play("cat_idle", loops: true)
+        scheduleReaction(delay: 0.95) { [weak self] in
+            guard let self, self.state == .reacting else { return }
+            self.state = .idle
+            self.catContainer.transform = .identity
+        }
+    }
+
+    /// 长按候选确认删除个人词条：嫌弃地挥爪拍走
+    func onForgetWord() {
+        guard enabled, visible, !isHidden else { return }
+        cancelReaction()
+        state = .acting
+        showBubble("呸！", duration: 0.9)
+        play("cat_swat", loops: false) { [weak self] in
+            guard let self, self.state == .acting else { return }
+            self.state = .idle
+            self.play("cat_idle", loops: true)
+        }
+    }
+
+    /// 点粘贴 / 剪贴板 / 常用语上屏：叼到小鱼干，开心蹦一下
+    func onPaste() {
+        guard enabled, visible, !isHidden, !isComposing else { return }
+        react(bubbleText: "🐟 好吃~", kind: .happy)
+    }
+
     private func react(bubbleText: String, kind: ReactionKind) {
         cancelReaction()
         state = .reacting
@@ -1038,9 +1236,15 @@ final class CompanionView: UIView {
         reactionWork = nil
         napWakeWork?.cancel()
         napWakeWork = nil
+        composingGroomGeneration += 1
+        composingGroomWork?.cancel()
+        composingGroomWork = nil
+        composingIsGrooming = false
         clearBubble()
         freezeWalkPosition()
         cancelToolbarChase()
+        catContainer.layer.removeAllAnimations()
+        catContainer.transform = .identity
         let wasPetted = state == .petted
         state = .idle
         if wasPetted { setNeedsLayout() }

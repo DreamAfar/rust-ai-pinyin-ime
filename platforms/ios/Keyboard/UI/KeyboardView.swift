@@ -7,6 +7,11 @@ protocol KeyboardViewDelegate: AnyObject {
     func keyboardView(_ keyboardView: KeyboardView, didSelectArcFanAction action: IMESettings.SwipeAction)
     /// 扇形菜单高亮格变化（换格才振一次）
     func keyboardViewDidChangeArcFanCell(_ keyboardView: KeyboardView)
+    /// 空格弧滑扇形菜单刚弹出
+    func keyboardViewDidOpenArcFan(_ keyboardView: KeyboardView)
+    /// 退格键长按进入自动连删 / 结束连删（用于小猫紧张小碎步反馈）
+    func keyboardViewDidBeginBackspaceRepeat(_ keyboardView: KeyboardView)
+    func keyboardViewDidEndBackspaceRepeat(_ keyboardView: KeyboardView)
     /// 有键被按下（用于按键音、触感）
     func keyboardViewDidTouchDownKey(_ keyboardView: KeyboardView)
     /// 长按空格进入 / 退出触控板光标控制模式
@@ -32,6 +37,9 @@ protocol KeyboardViewDelegate: AnyObject {
 extension KeyboardViewDelegate {
     func keyboardView(_ keyboardView: KeyboardView, didSelectArcFanAction action: IMESettings.SwipeAction) {}
     func keyboardViewDidChangeArcFanCell(_ keyboardView: KeyboardView) {}
+    func keyboardViewDidOpenArcFan(_ keyboardView: KeyboardView) {}
+    func keyboardViewDidBeginBackspaceRepeat(_ keyboardView: KeyboardView) {}
+    func keyboardViewDidEndBackspaceRepeat(_ keyboardView: KeyboardView) {}
     func keyboardView(_ keyboardView: KeyboardView, didChangeTrackpadActive active: Bool) {}
     func keyboardView(_ keyboardView: KeyboardView, didMoveCursorBy offset: Int) {}
     func keyboardView(_ keyboardView: KeyboardView, didSelectT9Punctuation symbol: String) {}
@@ -136,6 +144,7 @@ final class KeyboardView: UIView {
 
     private var touchTracker = KeyboardTouchTracker()
     private var repeatTimer: Timer?
+    private var isBackspaceRepeating = false
     private var spaceTrackpadTimer: Timer?
     private(set) var isTrackpadActive = false
 
@@ -733,6 +742,7 @@ final class KeyboardView: UIView {
             bringSubviewToFront(arcFanDim)
             bringSubviewToFront(arcFanMenu)
             redrawArcFan()
+            delegate?.keyboardViewDidOpenArcFan(self)
         }
         guard let side = outcome.arcFanActiveSide ?? outcome.arcFanEndedSide,
               let geometry = arcFanGeometry else {
@@ -882,6 +892,8 @@ final class KeyboardView: UIView {
         stopRepeating()
         repeatTimer = Timer.scheduledTimer(withTimeInterval: Self.repeatDelay, repeats: false) { [weak self] _ in
             guard let self else { return }
+            self.isBackspaceRepeating = true
+            self.delegate?.keyboardViewDidBeginBackspaceRepeat(self)
             self.repeatTimer = Timer.scheduledTimer(withTimeInterval: Self.repeatInterval, repeats: true) { [weak self] _ in
                 guard let self else { return }
                 self.delegate?.keyboardView(self, didTrigger: .backspace)
@@ -892,6 +904,10 @@ final class KeyboardView: UIView {
     private func stopRepeating() {
         repeatTimer?.invalidate()
         repeatTimer = nil
+        if isBackspaceRepeating {
+            isBackspaceRepeating = false
+            delegate?.keyboardViewDidEndBackspaceRepeat(self)
+        }
     }
 
     override func didMoveToWindow() {

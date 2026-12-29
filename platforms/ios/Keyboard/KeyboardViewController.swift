@@ -243,6 +243,9 @@ final class KeyboardViewController: UIInputViewController {
     private var appearSetupPending = false
     /// 本次删除手势里是否真的通过左滑删除过内容（抬手后据此触发小猫转晕跌倒）
     private var companionDidSlideDelete = false
+    /// 普通按住退格键进入自动连删后的状态（小猫原地小碎步越来越慌）
+    private var isLongPressDeleting = false
+    private var longPressDeleteCount = 0
     /// 键盘在可见状态下经历过宿主失活（下拉控制中心 / 切后台但未走 viewWillDisappear）：
     /// 只有这种真正从失活切回的场景才需要由 `hostDidBecomeActive` 补做设置与模型恢复，正常呼出末尾迟到的通知不重复执行
     private var resignedWhileVisible = false
@@ -1536,16 +1539,23 @@ extension KeyboardViewController: KeyboardViewDelegate {
             input.typeLiteral(s)
         case .shift:
             shift.tap(at: CACurrentMediaTime())
+            rootView.companionTurn()
             render()
         case .backspace:
             input.backspace()
-            rootView.companionDelete()
+            if isLongPressDeleting {
+                longPressDeleteCount += 1
+                rootView.companionRepeatDelete(count: longPressDeleteCount)
+            } else {
+                rootView.companionDelete()
+            }
         case .space:
             input.space()
         case .returnKey:
             input.returnKey()
         case .toggleLanguage:
             input.toggleLanguage()
+            rootView.companionTurn()
         case .page(let newPage):
             page = newPage
             shift.reset()
@@ -1879,6 +1889,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
         guard !text.isEmpty else { return }
         input.typeLiteral(text)
         render()
+        rootView.companionPaste()
     }
 
     // MARK: - 工具栏「粘贴」键
@@ -2096,6 +2107,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
         }
         input.commitExternalText(text)
         render()
+        rootView.companionPaste()
     }
 
     /// 键盘上方浮一行提示，1.6 秒后自己淡出。键盘扩展里弹不出 UIAlertController，只能这样回话。
@@ -2155,6 +2167,25 @@ extension KeyboardViewController: KeyboardViewDelegate {
         feedback.keyDown()
     }
 
+    func keyboardViewDidOpenArcFan(_ keyboardView: KeyboardView) {
+        ensureSettingsLoaded()
+        rootView.companionCurious()
+    }
+
+    func keyboardViewDidBeginBackspaceRepeat(_ keyboardView: KeyboardView) {
+        ensureSettingsLoaded()
+        isLongPressDeleting = true
+        longPressDeleteCount = 0
+    }
+
+    func keyboardViewDidEndBackspaceRepeat(_ keyboardView: KeyboardView) {
+        guard isLongPressDeleting else { return }
+        isLongPressDeleting = false
+        let count = longPressDeleteCount
+        longPressDeleteCount = 0
+        rootView.companionEndRepeatDelete(count: count)
+    }
+
     func keyboardViewDidTouchDownKey(_ keyboardView: KeyboardView) {
         ensureSettingsLoaded()
         feedback.keyDown()
@@ -2209,7 +2240,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
         ensureSettingsLoaded()
         if input.undoLastDeletion() {
             feedback.deleteBurst()
-            rootView.companionDelete()
+            rootView.companionUndo()
         }
     }
 
@@ -2255,6 +2286,7 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
     func candidateBar(_ bar: CandidateBarView, didConfirmDelete index: Int) {
         if input.forgetCandidate(at: index) {
             feedback.keyDown()
+            rootView.companionForgetWord()
             UIAccessibility.post(notification: .announcement, argument: "已删除这个词的个人记忆")
         }
     }
@@ -2586,6 +2618,7 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         let block = blocks[index]
         if input.forgetNovaBlock(start: block.start, end: block.end, text: block.text) {
             feedback.keyDown()
+            rootView.companionForgetWord()
             UIAccessibility.post(notification: .announcement, argument: "已删除这个词的个人记忆")
         }
     }

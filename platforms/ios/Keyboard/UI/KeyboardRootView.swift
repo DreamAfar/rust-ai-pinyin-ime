@@ -149,6 +149,13 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     func companionCommit() { companionIfLoaded?.onCommit() }
     func companionDelete() { companionIfLoaded?.onDelete() }
     func companionStumble() { companionIfLoaded?.onStumble() }
+    func companionRepeatDelete(count: Int) { companionIfLoaded?.onRepeatDelete(count: count) }
+    func companionEndRepeatDelete(count: Int) { companionIfLoaded?.onEndRepeatDelete(count: count) }
+    func companionUndo() { companionIfLoaded?.onUndo() }
+    func companionTurn() { companionIfLoaded?.onTurn() }
+    func companionCurious() { companionIfLoaded?.onCurious() }
+    func companionForgetWord() { companionIfLoaded?.onForgetWord() }
+    func companionPaste() { companionIfLoaded?.onPaste() }
 
     /// 同步小猫显隐 / 组字态，并让空闲工具栏里的状态文字与联想词给小猫让位
     private func applyCompanionVisibility() {
@@ -165,8 +172,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         max(16, min(currentStripHeight + 4, 24)) + 10
     }
 
-    /// 小猫在空闲时走空闲工具栏，组字时走顶部编码栏（音节条）；任何盖住顶栏的面板、
-    /// 语音态、展开九宫格与扇形状态胶囊都让它退场
+    /// 小猫在空闲时走空闲工具栏，组字时走顶部编码栏（音节条）；盖住顶栏的面板、
+    /// 语音态与展开九宫格让它退场；扇形菜单弹出时保留小猫（好奇歪头反馈）
     private var companionShouldBeVisible: Bool {
         if showsSyncConfig || isLetterSwipeConfigMode { return false }
         let showGrid = isComposing && isGridExpanded && !unfoldedNineKey
@@ -184,7 +191,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             && !showSettings && !showGrid && !showSymbols && !showUserWordEditor
         return !unfoldedNineKey && !showVoice && !showSettings && !showSymbols
             && !showGrid && !showT9Panel && !showClipboard && !showPhrase && !showUserWords
-            && !showEditor && !showUserWordEditor && arcFanStatusContent == nil
+            && !showEditor && !showUserWordEditor
     }
 
     var novaBar: NovaCandidatePanelView {
