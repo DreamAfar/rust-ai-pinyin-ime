@@ -877,7 +877,9 @@ final class KeyboardView: UIView {
 
     private func showPreview(for index: Int, action: KeyAction) {
         let allowsPreview = config.keyPreviewEnabled
-            && (specs[index].showsPreview || specs[index].swipeUpAction == action)
+            && (specs[index].showsPreview
+                || specs[index].swipeUpAction == action
+                || specs[index].swipeDownAction == action)
         guard let preview, let container = preview.superview,
               allowsPreview, let title = actionTitle(for: action) else {
             preview?.hide()

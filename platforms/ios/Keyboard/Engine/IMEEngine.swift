@@ -190,6 +190,9 @@ struct IMEView: Decodable, Equatable {
     var novaInlineAlts: [IMECandidateAlternative]?
     /// 星语焦点块完整备选池（未分页、去重），供竖条备选栏本地按 6 个/页翻页与前后页预览
     var novaFocusAltPool: [IMECandidateAlternative]?
+    /// 点选音节的局部候选：当前高亮音节的同音单字 + 从该音节起的词组（可能覆盖后面的编码）。
+    /// 旧引擎或非焦点态缺省；星语模式下点编码栏音节时用它画横向候选，不能拿整句候选表凑数。
+    var focusSyllableCandidates: [String]?
     /// 当前页内的高亮下标
     var selectedCandidateIndex = 0
     /// 实时整句预览

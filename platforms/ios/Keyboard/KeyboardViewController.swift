@@ -92,6 +92,11 @@ final class KeyboardViewController: UIInputViewController {
     private static let showsMemoryUsageKey = "keyboard.showsMemoryUsage"
     /// 内存读数每秒都在变，单独挂一个定时器只刷空格右下角那个角标（不整盘重配键面）
     private var memoryTicker: Timer?
+    /// 剪贴板状态轻量轮询：宿主里复制并不会保证给键盘扩展送达 UIPasteboard.changedNotification，
+    /// 键盘一直显示时又没有呼出 / 回前台事件，只靠通知和 render 会看不到新复制的内容。
+    /// 只在键盘可见期间每 0.5 秒问一次 hasStrings（不读内容、不弹允许粘贴），变化时才重绘工具栏。
+    private var pasteboardTicker: Timer?
+    private static let pasteboardPollInterval: TimeInterval = 0.5
     /// 剪贴板历史存在键盘自己的容器里
     private let clipboardStore = ClipboardStore()
     /// 系统剪贴板里有没有可粘贴的文字：工具栏左上角的「粘贴」键按它显隐。
@@ -319,6 +324,8 @@ final class KeyboardViewController: UIInputViewController {
         KeyboardTrace.event("controller.deinit")
         autoSyncTimer?.invalidate()
         autoSyncTimer = nil
+        pasteboardTicker?.invalidate()
+        pasteboardTicker = nil
         if didRegisterWithCoordinator {
             LocalModelCoordinator.shared.controllerDidDisappear(ObjectIdentifier(self))
         }
@@ -700,6 +707,7 @@ final class KeyboardViewController: UIInputViewController {
             // 复制、再切回来打字，这里查一次，工具栏的「粘贴」键一呼出就在；放在设置之后是为了
             // 万一要重绘也按用户真实配置（`toolbarClipboard` 等）画，不用默认值闪一下
             self.probePasteboardAndRefreshToolbar()
+            self.startPasteboardTicker()
             let postureChanged = self.rootView.unfolded != self.isUnfoldedDisplay
             if postureChanged {
                 self.rootView.unfolded = self.isUnfoldedDisplay
@@ -759,6 +767,8 @@ final class KeyboardViewController: UIInputViewController {
         lastStatusWasOverride = false
         memoryTicker?.invalidate()
         memoryTicker = nil
+        pasteboardTicker?.invalidate()
+        pasteboardTicker = nil
         rootView.companionDisappear()
         stopAutoSyncTimer()
         voiceStorage?.cancel()
@@ -1093,8 +1103,10 @@ final class KeyboardViewController: UIInputViewController {
                         rootView.novaVerticalStripIfLoaded?.close()
                         novaStripMode = nil
                         novaShortAlternativesAutoOpened = false
-                        novaLocalCandidateIndices = Array(pager.candidates.indices)
-                        panel.showLocalCandidates(pager.candidates.map(\.text), landscape: landscape)
+                        let focusTexts = input.view.focusSyllableCandidates ?? []
+                        let localTexts = focusTexts.isEmpty ? pager.candidates.map(\.text) : focusTexts
+                        novaLocalCandidateIndices = focusTexts.isEmpty ? Array(pager.candidates.indices) : []
+                        panel.showLocalCandidates(localTexts, landscape: landscape)
                     } else {
                         novaStripMode = nil
                         rootView.novaVerticalStripIfLoaded?.close()
@@ -1871,8 +1883,21 @@ extension KeyboardViewController: KeyboardViewDelegate {
         pasteboardHasText = UIPasteboard.general.hasStrings
     }
 
+    /// 键盘可见期间轻量轮询系统剪贴板有没有文字。
+    /// 宿主里复制时系统不保证把 UIPasteboard.changedNotification 跨进程送到键盘扩展，
+    /// 键盘一直显示也没有呼出 / 回前台事件；只靠通知会漏掉，粘贴键就一直不出现。
+    private func startPasteboardTicker() {
+        pasteboardTicker?.invalidate()
+        let timer = Timer(timeInterval: Self.pasteboardPollInterval, repeats: true) { [weak self] _ in
+            guard let self, self.isVisible, !self.appearSetupPending else { return }
+            self.probePasteboardAndRefreshToolbar()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        pasteboardTicker = timer
+    }
+
     /// 强制查一次剪贴板，值变了才重绘工具栏。
-    /// 只在「键盘呼出、回到前台、系统剪贴板发生变化」这三种时刻调用，击键路径不走这里。
+    /// 只在「键盘呼出、回到前台、系统剪贴板发生变化、可见期轮询」这些时点调用，击键路径不走这里。
     private func probePasteboardAndRefreshToolbar() {
         let before = pasteboardHasText
         refreshPasteboardAvailability(force: true)
@@ -2529,11 +2554,19 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         panel?.highlightBlock(forSyllable: nil)
     }
 
-    /// 点音节局部候选：面板此时画的是候选表，下标直接交给 pager 选词
+    /// 点音节局部候选：面板此时画的是该音节的局部候选（同音单字 + 从这里起的词组）。
+    /// 星语整句模式下整句候选表不能用来选局部字，交给引擎按焦点音节替换该段（覆盖整段时直接上屏）。
     func novaPanel(_ panel: NovaCandidatePanelView, didSelectLocalCandidate index: Int) {
-        guard isNovaStyleOnScreen, input.view.activeSyllableIndex != nil,
-              novaLocalCandidateIndices.indices.contains(index) else { return }
+        guard isNovaStyleOnScreen, let syl = input.view.activeSyllableIndex else { return }
         feedback.keyDown()
+        let focusTexts = input.view.focusSyllableCandidates ?? []
+        if focusTexts.indices.contains(index), let engineIndex = input.pager.engineIndex(at: 0) {
+            input.pickNovaChoice(visibleIndex: engineIndex, start: syl, end: syl + 1,
+                                 from: syl, text: focusTexts[index])
+            render()
+            return
+        }
+        guard novaLocalCandidateIndices.indices.contains(index) else { return }
         input.selectCandidate(at: novaLocalCandidateIndices[index])
     }
 

@@ -620,13 +620,16 @@ struct KeyboardTouchTracker {
     /// 第三条是关键：只按位移判的话，手指在键帽**内部**往上漂十几点就会触发，
     /// 快速连打时按在键下半部、拇指顺着往上滚一点就变成上划符号。
     private func isDeliberateVerticalSwipe(_ state: TrackedTouch, point: CGPoint,
-                                           vertical: CGFloat, horizontal: CGFloat) -> Bool {
+                                           vertical: CGFloat, horizontal: CGFloat,
+                                           upward: Bool) -> Bool {
         guard vertical >= swipeUpActivateDistance else { return false }
         guard vertical >= abs(horizontal) * Self.swipeVerticalDominanceRatio else { return false }
         guard state.keyIndex < frames.count else { return false }
         let frame = frames[state.keyIndex].frame
         // 向上滑：指尖要真的出了键帽顶边；向下滑：要出了底边。原地小抖动不算。
-        return vertical > 0 ? point.y <= frame.minY : point.y >= frame.maxY
+        // 方向必须显式传入：下滑的纵向位移 dy 也是正数，不能再拿 vertical 的正负去猜方向
+        // （之前写成 vertical > 0 ? 顶边 : 底边，下滑被当成上滑去要求越过顶边，永远触发不了）。
+        return upward ? point.y <= frame.minY : point.y >= frame.maxY
     }
 
     func keyIndex(at point: CGPoint) -> Int? {
@@ -866,7 +869,7 @@ struct KeyboardTouchTracker {
                     return out
                 }
             } else {
-                if isDeliberateVerticalSwipe(state, point: point, vertical: -dy, horizontal: dx) {
+                if isDeliberateVerticalSwipe(state, point: point, vertical: -dy, horizontal: dx, upward: true) {
                     state.isSwipedUp = true
                     state.isSwipedDown = false
                     tracked[id] = state
@@ -896,7 +899,7 @@ struct KeyboardTouchTracker {
                     return out
                 }
             } else {
-                if isDeliberateVerticalSwipe(state, point: point, vertical: dy, horizontal: dx) {
+                if isDeliberateVerticalSwipe(state, point: point, vertical: dy, horizontal: dx, upward: false) {
                     state.isSwipedDown = true
                     state.isSwipedUp = false
                     tracked[id] = state

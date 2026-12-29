@@ -518,6 +518,10 @@ pub struct CandidateWindowViewModel {
     pub nova_alt_page: usize,
     #[serde(default)]
     pub nova_alt_pages: usize,
+    /// 当前点选音节（`active_syllable_index`）的局部候选：该音节同音单字 + 从该音节起的组词/后续词组。
+    /// 星语整句模式下 `visible_candidates` 仍是整句候选，iOS 点编码栏音节时用这份列表画横向局部候选。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub focus_syllable_candidates: Vec<String>,
     /// 星语整句短词内联备选完整池（仅单块短词、句尾总览态且归属首选时非空）：
     /// 不按 `NOVA_ALT_PAGE_SIZE` 切片，供 iOS 内联常显按用户设置的数量截断（默认单字 8 个合计要 7 个备选，
     /// 超过浮层每页 6 个）。浮层/焦点备选仍走 `candidate_blocks[].alternatives` 的每页切片。
@@ -1788,6 +1792,8 @@ pub struct KeySession {
     /// `nova_focus_alts` 所属的候选文本（首选整句）；只给这份候选的词块挂备选列，
     /// 同页其它候选不能套用同一份备选（否则「时」会显示「是」的同音备选）。
     nova_alt_target_text: String,
+    /// 最近一次 `recompute_candidates` 算出的焦点音节局部候选文本（同音单字 + 从该音节起的词组）。
+    last_focus_syllable_candidates: Vec<String>,
     /// 焦点块备选的当前页（每页 `NOVA_ALT_PAGE_SIZE` 个）；整句模式下 PageUp/PageDown 翻这个。
     nova_alt_page: usize,
     /// 上次重置备选页码时的锚点（输入串 + 焦点音节）。只有输入或焦点变了才回到第 1 页；
@@ -1879,6 +1885,7 @@ impl KeySession {
             nova_blocks_by_text: HashMap::new(),
             nova_focus_alts: Vec::new(),
             nova_alt_target_text: String::new(),
+            last_focus_syllable_candidates: Vec::new(),
             nova_alt_page: 0,
             nova_alt_page_anchor: (String::new(), None),
             current_page: 0,
@@ -4197,6 +4204,7 @@ impl KeySession {
         self.nova_blocks_by_text.clear();
         self.nova_focus_alts.clear();
         self.nova_alt_target_text.clear();
+        self.last_focus_syllable_candidates.clear();
         let sentence_mode = self.candidate_mode == CandidateMode::Sentence;
         let context: &str = self
             .host_context
@@ -5095,6 +5103,15 @@ impl KeySession {
                     }
                     self.nova_focus_alts = alts;
                     self.nova_alt_target_text = first_text;
+                    // 记下焦点音节的局部备选（同音单字 → 从这里起的词组），供点编码栏音节时
+                    // 横向展示与点选；不能用整句候选表，也不能用未排序的 local_cands（词在前）。
+                    let mut seen_focus = std::collections::HashSet::new();
+                    self.last_focus_syllable_candidates = self
+                        .nova_focus_alts
+                        .iter()
+                        .filter(|a| !a.text.is_empty() && seen_focus.insert(a.text.clone()))
+                        .map(|a| a.text.clone())
+                        .collect();
                 } else if !local_cands.is_empty() {
                     // 只有触屏点音节这条路径改展示顺序；此时第 0 项也是空格首选，所见即所得。
                     if self.touch_pick_reorder && self.touch_syllable_editing
@@ -5103,6 +5120,11 @@ impl KeySession {
                         local_cands = reorder_local_candidates_for_syllable_pick(local_cands);
                     }
                     self.current_candidates = local_cands;
+                    self.last_focus_syllable_candidates = self
+                        .current_candidates
+                        .iter()
+                        .map(|c| c.text.clone())
+                        .collect();
                     self.last_ai_hint = format!(
                         "光标位于音节 '{}' (第 {}/{} 音节) —— 可继续向后选词，或按退格撤销锁定/修改拼音",
                         syl_span.code_key,
@@ -6339,6 +6361,20 @@ impl KeySession {
             top_segments: self.last_full_segments.clone(),
             cursor_byte_pos: self.cursor_pos,
             active_syllable_index: active_syl,
+            focus_syllable_candidates: if active_syl.is_some() {
+                if !self.last_focus_syllable_candidates.is_empty() {
+                    self.last_focus_syllable_candidates.clone()
+                } else {
+                    let mut seen = std::collections::HashSet::new();
+                    self.nova_focus_alts
+                        .iter()
+                        .filter(|a| !a.text.is_empty() && seen.insert(a.text.clone()))
+                        .map(|a| a.text.clone())
+                        .collect()
+                }
+            } else {
+                Vec::new()
+            },
             edited_byte_range,
             t9_syllables: self.last_t9_syllables.clone(),
             nova_alt_page: if self.candidate_mode == CandidateMode::Sentence {
@@ -10938,6 +10974,43 @@ mod tests {
         assert!(
             texts.iter().position(|t| t == "十大").is_some_and(|i| i >= 4),
             "「十大」不该再压在单字前: {texts:?}"
+        );
+    }
+
+    /// 星语整句模式下点音节：视图模型要给出该音节的局部候选（同音单字 + 从这里起的词组），
+    /// 而不是整句候选表或句首候选，供 iOS 横向候选栏直接展示。
+    #[test]
+    fn sentence_focus_syllable_candidates_are_local_not_whole_sentence() {
+        let mut session = new_test_session();
+        session.set_shuangpin(ShuangpinScheme::Xiaohe);
+        session.touch_syllable_editing = true;
+        session.candidate_mode = CandidateMode::Sentence;
+        type_str(&mut session, "ceuidazingbungcrgd");
+        session.click_pinyin_syllable(1, None); // ui = shi
+
+        let vm = session.build_view_model();
+        let local = &vm.focus_syllable_candidates;
+        assert!(!local.is_empty(), "点音节后应返回焦点音节的局部候选");
+        assert!(
+            local.iter().take(4).all(|t| {
+                t.chars().count() == 1 && !t.chars().any(|ch| ch.is_ascii())
+            }),
+            "前 4 个应是当前音节的同音单字: {local:?}"
+        );
+        let first_multi = local.iter().position(|t| t.chars().count() > 1);
+        assert!(
+            first_multi.is_some_and(|i| i > 4),
+            "单字之后应出现从该音节起的多字词组: {local:?}"
+        );
+        assert!(
+            local[..first_multi.unwrap()].iter().all(|t| t.chars().count() == 1),
+            "词组前应只有当前音节的单字: {local:?}"
+        );
+        let sentence_top = vm.visible_candidates.first().map(|c| c.text.clone());
+        assert!(
+            sentence_top.as_deref() != Some(local[0].as_str())
+                || session.last_syllable_spans.len() == 1,
+            "局部候选不应是整句首选: local={local:?} sentence={sentence_top:?}"
         );
     }
 
