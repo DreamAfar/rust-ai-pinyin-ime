@@ -3965,6 +3965,56 @@ impl KeySession {
         self.build_view_model()
     }
 
+    /// 编码与英文词精确对应的备选（`ai` → `AI`、`ios` → `iOS`、`api` → `API`）。
+    ///
+    /// 为什么需要单独查：`query_segment_alternatives_in_lattice` 只为「覆盖整串输入」
+    /// 的英文边保留候选，长句中间的音节（如 `aidma` 里的 `ai`）查不到英文词；
+    /// 星语备选池又会把内置英文候选当 ASCII 过滤掉。于是光标移到 `ai` 时备选里
+    /// 只有中文同音字、没有 `AI`。这里按音节区间的原始编码（用户实际敲下的键）
+    /// 直接查内置英文词典 / 补充词库 / 手动词条，返回可直接点选的备选。
+    fn english_word_alternatives_for_range(
+        &self,
+        start_syl: usize,
+        end_syl: usize,
+    ) -> Vec<CandidateBlockAlternative> {
+        let total = self.last_syllable_spans.len();
+        if start_syl >= end_syl || end_syl > total || self.is_t9_composing() {
+            return Vec::new();
+        }
+        // 英文词要匹配**全拼读音**（`SegmentSpan.pinyin`）而不是双拼按键：
+        // 小鹤里 `ui` 代表 `shi`，按按键查会把 `UI` 混进「是」的同音备选；
+        // 而 `ai` 的全拼也是 `ai`，能正确匹配到内置词 `AI`。
+        let mut code = String::new();
+        for sp in &self.last_syllable_spans[start_syl..end_syl] {
+            let pinyin = sp.pinyin.trim_matches('\'');
+            if !pinyin.is_empty() {
+                code.push_str(pinyin);
+            } else if let Some(raw) = self.input_buffer.get(sp.start..sp.end) {
+                code.push_str(raw.trim_matches('\''));
+            } else {
+                code.push_str(sp.code_key.trim_matches('\''));
+            }
+        }
+        if code.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<CandidateBlockAlternative> = Vec::new();
+        for text in self.core.query_english_words_for_code(&code) {
+            if text.is_empty() || out.iter().any(|a| a.text == text) {
+                continue;
+            }
+            out.push(CandidateBlockAlternative {
+                text,
+                confidence: 0.0,
+                from: Some(start_syl),
+            });
+            if out.len() >= 4 {
+                break;
+            }
+        }
+        out
+    }
+
     /// 星语词块备选池：按星语 `alternatives` 规则用词库补齐同长度词 / 更短更长词，
     /// 去重并截断到 `NOVA_ALT_POOL_MAX`。`seen` 里已有的文本（模型备选、首个候选本身）不再重复加入。
     fn fill_block_alt_pool(
@@ -4151,6 +4201,14 @@ impl KeySession {
             seen.insert(first_text.clone());
         }
         let mut alts: Vec<CandidateBlockAlternative> = Vec::new();
+        // 0) 编码本身对应英文词（如 `ai` → `AI`）时排在最前：语义上它是「这个编码的
+        //    英文读法」，应和同码中文单字一起出现在第一页备选，而不是被过滤或排到末尾。
+        for alt in self.english_word_alternatives_for_range(start_syl, end_syl) {
+            if alt.text.is_empty() || !seen.insert(alt.text.clone()) {
+                continue;
+            }
+            alts.push(alt);
+        }
         // 1) 模型给该块自带的备选（带置信度），排在最前
         for a in &model_alts {
             if alts.len() >= NOVA_ALT_POOL_MAX {
@@ -4800,6 +4858,42 @@ impl KeySession {
                             .any(|(&ps, _)| ps > syl_span.start && ps < c_end)
                     });
                 }
+                // 传统候选模式：光标移入某音节时局部候选直接展示 local_cands；
+                // 该音节的全拼读音精确对应英文词（`ai` → `AI`）时补在最前。
+                // 核心局部查询只放行覆盖整串的英文边，否则双拼按键 `ui`（=shi）
+                // 会把 `UI` 混进「是」的候选，所以这里按全拼读音单独查。
+                if !sentence_mode {
+                    for alt in self
+                        .english_word_alternatives_for_range(syl_idx, syl_idx + 1)
+                        .into_iter()
+                        .rev()
+                    {
+                        if local_cands.iter().any(|c| c.text == alt.text) {
+                            continue;
+                        }
+                        let mut span = syl_span.clone();
+                        span.text = alt.text.clone();
+                        local_cands.insert(
+                            0,
+                            Candidate {
+                                text: alt.text.clone(),
+                                preedit: syl_span.code_key.clone(),
+                                consumed_len: syl_span.end.saturating_sub(syl_span.start),
+                                l1_cost: 8.0,
+                                final_score: 118.0,
+                                ai_boosted: false,
+                                tag: "[英文]".to_string(),
+                                pronunciation_hint: None,
+                                segments: vec![alt.text.clone()],
+                                segment_spans: vec![span.clone()],
+                                syllable_spans: vec![span],
+                                l1_colloc_bonus: 0.0,
+                                l1_inferred_colloc_bonus: 0.0,
+                                l1_reading_penalty: 0.0,
+                            },
+                        );
+                    }
+                }
                 let n = self.input_buffer.len();
                 // 当用户已选定至少一个词块（`!self.pinned_segments.is_empty()`）、当前音节之前已无未选音节（`first_unpinned >= syl_span.start`）
                 // 且当前音节之后仍有音节时，将从当前音节直到句尾的合成句（如选定「我来」后的「测试一下」，或先选定后方音节跳回句首后的完整合成句）排在第 1 位，
@@ -4978,6 +5072,14 @@ impl KeySession {
                     let block_len = block_end.saturating_sub(block_start).max(1);
                     if !first_text.is_empty() {
                         seen.insert(first_text.clone());
+                    }
+                    // 焦点音节的原始编码若精确对应英文词（如 `aidma` 光标移到 `ai` → `AI`），
+                    // 排在该音节备选最前面；长句内英文边会被局部查询过滤，必须单独查。
+                    for alt in self.english_word_alternatives_for_range(syl_idx, syl_idx + 1) {
+                        if alt.text.is_empty() || !seen.insert(alt.text.clone()) {
+                            continue;
+                        }
+                        alts.push(alt);
                     }
                     // 光标是否正好停在焦点块末尾（星语 `whole`）：块尾时不列光标音节单字，整词优先。
                     // Shift+Tab 的单字焦点（`nova_syllable_focus`）停在块尾也要优先列该字备选。
@@ -5180,6 +5282,15 @@ impl KeySession {
                         seen.insert(first_text.clone());
                     }
                     let mut alts: Vec<CandidateBlockAlternative> = Vec::new();
+                    // 总览词块编码精确对应英文词时也放到最前（如 `aidma` 总览在 `ai`
+                    // 时仍能直接选 `AI`）。
+                    let overview_end = (block.start + block_len).min(total_syls);
+                    for alt in self.english_word_alternatives_for_range(block.start, overview_end) {
+                        if alt.text.is_empty() || !seen.insert(alt.text.clone()) {
+                            continue;
+                        }
+                        alts.push(alt);
+                    }
                     for a in &block.alternatives {
                         if alts.len() >= NOVA_ALT_POOL_MAX {
                             break;
@@ -11441,6 +11552,84 @@ mod tests {
 
     /// 内置英文词被常用中文让位后仍要进备选池：整句模式 `nova_focus_alts` 与传统模式
     /// `nova_block_alt_pool` 都把 `AI` 放在备选池首位，点一下仍能上屏英文。
+    /// 长句里手动把光标移到某个音节时，备选里也要有与编码精确对应的英文词：
+    /// `aidma`/`aidaima` 聚焦 `ai`（不是整串输入）时应能直接选 `AI`。
+    #[test]
+    fn focused_syllable_code_exposes_builtin_english_alternative() {
+        for (scheme, code, cursor_pos) in [
+            (ShuangpinScheme::Xiaohe, "aiddma", 1usize),
+            (ShuangpinScheme::None, "aidaima", 1usize),
+        ] {
+            // 整句（星语）模式：焦点备选池以 AI 开头，焦点块备选里可见。
+            let mut s = session_with(scheme);
+            s.candidate_mode = CandidateMode::Sentence;
+            type_keys(&mut s, code);
+            assert!(
+                s.last_syllable_spans.len() >= 2,
+                "{scheme:?}/{code} 应切出多音节: {:?}",
+                s.last_syllable_spans.iter().map(|sp| sp.code_key.as_str()).collect::<Vec<_>>()
+            );
+            assert_eq!(s.last_syllable_spans[0].code_key, "ai");
+            s.cursor_pos = cursor_pos;
+            s.cursor_syllable_mode = true;
+            s.recompute_candidates();
+            assert_eq!(s.sentence_focus_syllable(), Some(0));
+            assert_eq!(
+                s.nova_focus_alts.first().map(|a| a.text.as_str()),
+                Some("AI"),
+                "{scheme:?}/{code} 聚焦 ai 的备选池应以 AI 开头: {:?}",
+                s.nova_focus_alts.iter().map(|a| a.text.as_str()).collect::<Vec<_>>()
+            );
+            let vm = s.build_view_model();
+            let focused = vm.candidate_blocks.first().and_then(|blocks| {
+                blocks.iter().find(|b| b.start == 0 && b.focused)
+            });
+            let alts: Vec<&str> = focused
+                .map(|b| b.alternatives.iter().map(|a| a.text.as_str()).collect())
+                .unwrap_or_default();
+            assert!(
+                alts.contains(&"AI"),
+                "{scheme:?}/{code} 焦点块备选应显示 AI: {alts:?}"
+            );
+            // 点 AI 备选：只把当前 ai 音节锁成 AI，其余音节继续组成「代码」。
+            let action = s.pick_nova_choice(0, 0, 1, 0, "AI");
+            assert!(matches!(action, KeyAction::EatAndUpdateUi(_)));
+            let after = s.build_view_model();
+            let top = after
+                .visible_candidates
+                .first()
+                .map(|c| c.text.clone())
+                .unwrap_or_default();
+            assert!(
+                top.contains("AI") && top.contains("代码"),
+                "{scheme:?}/{code} 选 AI 后应组成 AI+代码，实际={top:?}"
+            );
+            // 传统模式 / iOS 竖条走 nova_block_alt_pool，块备选同样包含 AI。
+            let pool: Vec<String> = s
+                .nova_block_alt_pool(0, 1)
+                .into_iter()
+                .map(|a| a.text)
+                .collect();
+            assert_eq!(
+                pool.first().map(|t| t.as_str()),
+                Some("AI"),
+                "{scheme:?}/{code} 单音节备选池应包含 AI: {pool:?}"
+            );
+            // 传统模式光标落在 ai 音节时，局部候选表也要有 AI。
+            let mut trad = session_with(scheme);
+            trad.candidate_mode = CandidateMode::Traditional;
+            type_keys(&mut trad, code);
+            trad.cursor_pos = cursor_pos;
+            trad.cursor_syllable_mode = true;
+            trad.recompute_candidates();
+            assert!(
+                trad.current_candidates.iter().any(|c| c.text == "AI"),
+                "{scheme:?}/{code} 传统模式局部候选应包含 AI: {:?}",
+                trad.current_candidates.iter().take(8).map(|c| c.text.as_str()).collect::<Vec<_>>()
+            );
+        }
+    }
+
     #[test]
     fn whole_input_builtin_english_demoted_still_in_alternative_pool() {
         for mode in [CandidateMode::Traditional, CandidateMode::Sentence] {

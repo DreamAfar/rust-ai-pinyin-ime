@@ -524,6 +524,57 @@ impl ImeCoreEngine {
         )
     }
 
+    /// 按编码精确匹配英文词（内置英文词典 + 英文补充词库 + 用户词典中的 ASCII 词条）。
+    ///
+    /// 用于「光标停在某个音节/词块上」的备选：`aidma` 聚焦 `ai` 时也要能选出 `AI`。
+    /// 局部备选查询为了不让长句候选被英文边刷屏，只放行覆盖整串输入的英文边；
+    /// 这里直接按当前编码精确查英文词，补上被过滤掉的整词读法。
+    /// 返回规范大小写文本，按词频代价升序（常用词在前），已去重。
+    pub fn query_english_words_for_code(&self, code: &str) -> Vec<String> {
+        let lower: String = code
+            .chars()
+            .filter(|ch| !ch.is_ascii_whitespace() && *ch != '\'')
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if lower.is_empty()
+            || !lower.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        {
+            return Vec::new();
+        }
+        let mut ranked: Vec<(f32, String)> = Vec::new();
+        for id in self.lexicon.english_trie().exact_lookup(&lower) {
+            let entry = self.lexicon.entry(id);
+            ranked.push((entry.cost(), entry.text().to_string()));
+        }
+        for id in crate::supplement::english_supplement_trie().exact_lookup(&lower) {
+            let entry = crate::supplement::english_supplement_entry(*id);
+            ranked.push((entry.cost, entry.text.to_string()));
+        }
+        for rec in self.user_dict.records.values() {
+            if rec.code_key.eq_ignore_ascii_case(&lower)
+                && rec.text.is_ascii()
+                && rec.text.bytes().any(|b| b.is_ascii_alphabetic())
+            {
+                // 用户词优先：手动添加的词条排在词库内置词前面。
+                let cost = if rec.manual { -2.0 } else { -1.0 };
+                ranked.push((cost, rec.text.clone()));
+            }
+        }
+        ranked.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for (_, text) in ranked {
+            if !text.is_empty() && seen.insert(text.clone()) {
+                out.push(text);
+            }
+        }
+        out
+    }
+
     /// 九宫格（T9）模式下查询指定音节起始位置 `start_pos` 的可选替换词与同音单字
     pub fn query_t9_segment_alternatives_with_context(
         &self,
