@@ -175,7 +175,7 @@ struct InputSettingsView: View {
                 }
                 .accessibilityIdentifier("toggle-companionEnabled")
 
-                if settings.companionEnabled {
+                if settings.settings.companionEnabled {
                     Picker("小猫角色", selection: settings.binding(\.companionCoat)) {
                         ForEach(IMESettings.CompanionCoat.allCases, id: \.self) { coat in
                             Text(coat.title).tag(coat)
