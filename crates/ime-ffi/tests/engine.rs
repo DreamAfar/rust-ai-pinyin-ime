@@ -256,6 +256,32 @@ fn tapping_a_syllable_toggles_single_syllable_mode() {
 }
 
 #[test]
+fn tapping_syllable_in_sentence_mode_serializes_local_candidates() {
+    let engine = engine();
+    engine
+        .configure(
+            r#"{"shuangpin":"xiaohe","candidate_mode":"sentence","touch_syllable_editing":true}"#,
+        )
+        .unwrap();
+    type_letters(&engine, "uvujuurufa");
+    let tapped = json(&engine.tap_syllable(2)); // uu = shu
+    assert_eq!(tapped["view"]["active_syllable_index"], 2);
+    let focus = tapped["view"]["focus_syllable_candidates"]
+        .as_array()
+        .expect("JSON 必须带 focus_syllable_candidates，否则 iOS 会退回整句候选表");
+    assert!(!focus.is_empty(), "点 uu 后应有局部候选: {tapped}");
+    let texts: Vec<&str> = focus.iter().filter_map(Value::as_str).collect();
+    assert!(
+        texts.iter().any(|t| matches!(*t, "数" | "书" | "树")),
+        "uu=shu 的局部候选应包含 数/书/树: {texts:?}"
+    );
+    assert!(
+        !texts.iter().take(4).any(|t| matches!(*t, "谁" | "水" | "睡" | "税")),
+        "不能退回句首 shui（uv）的候选: {texts:?}"
+    );
+}
+
+#[test]
 fn typing_after_tapping_a_syllable_replaces_that_syllable() {
     let engine = engine();
     type_letters(&engine, "zhongguoneiyoueuv");

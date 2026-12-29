@@ -11088,6 +11088,33 @@ mod tests {
         );
     }
 
+    /// 小鹤双拼 `uv uj uu ru fa` 点 `uu`（shu）：局部候选必须是 shu 的同音字（数/书/树…），
+/// 不能落回整句候选表或句首 shui 的字（谁/水/睡/税）。
+    #[test]
+    fn xiaohe_clicking_uu_returns_shu_local_candidates() {
+        let mut session = new_test_session();
+        session.set_shuangpin(ShuangpinScheme::Xiaohe);
+        session.touch_syllable_editing = true;
+        session.candidate_mode = CandidateMode::Sentence;
+        type_str(&mut session, "uvujuurufa");
+        assert_eq!(session.last_syllable_spans.len(), 5);
+        assert_eq!(&session.input_buffer[4..6], "uu");
+
+        session.click_pinyin_syllable(2, None);
+        let vm = session.build_view_model();
+        assert_eq!(vm.active_syllable_index, Some(2));
+        let local = &vm.focus_syllable_candidates;
+        assert!(!local.is_empty(), "点 uu 后必须返回该音节的局部候选: {local:?}");
+        assert!(
+            local.iter().any(|t| matches!(t.as_str(), "数" | "书" | "树")),
+            "uu=shu 的局部候选应包含 数/书/树: {local:?}"
+        );
+        assert!(
+            !local.iter().take(4).any(|t| matches!(t.as_str(), "谁" | "水" | "睡" | "税")),
+            "不能退回句首 shui（uv）的候选: {local:?}"
+        );
+    }
+
     /// 星语整句模式下点音节：视图模型要给出该音节的局部候选（同音单字 + 从这里起的词组），
     /// 而不是整句候选表或句首候选，供 iOS 横向候选栏直接展示。
     #[test]

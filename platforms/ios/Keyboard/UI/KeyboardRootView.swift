@@ -170,6 +170,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         // 组字态小猫贴着最后一个编码位置走，编码行右侧预留出小猫站立/走动的空间，避免挡住编码
         let reserve = (companionEnabled && isComposing && visible) ? companionComposingReserve : 0
         stripIfLoaded?.trailingReserve = reserve
+        novaBarIfLoaded?.trailingReserve = reserve
         toolbar.setCompanionHidesStatus(companionEnabled && visible)
     }
 
@@ -204,6 +205,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         let created = NovaCandidatePanelView()
         created.setFontScale(NovaCandidatePanelView.fontScale(forCandidateFontSize: candidateFontSize))
         created.setShowsConfidence(showCandidateProbability)
+        // 懒加载晚于首次布局时也要立刻对齐编码栏的尾部小猫余量，否则先渲染一帧偏移会错开
+        created.trailingReserve = stripIfLoaded?.trailingReserve ?? 0
         novaBarIfLoaded = created
         insertSubview(created, belowSubview: preview)
         setNeedsLayout()
@@ -241,7 +244,11 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         candidateFontSize = newCandidate
         syllableFontSize = newEncoding
         let scale = NovaCandidatePanelView.fontScale(forCandidateFontSize: newCandidate)
+        let encodingChanged = newEncoding != syllableFontSize
         stripIfLoaded?.setFontSize(newEncoding)
+        // 编码字号变化会清掉编码栏的本地列宽覆盖；让词块行立刻重排并把新栅格回写，
+        // 否则两行会暂时退回各自自然宽度而错位。
+        if encodingChanged { novaBarIfLoaded?.setNeedsLayout() }
         barIfLoaded?.setFontSize(newCandidate)
         gridIfLoaded?.setFontSize(newCandidate)
         centerCandidatesIfLoaded?.setFontSize(newCandidate)
@@ -525,12 +532,23 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         didSet { if landscape != oldValue { setNeedsLayout() } }
     }
 
+    /// 设备竖屏屏幕宽度（横屏 window 的短边）。横屏分离键盘用它反推竖屏字母键宽 / 行高，
+    /// 保证两侧按键与竖屏键盘同尺寸；由控制器在 viewWillLayoutSubviews 里写入。
+    var portraitWidth: CGFloat = 0
+
+    private var effectivePortraitWidth: CGFloat {
+        if portraitWidth > 0 { return portraitWidth }
+        let screen = window?.screen.bounds ?? UIScreen.main.bounds
+        return min(screen.width, screen.height)
+    }
+
     /// 横屏分离键盘的三栏模式：左右键区占满键盘高度，工具栏 / 编码栏 / 竖排候选放进中间列。
     /// 仅横屏且启用分离键盘时为 true；展开内屏竖屏分离保持原来的顶部横条布局。
     var splitCenterLayout = false {
         didSet {
             guard splitCenterLayout != oldValue else { return }
             updateVisibility()
+            if bounds.width > 0 { updateHeightIfNeeded() }
             setNeedsLayout()
         }
     }
@@ -613,8 +631,17 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
                                 editorHeight: CGFloat = 0,
                                 candidateFontSize: Int = IMESettings.defaultCandidateFontSize,
                                 syllableFontSize: Int = IMESettings.defaultSyllableFontSize,
-                                showsProbability: Bool = false) -> CGFloat {
-        editorHeight + topHeight(landscape: landscape,
+                                showsProbability: Bool = false,
+                                splitCenterLayout: Bool = false,
+                                portraitWidth: CGFloat = 0) -> CGFloat {
+        if landscape && splitCenterLayout {
+            // 横屏三栏分离：工具条 / 编码栏 / 候选都在中间列，不再占顶部高度；
+            // 键盘高度只留 4 行按键，行距取竖屏键盘的 rowPitch（按设备竖屏宽度算），
+            // 键高因此与竖屏字母键、底排键完全一致。
+            let portrait = portraitWidth > 0 ? portraitWidth : width
+            return editorHeight + 4 * rowPitch(landscape: false, unfolded: unfolded, width: portrait)
+        }
+        return editorHeight + topHeight(landscape: landscape,
                                  candidateFontSize: candidateFontSize,
                                  syllableFontSize: syllableFontSize,
                                  showsProbability: showsProbability)
@@ -688,7 +715,9 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
                                           editorHeight: activeEditorHeight,
                                           candidateFontSize: candidateFontSize,
                                           syllableFontSize: syllableFontSize,
-                                          showsProbability: showCandidateProbability)
+                                          showsProbability: showCandidateProbability,
+                                          splitCenterLayout: splitCenterLayout && !isLetterSwipeConfigMode,
+                                          portraitWidth: effectivePortraitWidth)
         }
         if heightConstraint.constant != height { heightConstraint.constant = height }
     }
@@ -733,11 +762,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             var metrics = KeyboardGeometry.SplitMetrics()
             metrics.leftSafeInset = max(barInset, safeAreaInsets.left)
             metrics.rightSafeInset = max(barInset, safeAreaInsets.right)
-            metrics.centerColumnWidth = KeyboardGeometry.splitCenterColumnWidth(
-                totalWidth: width,
-                leftSafeInset: metrics.leftSafeInset,
-                rightSafeInset: metrics.rightSafeInset,
-                metrics: metrics)
+            // 两侧字母键与竖屏键盘同宽：半区只保留 5 个竖屏字母键，剩下的宽度全给中间列。
+            metrics.letterKeyWidth = KeyboardGeometry.splitLetterKeyWidth(portraitWidth: effectivePortraitWidth)
             let columns = KeyboardGeometry.splitColumns(in: contentFrame, metrics: metrics)
             let center = columns.center
             // 中间列顶条同时承载空闲工具栏与组字态编码栏，frame 与 CompanionView 保持一致。
@@ -858,6 +884,9 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         if let strip = stripIfLoaded {
             let reserve = (companionEnabled && isComposing && companionShouldBeVisible) ? companionComposingReserve : 0
             if strip.trailingReserve != reserve { strip.trailingReserve = reserve }
+            if let novaBar = novaBarIfLoaded, novaBar.trailingReserve != reserve {
+                novaBar.trailingReserve = reserve
+            }
         }
         if unfoldedNineKey {
             keyboard.horizontalInset = 0

@@ -289,13 +289,13 @@ enum KeyboardLayout {
             KeySpec(.letter("p"), swipeUp: .symbol("0")),
         ]
 
-        // 第二行左侧 5 键略缩至 0.95u 居中，保留标准 QWERTY 相对首行的错位感；右侧 4 键 1.0u 自然居中
+        // 第二行左侧 5 键与首行同宽（1.0u），横屏三栏下与竖屏键盘字母键宽一致；右侧 4 键 1.0u 自然居中
         let row2Left: [KeySpec] = [
-            KeySpec(.letter("a"), swipeUp: .symbol("`"), .unit(0.95)),
-            KeySpec(.letter("s"), swipeUp: .symbol("/"), .unit(0.95)),
-            KeySpec(.letter("d"), swipeUp: .symbol(":"), .unit(0.95)),
-            KeySpec(.letter("f"), swipeUp: .symbol(";"), .unit(0.95)),
-            KeySpec(.letter("g"), swipeUp: .symbol("("), .unit(0.95)),
+            KeySpec(.letter("a"), swipeUp: .symbol("`")),
+            KeySpec(.letter("s"), swipeUp: .symbol("/")),
+            KeySpec(.letter("d"), swipeUp: .symbol(":")),
+            KeySpec(.letter("f"), swipeUp: .symbol(";")),
+            KeySpec(.letter("g"), swipeUp: .symbol("(")),
         ]
         let row2Right: [KeySpec] = [
             KeySpec(.letter("h"), swipeUp: .symbol(")")),

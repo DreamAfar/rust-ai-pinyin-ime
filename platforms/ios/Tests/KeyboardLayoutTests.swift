@@ -427,6 +427,67 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(legacy.centerFrame.width, 72)
     }
 
+    func testSplitLandscapeMatchesPortraitKeySizeAndWidensCenterColumn() {
+        // 横屏三栏：键盘总高 = 4 × 竖屏 rowPitch；字母键宽 = 竖屏 unitWidth；底排行高相同；
+        // 两侧 bank 只包住 5 个竖屏字母键，余量全部给中间列（比旧 32% 方案明显更宽）。
+        let cases: [(landscape: CGFloat, portrait: CGFloat, leftSafe: CGFloat, rightSafe: CGFloat)] = [
+            (667, 375, 0, 0),
+            (852, 393, 59, 59),
+            (956, 440, 62, 62),
+        ]
+        for item in cases {
+            let portraitPitch = KeyboardRootView.rowPitch(landscape: false, unfolded: false, width: item.portrait)
+            let height = KeyboardRootView.preferredHeight(
+                landscape: true, width: item.landscape,
+                splitCenterLayout: true, portraitWidth: item.portrait)
+            XCTAssertEqual(height, 4 * portraitPitch, accuracy: 0.01,
+                           "\(item.landscape)x\(height) 横屏分离键盘高度应等于四行竖屏行距")
+
+            let portraitKeyWidth = KeyboardGeometry.unitWidth(totalWidth: item.portrait, metrics: .portrait)
+            XCTAssertEqual(KeyboardGeometry.splitLetterKeyWidth(portraitWidth: item.portrait),
+                           portraitKeyWidth, accuracy: 0.01)
+            let portraitRowGap = max(4, (portraitPitch * 0.2).rounded())
+            let portraitKeyHeight = portraitPitch - portraitRowGap
+
+            var metrics = KeyboardGeometry.SplitMetrics()
+            metrics.leftSafeInset = item.leftSafe
+            metrics.rightSafeInset = item.rightSafe
+            metrics.letterKeyWidth = KeyboardGeometry.splitLetterKeyWidth(portraitWidth: item.portrait)
+            metrics.rowGap = max(4, (height / 4 * 0.2).rounded())
+            metrics.innerTouchSlop = 0
+            let bounds = CGRect(x: 0, y: 0, width: item.landscape, height: height)
+            let rows = KeyboardLayout.splitRows(for: .letters, chineseMode: true, showsGlobe: true)
+            let result = KeyboardGeometry.layoutSplit(rows: rows, in: bounds, metrics: metrics)
+
+            let firstRowLeft = Array(result.frames.filter { $0.row == 0 }.prefix(rows[0].left.count))
+            XCTAssertEqual(firstRowLeft.count, 5)
+            for f in firstRowLeft {
+                XCTAssertEqual(f.frame.width, portraitKeyWidth, accuracy: 0.5,
+                               "横屏字母键应与竖屏键盘同宽")
+                XCTAssertEqual(f.frame.height, portraitKeyHeight, accuracy: 0.5,
+                               "横屏字母键应与竖屏键盘同高")
+            }
+            let secondRowLeft = Array(result.frames.filter { $0.row == 1 }.prefix(rows[1].left.count))
+            for f in secondRowLeft {
+                XCTAssertEqual(f.frame.width, portraitKeyWidth, accuracy: 0.5,
+                               "第二行字母键也应是竖屏字母键宽")
+            }
+            // 底排（123/空格/中英/确认）与字母键同高
+            for f in result.frames.filter({ $0.row == 3 }) {
+                XCTAssertEqual(f.frame.height, portraitKeyHeight, accuracy: 0.5,
+                               "横屏底排按键应与字母键同高")
+            }
+
+            let oldCenter = KeyboardGeometry.splitCenterColumnWidth(
+                totalWidth: item.landscape, leftSafeInset: item.leftSafe, rightSafeInset: item.rightSafe)
+            XCTAssertGreaterThan(result.centerFrame.width, oldCenter + 40,
+                                 "\(item.landscape)pt 横向三栏中间列应更宽")
+            let expectedBankWidth = 5 * portraitKeyWidth + 2 * metrics.bankPadding + 4 * metrics.gap
+            XCTAssertEqual(result.leftBankFrame.width, expectedBankWidth, accuracy: 0.5)
+            XCTAssertEqual(result.leftBankFrame.width, result.rightBankFrame.width, accuracy: 0.01)
+        }
+    }
+
     func testSplitTouchTrackerIgnoresCenterValleyAndSupportsDualSpacebars() {
         let bounds = CGRect(x: 0, y: 0, width: 951, height: 208)
         let rows = KeyboardLayout.splitRows(for: .letters, chineseMode: true, showsGlobe: false)

@@ -52,6 +52,10 @@ enum KeyboardGeometry {
         /// 横屏分离键盘中间控制列的宽度（工具栏 / 编码栏 / 候选列表）。
         /// 0 表示使用原来的中缝计算（展开内屏竖屏分离等场景保持旧布局不变）。
         var centerColumnWidth: CGFloat = 0
+        /// 横屏分离三栏模式下，单侧字母键要对齐的竖屏字母键宽（`unitWidth(portraitWidth)`）。
+        /// >0 时优先按「5 个竖屏字母键 + 半区 padding / gap」算半区宽，剩下的全给中间列，
+        /// 保证横屏字母键和竖屏字母键一样宽，同时中间列比旧 32% 方案更宽。
+        var letterKeyWidth: CGFloat = 0
         /// 内侧边缘键向中缝延伸的容错触摸宽度
         var innerTouchSlop: CGFloat = 14
         /// 非对称左右安全区（iPhone Duo 铰链与屏下角落镜头可能导致左右安全区不对称）
@@ -336,6 +340,13 @@ enum KeyboardGeometry {
         max(1, (bankWidth - 2 * metrics.bankPadding - 4 * metrics.gap) / 5)
     }
 
+    /// 横屏分离键盘字母键要对齐的竖屏字母键宽：直接套竖屏键盘的 10 列公式。
+    /// portraitWidth 传设备竖屏屏幕宽度（横屏 window 的短边），而不是横屏键盘的宽/高。
+    static func splitLetterKeyWidth(portraitWidth: CGFloat) -> CGFloat {
+        guard portraitWidth > 0 else { return 0 }
+        return unitWidth(totalWidth: portraitWidth, metrics: .portrait)
+    }
+
     static func layout(rows: [[KeySpec]], in bounds: CGRect, metrics: Metrics) -> [KeyFrame] {
         guard !rows.isEmpty, bounds.width > 0, bounds.height > 0 else { return [] }
         let unit = unitWidth(totalWidth: bounds.width, metrics: metrics)
@@ -392,9 +403,17 @@ enum KeyboardGeometry {
         let usableWidth = max(1, rightMaxX - leftOriginX)
         let requestedCenter = max(0, metrics.centerColumnWidth)
         let bankWidth: CGFloat
-        if requestedCenter > 0 {
-            // 中间列宽是目标值，两侧 bank 平分剩余空间；同时仍受 maxBankWidth 限制，避免大屏上键太宽。
-            bankWidth = max(60, min(metrics.maxBankWidth, floor((usableWidth - requestedCenter) / 2)))
+        if requestedCenter > 0 || metrics.letterKeyWidth > 0 {
+            if metrics.letterKeyWidth > 0 {
+                // 横屏三栏：半区只留出 5 个竖屏字母键 + padding/gap 的宽度，余量全部让给中间列，
+                // 这样字母键与竖屏键盘同宽，左右键区缩小、中间列变宽。
+                let targetBank = 5 * metrics.letterKeyWidth
+                    + 2 * metrics.bankPadding + 4 * metrics.gap
+                bankWidth = max(60, min(metrics.maxBankWidth, targetBank))
+            } else {
+                // 旧中间列目标宽度方案（仅当调用方只传 centerColumnWidth 时走这里，保留兼容）
+                bankWidth = max(60, min(metrics.maxBankWidth, floor((usableWidth - requestedCenter) / 2)))
+            }
         } else {
             let minValley = min(usableWidth * 0.45, max(metrics.minCenterGap, (usableWidth * 0.12).rounded()))
             bankWidth = max(60, min(metrics.maxBankWidth, floor((usableWidth - minValley) / 2)))

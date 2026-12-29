@@ -84,8 +84,8 @@ enum NovaChipMetrics {
 
 /// 音节 ↔ 词块映射。引擎保证 1 音节 = 生成句里的 1 个汉字，词块的 start/end 是字符下标，
 /// 因此 syllable i 落在 start <= i < end 的词块里；这里只做 UI 对齐，不改引擎数据。
-struct NovaBlockAlignment {
-    struct Covered {
+struct NovaBlockAlignment: Equatable {
+    struct Covered: Equatable {
         let start: Int
         let end: Int
     }
@@ -269,6 +269,11 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
     var horizontalInset: CGFloat = 0 {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
     }
+    /// 组字态给编码栏小猫预留的尾部空间。编码栏与词块行的 contentSize 必须一起加同样的余量，
+    /// 否则长句滚到最右端时一边能多滚 30pt，左右拖动就不同步、两行也会错位。
+    var trailingReserve: CGFloat = 0 {
+        didSet { if trailingReserve != oldValue { setNeedsLayout() } }
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -339,9 +344,12 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
               alignment newAlignment: NovaBlockAlignment? = nil,
               syllableWidths newWidths: [CGFloat] = [],
               inlineAlts: [IMECandidateAlternative] = []) {
+        let resolvedAlignment = newAlignment ?? NovaBlockAlignment(blocks: newBlocks, syllableCount: 0)
+        let alignmentChanged = alignment != resolvedAlignment
         let changed = localCandidateTexts != nil || blocks != newBlocks || landscape != newLandscape
             || openedBlock != self.openedBlock
             || syllableWidths != newWidths
+            || alignmentChanged
             || inlineAlternatives != inlineAlts
             || (previewBlock != nil && previewBlock != openedBlock)
         // 整句内容变化（打字、换候选、旋转等）时重新跟随滚动；仅展开/收起某个词块的备选
@@ -352,7 +360,7 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
         blocks = newBlocks
         landscape = newLandscape
         self.openedBlock = openedBlock
-        alignment = newAlignment ?? NovaBlockAlignment(blocks: newBlocks, syllableCount: 0)
+        alignment = resolvedAlignment
         syllableWidths = newWidths
         inlineAlternatives = inlineAlts
         if previewBlock != nil && previewBlock != openedBlock {
@@ -491,10 +499,11 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
                 }
             }
         }
-        if grid != resolvedSyllableWidths {
-            resolvedSyllableWidths = grid
-            if alignedMode { onSyllableWidthsChanged?(grid) }
-        }
+        // 每次布局都把栅格回写给编码行，不能只在 resolvedSyllableWidths 变化时回写：
+        // 编码行在字号/旋转/重建时可能清掉本地 widthOverride，缓存相等就会跳过回写，
+        // 表现为「有几率编码不跟词块对齐」。applySyllableWidths 自己会在相等时早退，无额外开销。
+        resolvedSyllableWidths = grid
+        if alignedMode { onSyllableWidthsChanged?(grid) }
 
         // 第二遍：按补足后的栅格摆放词块，块宽 = 覆盖音节宽之和 + 音节间隙数。
         var x: CGFloat = 8
@@ -554,9 +563,11 @@ final class NovaCandidatePanelView: UIView, UIScrollViewDelegate {
             inlineSeparator.isHidden = true
             for button in inlineAltButtons { button.isHidden = true }
         }
-        // 与编码行末尾留白一致（8pt），两行滚到末尾时偏移完全相同，列对齐不会错开
-        scroll.contentSize = CGSize(width: max(scroll.bounds.width, x + 8),
-                                    height: scroll.bounds.height)
+        // 与编码行末尾留白 / 小猫预留一致（8pt + trailingReserve），两行 contentSize 相同，
+        // 滚到末尾时偏移也完全相同，列对齐不会错开，左右拖动不会一边先到头。
+        scroll.contentSize = CGSize(
+            width: max(scroll.bounds.width, x + 8 + trailingReserve),
+            height: scroll.bounds.height)
 
         // 滚动跟随：长整句超出屏幕时自动往左滚到末尾，让最后一批候选词块始终可见；
         // 局部候选表 / 短词内联备选保持从最左侧开始显示（首选不被挤出屏幕）；

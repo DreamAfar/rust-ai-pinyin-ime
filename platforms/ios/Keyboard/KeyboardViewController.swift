@@ -805,6 +805,8 @@ final class KeyboardViewController: UIInputViewController {
         rootView.landscape = landscape
         rootView.unfolded = unfolded
         rootView.splitCenterLayout = splitCenterLayout
+        let screenBounds = view.window?.screen.bounds ?? UIScreen.main.bounds
+        rootView.portraitWidth = min(screenBounds.width, screenBounds.height)
         rootView.updateHeight(landscape: landscape, unfolded: unfolded, width: view.bounds.width)
         if !rootView.keyboard.isConfigured
             || rootView.keyboard.config.showsGlobe != needsInputModeSwitchKey
@@ -1058,6 +1060,9 @@ final class KeyboardViewController: UIInputViewController {
         config.landscape = landscape
         config.split = split
         config.splitCenterLayout = splitCenterLayout
+        config.portraitWidth = rootView.portraitWidth > 0
+            ? rootView.portraitWidth
+            : min(UIScreen.main.bounds.width, UIScreen.main.bounds.height)
         config.nineKey = nineKey
         config.t9SideRailMode = t9RailMode
         config.isComposing = composing
@@ -1110,10 +1115,11 @@ final class KeyboardViewController: UIInputViewController {
                 if novaStyleEnabled {
                     if input.view.activeSyllableIndex != nil {
                         novaStripMode = nil
+                        // 局部候选只认引擎按当前点选音节算出的 focusSyllableCandidates。
+                        // 不能为空时退回 pager.candidates（整句候选表）：那会出现点 uu 却显示 shui 的字。
                         let focusTexts = input.view.focusSyllableCandidates ?? []
-                        let localTexts = focusTexts.isEmpty ? pager.candidates.map(\.text) : focusTexts
-                        novaLocalCandidateIndices = focusTexts.isEmpty ? Array(pager.candidates.indices) : []
-                        let localCandidates = localTexts.map { text in
+                        novaLocalCandidateIndices = []
+                        let localCandidates = focusTexts.map { text in
                             IMECandidate(text: text, preedit: "", consumedLen: 0, tag: "", aiBoosted: false)
                         }
                         panel.show(localCandidates, hasMore: false, landscape: landscape,
@@ -1149,9 +1155,9 @@ final class KeyboardViewController: UIInputViewController {
                         novaStripMode = nil
                         novaShortAlternativesAutoOpened = false
                         let focusTexts = input.view.focusSyllableCandidates ?? []
-                        let localTexts = focusTexts.isEmpty ? pager.candidates.map(\.text) : focusTexts
-                        novaLocalCandidateIndices = focusTexts.isEmpty ? Array(pager.candidates.indices) : []
-                        panel.showLocalCandidates(localTexts, landscape: landscape)
+                        // 只画当前点选音节的局部候选；不要拿整句 pager 候选表兜底（会显示别的编码的字）。
+                        novaLocalCandidateIndices = []
+                        panel.showLocalCandidates(focusTexts, landscape: landscape)
                     } else {
                         novaStripMode = nil
                         rootView.novaVerticalStripIfLoaded?.close()

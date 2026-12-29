@@ -130,7 +130,9 @@ final class CompositionStripView: UIView, UIScrollViewDelegate {
         let visible = scrollView.bounds.width
         let maxOffset = max(0, scrollView.contentSize.width - visible)
         let target = max(0, min(frame.midX - visible / 2, maxOffset))
+        isSyncingOffset = true
         scrollView.contentOffset.x = target
+        isSyncingOffset = false
         onScroll?(target)
     }
 
@@ -221,8 +223,11 @@ final class CompositionStripView: UIView, UIScrollViewDelegate {
         let followEnd = trailingReserve > 0 ? (tailMaxX - visible + 8 + trailingReserve) : (x - visible + 8)
         let target = focusFrame.map { $0.midX - visible / 2 } ?? followEnd
         let offset = max(0, min(target, max(0, contentWidth - visible)))
+        // 程序滚动（新输入跟到末尾 / 焦点音节居中）同样同步给候选词块行，两行保持逐列对齐。
+        // 先挡 delegate 回调再手动同步一次，避免 contentOffset 赋值触发 scrollViewDidScroll 重复回写。
+        isSyncingOffset = true
         scrollView.contentOffset.x = offset
-        // 程序滚动（新输入跟到末尾 / 焦点音节居中）同样同步给候选词块行，两行保持逐列对齐
+        isSyncingOffset = false
         onScroll?(offset)
         if scrollView.bounds.width > 0 {
             onTrailingEdgeXChanged?(trailingEdgeX)

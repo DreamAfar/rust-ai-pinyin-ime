@@ -96,6 +96,10 @@ pub(crate) struct ViewOut<'a> {
     syllable_spans: &'a [SegmentSpan],
     cursor_byte_pos: usize,
     active_syllable_index: Option<usize>,
+    /// 当前点选音节（`active_syllable_index`）的局部候选：该音节同音单字 + 从该音节起的词组。
+    /// iOS 点编码栏音节时用它画横向局部候选；漏掉这个字段会让 iOS 误退回整句候选表（点 uu 却出 shui 的字）。
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    focus_syllable_candidates: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
     edited_byte_range: Option<(usize, usize)>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
@@ -132,6 +136,7 @@ impl<'a> ViewOut<'a> {
             syllable_spans: &vm.syllable_spans,
             cursor_byte_pos: vm.cursor_byte_pos,
             active_syllable_index: vm.active_syllable_index,
+            focus_syllable_candidates: &vm.focus_syllable_candidates,
             edited_byte_range: vm.edited_byte_range,
             t9_syllables: &vm.t9_syllables,
             ai_semantic_hint: &vm.ai_semantic_hint,

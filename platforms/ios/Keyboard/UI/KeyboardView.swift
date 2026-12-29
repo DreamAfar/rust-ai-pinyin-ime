@@ -65,6 +65,8 @@ final class KeyboardView: UIView {
         var split = false
         /// 横屏分离键区 + 中间控制列模式：左右键区让出中间列给工具栏 / 编码栏 / 竖排候选
         var splitCenterLayout = false
+        /// 设备竖屏屏幕宽度：横屏三栏用它算与竖屏键盘同宽的字母键
+        var portraitWidth: CGFloat = 0
         var nineKey = false
         var t9SideRailMode: T9SideRailView.Mode = .empty
         var isComposing = false
@@ -220,7 +222,9 @@ final class KeyboardView: UIView {
             || newConfig.nineKey != config.nineKey
             || newConfig.letterSwipeMap != config.letterSwipeMap
             || (newConfig.page != .letters && newConfig.chineseMode != config.chineseMode)
-        let splitCenterLayoutChanged = forceBuild || newConfig.splitCenterLayout != config.splitCenterLayout
+        let splitCenterLayoutChanged = forceBuild
+            || newConfig.splitCenterLayout != config.splitCenterLayout
+            || newConfig.portraitWidth != config.portraitWidth
         let nineKeyComposingChanged = !structuralRowsChanged
             && newConfig.nineKey
             && newConfig.isComposing != config.isComposing
@@ -353,13 +357,14 @@ final class KeyboardView: UIView {
             var metrics = KeyboardGeometry.SplitMetrics()
             metrics.leftSafeInset = max(horizontalInset, leftSafeInset)
             metrics.rightSafeInset = max(horizontalInset, rightSafeInset)
-            metrics.rowGap = max(4, (bounds.height / CGFloat(rowCount) * 0.19).rounded())
+            // 横屏三栏键高对齐竖屏：行距按竖屏 20% 口径；普通分离/展开态仍保持 19%。
+            let rowGapRatio: CGFloat = config.splitCenterLayout ? 0.2 : 0.19
+            metrics.rowGap = max(4, (bounds.height / CGFloat(rowCount) * rowGapRatio).rounded())
             if config.splitCenterLayout {
-                metrics.centerColumnWidth = KeyboardGeometry.splitCenterColumnWidth(
-                    totalWidth: bounds.width,
-                    leftSafeInset: metrics.leftSafeInset,
-                    rightSafeInset: metrics.rightSafeInset,
-                    metrics: metrics)
+                let portrait = config.portraitWidth > 0
+                    ? config.portraitWidth
+                    : min(UIScreen.main.bounds.width, UIScreen.main.bounds.height)
+                metrics.letterKeyWidth = KeyboardGeometry.splitLetterKeyWidth(portraitWidth: portrait)
                 // 中间列整块交给候选 / 工具栏，键区的容错触摸不要伸进中心列抢触摸
                 metrics.innerTouchSlop = 0
             }
