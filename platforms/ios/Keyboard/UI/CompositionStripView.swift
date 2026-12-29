@@ -22,7 +22,20 @@ final class CompositionStripView: UIView, UIScrollViewDelegate {
     private var widthOverride: [CGFloat] = []
     /// 编码行被用户横向拖动时把位置同步给候选栏
     var onScroll: ((CGFloat) -> Void)?
+    /// 编码/整句预览末尾的 X（编码行自身坐标，已扣除滚动偏移并计入左右 inset）变化时回调，
+    /// 供组字态小猫贴着最后一个编码位置走，不挡住编码
+    var onTrailingEdgeXChanged: ((CGFloat) -> Void)?
     private var isSyncingOffset = false
+    private var trailingContentMaxX: CGFloat = 8
+    /// 编码内容右侧给小猫预留的空间（pt）；0 表示不预留，正常编码排版完全不变
+    var trailingReserve: CGFloat = 0 {
+        didSet { if trailingReserve != oldValue { layoutContent() } }
+    }
+
+    /// 当前编码末尾在编码行坐标里的 X（最后音节 / 整句预览的右边缘）
+    var trailingEdgeX: CGFloat {
+        trailingContentMaxX - scrollView.contentOffset.x + scrollView.frame.minX
+    }
 
     /// 由控制器把候选栏的滚动位置同步过来，不反向再打回编码行
     func setScrollOffset(_ x: CGFloat) {
@@ -37,6 +50,9 @@ final class CompositionStripView: UIView, UIScrollViewDelegate {
         // 不同步就会让编码行与候选行在快速滑动后错开。isSyncingOffset 已挡住回环。
         guard !isSyncingOffset else { return }
         onScroll?(scrollView.contentOffset.x)
+        if scrollView.bounds.width > 0 {
+            onTrailingEdgeXChanged?(trailingEdgeX)
+        }
     }
 
     /// 候选栏回写的最低列宽；变化时只重排 chip 位置，不动模型与高亮
@@ -152,6 +168,7 @@ final class CompositionStripView: UIView, UIScrollViewDelegate {
         let height = scrollView.bounds.height
         var x: CGFloat = 8
         var focusFrame: CGRect?
+        var tailMaxX: CGFloat = 8
         // 九宫格展开时音节条放大居中；普通模式保持与候选词块行等高，便于逐列对齐
         let prominentCap = ceil(resolvedFontSize * 1.9)
         let chipHeight = prominent ? min(prominentCap, max(1, height - 10)) : max(1, height - 2)
@@ -169,6 +186,7 @@ final class CompositionStripView: UIView, UIScrollViewDelegate {
             let natural = chip.compactWidth
             let width = i < widthOverride.count ? max(natural, widthOverride[i]) : natural
             chip.frame = CGRect(x: x, y: chipY, width: width, height: chipHeight)
+            tailMaxX = chip.frame.maxX
             if i == model.scrollFocusIndex { focusFrame = chip.frame }
             // 星语整句栅格对齐态（widthOverride 非空）使用与词块行一致的 2pt 间距，保持逐列对齐
             let gap: CGFloat = prominent ? 3 : (widthOverride.isEmpty ? 1 : NovaChipMetrics.alignedBlockGap)
@@ -187,20 +205,28 @@ final class CompositionStripView: UIView, UIScrollViewDelegate {
             sentenceLabel.accessibilityLabel = "整句预览：" + sentence.string
             let sentenceWidth = ceil(sentence.size().width)
             sentenceLabel.frame = CGRect(x: x + 10, y: 0, width: sentenceWidth, height: height)
+            tailMaxX = sentenceLabel.frame.maxX
         }
         sentenceLabel.isHidden = !sentenceVisible
-        let contentWidth = sentenceVisible
+        trailingContentMaxX = tailMaxX
+        let baseContentWidth = sentenceVisible
             ? x + 10 + ceil(sentenceLabel.attributedText?.size().width ?? 0) + 8
             : x + 8
+        let contentWidth = baseContentWidth + trailingReserve
         scrollView.contentSize = CGSize(width: contentWidth, height: height)
 
-        // 让当前选中或正在句中改写的音节露出来；在句尾正常输入时停在末尾（刚打的字母处）
+        // 让当前选中或正在句中改写的音节露出来；在句尾正常输入时停在末尾（刚打的字母处）。
+        // 显示组字小猫时多留 trailingReserve，把编码末尾和整句预览都推到小猫左侧。
         let visible = scrollView.bounds.width
-        let target = focusFrame.map { $0.midX - visible / 2 } ?? (x - visible + 8)
+        let followEnd = trailingReserve > 0 ? (tailMaxX - visible + 8 + trailingReserve) : (x - visible + 8)
+        let target = focusFrame.map { $0.midX - visible / 2 } ?? followEnd
         let offset = max(0, min(target, max(0, contentWidth - visible)))
         scrollView.contentOffset.x = offset
         // 程序滚动（新输入跟到末尾 / 焦点音节居中）同样同步给候选词块行，两行保持逐列对齐
         onScroll?(offset)
+        if scrollView.bounds.width > 0 {
+            onTrailingEdgeXChanged?(trailingEdgeX)
+        }
     }
 
     /// 音节 chip 中心相对编码行自身的 X（扣除滚动偏移并计入左右 inset），供竖条备选栏对齐锚点

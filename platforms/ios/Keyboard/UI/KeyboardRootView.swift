@@ -78,6 +78,9 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         if let existing = stripIfLoaded { return existing }
         let created = CompositionStripView()
         created.setFontSize(syllableFontSize)
+        created.onTrailingEdgeXChanged = { [weak self] trailingX in
+            self?.companionIfLoaded?.setComposingTail(trailingX)
+        }
         stripIfLoaded = created
         insertSubview(created, belowSubview: preview)
         onCreateStrip?(created)
@@ -151,7 +154,14 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         let visible = companionShouldBeVisible
         companionIfLoaded?.setVisible(visible)
         companionIfLoaded?.setComposing(isComposing)
+        // 组字态小猫贴着最后一个编码位置走，编码行右侧预留出小猫站立/走动的空间，避免挡住编码
+        let reserve = (companionEnabled && isComposing && visible) ? companionComposingReserve : 0
+        stripIfLoaded?.trailingReserve = reserve
         toolbar.setCompanionHidesStatus(companionEnabled && visible)
+    }
+
+    private var companionComposingReserve: CGFloat {
+        max(16, min(currentStripHeight + 4, 24)) + 10
     }
 
     /// 小猫在空闲时走空闲工具栏，组字时走顶部编码栏（音节条）；任何盖住顶栏的面板、
@@ -737,6 +747,10 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             ensureCompanionOnTop(companion)
         }
         stripIfLoaded?.horizontalInset = barInset
+        if let strip = stripIfLoaded {
+            let reserve = (companionEnabled && isComposing && companionShouldBeVisible) ? companionComposingReserve : 0
+            if strip.trailingReserve != reserve { strip.trailingReserve = reserve }
+        }
         barIfLoaded?.horizontalInset = barInset
         novaBarIfLoaded?.horizontalInset = barInset
         novaOverlayIfLoaded?.horizontalInset = barInset

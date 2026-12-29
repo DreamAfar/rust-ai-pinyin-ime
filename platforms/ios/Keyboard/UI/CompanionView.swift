@@ -87,6 +87,12 @@ final class CompanionView: UIView {
     // 走动位移状态（用于打断时从 presentation layer 接管当前位置）
     private var walkTargetX: CGFloat?
 
+    // 组字态：小猫贴着最后一个编码位置后面走，不挡编码
+    private var composingTailX: CGFloat?
+    private var composingTargetX: CGFloat = 0
+    private var needsComposingSnap = false
+    private var lastTickTimestamp: CFTimeInterval = 0
+
     var onCompanionTap: (() -> Void)?
 
     init(coat: Coat) {
@@ -200,8 +206,35 @@ final class CompanionView: UIView {
     func setComposing(_ composing: Bool) {
         guard isComposing != composing else { return }
         isComposing = composing
-        isUserInteractionEnabled = enabled && !composing
+        if composing {
+            // 进入组字态：停掉空闲走动 / 打盹 / 摸头气泡，等编码行给出末尾位置后贴过去
+            isUserInteractionEnabled = false
+            cancelReaction()
+            walkTargetX = nil
+            catContainer.layer.removeAllAnimations()
+            state = .idle
+            needsComposingSnap = true
+            if enabled, visible { play("cat_idle", loops: true) }
+        } else {
+            isUserInteractionEnabled = enabled
+            composingTailX = nil
+            composingTargetX = 0
+            needsComposingSnap = false
+            cancelReaction()
+            walkTargetX = nil
+            catContainer.layer.removeAllAnimations()
+            state = .idle
+            if enabled, visible { play("cat_idle", loops: true) }
+        }
         setNeedsLayout()
+    }
+
+    /// 编码行末尾位置（编码行与 CompanionView 同一坐标系）变化：
+    /// 记录新的尾巴，displayLink 每帧驱动小猫朝它走；首次进入组字态直接贴过去。
+    func setComposingTail(_ tailX: CGFloat) {
+        guard isComposing else { return }
+        composingTailX = tailX
+        if needsComposingSnap { setNeedsLayout() }
     }
 
     func setStripHeight(_ height: CGFloat) {
@@ -238,6 +271,10 @@ final class CompanionView: UIView {
         guard enabled, visible, behaviorTimer == nil else { return }
         state = .idle
         play("cat_idle", loops: true)
+        if isComposing {
+            needsComposingSnap = true
+            setNeedsLayout()
+        }
         let timer = Timer.scheduledTimer(withTimeInterval: coat.behaviorInterval, repeats: true) { [weak self] _ in
             self?.chooseBehavior()
         }
@@ -326,8 +363,16 @@ final class CompanionView: UIView {
     }
 
     @objc private func animationTick(_ link: CADisplayLink) {
-        guard animationFrameCount > 1, animationFPS > 0 else { return }
         let now = link.timestamp
+        let dt: CGFloat
+        if lastTickTimestamp > 0 {
+            dt = CGFloat(min(max(now - lastTickTimestamp, 1.0 / 240.0), 1.0 / 30.0))
+        } else {
+            dt = 1.0 / 60.0
+        }
+        lastTickTimestamp = now
+        advanceComposingFollow(dt: dt)
+        guard animationFrameCount > 1, animationFPS > 0 else { return }
         var elapsed = now - animationStartTime
         if elapsed < 0 { elapsed = 0 }
         let raw = Int(floor(elapsed * animationFPS + 0.0001))
@@ -366,6 +411,42 @@ final class CompanionView: UIView {
         animationCompletion = nil
         animationName = ""
         animationFrameCount = 0
+        lastTickTimestamp = 0
+    }
+
+    /// 组字态里小猫容器应处的 X：紧跟在编码末尾右侧（按猫身可见区域留缝，不压住编码）
+    private func composingDesiredX(tailX: CGFloat) -> CGFloat {
+        let gap = 3 + catSize.width * 0.16
+        let (left, right) = walkLimits()
+        return min(max(tailX + gap, left), right)
+    }
+
+    /// 由 CADisplayLink 每帧推进：打字时编码末尾右移 → 小猫朝右走；删编码左移 → 朝左走。
+    /// 不依赖 UIView.animate，避免和键盘频繁布局打断；到达后切回待机帧。
+    private func advanceComposingFollow(dt: CGFloat) {
+        guard isComposing, enabled, visible, !isHidden, let tailX = composingTailX else { return }
+        let desired = composingDesiredX(tailX: tailX)
+        composingTargetX = desired
+        let diff = desired - x
+        if abs(diff) <= 0.4 {
+            if state == .walking {
+                x = desired
+                catContainer.center.x = x + catSize.width / 2
+                state = .idle
+                play("cat_idle", loops: true)
+            }
+            return
+        }
+        let dir: CGFloat = diff > 0 ? 1 : -1
+        let step = min(abs(diff), 280 * dt)
+        x += dir * step
+        facing = dir
+        catContainer.center.x = x + catSize.width / 2
+        let sheet = dir > 0 ? "cat_walk_r" : "cat_walk_l"
+        if state != .walking || animationName != sheet {
+            state = .walking
+            play(sheet, loops: true)
+        }
     }
 
     // MARK: - 布局与触摸边界
@@ -415,6 +496,14 @@ final class CompanionView: UIView {
             didPlaceInitially = true
             let (left, right) = walkLimits()
             x = left + (right - left) * startFraction
+        }
+        if isComposing, let tailX = composingTailX {
+            let desired = composingDesiredX(tailX: tailX)
+            composingTargetX = desired
+            if needsComposingSnap {
+                needsComposingSnap = false
+                x = desired
+            }
         }
         clampPosition()
         catContainer.center = CGPoint(x: x + catSize.width / 2, y: centerY)
@@ -485,7 +574,8 @@ final class CompanionView: UIView {
     // MARK: - 自主行为
 
     private func chooseBehavior() {
-        guard enabled, !isHidden, state == .idle, !UIAccessibility.isReduceMotionEnabled else { return }
+        guard enabled, !isHidden, !isComposing, state == .idle,
+              !UIAccessibility.isReduceMotionEnabled else { return }
         let r = Double.random(in: 0..<1)
         if r < 0.55 {
             walkRandom()
@@ -613,7 +703,7 @@ final class CompanionView: UIView {
     // MARK: - 输入事件反馈
 
     func onKeyTap() {
-        guard enabled, !isHidden else { return }
+        guard enabled, !isHidden, !isComposing else { return }
         if state == .napping {
             wakeFromNap()
             return
@@ -657,7 +747,7 @@ final class CompanionView: UIView {
     }
 
     func onDelete() {
-        guard enabled, !isHidden else { return }
+        guard enabled, !isHidden, !isComposing else { return }
         react(bubbleText: "!", kind: .startled)
     }
 
