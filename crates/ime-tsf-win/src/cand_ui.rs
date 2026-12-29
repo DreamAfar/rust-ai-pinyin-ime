@@ -1430,6 +1430,19 @@ const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_FRAMECHANGED: u32 = 0x0020;
 const ULW_ALPHA: u32 = 0x02;
 
+/// 查询窗口当前是否真的带 `WS_EX_LAYERED`（不依赖调用方缓存的状态位）。
+///
+/// 必须直接读窗口扩展样式的原因：进程内候选窗在切换输入法时会被销毁重建，
+/// `WS_EX_LAYERED` 不会随状态缓存保留到新 HWND 上。若调用方只比较自己的布尔缓存，
+/// 会把「新建的普通 GDI 窗」误判为仍是分层窗，跳过 `set_window_layered()`，
+/// 整句面板的 `UpdateLayeredWindow` 提交失败 → 候选栏 visible=1 却完全不可见。
+pub unsafe fn is_window_layered(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED) != 0
+}
+
 /// 给窗口加/去 `WS_EX_LAYERED`。整句面板用逐像素 alpha 分层窗口（透明底），
 /// 普通候选栏仍是原来的 GDI 窗口，切回时要去掉这个样式。
 pub unsafe fn set_window_layered(hwnd: isize, on: bool) {

@@ -333,6 +333,18 @@ pub const IID_ITF_THREAD_FOCUS_SINK: GUID = GUID {
     data4: [0xA3, 0x03, 0x96, 0xB6, 0x01, 0x0A, 0x88, 0x5F],
 };
 
+/// `ITfActiveLanguageProfileNotifySink`：当前线程的激活语言配置变化时由 TSF 回调。
+/// 在已经运行的宿主里（Chrome / Electron / 记事本等），后续「切走再切回」本输入法
+/// 有时不会再次调用 `ITfTextInputProcessorEx::ActivateEx`，而是只回调 `OnActivated`；
+/// 不实现这个 sink 就会停在「已切回但快捷键事件 sink 已被 Deactivate 摘掉」的状态，
+/// 表现为打字完全没有候选栏（连 test_key_down / key_down 都不会发生）。
+pub const IID_ITF_ACTIVE_LANGUAGE_PROFILE_NOTIFY_SINK: GUID = GUID {
+    data1: 0xB246_CB75,
+    data2: 0xA93E,
+    data3: 0x4652,
+    data4: [0xBF, 0x8C, 0xB3, 0xFE, 0x0C, 0xFD, 0x7E, 0x57],
+};
+
 pub const CLSID_TF_THREAD_MGR: GUID = GUID {
     data1: 0x529A_9E6B,
     data2: 0x6587,
@@ -2054,15 +2066,28 @@ struct ITfThreadFocusSinkVtbl {
 }
 
 #[repr(C)]
+struct ITfActiveLanguageProfileNotifySinkVtbl {
+    base: IUnknownVtbl,
+    on_activated: unsafe extern "system" fn(
+        *mut c_void,
+        *const GUID,
+        *const GUID,
+        i32,
+    ) -> HRESULT,
+}
+
+#[repr(C)]
 pub struct TsfTextServiceCom {
     tip_vtbl: *const ITfTextInputProcessorExVtbl,
     sink_vtbl: *const ITfKeyEventSinkVtbl,
     focus_sink_vtbl: *const ITfThreadFocusSinkVtbl,
+    lang_sink_vtbl: *const ITfActiveLanguageProfileNotifySinkVtbl,
     ref_count: AtomicU32,
     thread_mgr: Mutex<*mut c_void>,
     client_id: AtomicU32,
     activated: AtomicBool,
     focus_cookie: AtomicU32,
+    lang_cookie: AtomicU32,
 }
 
 unsafe impl Send for TsfTextServiceCom {}
@@ -2070,6 +2095,8 @@ unsafe impl Sync for TsfTextServiceCom {}
 
 const SINK_OFFSET: usize = std::mem::size_of::<*const ITfTextInputProcessorExVtbl>();
 const FOCUS_SINK_OFFSET: usize = SINK_OFFSET + std::mem::size_of::<*const ITfKeyEventSinkVtbl>();
+const LANG_SINK_OFFSET: usize =
+    FOCUS_SINK_OFFSET + std::mem::size_of::<*const ITfThreadFocusSinkVtbl>();
 
 #[inline]
 unsafe fn from_sink_ptr(p: *mut c_void) -> *mut TsfTextServiceCom {
@@ -2079,6 +2106,11 @@ unsafe fn from_sink_ptr(p: *mut c_void) -> *mut TsfTextServiceCom {
 #[inline]
 unsafe fn from_focus_sink_ptr(p: *mut c_void) -> *mut TsfTextServiceCom {
     (p as *mut u8).sub(FOCUS_SINK_OFFSET) as *mut TsfTextServiceCom
+}
+
+#[inline]
+unsafe fn from_lang_sink_ptr(p: *mut c_void) -> *mut TsfTextServiceCom {
+    (p as *mut u8).sub(LANG_SINK_OFFSET) as *mut TsfTextServiceCom
 }
 
 static TIP_VTBL: ITfTextInputProcessorExVtbl = ITfTextInputProcessorExVtbl {
@@ -2116,6 +2148,16 @@ static FOCUS_SINK_VTBL: ITfThreadFocusSinkVtbl = ITfThreadFocusSinkVtbl {
     on_kill_thread_focus: focus_sink_on_kill_thread_focus,
 };
 
+static LANG_SINK_VTBL: ITfActiveLanguageProfileNotifySinkVtbl =
+    ITfActiveLanguageProfileNotifySinkVtbl {
+        base: IUnknownVtbl {
+            query_interface: lang_sink_qi,
+            add_ref: lang_sink_add_ref,
+            release: lang_sink_release,
+        },
+        on_activated: lang_sink_on_activated,
+    };
+
 impl TsfTextServiceCom {
     pub fn new_boxed() -> *mut Self {
         DLL_REF_COUNT.fetch_add(1, Ordering::SeqCst);
@@ -2123,11 +2165,13 @@ impl TsfTextServiceCom {
             tip_vtbl: &TIP_VTBL,
             sink_vtbl: &SINK_VTBL,
             focus_sink_vtbl: &FOCUS_SINK_VTBL,
+            lang_sink_vtbl: &LANG_SINK_VTBL,
             ref_count: AtomicU32::new(1),
             thread_mgr: Mutex::new(null_mut()),
             client_id: AtomicU32::new(0),
             activated: AtomicBool::new(false),
             focus_cookie: AtomicU32::new(u32::MAX),
+            lang_cookie: AtomicU32::new(u32::MAX),
         });
         Box::into_raw(b)
     }
@@ -2158,6 +2202,10 @@ unsafe extern "system" fn tip_qi(
         *ppv = (&(*obj).focus_sink_vtbl) as *const _ as *mut c_void;
         tip_add_ref(obj as *mut c_void);
         S_OK
+    } else if *iid == IID_ITF_ACTIVE_LANGUAGE_PROFILE_NOTIFY_SINK {
+        *ppv = (&(*obj).lang_sink_vtbl) as *const _ as *mut c_void;
+        tip_add_ref(obj as *mut c_void);
+        S_OK
     } else {
         *ppv = null_mut();
         E_NOINTERFACE
@@ -2173,9 +2221,9 @@ unsafe extern "system" fn tip_release(this: *mut c_void) -> u32 {
     let obj = &*(this as *mut TsfTextServiceCom);
     let prev = obj.ref_count.fetch_sub(1, Ordering::SeqCst);
     if prev == 1 {
-        if obj.activated.load(Ordering::SeqCst) {
-            let _ = tip_deactivate(this);
-        }
+        // 即使 activated 已因 OnActivated(false) 置为 false，也必须做一次幂等的 COM 清理，
+        // 否则 thread_mgr 引用与语言配置 sink 会泄漏。
+        let _ = tip_deactivate(this);
         drop(Box::from_raw(this as *mut TsfTextServiceCom));
         DLL_REF_COUNT.fetch_sub(1, Ordering::SeqCst);
         0
@@ -2398,6 +2446,13 @@ unsafe extern "system" fn tip_activate_ex(
     }
     let obj = &*(this as *mut TsfTextServiceCom);
     let was_active = obj.activated.swap(true, Ordering::SeqCst);
+    #[cfg(target_os = "windows")]
+    crate::inproc_ui::debug_log_overlay(&format!(
+        "TIP ActivateEx pid={} tid={} was_active={}",
+        std::process::id(),
+        tid,
+        was_active
+    ));
     if !was_active {
         ACTIVE_TIP_COUNT.fetch_add(1, Ordering::SeqCst);
     }
@@ -2427,7 +2482,15 @@ unsafe extern "system" fn tip_activate_ex(
     {
         let _ = ((*(*ks_mgr).lp_vtbl).unadvise_key_event_sink)(ks_mgr, tid);
         let sink_ptr = (&obj.sink_vtbl) as *const _ as *mut c_void;
-        let _ = ((*(*ks_mgr).lp_vtbl).advise_key_event_sink)(ks_mgr, tid, sink_ptr, 1);
+        let hr = ((*(*ks_mgr).lp_vtbl).advise_key_event_sink)(ks_mgr, tid, sink_ptr, 1);
+        #[cfg(target_os = "windows")]
+        if hr != S_OK {
+            crate::inproc_ui::debug_log_overlay(&format!(
+                "TIP advise_key_event_sink failed hr=0x{:08X} tid={}",
+                hr as u32, tid
+            ));
+        }
+        let _ = hr;
         ((*(*ks_mgr).lp_vtbl).base.release)(ks_mgr as *mut c_void);
     }
 
@@ -2456,6 +2519,30 @@ unsafe extern "system" fn tip_activate_ex(
         {
             obj.focus_cookie.store(cookie, Ordering::SeqCst);
         }
+        // 2.1 挂载 ITfActiveLanguageProfileNotifySink（标准 TSF 输入法必备）：
+        // 在已运行宿主里切到其他输入法再切回来，msctf 可能只回调 OnActivated(true)
+        // 而不再调用 ActivateEx（见水杉 MetasequoiaIME ActiveLanguageProfileNotifySink）。
+        // 必须在这里提前 advise；Deactivate 前一直保持，切回的 OnActivated 才能重新挂上按键 sink。
+        let prev_lang_cookie = obj.lang_cookie.swap(u32::MAX, Ordering::SeqCst);
+        if prev_lang_cookie != u32::MAX {
+            let _ = ((*(*tf_src).lp_vtbl).unadvise_sink)(tf_src, prev_lang_cookie);
+        }
+        let mut lang_cookie: u32 = u32::MAX;
+        let lang_sink_ptr = (&obj.lang_sink_vtbl) as *const _ as *mut c_void;
+        let lang_hr = ((*(*tf_src).lp_vtbl).advise_sink)(
+            tf_src,
+            &IID_ITF_ACTIVE_LANGUAGE_PROFILE_NOTIFY_SINK,
+            lang_sink_ptr,
+            &mut lang_cookie,
+        );
+        if lang_hr == S_OK && lang_cookie != u32::MAX {
+            obj.lang_cookie.store(lang_cookie, Ordering::SeqCst);
+        }
+        #[cfg(target_os = "windows")]
+        crate::inproc_ui::debug_log_overlay(&format!(
+            "TIP advise lang_sink hr=0x{:08X} cookie={}",
+            lang_hr as u32, lang_cookie
+        ));
         ((*(*tf_src).lp_vtbl).base.release)(tf_src as *mut c_void);
     }
 
@@ -2575,60 +2662,30 @@ unsafe extern "system" fn tip_activate_ex(
     S_OK
 }
 
-unsafe extern "system" fn tip_deactivate(this: *mut c_void) -> HRESULT {
-    let obj = &*(this as *mut TsfTextServiceCom);
-    // 仅当实例确实处于已激活状态时才执行注销与 IPC 通知，防止 msctf 探测接口后释放未激活实例导致误发 deactivate！
-    if !obj.activated.swap(false, Ordering::SeqCst) {
-        return S_OK;
+/// 运行时层面的停用：销毁进程内候选窗、通知服务取消组合/停用、更新 TIP 计数。
+/// 返回是否真的从激活态切到了停用态。
+///
+/// 仅清运行时状态，不摘除 COM 侧的 sink（`ITfActiveLanguageProfileNotifySink` 等）：
+/// 已经运行的宿主里切换输入法时 msctf 往往只回调语言配置 sink 的 `OnActivated`，
+/// 保留 ptim 与 sink 才能在切回时重新挂上按键事件 sink；真正的 COM 反注册在
+/// `tip_deactivate` 里做。
+unsafe fn runtime_deactivate(obj: &TsfTextServiceCom, reason: &str) -> bool {
+    let was_active = obj.activated.swap(false, Ordering::SeqCst);
+    #[cfg(target_os = "windows")]
+    crate::inproc_ui::debug_log_overlay(&format!(
+        "TIP runtime_deactivate reason={} pid={} was_active={}",
+        reason,
+        std::process::id(),
+        was_active
+    ));
+    if !was_active {
+        return false;
     }
     #[cfg(target_os = "windows")]
-    crate::inproc_ui::release_window("tip_deactivate");
+    crate::inproc_ui::release_window(reason);
     // 服务侧必须走 cancel_composition()，不能只清几个字段：
     // 否则锁定词块/翻页/幽灵文本会留到下一个输入框。
     notify_server_cancel_composition();
-    let tid = obj.client_id.swap(0, Ordering::SeqCst);
-    let focus_cookie = obj.focus_cookie.swap(u32::MAX, Ordering::SeqCst);
-    let ptim = if let Ok(mut guard) = obj.thread_mgr.lock() {
-        let p = *guard;
-        *guard = null_mut();
-        p
-    } else {
-        null_mut()
-    };
-    // 引用只留一份：`obj.thread_mgr` 归还它，缓存里的裸指针必须同时失效，
-    // 否则 `measure_anchor_from_thread_mgr()` 会去调已释放的 COM 对象。
-    TIP_THREAD_MGR.store(0, Ordering::SeqCst);
-    TIP_THIS.store(0, Ordering::SeqCst);
-
-    if !ptim.is_null() {
-        let unk_vtbl = *(ptim as *mut *const IUnknownVtbl);
-        if focus_cookie != u32::MAX {
-            let mut tf_src: *mut ITfSource = null_mut();
-            if ((*unk_vtbl).query_interface)(
-                ptim,
-                &IID_ITF_SOURCE,
-                &mut tf_src as *mut *mut _ as *mut *mut c_void,
-            ) == S_OK
-                && !tf_src.is_null()
-            {
-                let _ = ((*(*tf_src).lp_vtbl).unadvise_sink)(tf_src, focus_cookie);
-                ((*(*tf_src).lp_vtbl).base.release)(tf_src as *mut c_void);
-            }
-        }
-        let mut ks_mgr: *mut ITfKeystrokeMgr = null_mut();
-        if ((*unk_vtbl).query_interface)(
-            ptim,
-            &IID_ITF_KEYSTROKE_MGR,
-            &mut ks_mgr as *mut *mut _ as *mut *mut c_void,
-        ) == S_OK
-            && !ks_mgr.is_null()
-        {
-            let _ = ((*(*ks_mgr).lp_vtbl).unadvise_key_event_sink)(ks_mgr, tid);
-            ((*(*ks_mgr).lp_vtbl).base.release)(ks_mgr as *mut c_void);
-        }
-        ((*unk_vtbl).release)(ptim);
-    }
-
     let prev_cnt = ACTIVE_TIP_COUNT.fetch_sub(1, Ordering::SeqCst);
     if prev_cnt <= 1 {
         ACTIVE_TIP_COUNT.store(0, Ordering::SeqCst);
@@ -2651,7 +2708,257 @@ unsafe extern "system" fn tip_deactivate(this: *mut c_void) -> HRESULT {
             text_after: String::new(),
         });
     }
+    true
+}
 
+/// 语言配置重新切回本输入法（`OnActivated(true)`）时重新激活运行时：
+/// 重新 advise 按键事件 sink、恢复计数、重建进程内候选窗并通知中央服务。
+/// 已运行宿主可能不会再次调用 `ActivateEx`，这里补齐同一套激活动作。
+unsafe fn runtime_reactivate(obj: &TsfTextServiceCom) {
+    let ptim = match obj.thread_mgr.lock() {
+        Ok(g) => *g,
+        Err(_) => null_mut(),
+    };
+    if ptim.is_null() {
+        return;
+    }
+    let tid = obj.client_id.load(Ordering::SeqCst);
+    if !obj.activated.swap(true, Ordering::SeqCst) {
+        ACTIVE_TIP_COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+    let unk_vtbl = *(ptim as *mut *const IUnknownVtbl);
+
+    // 1. 重新挂载 ITfKeyEventSink（Deactivate 或切走时可能已被摘掉 / 失效）
+    let mut ks_mgr: *mut ITfKeystrokeMgr = null_mut();
+    if ((*unk_vtbl).query_interface)(
+        ptim,
+        &IID_ITF_KEYSTROKE_MGR,
+        &mut ks_mgr as *mut *mut _ as *mut *mut c_void,
+    ) == S_OK
+        && !ks_mgr.is_null()
+    {
+        let _ = ((*(*ks_mgr).lp_vtbl).unadvise_key_event_sink)(ks_mgr, tid);
+        let sink_ptr = (&obj.sink_vtbl) as *const _ as *mut c_void;
+        let hr = ((*(*ks_mgr).lp_vtbl).advise_key_event_sink)(ks_mgr, tid, sink_ptr, 1);
+        #[cfg(target_os = "windows")]
+        if hr != S_OK {
+            crate::inproc_ui::debug_log_overlay(&format!(
+                "TIP reactivate advise_key_event_sink failed hr=0x{:08X} tid={}",
+                hr as u32, tid
+            ));
+        }
+        let _ = hr;
+        ((*(*ks_mgr).lp_vtbl).base.release)(ks_mgr as *mut c_void);
+    }
+
+    // 2. 线程焦点 sink / 语言配置 sink 若在激活时未挂上（cookie 无效）则补挂
+    if obj.focus_cookie.load(Ordering::SeqCst) == u32::MAX
+        || obj.lang_cookie.load(Ordering::SeqCst) == u32::MAX
+    {
+        let mut tf_src: *mut ITfSource = null_mut();
+        if ((*unk_vtbl).query_interface)(
+            ptim,
+            &IID_ITF_SOURCE,
+            &mut tf_src as *mut *mut _ as *mut *mut c_void,
+        ) == S_OK
+            && !tf_src.is_null()
+        {
+            if obj.focus_cookie.load(Ordering::SeqCst) == u32::MAX {
+                let mut cookie = u32::MAX;
+                let ptr = (&obj.focus_sink_vtbl) as *const _ as *mut c_void;
+                if ((*(*tf_src).lp_vtbl).advise_sink)(
+                    tf_src,
+                    &IID_ITF_THREAD_FOCUS_SINK,
+                    ptr,
+                    &mut cookie,
+                ) == S_OK
+                    && cookie != u32::MAX
+                {
+                    obj.focus_cookie.store(cookie, Ordering::SeqCst);
+                }
+            }
+            if obj.lang_cookie.load(Ordering::SeqCst) == u32::MAX {
+                let mut cookie = u32::MAX;
+                let ptr = (&obj.lang_sink_vtbl) as *const _ as *mut c_void;
+                if ((*(*tf_src).lp_vtbl).advise_sink)(
+                    tf_src,
+                    &IID_ITF_ACTIVE_LANGUAGE_PROFILE_NOTIFY_SINK,
+                    ptr,
+                    &mut cookie,
+                ) == S_OK
+                    && cookie != u32::MAX
+                {
+                    obj.lang_cookie.store(cookie, Ordering::SeqCst);
+                }
+            }
+            ((*(*tf_src).lp_vtbl).base.release)(tf_src as *mut c_void);
+        }
+    }
+
+    let _ = set_compartment_i32(ptim, tid, &GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, 1);
+    TIP_THREAD_MGR.store(ptim as usize, Ordering::SeqCst);
+    TIP_THIS.store(obj as *const _ as *mut c_void as usize, Ordering::SeqCst);
+    invalidate_tsf_active_cache();
+
+    let exe_name = current_exe_basename();
+    if is_shell_appcontainer_host(&exe_name) {
+        notify_server_tip_state_winmsg(true);
+        #[cfg(target_os = "windows")]
+        crate::inproc_ui::ensure_registered(0);
+        return;
+    }
+    // TSF 语言配置激活是会话级的：Chrome/Electron 的每个进程都会收到 OnActivated(true)。
+    // 只有当前前台进程才需要通知服务/注册候选窗；后台进程只把按键 sink 挂回来，
+    // 等焦点进入时由 OnSetFocus / OnSetThreadFocus 走原有 activate 流程。
+    // 否则所有加载本 DLL 的进程都会建候选窗、互相覆盖服务的 inproc 注册，反而永远不显示。
+    let fg_is_self = {
+        #[cfg(target_os = "windows")]
+        {
+            let fg = GetForegroundWindow();
+            if fg == 0 {
+                false
+            } else {
+                let mut fg_pid: u32 = 0;
+                GetWindowThreadProcessId(fg, &mut fg_pid);
+                fg_pid == std::process::id()
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            true
+        }
+    };
+    #[cfg(target_os = "windows")]
+    crate::inproc_ui::debug_log_overlay(&format!(
+        "TIP runtime_reactivate pid={} fg_is_self={}",
+        std::process::id(),
+        fg_is_self
+    ));
+    if !fg_is_self {
+        return;
+    }
+    notify_server_tip_state_winmsg(true);
+    // "profile_activate"：服务除按 activate 处理外，还会把切走期间可能残留的
+    // 英文直通模式复位为中文候选模式，避免切回后第一串字母直接变英文没有候选栏。
+    let _ = send_tsf_ipc(&TsfIpcRequest {
+        op: "profile_activate".to_string(),
+        vk: 0,
+        shift: false,
+        ctrl: false,
+        alt: false,
+        caret_x: 0,
+        caret_y: 0,
+        exe_name,
+        pid: std::process::id(),
+        text_before: String::new(),
+        selected_text: String::new(),
+        text_after: String::new(),
+    });
+}
+
+unsafe extern "system" fn tip_deactivate(this: *mut c_void) -> HRESULT {
+    let obj = &*(this as *mut TsfTextServiceCom);
+    #[cfg(target_os = "windows")]
+    crate::inproc_ui::debug_log_overlay(&format!(
+        "TIP Deactivate pid={} activated={}",
+        std::process::id(),
+        obj.activated.load(Ordering::SeqCst)
+    ));
+    // 即便 activated 已经因 OnActivated(false) 置为 false，也要完整做一次 COM 侧清理，
+    // 否则 ptim 引用与语言配置 sink 会永久残留、对象无法释放。
+    let _ = runtime_deactivate(obj, "tip_deactivate");
+    let tid = obj.client_id.swap(0, Ordering::SeqCst);
+    let focus_cookie = obj.focus_cookie.swap(u32::MAX, Ordering::SeqCst);
+    let lang_cookie = obj.lang_cookie.swap(u32::MAX, Ordering::SeqCst);
+    let ptim = if let Ok(mut guard) = obj.thread_mgr.lock() {
+        let p = *guard;
+        *guard = null_mut();
+        p
+    } else {
+        null_mut()
+    };
+    // 引用只留一份：`obj.thread_mgr` 归还它，缓存里的裸指针必须同时失效，
+    // 否则 `measure_anchor_from_thread_mgr()` 会去调已释放的 COM 对象。
+    if TIP_THIS.load(Ordering::SeqCst) == this as usize {
+        TIP_THREAD_MGR.store(0, Ordering::SeqCst);
+        TIP_THIS.store(0, Ordering::SeqCst);
+    }
+
+    if !ptim.is_null() {
+        let unk_vtbl = *(ptim as *mut *const IUnknownVtbl);
+        if focus_cookie != u32::MAX || lang_cookie != u32::MAX {
+            let mut tf_src: *mut ITfSource = null_mut();
+            if ((*unk_vtbl).query_interface)(
+                ptim,
+                &IID_ITF_SOURCE,
+                &mut tf_src as *mut *mut _ as *mut *mut c_void,
+            ) == S_OK
+                && !tf_src.is_null()
+            {
+                if focus_cookie != u32::MAX {
+                    let _ = ((*(*tf_src).lp_vtbl).unadvise_sink)(tf_src, focus_cookie);
+                }
+                if lang_cookie != u32::MAX {
+                    let _ = ((*(*tf_src).lp_vtbl).unadvise_sink)(tf_src, lang_cookie);
+                }
+                ((*(*tf_src).lp_vtbl).base.release)(tf_src as *mut c_void);
+            }
+        }
+        let mut ks_mgr: *mut ITfKeystrokeMgr = null_mut();
+        if ((*unk_vtbl).query_interface)(
+            ptim,
+            &IID_ITF_KEYSTROKE_MGR,
+            &mut ks_mgr as *mut *mut _ as *mut *mut c_void,
+        ) == S_OK
+            && !ks_mgr.is_null()
+        {
+            let _ = ((*(*ks_mgr).lp_vtbl).unadvise_key_event_sink)(ks_mgr, tid);
+            ((*(*ks_mgr).lp_vtbl).base.release)(ks_mgr as *mut c_void);
+        }
+        ((*unk_vtbl).release)(ptim);
+    }
+
+    S_OK
+}
+
+unsafe extern "system" fn lang_sink_qi(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    tip_qi(from_lang_sink_ptr(this) as *mut c_void, riid, ppv)
+}
+
+unsafe extern "system" fn lang_sink_add_ref(this: *mut c_void) -> u32 {
+    tip_add_ref(from_lang_sink_ptr(this) as *mut c_void)
+}
+
+unsafe extern "system" fn lang_sink_release(this: *mut c_void) -> u32 {
+    tip_release(from_lang_sink_ptr(this) as *mut c_void)
+}
+
+unsafe extern "system" fn lang_sink_on_activated(
+    this: *mut c_void,
+    clsid: *const GUID,
+    _guid_profile: *const GUID,
+    is_activated: i32,
+) -> HRESULT {
+    if clsid.is_null() || *clsid != CLSID_RUST_AI_IME {
+        return S_OK;
+    }
+    let obj = &*from_lang_sink_ptr(this);
+    invalidate_tsf_active_cache();
+    #[cfg(target_os = "windows")]
+    crate::inproc_ui::debug_log_overlay(&format!(
+        "TIP lang_profile active={} pid={}",
+        is_activated != 0,
+        std::process::id()
+    ));
+    if is_activated != 0 {
+        runtime_reactivate(obj);
+    } else {
+        let _ = runtime_deactivate(obj, "profile_deactivate");
+    }
     S_OK
 }
 

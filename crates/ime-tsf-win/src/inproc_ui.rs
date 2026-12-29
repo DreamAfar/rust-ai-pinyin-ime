@@ -197,6 +197,20 @@ struct OverlayState {
     /// 尺寸与绘制/截断完全一致。
     layout_max_w: i32,
     /// 当前是否以「整句面板」透明分层窗呈现（`WS_EX_LAYERED` + 逐像素 alpha）。
+    ///
+    /// 历史坑（切换输入法后候选栏消失）：这个字段是**缓存**，`WS_EX_LAYERED`
+    /// 是每个 HWND 各自的窗口样式，会随 `DestroyWindow` 一起消失。
+    /// 切到别的输入法时 `release_window()` 销毁候选窗，但早期这里没有把
+    /// `layered` 复位；切回本输入法后 `ensure_window()` 新建的 HWND 本身
+    /// 不带 `WS_EX_LAYERED`，而 `update_overlay()` 只比较 `state.layered`
+    /// 与 `layered_now`，两者都是 `true` → 判定「样式没变」→ 跳过
+    /// `set_window_layered(hwnd, true)`。随后 `WM_PAINT` 仍按 `state.layered`
+    /// 走 `present_cand_layered()`（`UpdateLayeredWindow`），普通 GDI 窗上提交
+    /// 位图必失败：窗口 `IsWindowVisible=1`、位置尺寸都正确，但屏幕上一片空白
+    /// （扩展样式 `0x8000088`，缺少 `WS_EX_LAYERED`）。所以首次启动正常，
+    /// 只要切走过输入法再切回来就永远看不到候选栏。
+    /// 现在：窗口销毁/重建时复位该缓存，且 `update_overlay()` 以
+    /// `cand_ui::is_window_layered()` 查询到的真实扩展样式为准，不再只信缓存。
     layered: bool,
     /// 整句面板是否向上生长（光标在屏幕下方/下面放不下时翻到光标上方）。
     upward: bool,
@@ -651,6 +665,12 @@ unsafe extern "system" fn overlay_wnd_proc(
                 state.hwnd = 0;
                 state.host_anchor_valid = false;
                 state.anchor_locked = false;
+                // 窗口已销毁：WS_EX_LAYERED 等窗口样式随 HWND 一起消失，缓存必须复位。
+                // 漏掉这一步会导致切换输入法后重建的窗口跳过 set_window_layered，
+                // 整句面板画在非分层窗上完全不可见（详见 OverlayState::layered 注释）。
+                state.layered = false;
+                state.upward = false;
+                state.layout_max_w = 0;
             }
             notify_service_unregister(dead_hwnd);
             0
@@ -819,6 +839,12 @@ fn ensure_window(owner: Hwnd, scale: i32) -> Hwnd {
     if let Ok(mut state) = OVERLAY.lock() {
         state.hwnd = hwnd;
         state.owner = owner;
+        // 新建的 HWND 一定没有 WS_EX_LAYERED，状态位与真实窗口同步。
+        // 不复位的话，切回输入法后 update_overlay() 会因缓存仍为 true 而跳过
+        // 重新设置样式，整句面板窗口空白（详见 OverlayState::layered 注释）。
+        state.layered = false;
+        state.upward = false;
+        state.layout_max_w = 0;
         // 字体随窗口一起按 DPI/字号创建；refresh_fonts 内部按 key 去重，
         // update_overlay 里还会再调一次，保证字号设置变化时也重建。
         unsafe { refresh_fonts(&mut state, scale) };
@@ -1205,7 +1231,15 @@ pub fn update_overlay(
         state.layout_max_w = max_w;
         // 整句面板走透明分层窗；普通候选栏保持原来的 GDI 窗口。
         let layered_now = view.nova_panel.is_some();
-        let layered_changed = state.layered != layered_now;
+        // 以窗口真实扩展样式为准，不能只和 state.layered 缓存比较：
+        // 切换输入法时 release_window() 会销毁 HWND，WS_EX_LAYERED 随窗口消失；
+        // 切回后重建的 HWND 是普通 GDI 窗（无 WS_EX_LAYERED）。若只比缓存会判定
+        // 「样式没变」而跳过 set_window_layered()，随后 WM_PAINT 仍走
+        // present_cand_layered()（UpdateLayeredWindow）→ 提交失败，窗口
+        // visible=1 但屏幕上完全空白，表现为「首次正常、切一次输入法就再也不显示」。
+        // 所以这里直接查 GetWindowLongW(GWL_EXSTYLE)，确保真实样式与渲染路径一致。
+        let actual_layered = unsafe { cand_ui::is_window_layered(hwnd) };
+        let layered_changed = actual_layered != layered_now;
         state.layered = layered_now;
         let (y, upward) = choose_overlay_y(wa, anchor, layout.h, layered_now);
         let upward_now = upward && layered_now;
@@ -1288,6 +1322,12 @@ pub fn release_window(reason: &str) {
             state.view_owner = 0;
             state.host_anchor_valid = false;
             state.anchor_locked = false;
+            // 销毁窗口后 WS_EX_LAYERED 已随 HWND 消失，缓存必须同步清掉；
+            // 否则下次（切回本输入法）重建窗口会跳过重新设置分层样式，
+            // 候选栏窗口 visible=1 但画面空白（详见 OverlayState::layered 注释）。
+            state.layered = false;
+            state.upward = false;
+            state.layout_max_w = 0;
         }
     }
 }

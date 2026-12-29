@@ -25,7 +25,7 @@ use ime_session::{
 };
 use ime_tsf_win::{
     activate_tsf_profile_for_current_user, cand_ui, ensure_appcontainer_dir_acl,
-    invalidate_tsf_active_cache, is_shell_appcontainer_host, is_tsf_com_registered,
+    invalidate_tsf_active_cache, is_our_tip_active_in_tsf, is_shell_appcontainer_host, is_tsf_com_registered,
     registered_tip_dll_path, registered_tip_dll_path_x86, send_tsf_ipc,
     CandTheme, CandidateAppearance, CandidateLayout, CandidateMode, CandidateWindowViewModel, ImePersistentConfig,
     NOVA_COLOR_FIELDS, NOVA_STYLE_FIELDS,
@@ -481,6 +481,23 @@ unsafe fn is_ime_active_for_foreground() -> bool {
     let fg_tid = GetWindowThreadProcessId(fg, &mut pid);
     if pid == std::process::id() {
         return true; // 本输入法自己的设置窗口
+    }
+    // 以 TSF 实时激活的键盘配置为准：DLL 侧停用后按 pid 缓存的 false、
+    // 或按键 IPC 尚未到达时，只看缓存会把刚切回本输入法的窗口误判为「未激活」，
+    // 状态栏与后续同步都会被关掉。这里直接查会话当前激活 profile（自带 120ms 缓存）。
+    if let Some(active_tsf) = is_our_tip_active_in_tsf() {
+        if !active_tsf {
+            LAST_TIP_EVENT_ACTIVE.store(false, Ordering::Relaxed);
+            return false;
+        }
+        LAST_TIP_EVENT_ACTIVE.store(true, Ordering::Relaxed);
+        if let Ok(mut g) = TIP_ACTIVE_BY_PID.lock() {
+            if let Some(map) = g.as_mut() {
+                // 清掉切走时留下的 false 记录，切回后不必等下一次 IPC 才恢复
+                map.remove(&pid);
+            }
+        }
+        return true;
     }
     // 若当前前台线程的键盘布局语言已切换为非中文（如 0x0409 英文键盘），立即隐藏状态栏
     if fg_tid != 0 {
@@ -4633,9 +4650,16 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
             }
 
             match req.op.as_str() {
-                "activate" => {
+                "activate" | "profile_activate" => {
                     resp.eaten = true;
                     need_ui_sync = true;
+                    if req.op == "profile_activate" {
+                        // 从别的输入法切回本输入法（TSF 语言配置激活）：复位切走前
+                        // 可能残留的 Shift 英文直通态，否则切回后首串字母会被当成
+                        // 英文直通（test_key_down eaten=false）而看不到候选栏。
+                        st.shift_tap_armed = false;
+                        st.session.english_passthrough_mode = false;
+                    }
                     // 个人词库热重载：user_dict.json 可能被别的进程改过（体验台 / 另一个
                     // 输入法实例 / 同步写盘）。不重载的话用户刚加的词条永远不出现，只能重启。
                     // `reload_user_dict_if_changed` 先比文件时间+长度，再决定是否真读（约 15ms）；
