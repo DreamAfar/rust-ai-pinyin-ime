@@ -27,7 +27,7 @@ final class CompanionView: UIView {
     }
 
     private enum State {
-        case idle, walking, turning, napping, waking, petted, reacting, chasing, pouncing, acting
+        case idle, walking, turning, napping, waking, petted, reacting, chasing, pouncing, acting, entrance
     }
 
     private enum ReactionKind {
@@ -105,7 +105,7 @@ final class CompanionView: UIView {
     private var pounceLift: CGFloat = 9
     private var nextTreatIsFish = false
 
-    // 每次唤起键盘：先在最左边做伸懒腰醒来，再往右走起来
+    // 每次唤起键盘：先在最左边随机做一个入场动作，再往右走起来
     private var pendingEntranceWake = false
 
     // 组字态：小猫贴着最后一个编码位置后面走，不挡编码
@@ -479,6 +479,8 @@ final class CompanionView: UIView {
     /// 不依赖 UIView.animate，避免和键盘频繁布局打断；到达后切回待机帧。
     private func advanceComposingFollow(dt: CGFloat) {
         guard isComposing, enabled, visible, !isHidden, let tailX = composingTailX else { return }
+        // 正在播放专属动作（比如删除后转晕跌倒）时不抢着切走路，动作结束再追上编码末尾
+        if state == .acting { return }
         let desired = composingDesiredX(tailX: tailX)
         composingTargetX = desired
         let diff = desired - x
@@ -771,21 +773,24 @@ final class CompanionView: UIView {
 
     // MARK: - 自主行为
 
-    /// 每次唤起键盘的入场：先出现在工具栏最左边，伸懒腰醒来，再往右走起来
+    /// 每次唤起键盘的入场：先出现在工具栏最左边，随机做一个专属动作，
+    /// 再往右走起来（伸懒腰醒来 / 开心转圈 / 喵一声 / 洗脸 / 踩奶 / 三连拍）
     private func beginEntranceSequence() {
         cancelReaction()
         let (left, _) = walkLimits()
         x = left + 1
         catContainer.transform = .identity
-        state = .waking
+        state = .entrance
         clearBubble()
         if bounds.width > 0, bounds.height > 0 {
             let centerY = catCenterY()
             catContainer.center = CGPoint(x: x + catSize.width / 2, y: centerY)
             layoutBubble(catHeight: catSize.height, centerY: centerY)
         }
-        play("cat_wake", loops: false) { [weak self] in
-            guard let self, self.state == .waking, self.enabled, self.visible,
+        let entranceSheets = ["cat_wake", "cat_purr", "cat_meow", "cat_wash", "cat_knead", "cat_swat"]
+        let sheet = entranceSheets.randomElement() ?? "cat_wake"
+        play(sheet, loops: false) { [weak self] in
+            guard let self, self.state == .entrance, self.enabled, self.visible,
                   !self.isComposing, !self.isHidden else { return }
             self.state = .idle
             self.walkRightAfterWake()
@@ -1003,6 +1008,12 @@ final class CompanionView: UIView {
     func onDelete() {
         guard enabled, !isHidden, !isComposing else { return }
         react(bubbleText: "!", kind: .startled)
+    }
+
+    /// 删除键左滑删除完 / 上滑清空后触发：原地转圈眼冒金星跌倒再爬起
+    func onStumble() {
+        guard enabled, visible, !isHidden else { return }
+        performIdleAction("cat_stumble")
     }
 
     private func react(bubbleText: String, kind: ReactionKind) {

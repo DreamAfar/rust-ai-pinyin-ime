@@ -241,6 +241,8 @@ final class KeyboardViewController: UIInputViewController {
     private var didRegisterWithCoordinator = false
     /// `viewWillAppear` 到 `viewDidAppear` 异步收尾完成期间置为 true，避免同步到达的 `NSExtensionHostDidBecomeActive` 重复加载设置与引擎
     private var appearSetupPending = false
+    /// 本次删除手势里是否真的通过左滑删除过内容（抬手后据此触发小猫转晕跌倒）
+    private var companionDidSlideDelete = false
     /// 键盘在可见状态下经历过宿主失活（下拉控制中心 / 切后台但未走 viewWillDisappear）：
     /// 只有这种真正从失活切回的场景才需要由 `hostDidBecomeActive` 补做设置与模型恢复，正常呼出末尾迟到的通知不重复执行
     private var resignedWhileVisible = false
@@ -2180,12 +2182,18 @@ extension KeyboardViewController: KeyboardViewDelegate {
         ensureSettingsLoaded()
         if input.slideDelete(steps) {
             feedback.deleteStep()
-            rootView.companionDelete()
+            if steps < 0 {
+                // 左滑删除过程中先不做每步受惊动作，抬手删完统一做「转晕跌倒」
+                companionDidSlideDelete = true
+            } else {
+                rootView.companionDelete()
+            }
         }
     }
 
     func keyboardViewDidBeginDeleteSlide(_ keyboardView: KeyboardView) {
         ensureSettingsLoaded()
+        companionDidSlideDelete = false
         feedback.deleteSlideBegan()
     }
 
@@ -2193,7 +2201,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
         ensureSettingsLoaded()
         if input.clearAll() {
             feedback.deleteBurst()
-            rootView.companionDelete()
+            rootView.companionStumble()
         }
     }
 
@@ -2207,6 +2215,10 @@ extension KeyboardViewController: KeyboardViewDelegate {
 
     func keyboardViewDidEndDeleteSession(_ keyboardView: KeyboardView) {
         input.sealDeleteBurst()
+        if companionDidSlideDelete {
+            companionDidSlideDelete = false
+            rootView.companionStumble()
+        }
     }
 
     func keyboardView(_ keyboardView: KeyboardView, didSelectT9Punctuation symbol: String) {

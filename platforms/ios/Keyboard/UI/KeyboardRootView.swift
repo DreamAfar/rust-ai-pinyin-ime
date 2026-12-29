@@ -148,6 +148,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     func companionKeyTap() { companionIfLoaded?.onKeyTap() }
     func companionCommit() { companionIfLoaded?.onCommit() }
     func companionDelete() { companionIfLoaded?.onDelete() }
+    func companionStumble() { companionIfLoaded?.onStumble() }
 
     /// 同步小猫显隐 / 组字态，并让空闲工具栏里的状态文字与联想词给小猫让位
     private func applyCompanionVisibility() {
