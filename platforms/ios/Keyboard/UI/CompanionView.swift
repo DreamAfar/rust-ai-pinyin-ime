@@ -637,7 +637,7 @@ final class CompanionView: UIView {
             bob.duration = 0.42
             bob.autoreverses = true
             bob.repeatCount = .infinity
-            bob.timingFunction = CAMediaTimingFunction(name: .easeInOut)
+            bob.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             treatFish.layer.add(bob, forKey: "treat.bob")
         } else {
             treatDot.bounds = CGRect(x: 0, y: 0, width: 8, height: 8)
