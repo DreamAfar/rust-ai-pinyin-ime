@@ -60,6 +60,9 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
 
     /// 左上角按钮区右边界（齿轮 + 可能出现的粘贴键），供候选栏小猫透传按钮区触摸。
     var leftControlsMaxX: CGFloat {
+        if compact {
+            return [settingsButton, pasteButton].filter { !$0.isHidden }.map { $0.frame.maxX }.max() ?? 0
+        }
         let leading = horizontalInset + 4
         let width: CGFloat = 42
         if showsSettingsButton {
@@ -68,8 +71,23 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
         return showsPasteButton ? leading + width : 0
     }
 
+    private var allControlButtons: [UIButton] {
+        [settingsButton, pasteButton, clipboardButton, phraseButton, voiceButton, splitButton, dismissButton]
+    }
+
+    /// 小猫覆盖在紧凑工具条上时，把落在任意可见按钮上的触摸透传回工具栏。
+    func controlPointPassThrough(_ point: CGPoint) -> Bool {
+        allControlButtons.contains { !$0.isHidden && $0.frame.contains(point) }
+    }
+
     var horizontalInset: CGFloat = 0 {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
+    }
+
+    /// 横屏分离中心列的紧凑工具条：去掉中间状态文字，把可见图标按键按可用宽度均分排布。
+    /// 中心列通常只有约 200–280pt，原来的左右分组布局会互相重叠。
+    var compact = false {
+        didSet { if compact != oldValue { setNeedsLayout() } }
     }
 
     override init(frame: CGRect) {
@@ -382,6 +400,10 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        if compact {
+            layoutCompact()
+            return
+        }
         let rightWidth: CGFloat = 48
         let splitWidth: CGFloat = 42
         let voiceWidth: CGFloat = 42
@@ -496,6 +518,36 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
             }
             scroll.contentSize = CGSize(width: max(0, x - gap), height: middleRect.height)
         }
+    }
+
+    /// 紧凑布局：仅图标，无状态文字 / 联想词区域；按可见按钮数均分中间列宽度。
+    private func layoutCompact() {
+        let deadZone: CGFloat = isPanelOpen ? 0 : (bounds.height >= 46 ? 6 : 3)
+        let safeButtons: [SafeHitButton] = [settingsButton, pasteButton, clipboardButton,
+                                            phraseButton, voiceButton, splitButton]
+        for button in safeButtons { button.bottomDeadZone = deadZone }
+        let allControls: [UIButton] = [settingsButton, pasteButton, clipboardButton,
+                                       phraseButton, voiceButton, splitButton, dismissButton]
+        let controls = allControls.filter { !$0.isHidden }
+        let available = max(0, bounds.width - 2 * horizontalInset)
+        guard !controls.isEmpty, available > 0 else {
+            for control in allControls { control.frame = .zero }
+            statusLabel.frame = .zero
+            predictionScrollView?.frame = .zero
+            return
+        }
+        let slot = min(42, floor(available / CGFloat(controls.count)))
+        let total = slot * CGFloat(controls.count)
+        var x = horizontalInset + max(0, (available - total) / 2)
+        for control in controls {
+            control.frame = CGRect(x: x, y: 0, width: slot, height: bounds.height)
+            x += slot
+        }
+        for control in allControls where control.isHidden {
+            control.frame = .zero
+        }
+        statusLabel.frame = .zero
+        predictionScrollView?.frame = .zero
     }
 }
 

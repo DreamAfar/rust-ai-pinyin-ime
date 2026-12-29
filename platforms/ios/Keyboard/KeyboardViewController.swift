@@ -365,6 +365,9 @@ final class KeyboardViewController: UIInputViewController {
         rootView.onCreateGrid = { [weak self] grid in
             grid.delegate = self
         }
+        rootView.onCreateCenterCandidates = { [weak self] list in
+            list.delegate = self
+        }
         rootView.onCreateSymbolPanel = { [weak self] panel in
             panel.delegate = self
         }
@@ -798,13 +801,16 @@ final class KeyboardViewController: UIInputViewController {
         let unfoldedNineKey = unfolded && !landscape && nineKey
         // 横屏也支持分离键盘（Nova 行为）：展开内屏跟随 splitUnfoldedKeyboard，直板机横屏跟随 splitLandscapeKeyboard
         let split = !nineKey && settings.splitKeyboardActive(unfolded: unfolded, landscape: landscape)
+        let splitCenterLayout = split && landscape
         rootView.landscape = landscape
         rootView.unfolded = unfolded
+        rootView.splitCenterLayout = splitCenterLayout
         rootView.updateHeight(landscape: landscape, unfolded: unfolded, width: view.bounds.width)
         if !rootView.keyboard.isConfigured
             || rootView.keyboard.config.showsGlobe != needsInputModeSwitchKey
             || rootView.keyboard.config.landscape != landscape
             || rootView.keyboard.config.split != split
+            || rootView.keyboard.config.splitCenterLayout != splitCenterLayout
             || rootView.keyboard.config.nineKey != nineKey
             || rootView.unfoldedNineKey != unfoldedNineKey {
             render()
@@ -1016,6 +1022,7 @@ final class KeyboardViewController: UIInputViewController {
         let nineKey = input.isT9ModeActive
         let unfoldedNineKey = unfolded && !landscape && nineKey
         let split = !nineKey && settings.splitKeyboardActive(unfolded: unfolded, landscape: landscape)
+        let splitCenterLayout = split && landscape
 
         let t9RailMode: T9SideRailView.Mode
         if !nineKey {
@@ -1031,6 +1038,11 @@ final class KeyboardViewController: UIInputViewController {
 
         rootView.unfoldedNineKey = unfoldedNineKey
         rootView.nineKeyRightHanded = settings.nineKeyRightHanded
+        rootView.splitCenterLayout = splitCenterLayout
+        // 横屏分离中心列常驻竖排候选，不再使用全屏展开网格，避免两个候选面同时存在
+        if splitCenterLayout && (rootView.isGridExpanded || input.isGridExpanded) {
+            setGridExpanded(false)
+        }
         // 组合中途由直板展开为双区九宫格时，立即同步清除旧的候选网格展开状态，防止不可见的 isGridExpanded 持续拦截异步 AI 改选
         if unfoldedNineKey && (rootView.isGridExpanded || input.isGridExpanded) {
             setGridExpanded(false)
@@ -1045,6 +1057,7 @@ final class KeyboardViewController: UIInputViewController {
         config.showsGlobe = needsInputModeSwitchKey
         config.landscape = landscape
         config.split = split
+        config.splitCenterLayout = splitCenterLayout
         config.nineKey = nineKey
         config.t9SideRailMode = t9RailMode
         config.isComposing = composing
@@ -1085,7 +1098,39 @@ final class KeyboardViewController: UIInputViewController {
             rootView.strip.showsSentence = !novaStyleEnabled
             let composition = CompositionModel(view: input.view, display: settings.syllableDisplay)
             rootView.strip.show(composition, landscape: landscape, prominent: unfoldedNineKey)
-            if !unfoldedNineKey {
+            if splitCenterLayout {
+                // 横屏分离中心列：左右键区之间竖排展示候选，顶部编码栏继续可点音节改字。
+                // 星语样式在中间列直接列整句候选；点编码进入局部单字候选时同样把局部候选交给中间列，
+                // 不再堆在横向词块行里（窄列放不下词块 + 备选）。
+                let panel = rootView.centerCandidates
+                panel.delegate = self
+                rootView.novaOverlayIfLoaded?.close()
+                rootView.novaVerticalStripIfLoaded?.close()
+                novaShortAlternativesAutoOpened = false
+                if novaStyleEnabled {
+                    if input.view.activeSyllableIndex != nil {
+                        novaStripMode = nil
+                        let focusTexts = input.view.focusSyllableCandidates ?? []
+                        let localTexts = focusTexts.isEmpty ? pager.candidates.map(\.text) : focusTexts
+                        novaLocalCandidateIndices = focusTexts.isEmpty ? Array(pager.candidates.indices) : []
+                        let localCandidates = localTexts.map { text in
+                            IMECandidate(text: text, preedit: "", consumedLen: 0, tag: "", aiBoosted: false)
+                        }
+                        panel.show(localCandidates, hasMore: false, landscape: landscape,
+                                   preferredColumns: 2, compactHeight: true)
+                    } else {
+                        novaStripMode = nil
+                        novaLocalCandidateIndices = []
+                        panel.show(pager.candidates, hasMore: pager.hasMore, landscape: landscape,
+                                   preferredColumns: 2, compactHeight: true)
+                    }
+                } else {
+                    novaStripMode = nil
+                    novaLocalCandidateIndices = []
+                    panel.show(pager.candidates, hasMore: pager.hasMore, landscape: landscape,
+                               preferredColumns: 2, compactHeight: true)
+                }
+            } else if !unfoldedNineKey {
                 if novaStyleEnabled {
                     // 编码行与候选栏共用栅格、滚动联动，只绑一次
                     bindNovaScrollSyncIfNeeded()
@@ -2330,6 +2375,22 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
     }
 
     func candidateGrid(_ grid: CandidateGridView, didSelect index: Int) {
+        // 横屏分离中心列的星语局部单字候选：列表里是 focusSyllableCandidates 或候选表文本，
+        // 与横向星语面板点击局部候选走同一条替换路径，不能直接按整句下标 pickCandidate。
+        if grid === rootView.centerCandidatesIfLoaded,
+           isNovaStyleOnScreen, let syl = input.view.activeSyllableIndex {
+            feedback.keyDown()
+            let focusTexts = input.view.focusSyllableCandidates ?? []
+            if focusTexts.indices.contains(index), let engineIndex = input.pager.engineIndex(at: 0) {
+                input.pickNovaChoice(visibleIndex: engineIndex, start: syl, end: syl + 1,
+                                     from: syl, text: focusTexts[index])
+                render()
+                return
+            }
+            guard novaLocalCandidateIndices.indices.contains(index) else { return }
+            input.selectCandidate(at: novaLocalCandidateIndices[index])
+            return
+        }
         pickCandidate(at: index)
     }
 

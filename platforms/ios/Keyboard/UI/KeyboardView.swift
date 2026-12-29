@@ -63,6 +63,8 @@ final class KeyboardView: UIView {
         var showsGlobe = false
         var landscape = false
         var split = false
+        /// 横屏分离键区 + 中间控制列模式：左右键区让出中间列给工具栏 / 编码栏 / 竖排候选
+        var splitCenterLayout = false
         var nineKey = false
         var t9SideRailMode: T9SideRailView.Mode = .empty
         var isComposing = false
@@ -218,6 +220,7 @@ final class KeyboardView: UIView {
             || newConfig.nineKey != config.nineKey
             || newConfig.letterSwipeMap != config.letterSwipeMap
             || (newConfig.page != .letters && newConfig.chineseMode != config.chineseMode)
+        let splitCenterLayoutChanged = forceBuild || newConfig.splitCenterLayout != config.splitCenterLayout
         let nineKeyComposingChanged = !structuralRowsChanged
             && newConfig.nineKey
             && newConfig.isComposing != config.isComposing
@@ -287,6 +290,7 @@ final class KeyboardView: UIView {
                 setNeedsLayout()
             }
         }
+        if splitCenterLayoutChanged { setNeedsLayout() }
         if newConfig.nineKey {
             let rail = t9SideRail
             rail.isHidden = false
@@ -350,6 +354,15 @@ final class KeyboardView: UIView {
             metrics.leftSafeInset = max(horizontalInset, leftSafeInset)
             metrics.rightSafeInset = max(horizontalInset, rightSafeInset)
             metrics.rowGap = max(4, (bounds.height / CGFloat(rowCount) * 0.19).rounded())
+            if config.splitCenterLayout {
+                metrics.centerColumnWidth = KeyboardGeometry.splitCenterColumnWidth(
+                    totalWidth: bounds.width,
+                    leftSafeInset: metrics.leftSafeInset,
+                    rightSafeInset: metrics.rightSafeInset,
+                    metrics: metrics)
+                // 中间列整块交给候选 / 工具栏，键区的容错触摸不要伸进中心列抢触摸
+                metrics.innerTouchSlop = 0
+            }
             let result = KeyboardGeometry.layoutSplit(rows: splitRows, in: bounds, metrics: metrics)
             leftBankPlate.isHidden = false
             rightBankPlate.isHidden = false

@@ -43,6 +43,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     /// 星语词块 / 备选是否显示模型概率（置信度百分比）
     private(set) var showCandidateProbability = true
     private(set) var gridIfLoaded: CandidateGridView?
+    /// 横屏分离中心列模式下的竖排候选列表（常驻在左右键区中间，不覆盖按键区）
+    private(set) var centerCandidatesIfLoaded: CandidateGridView?
     private(set) var symbolPanelIfLoaded: SymbolPanelView?
     private(set) var settingsPanelIfLoaded: QuickSettingsPanelView?
     private(set) var voicePanelIfLoaded: VoiceInputPanelView?
@@ -62,6 +64,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     var onCreateStrip: ((CompositionStripView) -> Void)?
     var onCreateBar: ((CandidateBarView) -> Void)?
     var onCreateGrid: ((CandidateGridView) -> Void)?
+    var onCreateCenterCandidates: ((CandidateGridView) -> Void)?
     var onCreateSymbolPanel: ((SymbolPanelView) -> Void)?
     var onCreateSettingsPanel: ((QuickSettingsPanelView) -> Void)?
     var onCreateVoicePanel: ((VoiceInputPanelView) -> Void)?
@@ -178,7 +181,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     /// 语音态与展开九宫格让它退场；扇形菜单弹出时保留小猫（好奇歪头反馈）
     private var companionShouldBeVisible: Bool {
         if showsSyncConfig || isLetterSwipeConfigMode { return false }
-        let showGrid = isComposing && isGridExpanded && !unfoldedNineKey
+        let showGrid = isComposing && isGridExpanded && !unfoldedNineKey && !splitCenterLayout
         let showVoice = isVoiceActive && !isComposing
         let showSettings = !isComposing && isSettingsExpanded && !showVoice
         let showSymbols = isSymbolPanelVisible && !showSettings && !showGrid && !showVoice
@@ -241,6 +244,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         stripIfLoaded?.setFontSize(newEncoding)
         barIfLoaded?.setFontSize(newCandidate)
         gridIfLoaded?.setFontSize(newCandidate)
+        centerCandidatesIfLoaded?.setFontSize(newCandidate)
         t9CandidatePanelIfLoaded?.setFontSize(newCandidate)
         novaBarIfLoaded?.setFontScale(scale)
         novaOverlayIfLoaded?.setFontScale(scale)
@@ -280,6 +284,19 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         gridIfLoaded = created
         insertSubview(created, belowSubview: preview)
         onCreateGrid?(created)
+        setNeedsLayout()
+        return created
+    }
+
+    var centerCandidates: CandidateGridView {
+        if let existing = centerCandidatesIfLoaded { return existing }
+        let created = CandidateGridView()
+        // 中心列直接浮在键盘背景上，不再叠一层不透明键盘底色；只用分隔线划分候选行
+        created.backgroundColor = .clear
+        created.setFontSize(candidateFontSize)
+        centerCandidatesIfLoaded = created
+        insertSubview(created, belowSubview: preview)
+        onCreateCenterCandidates?(created)
         setNeedsLayout()
         return created
     }
@@ -508,6 +525,16 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         didSet { if landscape != oldValue { setNeedsLayout() } }
     }
 
+    /// 横屏分离键盘的三栏模式：左右键区占满键盘高度，工具栏 / 编码栏 / 竖排候选放进中间列。
+    /// 仅横屏且启用分离键盘时为 true；展开内屏竖屏分离保持原来的顶部横条布局。
+    var splitCenterLayout = false {
+        didSet {
+            guard splitCenterLayout != oldValue else { return }
+            updateVisibility()
+            setNeedsLayout()
+        }
+    }
+
     var unfolded = false {
         didSet { if unfolded != oldValue { setNeedsLayout() } }
     }
@@ -679,9 +706,11 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         // 编辑栏长在工具栏上方：顶部条整体下移让位，按键区高度不变（键盘高度已跟着长高）
         let syncHeight = showsSyncConfig ? SyncConfigView.height(landscape: landscape) : 0
         let editorHeight = activeEditorHeight
-        let top = syncHeight > 0 ? syncHeight : editorHeight + currentTopHeight
         let stripHeight = currentStripHeight
         let width = bounds.width
+        // 横屏分离三栏模式：左右键区占满键盘高度，工具栏 / 编码栏 / 竖排候选放进中间列。
+        // 同步页、字母滑动设置页仍用原有全宽布局，避免这些特殊面板被挤进窄列。
+        let splitCenterActive = splitCenterLayout && !unfoldedNineKey && syncHeight == 0 && !isLetterSwipeConfigMode
 
         if syncHeight > 0 {
             phraseEditorIfLoaded?.frame = .zero
@@ -695,51 +724,93 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             userWordEditorIfLoaded?.frame = .zero
         }
 
-        if syncHeight > 0 {
-            toolbar.frame = .zero
-        } else {
-            toolbar.frame = CGRect(x: 0, y: editorHeight, width: width, height: currentTopHeight)
-        }
-        if unfoldedNineKey {
-            // 展开态双区九宫格下左侧常驻多行候选网格，顶栏专注展示宽敞的拼音音节条 + 实时整句预览
-            stripIfLoaded?.frame = CGRect(x: 0, y: editorHeight, width: width, height: top - editorHeight)
+        let keysFrame: CGRect
+        if splitCenterActive {
+            let contentFrame = CGRect(x: 0, y: editorHeight, width: width,
+                                      height: max(0, bounds.height - editorHeight))
+            keysFrame = contentFrame
+            keyboard.frame = contentFrame
+            var metrics = KeyboardGeometry.SplitMetrics()
+            metrics.leftSafeInset = max(barInset, safeAreaInsets.left)
+            metrics.rightSafeInset = max(barInset, safeAreaInsets.right)
+            metrics.centerColumnWidth = KeyboardGeometry.splitCenterColumnWidth(
+                totalWidth: width,
+                leftSafeInset: metrics.leftSafeInset,
+                rightSafeInset: metrics.rightSafeInset,
+                metrics: metrics)
+            let columns = KeyboardGeometry.splitColumns(in: contentFrame, metrics: metrics)
+            let center = columns.center
+            // 中间列顶条同时承载空闲工具栏与组字态编码栏，frame 与 CompanionView 保持一致。
+            toolbar.compact = true
+            toolbar.horizontalInset = 0
+            toolbar.frame = CGRect(x: center.minX, y: editorHeight, width: center.width, height: currentTopHeight)
+            stripIfLoaded?.frame = CGRect(x: center.minX, y: editorHeight + 1,
+                                          width: center.width, height: stripHeight)
+            stripIfLoaded?.horizontalInset = 0
+            let candidateY = editorHeight + stripHeight + 1
+            let candidateFrame = CGRect(x: center.minX, y: candidateY, width: center.width,
+                                        height: max(0, bounds.height - candidateY))
+            centerCandidatesIfLoaded?.frame = candidateFrame
+            centerCandidatesIfLoaded?.horizontalInset = 0
             barIfLoaded?.frame = .zero
-        } else {
-            stripIfLoaded?.frame = CGRect(x: 0, y: editorHeight + 1, width: width, height: stripHeight)
-            barIfLoaded?.frame = CGRect(x: 0, y: editorHeight + stripHeight + 1, width: width,
-                                        height: max(0, top - editorHeight - stripHeight - 1))
-            // 星语词块行与经典候选栏同框同高；备选浮层盖住音节行 + 候选行，但不改变键盘高度
-            let candidateFrame = CGRect(x: 0, y: editorHeight + stripHeight + 1, width: width,
-                                        height: max(0, top - editorHeight - stripHeight - 1))
-            novaBarIfLoaded?.frame = candidateFrame
-            novaOverlayIfLoaded?.frame = CGRect(x: 0, y: editorHeight, width: width,
-                                                height: max(0, top - editorHeight))
-            novaOverlayIfLoaded?.rowHeight = candidateFrame.height
-            // 竖条备选栏从候选行下缘向下覆盖整个按键区（词块行仍可点，用于再次点同块收起）
-            novaVerticalStripIfLoaded?.landscape = landscape
-            novaVerticalStripIfLoaded?.frame = CGRect(x: 0, y: candidateFrame.maxY, width: width,
-                                                      height: max(0, bounds.height - candidateFrame.maxY))
-        }
-        let keysFrame = CGRect(x: 0, y: top, width: width, height: max(0, bounds.height - top))
-        // 扇形菜单的外半径 = 按键区高度 + 顶部工具栏高度，扇面扫到键盘顶边（含候选栏）。
-        // 用不含编辑栏的 topHeight：编辑常用语时不会有扇形菜单，且编辑栏会额外长高键盘。
-        keyboard.overlayTopInset = currentTopHeight
-        if unfoldedNineKey {
-            let splitFrames = KeyboardGeometry.layoutUnfoldedNineKey(
-                in: keysFrame,
-                rightHanded: nineKeyRightHanded,
-                leftSafeInset: safeAreaInsets.left,
-                rightSafeInset: safeAreaInsets.right
-            )
-            t9CandidatePanelIfLoaded?.frame = splitFrames.candidatePanelFrame
-            keyboard.frame = splitFrames.keypadFrame
-        } else {
+            novaBarIfLoaded?.frame = .zero
+            novaOverlayIfLoaded?.frame = .zero
+            novaVerticalStripIfLoaded?.frame = .zero
             t9CandidatePanelIfLoaded?.frame = .zero
-            keyboard.frame = keysFrame
+            // 键区已经从键盘顶边开始铺满，扇形菜单不再需要向上偏移到顶部条。
+            keyboard.overlayTopInset = 0
+        } else {
+            toolbar.compact = false
+            let top = syncHeight > 0 ? syncHeight : editorHeight + currentTopHeight
+            if syncHeight > 0 {
+                toolbar.frame = .zero
+            } else {
+                toolbar.frame = CGRect(x: 0, y: editorHeight, width: width, height: currentTopHeight)
+            }
+            if unfoldedNineKey {
+                // 展开态双区九宫格下左侧常驻多行候选网格，顶栏专注展示宽敞的拼音音节条 + 实时整句预览
+                stripIfLoaded?.frame = CGRect(x: 0, y: editorHeight, width: width, height: top - editorHeight)
+                barIfLoaded?.frame = .zero
+            } else {
+                stripIfLoaded?.frame = CGRect(x: 0, y: editorHeight + 1, width: width, height: stripHeight)
+                barIfLoaded?.frame = CGRect(x: 0, y: editorHeight + stripHeight + 1, width: width,
+                                            height: max(0, top - editorHeight - stripHeight - 1))
+                // 星语词块行与经典候选栏同框同高；备选浮层盖住音节行 + 候选行，但不改变键盘高度
+                let candidateFrame = CGRect(x: 0, y: editorHeight + stripHeight + 1, width: width,
+                                            height: max(0, top - editorHeight - stripHeight - 1))
+                novaBarIfLoaded?.frame = candidateFrame
+                novaOverlayIfLoaded?.frame = CGRect(x: 0, y: editorHeight, width: width,
+                                                    height: max(0, top - editorHeight))
+                novaOverlayIfLoaded?.rowHeight = candidateFrame.height
+                // 竖条备选栏从候选行下缘向下覆盖整个按键区（词块行仍可点，用于再次点同块收起）
+                novaVerticalStripIfLoaded?.landscape = landscape
+                novaVerticalStripIfLoaded?.frame = CGRect(x: 0, y: candidateFrame.maxY, width: width,
+                                                          height: max(0, bounds.height - candidateFrame.maxY))
+            }
+            keysFrame = CGRect(x: 0, y: top, width: width, height: max(0, bounds.height - top))
+            // 扇形菜单的外半径 = 按键区高度 + 顶部工具栏高度，扇面扫到键盘顶边（含候选栏）。
+            // 用不含编辑栏的 topHeight：编辑常用语时不会有扇形菜单，且编辑栏会额外长高键盘。
+            keyboard.overlayTopInset = currentTopHeight
+            if unfoldedNineKey {
+                let splitFrames = KeyboardGeometry.layoutUnfoldedNineKey(
+                    in: keysFrame,
+                    rightHanded: nineKeyRightHanded,
+                    leftSafeInset: safeAreaInsets.left,
+                    rightSafeInset: safeAreaInsets.right
+                )
+                t9CandidatePanelIfLoaded?.frame = splitFrames.candidatePanelFrame
+                keyboard.frame = splitFrames.keypadFrame
+            } else {
+                t9CandidatePanelIfLoaded?.frame = .zero
+                keyboard.frame = keysFrame
+            }
         }
         gridIfLoaded?.frame = keysFrame
-        symbolPanelIfLoaded?.frame = isComposing ? keysFrame : bounds
-        settingsPanelIfLoaded?.frame = keysFrame
+        symbolPanelIfLoaded?.frame = splitCenterActive ? keysFrame : (isComposing ? keysFrame : bounds)
+        // 设置面板复用顶部紧凑工具栏里的返回/关闭按钮做标题栏，所以要从顶条下方开始，不能盖住工具栏
+        settingsPanelIfLoaded?.frame = splitCenterActive
+            ? CGRect(x: 0, y: currentTopHeight, width: width, height: max(0, bounds.height - currentTopHeight))
+            : keysFrame
         // 剪贴板 / 常用语 / 词条管理页隐藏工具栏后占满整个键盘高度，内容区顶到键盘顶边
         let fullPanelFrame = CGRect(x: 0, y: 0, width: width, height: bounds.height)
         clipboardPanelIfLoaded?.frame = fullPanelFrame
@@ -749,27 +820,21 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         voicePanelIfLoaded?.frame = bounds
         letterSwipeConfigIfLoaded?.frame = bounds
         syncConfigIfLoaded?.frame = CGRect(x: 0, y: 0, width: width, height: syncHeight)
-        toolbar.horizontalInset = barInset
-        if let companion = companionIfLoaded {
-            if companion.frame != toolbar.frame {
-                companion.frame = toolbar.frame
-            }
-            companion.horizontalInset = barInset
-            companion.setStripHeight(stripHeight)
-            // 组字时懒加载出来的音节条 / 候选栏会排在 preview 下方、小猫上方；布局时只在层级
-            // 不对的情况下把小猫重新插回 preview 前，保证编码栏里的小猫不被后创建的视图盖住
-            ensureCompanionOnTop(companion)
+        if splitCenterActive {
+            barIfLoaded?.horizontalInset = 0
+            novaBarIfLoaded?.horizontalInset = 0
+            novaOverlayIfLoaded?.horizontalInset = 0
+            novaVerticalStripIfLoaded?.horizontalInset = 0
+            gridIfLoaded?.horizontalInset = 0
+        } else {
+            toolbar.horizontalInset = barInset
+            stripIfLoaded?.horizontalInset = barInset
+            barIfLoaded?.horizontalInset = barInset
+            novaBarIfLoaded?.horizontalInset = barInset
+            novaOverlayIfLoaded?.horizontalInset = barInset
+            novaVerticalStripIfLoaded?.horizontalInset = barInset
+            gridIfLoaded?.horizontalInset = barInset
         }
-        stripIfLoaded?.horizontalInset = barInset
-        if let strip = stripIfLoaded {
-            let reserve = (companionEnabled && isComposing && companionShouldBeVisible) ? companionComposingReserve : 0
-            if strip.trailingReserve != reserve { strip.trailingReserve = reserve }
-        }
-        barIfLoaded?.horizontalInset = barInset
-        novaBarIfLoaded?.horizontalInset = barInset
-        novaOverlayIfLoaded?.horizontalInset = barInset
-        novaVerticalStripIfLoaded?.horizontalInset = barInset
-        gridIfLoaded?.horizontalInset = barInset
         symbolPanelIfLoaded?.horizontalInset = barInset
         settingsPanelIfLoaded?.horizontalInset = barInset
         clipboardPanelIfLoaded?.horizontalInset = barInset
@@ -778,6 +843,22 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         userWordEditorIfLoaded?.horizontalInset = barInset
         voicePanelIfLoaded?.horizontalInset = barInset
         syncConfigIfLoaded?.horizontalInset = barInset
+        // 剪贴板 / 常用语 / 词条管理页隐藏工具栏后占满整个键盘高度，内容区顶到键盘顶边
+        toolbar.horizontalInset = splitCenterActive ? 0 : barInset
+        if let companion = companionIfLoaded {
+            if companion.frame != toolbar.frame {
+                companion.frame = toolbar.frame
+            }
+            companion.horizontalInset = splitCenterActive ? 0 : barInset
+            companion.setStripHeight(stripHeight)
+            // 组字时懒加载出来的音节条 / 候选栏会排在 preview 下方、小猫上方；布局时只在层级
+            // 不对的情况下把小猫重新插回 preview 前，保证编码栏里的小猫不被后创建的视图盖住
+            ensureCompanionOnTop(companion)
+        }
+        if let strip = stripIfLoaded {
+            let reserve = (companionEnabled && isComposing && companionShouldBeVisible) ? companionComposingReserve : 0
+            if strip.trailingReserve != reserve { strip.trailingReserve = reserve }
+        }
         if unfoldedNineKey {
             keyboard.horizontalInset = 0
             keyboard.leftSafeInset = 0
@@ -839,6 +920,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             toolbar.isHidden = true
             stripIfLoaded?.isHidden = true
             barIfLoaded?.isHidden = true
+            centerCandidatesIfLoaded?.isHidden = true
             novaBarIfLoaded?.isHidden = true
             novaOverlayIfLoaded?.close()
             novaVerticalStripIfLoaded?.close()
@@ -867,6 +949,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             toolbar.isHidden = true
             stripIfLoaded?.isHidden = true
             barIfLoaded?.isHidden = true
+            centerCandidatesIfLoaded?.isHidden = true
             novaBarIfLoaded?.isHidden = true
             novaOverlayIfLoaded?.close()
             novaVerticalStripIfLoaded?.close()
@@ -886,7 +969,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         }
         letterSwipeConfigIfLoaded?.isHidden = true
 
-        let showGrid = isComposing && isGridExpanded && !unfoldedNineKey
+        let showGrid = isComposing && isGridExpanded && !unfoldedNineKey && !splitCenterLayout
         let showVoice = isVoiceActive && !isComposing
         let showSettings = !isComposing && isSettingsExpanded && !showVoice
         let showSymbols = isSymbolPanelVisible && !showSettings && !showGrid && !showVoice
@@ -905,16 +988,22 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         toolbar.isHidden = isComposing || showSymbols || showClipboard || showPhrase || showUserWords
         if isComposing {
             _ = strip
-            if !unfoldedNineKey {
+            if splitCenterLayout {
+                // 横屏分离中心列：候选在中间列竖排显示，按需加载中心候选列表
+                _ = centerCandidates
+            } else if !unfoldedNineKey {
                 // 组字态按当前候选样式只加载用到的那条候选视图，另一条根本不建
                 _ = novaStyleActive ? novaBar : bar
             }
         }
         stripIfLoaded?.isHidden = !isComposing
-        // 经典候选栏与星语词块行同框互斥；显隐只在这里定，setCandidateStyle 不再插手
-        barIfLoaded?.isHidden = !isComposing || unfoldedNineKey || novaStyleActive
-        novaBarIfLoaded?.isHidden = !isComposing || unfoldedNineKey || !novaStyleActive
-        if !isComposing || !novaStyleActive {
+        // 经典候选栏与星语词块行同框互斥；中心列模式下两者都让位给 centerCandidates
+        barIfLoaded?.isHidden = !isComposing || unfoldedNineKey || novaStyleActive || splitCenterLayout
+        novaBarIfLoaded?.isHidden = !isComposing || unfoldedNineKey || !novaStyleActive || splitCenterLayout
+        centerCandidatesIfLoaded?.isHidden = !isComposing || !splitCenterLayout
+            || showGrid || showSymbols || showSettings || showVoice
+            || showClipboard || showPhrase || showUserWords || showEditor || showUserWordEditor
+        if !isComposing || !novaStyleActive || splitCenterLayout {
             novaOverlayIfLoaded?.close()
             novaVerticalStripIfLoaded?.close()
         }
@@ -972,6 +1061,10 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         if let existing = gridIfLoaded, existing.isHidden {
             existing.removeFromSuperview()
             gridIfLoaded = nil
+        }
+        if let existing = centerCandidatesIfLoaded, existing.isHidden {
+            existing.removeFromSuperview()
+            centerCandidatesIfLoaded = nil
         }
         if let existing = t9CandidatePanelIfLoaded, existing.isHidden {
             existing.removeFromSuperview()

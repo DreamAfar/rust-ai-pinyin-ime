@@ -365,6 +365,68 @@ final class KeyboardLayoutTests: XCTestCase {
         }
     }
 
+    func testSplitCenterColumnAllocatesMiddleColumnForToolbarAndCandidates() {
+        // 横屏分离三栏：中间列放工具栏与竖排候选，两侧 bank 平分剩余宽度并保持字母键可点。
+        let cases: [(width: CGFloat, leftSafe: CGFloat, rightSafe: CGFloat, minLetterKeyWidth: CGFloat)] = [
+            (667, 0, 0, 36),
+            (852, 59, 59, 38),
+            (956, 59, 59, 43),
+            (951, 0, 0, 50),
+        ]
+        for item in cases {
+            let centerWidth = KeyboardGeometry.splitCenterColumnWidth(
+                totalWidth: item.width, leftSafeInset: item.leftSafe, rightSafeInset: item.rightSafe)
+            XCTAssertGreaterThan(centerWidth, 170, "\(item.width)pt 下中间列至少应能放下竖排候选")
+            XCTAssertLessThanOrEqual(centerWidth, 320.5)
+
+            var metrics = KeyboardGeometry.SplitMetrics()
+            metrics.leftSafeInset = item.leftSafe
+            metrics.rightSafeInset = item.rightSafe
+            metrics.centerColumnWidth = centerWidth
+            metrics.innerTouchSlop = 0
+            let bounds = CGRect(x: 0, y: 0, width: item.width, height: 200)
+            let rows = KeyboardLayout.splitRows(for: .letters, chineseMode: true, showsGlobe: true)
+            let result = KeyboardGeometry.layoutSplit(rows: rows, in: bounds, metrics: metrics)
+            let valley = result.rightBankFrame.minX - result.leftBankFrame.maxX
+
+            XCTAssertGreaterThanOrEqual(valley, centerWidth - 1, "\(item.width)pt 中缝应容纳中间列")
+            XCTAssertEqual(result.centerFrame.minX, result.leftBankFrame.maxX, accuracy: 0.01)
+            XCTAssertEqual(result.centerFrame.maxX, result.rightBankFrame.minX, accuracy: 0.01)
+            XCTAssertEqual(result.centerFrame.height, bounds.height, accuracy: 0.01)
+            // 两侧半区不能越过中间列
+            XCTAssertLessThanOrEqual(result.leftBankFrame.maxX, result.centerFrame.minX + 0.01)
+            XCTAssertGreaterThanOrEqual(result.rightBankFrame.minX, result.centerFrame.maxX - 0.01)
+
+            // 第一行 5 个字母键宽度：小屏也不能窄到不可用
+            let firstRowLeft = Array(result.frames.filter { $0.row == 0 }.prefix(rows[0].left.count))
+            XCTAssertEqual(firstRowLeft.count, rows[0].left.count)
+            for f in firstRowLeft {
+                XCTAssertGreaterThanOrEqual(f.frame.width, item.minLetterKeyWidth,
+                                            "\(item.width)pt 下字母键宽 \(f.frame.width) 过窄")
+            }
+            // 键区触摸框不侵入中间控制列（innerTouchSlop = 0）
+            let centerHit = result.centerFrame.insetBy(dx: 0.5, dy: 0)
+            for f in result.frames {
+                XCTAssertFalse(f.touchFrame.intersects(centerHit),
+                               "第 \(f.row) 行第 \(f.index) 键的触摸区域不应伸入中间控制列")
+            }
+        }
+    }
+
+    func testSplitCenterColumnWidthKeepsSmallScreensUsable() {
+        // 小屏 667pt 不能为了中间列把两侧压到 38pt 以下太多；目标宽度要受最大可让出宽度约束。
+        let small = KeyboardGeometry.splitCenterColumnWidth(totalWidth: 667, leftSafeInset: 0, rightSafeInset: 0)
+        let regular = KeyboardGeometry.splitCenterColumnWidth(totalWidth: 852, leftSafeInset: 59, rightSafeInset: 59)
+        let large = KeyboardGeometry.splitCenterColumnWidth(totalWidth: 956, leftSafeInset: 59, rightSafeInset: 59)
+        XCTAssertGreaterThan(regular, small)
+        XCTAssertGreaterThan(large, regular)
+        // 默认 metrics.centerColumnWidth = 0 仍走旧中缝算法，不改变折叠竖屏分离布局
+        let bounds = CGRect(x: 0, y: 0, width: 669, height: 208)
+        let rows = KeyboardLayout.splitRows(for: .letters, chineseMode: true, showsGlobe: false)
+        let legacy = KeyboardGeometry.layoutSplit(rows: rows, in: bounds, metrics: .init())
+        XCTAssertGreaterThanOrEqual(legacy.centerFrame.width, 72)
+    }
+
     func testSplitTouchTrackerIgnoresCenterValleyAndSupportsDualSpacebars() {
         let bounds = CGRect(x: 0, y: 0, width: 951, height: 208)
         let rows = KeyboardLayout.splitRows(for: .letters, chineseMode: true, showsGlobe: false)
@@ -1038,6 +1100,31 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(
             scroll.frame.minX, paste.frame.maxX,
             "联想条不能压在粘贴键上：paste=\(paste.frame) scroll=\(scroll.frame)")
+    }
+
+    func testIdleToolbarCompactFitsAllVisibleControlsInCenterColumn() {
+        let width: CGFloat = 230
+        let toolbar = IdleToolbarView(frame: CGRect(x: 0, y: 0, width: width, height: 40))
+        toolbar.compact = true
+        toolbar.setPasteControl(visible: true)
+        toolbar.setClipboardControl(visible: true, active: false)
+        toolbar.setPhraseControl(visible: true, active: false)
+        toolbar.setVoiceControl(visible: true, active: false)
+        toolbar.setSplitControl(visible: true, isSplit: true)
+        toolbar.layoutIfNeeded()
+
+        let buttons = toolbar.subviews.compactMap { $0 as? UIButton }.filter { !$0.isHidden }
+        XCTAssertGreaterThanOrEqual(buttons.count, 6)
+        let sorted = buttons.sorted { $0.frame.minX < $1.frame.minX }
+        for button in sorted {
+            XCTAssertGreaterThanOrEqual(button.frame.minX, -0.01)
+            XCTAssertLessThanOrEqual(button.frame.maxX, width + 0.01)
+            XCTAssertGreaterThanOrEqual(button.frame.width, 28)
+        }
+        for (a, b) in zip(sorted, sorted.dropFirst()) {
+            XCTAssertLessThanOrEqual(a.frame.maxX, b.frame.minX + 0.01,
+                                     "紧凑工具栏按钮不应重叠：\(a.frame) / \(b.frame)")
+        }
     }
 
     /// 删除键下滑必须一路报到撤销入口，且一次手势只撤销一次；右滑途中下沉不能被误判成撤销。

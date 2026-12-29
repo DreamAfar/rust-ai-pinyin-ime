@@ -949,6 +949,8 @@ final class CompanionView: UIView {
         // 空闲态小猫会走到最左边，与工具栏左上角按钮重叠；按钮区内的触摸交还工具栏，
         // 保证齿轮 / 粘贴键始终可点，其余位置仍按猫身判定。
         if !isComposing, point.x <= (toolbar?.leftControlsMaxX ?? 0) { return nil }
+        // 横屏分离中心列的紧凑工具栏按钮会铺满窄列，猫身下的任意图标按钮都优先把触摸还给工具栏
+        if !isComposing, toolbar?.controlPointPassThrough(point) == true { return nil }
         // 雪碧图四周有透明边距，按可见猫身（而不是整张 104×104 画布）判定触摸；
         // UIView.animate 走动时 model center 已指向终点，必须用 presentation 层当前中心，
         // 否则猫还在半路、点击热区已经跳到终点，会抢走终点空白处的逗猫点击。

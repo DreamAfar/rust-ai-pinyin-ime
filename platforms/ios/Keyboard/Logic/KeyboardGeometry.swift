@@ -49,6 +49,9 @@ enum KeyboardGeometry {
         var maxBankWidth: CGFloat = 336
         /// 左右半区之间的最小空白中缝宽度（避开折叠中轴折痕）
         var minCenterGap: CGFloat = 72
+        /// 横屏分离键盘中间控制列的宽度（工具栏 / 编码栏 / 候选列表）。
+        /// 0 表示使用原来的中缝计算（展开内屏竖屏分离等场景保持旧布局不变）。
+        var centerColumnWidth: CGFloat = 0
         /// 内侧边缘键向中缝延伸的容错触摸宽度
         var innerTouchSlop: CGFloat = 14
         /// 非对称左右安全区（iPhone Duo 铰链与屏下角落镜头可能导致左右安全区不对称）
@@ -66,6 +69,8 @@ enum KeyboardGeometry {
     struct SplitLayoutResult: Equatable {
         let leftBankFrame: CGRect
         let rightBankFrame: CGRect
+        /// 左右半区之间的整块空白区域（横屏分离中心列模式下放工具栏与候选）
+        let centerFrame: CGRect
         let frames: [KeyFrame]
     }
 
@@ -359,24 +364,61 @@ enum KeyboardGeometry {
         return result
     }
 
-    /// 折叠屏展开态两侧分离排布：左半区贴紧左侧安全区、右半区贴紧右侧安全区，中间留出中缝供拇指舒展。
-    static func layoutSplit(rows: [SplitRowSpec], in bounds: CGRect, metrics: SplitMetrics) -> SplitLayoutResult {
-        guard !rows.isEmpty, bounds.width > 0, bounds.height > 0 else {
-            return SplitLayoutResult(leftBankFrame: .zero, rightBankFrame: .zero, frames: [])
-        }
+    /// 横屏分离键盘中间控制列的建议宽度：约占可用宽度 32%，并保证两侧每个字母键不小于约 38pt。
+    /// 667pt 小屏横屏约 199pt，852pt 约 230pt，956pt 约 261pt，展开内屏横屏约 299pt。
+    static func splitCenterColumnWidth(totalWidth: CGFloat,
+                                       leftSafeInset: CGFloat = 0,
+                                       rightSafeInset: CGFloat = 0,
+                                       metrics: SplitMetrics = .init()) -> CGFloat {
+        guard totalWidth > 0 else { return 0 }
+        let usable = totalWidth - max(0, leftSafeInset) - max(0, rightSafeInset) - 2 * metrics.outerInset
+        guard usable > 0 else { return 0 }
+        // 半区底板左右 padding + 4 条键缝 + 5 列字母键的最小可视宽度。
+        let minLetterKeyWidth: CGFloat = 38
+        let minBankWidth = 5 * minLetterKeyWidth + 2 * metrics.bankPadding + 4 * metrics.gap
+        let maxCenterForKey = max(0, usable - 2 * minBankWidth)
+        let preferred = (usable * 0.32).rounded()
+        let clamped = min(max(preferred, 176), 320)
+        return max(0, min(clamped, maxCenterForKey))
+    }
+
+    /// 计算分离键盘的左右半区与中间列框。`centerColumnWidth > 0` 时优先保证中间列宽度，
+    /// 剩余宽度平分给左右半区；否则沿用原来的中缝算法（折叠屏竖屏分离等）。
+    static func splitColumns(in bounds: CGRect,
+                             metrics: SplitMetrics) -> (left: CGRect, right: CGRect, center: CGRect) {
+        guard bounds.width > 0, bounds.height > 0 else { return (.zero, .zero, .zero) }
         let leftOriginX = bounds.minX + metrics.leftSafeInset + metrics.outerInset
         let rightMaxX = bounds.maxX - metrics.rightSafeInset - metrics.outerInset
         let usableWidth = max(1, rightMaxX - leftOriginX)
-        let minValley = min(usableWidth * 0.45, max(metrics.minCenterGap, (usableWidth * 0.12).rounded()))
-        let bankWidth = max(60, min(metrics.maxBankWidth, floor((usableWidth - minValley) / 2)))
-
+        let requestedCenter = max(0, metrics.centerColumnWidth)
+        let bankWidth: CGFloat
+        if requestedCenter > 0 {
+            // 中间列宽是目标值，两侧 bank 平分剩余空间；同时仍受 maxBankWidth 限制，避免大屏上键太宽。
+            bankWidth = max(60, min(metrics.maxBankWidth, floor((usableWidth - requestedCenter) / 2)))
+        } else {
+            let minValley = min(usableWidth * 0.45, max(metrics.minCenterGap, (usableWidth * 0.12).rounded()))
+            bankWidth = max(60, min(metrics.maxBankWidth, floor((usableWidth - minValley) / 2)))
+        }
         let plateTop = bounds.minY + 2
         let plateHeight = max(0, bounds.height - 4)
         let leftBank = CGRect(x: leftOriginX, y: plateTop, width: bankWidth, height: plateHeight)
         let rightBank = CGRect(x: max(leftBank.maxX, rightMaxX - bankWidth), y: plateTop, width: bankWidth, height: plateHeight)
+        let center = CGRect(x: leftBank.maxX, y: bounds.minY,
+                            width: max(0, rightBank.minX - leftBank.maxX), height: bounds.height)
+        return (leftBank, rightBank, center)
+    }
+
+    /// 折叠屏展开态两侧分离排布：左半区贴紧左侧安全区、右半区贴紧右侧安全区，中间留出中缝供拇指舒展。
+    static func layoutSplit(rows: [SplitRowSpec], in bounds: CGRect, metrics: SplitMetrics) -> SplitLayoutResult {
+        guard !rows.isEmpty, bounds.width > 0, bounds.height > 0 else {
+            return SplitLayoutResult(leftBankFrame: .zero, rightBankFrame: .zero, centerFrame: .zero, frames: [])
+        }
+        let columns = splitColumns(in: bounds, metrics: metrics)
+        let leftBank = columns.left
+        let rightBank = columns.right
         let valleyMidX = (leftBank.maxX + rightBank.minX) / 2
 
-        let unit = splitUnitWidth(bankWidth: bankWidth, metrics: metrics)
+        let unit = splitUnitWidth(bankWidth: leftBank.width, metrics: metrics)
         let pitch = bounds.height / CGFloat(rows.count)
         let keyHeight = max(1, pitch - metrics.rowGap)
         var result: [KeyFrame] = []
@@ -436,7 +478,8 @@ enum KeyboardGeometry {
             }
         }
 
-        return SplitLayoutResult(leftBankFrame: leftBank, rightBankFrame: rightBank, frames: result)
+        return SplitLayoutResult(leftBankFrame: leftBank, rightBankFrame: rightBank,
+                                 centerFrame: columns.center, frames: result)
     }
 
     private static func keyWidths(_ row: [KeySpec],

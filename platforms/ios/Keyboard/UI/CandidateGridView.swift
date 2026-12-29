@@ -19,6 +19,10 @@ final class CandidateGridView: UIView, UICollectionViewDataSource, UICollectionV
     private var requestedMore = false
     /// 候选词字号设置（竖屏 pt，基准 20）
     private var fontSize = IMESettings.defaultCandidateFontSize
+    /// 居中竖排模式（横屏分离中心列）使用的固定列数；nil 时沿用展开网格的 6 / 8 列规则
+    private var preferredColumns: Int?
+    /// 中心列空间有限时使用更紧凑的行高（相对展开网格）
+    private var compactHeight = false
     /// 每个候选的宽度，按 GridPacking 排好，每行正好排满
     private var cellWidths: [CGFloat] = []
     private var packedWidth: CGFloat = 0
@@ -60,15 +64,20 @@ final class CandidateGridView: UIView, UICollectionViewDataSource, UICollectionV
         layout.invalidateLayout()
     }
 
-    func show(_ newCandidates: [IMECandidate], hasMore newHasMore: Bool, landscape newLandscape: Bool) {
+    func show(_ newCandidates: [IMECandidate], hasMore newHasMore: Bool, landscape newLandscape: Bool,
+              preferredColumns newPreferredColumns: Int? = nil, compactHeight newCompactHeight: Bool = false) {
         hasMore = newHasMore
         requestedMore = false
-        guard newCandidates != candidates || newLandscape != landscape else { return }
-        let restart = newCandidates.first != candidates.first
+        guard newCandidates != candidates || newLandscape != landscape
+                || newPreferredColumns != preferredColumns || newCompactHeight != compactHeight else { return }
+        let restart = newCandidates.first != candidates.first || newCandidates.count < candidates.count
         candidates = newCandidates
         landscape = newLandscape
+        preferredColumns = newPreferredColumns
+        compactHeight = newCompactHeight
         pack()
         collectionView.reloadData()
+        layout.invalidateLayout()
         if restart { collectionView.setContentOffset(.zero, animated: false) }
     }
 
@@ -83,7 +92,8 @@ final class CandidateGridView: UIView, UICollectionViewDataSource, UICollectionV
     }
 
     private var columnCount: CGFloat {
-        collectionView.bounds.width >= 600 ? Self.wideColumns : Self.columns
+        if let preferredColumns { return CGFloat(max(1, preferredColumns)) }
+        return collectionView.bounds.width >= 600 ? Self.wideColumns : Self.columns
     }
 
     private func pack() {
@@ -105,8 +115,8 @@ final class CandidateGridView: UIView, UICollectionViewDataSource, UICollectionV
 
     /// 行高随候选词字号等比增高（基准 20pt 时竖屏 48 / 横屏 40）
     private var rowHeight: CGFloat {
-        let base: CGFloat = landscape ? 40 : 48
-        return max(base, ceil(base * CGFloat(fontSize) / 20))
+        let base: CGFloat = compactHeight ? 34 : (landscape ? 40 : 48)
+        return max(compactHeight ? 30 : base, ceil(base * CGFloat(fontSize) / 20))
     }
 
     // MARK: - UICollectionView
