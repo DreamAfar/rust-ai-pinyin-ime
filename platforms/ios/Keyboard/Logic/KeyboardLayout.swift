@@ -313,13 +313,14 @@ enum KeyboardLayout {
             KeySpec(.letter("c"), swipeUp: .symbol("#")),
             KeySpec(.letter("v"), swipeUp: .symbol("\\")),
         ]
-        // 第三行右侧同样设计性重复 v（v b n m + 删除），5 个 1.0u 键填满中缝侧 5 列。
+        // 第三行右侧设计性重复 v（v b n m + 删除），删除键用弹性宽度吃满右侧剩余空间，
+        // 与上游设计图一致（不再固定 1.0u 导致最右边空出半格）。
         let row3Right: [KeySpec] = [
             KeySpec(.letter("v"), swipeUp: .symbol("\\")),
             KeySpec(.letter("b"), swipeUp: .symbol("?")),
             KeySpec(.letter("n"), swipeUp: .symbol("!")),
             KeySpec(.letter("m"), swipeUp: .symbol("...")),
-            KeySpec(.backspace, .unit(1)),
+            KeySpec(.backspace, .flexible),
         ]
 
         let bottomLeft: [KeySpec]

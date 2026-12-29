@@ -506,10 +506,16 @@ final class KeyboardLayoutTests: XCTestCase {
             XCTAssertEqual(secondRowRight[0].frame.minX,
                            result.rightBankFrame.minX + metrics.bankPadding, accuracy: 0.6,
                            "右侧第三行同样贴中缝侧")
-            for f in secondRowRight {
+            for f in secondRowRight.prefix(4) {
                 XCTAssertEqual(f.frame.width, portraitKeyWidth, accuracy: 0.5,
-                               "右侧第三行（含删除）也应为竖屏字母键宽")
+                               "右侧第三行字母键也应为竖屏字母键宽")
             }
+            let deleteKey = secondRowRight.last!
+            XCTAssertEqual(deleteKey.frame.width, portraitKeyWidth * 1.5, accuracy: 0.6,
+                           "删除键应为弹性宽 1.5u，吃满到外侧边缘，右边不留空白")
+            XCTAssertEqual(deleteKey.frame.maxX,
+                           result.rightBankFrame.maxX - metrics.bankPadding, accuracy: 0.6,
+                           "删除键右缘应贴齐底板内边距")
             // 所有按键都必须落在各自半区底板内（错位后不能越界/压到中缝）
             for r in 0..<rows.count {
                 let rowFrames = result.frames.filter { $0.row == r }
@@ -537,6 +543,22 @@ final class KeyboardLayoutTests: XCTestCase {
             XCTAssertEqual(result.leftBankFrame.width, expectedBankWidth, accuracy: 0.5)
             XCTAssertEqual(result.leftBankFrame.width, result.rightBankFrame.width, accuracy: 0.01)
         }
+    }
+
+    func testSplitCenterKeyboardPassesCenterColumnTouchesThrough() {
+        let bounds = CGRect(x: 0, y: 0, width: 852, height: 216)
+        let view = KeyboardView(frame: bounds)
+        var config = KeyboardView.Config()
+        config.split = true
+        config.splitCenterLayout = true
+        config.portraitWidth = 393
+        view.apply(config)
+        view.layoutIfNeeded()
+
+        XCTAssertNil(view.hitTest(CGPoint(x: bounds.midX, y: bounds.midY), with: nil),
+                     "中间工具栏 / 候选列的触摸不能被铺满全宽的 KeyboardView 吞掉")
+        XCTAssertNotNil(view.hitTest(CGPoint(x: 50, y: bounds.midY), with: nil),
+                        "左右键区仍由 KeyboardView 接收触摸")
     }
 
     func testSplitTouchTrackerIgnoresCenterValleyAndSupportsDualSpacebars() {

@@ -112,6 +112,17 @@ final class KeyboardView: UIView {
     private var keyFrames: [KeyboardGeometry.KeyFrame] = []
     private let leftBankPlate = UIView()
     private let rightBankPlate = UIView()
+
+    /// 横屏三栏分离键盘的 KeyboardView 会铺满整个键盘宽度（中间列没有按键），
+    /// 但它在视图层级里压在工具栏之上；不把中间列触摸透传出去，工具栏按钮和空白逗猫点击都会被它吞掉。
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if config.split && config.splitCenterLayout {
+            let inLeft = !leftBankPlate.isHidden && leftBankPlate.frame.contains(point)
+            let inRight = !rightBankPlate.isHidden && rightBankPlate.frame.contains(point)
+            if !inLeft && !inRight { return nil }
+        }
+        return super.hitTest(point, with: event)
+    }
     /// 九宫格左侧标点 / 音节筛选竖栏（仅在九宫格模式下按需创建，不影响全键盘冷启动）
     private var t9SideRailIfLoaded: T9SideRailView?
     private var t9SideRail: T9SideRailView {

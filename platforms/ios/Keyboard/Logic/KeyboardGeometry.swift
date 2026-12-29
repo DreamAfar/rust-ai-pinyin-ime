@@ -490,10 +490,9 @@ enum KeyboardGeometry {
                 unit: unit,
                 minFlexibleUnitRatio: 0.9
             )
-            var rightUsed = rightWidths.reduce(0, +) + CGFloat(max(0, splitRow.right.count - 1)) * metrics.gap
+            let rightUsed = rightWidths.reduce(0, +) + CGFloat(max(0, splitRow.right.count - 1)) * metrics.gap
             let rightFlexible = splitRow.right.contains(where: { $0.width == .flexible })
             let rightInner = rightBank.width - 2 * metrics.bankPadding
-            let rightGaps = CGFloat(max(0, splitRow.right.count - 1)) * metrics.gap
             var rightOffset: CGFloat = 0
             var rx: CGFloat
             if staggerInner {
@@ -502,31 +501,10 @@ enum KeyboardGeometry {
                     rightOffset = max(0, rightInner - rightUsed)
                     rx = rightBank.minX + metrics.bankPadding + rightOffset
                 } else if r == 1 || r == 2 {
-                    // 第二/三行贴中缝侧（内缘）对齐：横屏分离字母区右侧 ghjkl / vbnm+删除
-                    // 设计上重复 g/v 凑满 5 列，整行占满 inner 宽度只多出半键余量，必须贴内缘；
-                    // 若某页该行不足 5 键，则最多相对首行错开半键，避免越出半区。
-                    let desired = unit + metrics.gap * 0.5
-                    if rightFlexible {
-                        let fixedMin = zip(splitRow.right, rightWidths).reduce(CGFloat(0)) { acc, pair in
-                            pair.0.width == .flexible ? acc + unit * 0.9 : acc + pair.1
-                        }
-                        rightOffset = min(desired, max(0, rightInner - fixedMin - rightGaps))
-                        if rightOffset > 0 {
-                            rightWidths = keyWidths(
-                                splitRow.right,
-                                totalWidth: rightBank.width - rightOffset,
-                                sideInset: metrics.bankPadding,
-                                gap: metrics.gap,
-                                unit: unit,
-                                minFlexibleUnitRatio: 0.9
-                            )
-                            rightUsed = rightWidths.reduce(0, +) + rightGaps
-                        }
-                    } else {
-                        let spare = max(0, rightInner - rightUsed)
-                        rightOffset = spare <= unit * 0.6 ? 0 : min(desired, spare)
-                    }
-                    rx = rightBank.minX + metrics.bankPadding + rightOffset
+                    // 第二/三行贴中缝侧（内缘）对齐：右侧 ghjkl 与 vbnm+删除按设计重复 g/v 凑满中缝侧，
+                    // 第三行的弹性删除键自动吃满到外侧边缘（不再在最右边留半格空白）。
+                    rightOffset = 0
+                    rx = rightBank.minX + metrics.bankPadding
                 } else if rightFlexible {
                     rx = rightBank.minX + metrics.bankPadding
                 } else {
