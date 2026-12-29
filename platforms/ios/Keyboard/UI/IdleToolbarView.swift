@@ -58,6 +58,16 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
     private static let predictionFont = UIFont.systemFont(ofSize: 16, weight: .regular)
     private var predictionButtons: [SafeHitButton] = []
 
+    /// 左上角按钮区右边界（齿轮 + 可能出现的粘贴键），供候选栏小猫透传按钮区触摸。
+    var leftControlsMaxX: CGFloat {
+        let leading = horizontalInset + 4
+        let width: CGFloat = 42
+        if showsSettingsButton {
+            return showsPasteButton ? leading + width * 2 : leading + width
+        }
+        return showsPasteButton ? leading + width : 0
+    }
+
     var horizontalInset: CGFloat = 0 {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
     }

@@ -128,6 +128,8 @@ targets:
       - Shared
       # 候选栏小猫素材（自用趣味功能，PawCursor 美术资源；随扩展 bundle 内置，不依赖 App Group）
       # 静态兜底图 + 由 PawCursor 姿态系统预渲染的逐帧雪碧图（每帧 104×104）：橘猫 + 小黑猫
+      - path: Resources/Companion/cat0.png
+        buildPhase: resources
       - path: Resources/Companion/cat1.png
         buildPhase: resources
       - path: Resources/Companion/cat_idle.png
@@ -157,6 +159,8 @@ targets:
       - path: Resources/Companion/cat_startle.png
         buildPhase: resources
       - path: Resources/Companion/cat_pounce.png
+        buildPhase: resources
+      - path: Resources/Companion/cat_pounce_l.png
         buildPhase: resources
       - path: Resources/Companion/cat_wash.png
         buildPhase: resources
@@ -195,6 +199,8 @@ targets:
       - path: Resources/Companion/cat_black_startle.png
         buildPhase: resources
       - path: Resources/Companion/cat_black_pounce.png
+        buildPhase: resources
+      - path: Resources/Companion/cat_black_pounce_l.png
         buildPhase: resources
       - path: Resources/Companion/cat_black_wash.png
         buildPhase: resources

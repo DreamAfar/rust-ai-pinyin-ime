@@ -78,6 +78,9 @@ final class CompanionView: UIView {
     private var x: CGFloat = 90
     private var catSize = CGSize(width: 32, height: 32)
     private var barInset: CGFloat = 0
+    /// 小猫可以走到工具栏最左边，但左上角按钮区内的触摸仍要透传回工具栏，
+    /// 避免猫身盖住快捷设置 / 粘贴键后点不到；由 KeyboardRootView 绑定同一工具栏。
+    weak var toolbar: IdleToolbarView?
     private var stripHeight: CGFloat = 18
     private var behaviorTimer: Timer?
     private var reactionWork: DispatchWorkItem?
@@ -98,6 +101,8 @@ final class CompanionView: UIView {
 
     // 走动位移状态（用于打断时从 presentation layer 接管当前位置）
     private var walkTargetX: CGFloat?
+    /// 动作切换时盖在 spriteLayer 上的旧帧快照，做短促交叉淡出，避免转身/起跑硬切
+    private var crossfadeSnapshot: CALayer?
 
     // 点击工具栏空白处逗猫：追过去 → 快到位置时飞扑跳跃到点击点
     private var chaseTargetX: CGFloat = 0
@@ -105,7 +110,6 @@ final class CompanionView: UIView {
     private var pounceStartX: CGFloat = 0
     private var pounceElapsed: TimeInterval = 0
     private var pounceDuration: TimeInterval = 0.52
-    private var pounceLift: CGFloat = 9
     private var nextTreatIsFish = false
 
     // 每次唤起键盘：先在最左边随机做一个入场动作，再往右走起来
@@ -134,7 +138,9 @@ final class CompanionView: UIView {
         super.init(frame: .zero)
         isUserInteractionEnabled = false
         backgroundColor = .clear
-        clipsToBounds = true
+        // 飞扑动画帧本身已画出腾空姿态，保持和待机同样大小即可；不裁剪是为了让
+        // 腾空帧最上方那 1~2pt 的白描边完整显示，不被工具栏顶边切掉。
+        clipsToBounds = false
         setupViews()
         setupGestures()
     }
@@ -211,7 +217,9 @@ final class CompanionView: UIView {
     }
 
     private func loadFallbackImage() -> UIImage? {
-        for path in ["Companion/cat1", "cat1"] {
+        // 兜底图也按当前毛色取：黑猫缺某个动作雪碧图时绝不能退回橘猫静态图
+        let fallback = coat == .black ? "cat0" : "cat1"
+        for path in ["Companion/\(fallback)", fallback] {
             if let file = Bundle.main.path(forResource: path, ofType: "png"),
                let img = UIImage(contentsOfFile: file) {
                 return img
@@ -389,6 +397,8 @@ final class CompanionView: UIView {
         freezeWalkPosition()
         cancelToolbarChase()
         hideTreat()
+        crossfadeSnapshot?.removeFromSuperlayer()
+        crossfadeSnapshot = nil
         catContainer.layer.removeAllAnimations()
         catContainer.transform = .identity
         stopAnimation()
@@ -422,12 +432,13 @@ final class CompanionView: UIView {
             return
         }
         let oldAnimationName = animationName
+        let oldContents = spriteLayer.contents
+        let oldContentsRect = spriteLayer.contentsRect
         displayLink?.invalidate()
         displayLink = nil
         animationName = name
         if oldAnimationName != name, !isComposing, visible {
-            // 不同动作的显示尺寸可能不同（如喵叫要把雪碧图自带的 MEOW 气泡完整装进工具栏，
-            // 飞扑要收小一点留出腾空高度），切换时重新算一次布局。
+            // 不同动作的显示尺寸可能不同（如飞扑要收小一点留出腾空高度），切换时重新算一次布局。
             setNeedsLayout()
         }
         animationFrameCount = info.frames
@@ -442,6 +453,10 @@ final class CompanionView: UIView {
         spriteLayer.contents = sheet
         showCurrentFrame()
         CATransaction.commit()
+        if oldAnimationName != name, oldAnimationName != "", let oldContents,
+           !isComposing, visible, !isHidden {
+            startCrossfade(from: oldContents, rect: oldContentsRect)
+        }
         let link = CADisplayLink(target: self, selector: #selector(animationTick(_:)))
         if #available(iOS 15.0, *) {
             link.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 60, preferred: 60)
@@ -526,6 +541,38 @@ final class CompanionView: UIView {
         animationFrameCount = 0
         animationSpeed = 1
         lastTickTimestamp = 0
+        crossfadeSnapshot?.removeFromSuperlayer()
+        crossfadeSnapshot = nil
+    }
+
+    /// 动作切换的短交叉淡出：新动作立刻接管 spriteLayer，旧动作最后一帧作为快照
+    /// 在 0.16s 内淡出，避免待机正面转身到侧面步态时轮廓硬切。
+    private func startCrossfade(from oldContents: Any, rect: CGRect) {
+        crossfadeSnapshot?.removeFromSuperlayer()
+        crossfadeSnapshot = nil
+        let snap = CALayer()
+        snap.frame = spriteLayer.bounds
+        snap.contents = oldContents
+        snap.contentsRect = rect
+        snap.contentsGravity = .resizeAspect
+        snap.contentsScale = spriteLayer.contentsScale
+        snap.magnificationFilter = .linear
+        snap.minificationFilter = .linear
+        snap.actions = ["contents": NSNull(), "contentsRect": NSNull(), "opacity": NSNull()]
+        snap.opacity = 0
+        spriteLayer.addSublayer(snap)
+        crossfadeSnapshot = snap
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 1
+        fade.toValue = 0
+        fade.duration = 0.16
+        fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        snap.add(fade, forKey: "crossfade")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self, weak snap] in
+            guard let snap else { return }
+            snap.removeFromSuperlayer()
+            if self?.crossfadeSnapshot === snap { self?.crossfadeSnapshot = nil }
+        }
     }
 
     /// 组字态里小猫容器应处的 X：紧跟在编码末尾右侧（按猫身可见区域留缝，不压住编码）
@@ -646,8 +693,9 @@ final class CompanionView: UIView {
         play(sheet, loops: true, speed: walkPlaybackSpeed(pointsPerSecond: Self.toolbarChaseSpeed))
     }
 
-    /// 空闲工具栏里追逗猫指针的速度：与侧身步频匹配，避免 210pt/s 时脚还在原地踏步像被推着走
-    private static let toolbarChaseSpeed: CGFloat = 92
+    /// 空闲工具栏里追逗猫指针的速度：追东西要快步跑，不再是慢悠悠的小步走；
+    /// 仍由 walkPlaybackSpeed 按位移匹配步频，脚不会跟不上身体。
+    private static let toolbarChaseSpeed: CGFloat = 180
 
     private func showTreat(at point: CGPoint, fish: Bool) {
         hideTreat()
@@ -708,7 +756,7 @@ final class CompanionView: UIView {
     }
 
     /// 由 CADisplayLink 每帧推进：追指针时右/左走；距离点击点约 26pt 内切飞扑动画，
-    /// 同时沿水平方向滑到点击点并叠加一段竖直抛物线（transform.translation.y），落地收指针。
+    /// 同时沿水平方向滑到点击点（腾空姿态由侧面飞扑帧本身表现），落地收指针。
     private func advanceToolbarChase(dt: CGFloat) {
         guard enabled, visible, !isHidden, !isComposing else { return }
         switch state {
@@ -738,18 +786,11 @@ final class CompanionView: UIView {
             let eased = 1 - pow(1 - CGFloat(progress), 2.0)
             x = pounceStartX + (chaseTargetX - pounceStartX) * eased
             catContainer.center = CGPoint(x: x + catSize.width / 2, y: catCenterY())
-            let arc = CGFloat(sin(Double(progress) * Double.pi))
-            catContainer.transform = CGAffineTransform(translationX: 0, y: -arc * pounceLift)
+            // 不再额外缩小/上移：飞扑雪碧图逐帧本身就是腾空动作，保持待机同尺寸最自然
+            catContainer.transform = .identity
             layoutBubble()
             if progress >= 1.0 {
-                catContainer.transform = .identity
-                x = chaseTargetX
-                hideTreat()
-                state = .idle
-                setNeedsLayout()
-                layoutIfNeeded()
-                play("cat_idle", loops: true)
-                showBubble("喵~", duration: 0.9)
+                finishPounce()
             }
         default:
             break
@@ -761,15 +802,28 @@ final class CompanionView: UIView {
         state = .pouncing
         pounceElapsed = 0
         facing = chaseTargetPoint.x >= x + catSize.width / 2 ? 1 : -1
-        // 切到飞扑姿态再算弧线：飞扑时模型会收小一点并略微下沉，留出向上腾空但不被顶边裁掉的余量
-        setNeedsLayout()
-        layoutIfNeeded()
         pounceStartX = x
-        let dy = catCenterY() - chaseTargetPoint.y
-        pounceLift = min(10, max(6, 7 + dy * 0.16))
-        pounceDuration = 0.52
-        // 飞扑用真正的侧面扑跃逐帧（左/右各一套），不再用正面起跳的旧素材
-        play(facing > 0 ? "cat_pounce" : "cat_pounce_l", loops: false)
+        // 飞扑保持和待机相同尺寸，不做缩放；腾空由侧面飞扑帧本身表现
+        catContainer.transform = .identity
+        let sheet = facing > 0 ? "cat_pounce" : "cat_pounce_l"
+        let info = Self.animations[sheet] ?? (frames: 12, fps: 24)
+        pounceDuration = Double(info.frames) / info.fps
+        // 结束同时挂到动画完成回调上：飞扑帧播完即使 displayLink 停了也会落回待机，
+        // 不会卡在 .pouncing 冻住、逗猫指针留在屏幕上。
+        play(sheet, loops: false) { [weak self] in
+            self?.finishPounce()
+        }
+    }
+
+    private func finishPounce() {
+        guard state == .pouncing else { return }
+        catContainer.transform = .identity
+        x = chaseTargetX
+        catContainer.center = CGPoint(x: x + catSize.width / 2, y: catCenterY())
+        hideTreat()
+        state = .idle
+        play("cat_idle", loops: true)
+        showBubble("喵~", duration: 0.9)
     }
 
     // MARK: - 布局与触摸边界
@@ -782,18 +836,9 @@ final class CompanionView: UIView {
             // 组字态：小猫缩小后待在顶部编码栏（音节条）里，不占候选行、不遮候选词
             height = max(16, min(stripHeight + 4, 24))
             centerY = stripHeight / 2
-        } else if state == .pouncing {
-            // 飞扑：略收小并下沉，给向上腾空留出余量，避免身子上半截被工具栏顶边裁掉
-            height = max(18, bounds.height * 0.86)
-            centerY = bounds.height * 0.58
-        } else if animationName == "cat_meow" {
-            // 喵叫雪碧图顶部自带 MEOW 气泡（占满整帧 104 高度）：整帧装进工具栏高度里，
-            // 不能再按 1.25 倍放大，否则气泡上半部分会被工具栏顶边裁掉。
-            height = max(18, bounds.height - 2)
-            centerY = bounds.height / 2
         } else {
-            // 空闲态：雪碧图每帧 104×104，猫本体只占 y=17…96（约 76%），
-            // 按 1.25 倍铺开才能让猫的头顶和脚底真正填满工具栏高度（左右仍留透明边距）。
+            // 空闲态（含飞扑）：雪碧图每帧 104×104，猫本体只占 y=17…96（约 76%），
+            // 按 1.25 倍铺开才能让猫的头顶和脚底真正填满工具栏高度；飞扑不再缩小。
             // 长按呼噜时 Purr 动画会站起来转圈（本体高 91/104），稍微收小一点避免头顶被裁。
             let scale: CGFloat = state == .petted ? 1.12 : 1.25
             height = max(20, bounds.height * scale)
@@ -824,6 +869,7 @@ final class CompanionView: UIView {
         catSize = newSize
         catContainer.bounds = CGRect(origin: .zero, size: catSize)
         spriteLayer.frame = catContainer.bounds
+        crossfadeSnapshot?.frame = spriteLayer.bounds
         if !didPlaceInitially, bounds.width > 0 {
             didPlaceInitially = true
             let (left, right) = walkLimits()
@@ -876,7 +922,9 @@ final class CompanionView: UIView {
     /// 可走动区间：空闲时避让左右工具按钮（按可见猫身而不是整张雪碧图留边）；
     /// 组字态沿编码栏整条走
     private func walkLimits() -> (left: CGFloat, right: CGFloat) {
-        let leftReserve: CGFloat = isComposing ? 8 : 44
+        // 空闲态左侧只留 2pt 透明边距，让猫能真正走到工具栏最左边；
+        // 左上角按钮区不靠边界避让（会留出 44pt 空隙），改由 hitTest 把按钮区触摸透传回工具栏。
+        let leftReserve: CGFloat = isComposing ? 8 : 2
         let rightReserve: CGFloat = isComposing ? 8 : 48
         let leftVisible: CGFloat = isComposing ? 0.24 : 0.16
         let rightVisible: CGFloat = isComposing ? 0.78 : 0.82
@@ -887,8 +935,6 @@ final class CompanionView: UIView {
 
     private func catCenterY() -> CGFloat {
         if isComposing { return stripHeight / 2 }
-        if state == .pouncing { return bounds.height * 0.58 }
-        if animationName == "cat_meow" { return bounds.height / 2 }
         return bounds.height / 2 - catSize.height * 0.0433
     }
 
@@ -900,8 +946,18 @@ final class CompanionView: UIView {
     /// 只拦截猫身体那一小块矩形；其余位置返回 nil，让事件透传给候选栏 / 工具栏。
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard enabled, !isHidden, isUserInteractionEnabled else { return nil }
-        // 雪碧图四周有透明边距，按可见猫身（而不是整张 104×104 画布）判定触摸
-        let body = catContainer.frame.inset(by: UIEdgeInsets(
+        // 空闲态小猫会走到最左边，与工具栏左上角按钮重叠；按钮区内的触摸交还工具栏，
+        // 保证齿轮 / 粘贴键始终可点，其余位置仍按猫身判定。
+        if !isComposing, point.x <= (toolbar?.leftControlsMaxX ?? 0) { return nil }
+        // 雪碧图四周有透明边距，按可见猫身（而不是整张 104×104 画布）判定触摸；
+        // UIView.animate 走动时 model center 已指向终点，必须用 presentation 层当前中心，
+        // 否则猫还在半路、点击热区已经跳到终点，会抢走终点空白处的逗猫点击。
+        let center = catContainer.layer.presentation()?.position ?? catContainer.center
+        let currentFrame = CGRect(x: center.x - catSize.width / 2,
+                                  y: center.y - catSize.height / 2,
+                                  width: catSize.width,
+                                  height: catSize.height)
+        let body = currentFrame.inset(by: UIEdgeInsets(
             top: catSize.height * 0.10,
             left: catSize.width * 0.15,
             bottom: catSize.height * 0.04,
@@ -927,6 +983,7 @@ final class CompanionView: UIView {
         }
         let entranceSheets = ["cat_wake", "cat_purr", "cat_meow", "cat_wash", "cat_knead", "cat_swat"]
         let sheet = entranceSheets.randomElement() ?? "cat_wake"
+        if sheet == "cat_meow" { showBubble("喵~", duration: 0.9) }
         play(sheet, loops: false) { [weak self] in
             guard let self, self.state == .entrance, self.enabled, self.visible,
                   !self.isComposing, !self.isHidden else { return }
@@ -975,6 +1032,9 @@ final class CompanionView: UIView {
     private func performIdleAction(_ sheet: String) {
         cancelReaction()
         state = .acting
+        // 喵叫不再用雪碧图自带的顶部 MEOW 大字（会把整只猫缩小组进工具栏），
+        // 改在猫侧边显示气泡，猫本体保持和待机完全相同的大小与位置。
+        if sheet == "cat_meow" { showBubble("喵~", duration: 0.9) }
         play(sheet, loops: false) { [weak self] in
             guard let self, self.state == .acting else { return }
             self.state = .idle
@@ -999,27 +1059,31 @@ final class CompanionView: UIView {
         let turnIn = facing > 0 ? "cat_turn_r" : "cat_turn_l"
         let walkSheet = facing > 0 ? "cat_walk_r" : "cat_walk_l"
         let startX = x
-        let avgSpeed = abs(target - startX) / max(duration, 0.1)
+        // 先在原地播完转身帧，再开始水平位移和循环走路，避免没转完就横着滑走。
+        let turnInfo = Self.animations[turnIn] ?? (frames: 10, fps: 20)
+        let turnSeconds = Double(turnInfo.frames) / turnInfo.fps
+        let walkSeconds = max(0.45, duration - TimeInterval(turnSeconds))
         play(turnIn, loops: false) { [weak self] in
             guard let self, self.state == .walking else { return }
+            let avgSpeed = abs(target - startX) / CGFloat(max(walkSeconds, 0.1))
             self.play(walkSheet, loops: true, speed: self.walkPlaybackSpeed(pointsPerSecond: avgSpeed))
+            UIView.animate(withDuration: walkSeconds, delay: 0,
+                           options: [.curveLinear, .beginFromCurrentState, .allowUserInteraction],
+                           animations: { self.catContainer.center.x = target + self.catSize.width / 2 },
+                           completion: { [weak self] finished in
+                guard let self, finished, self.state == .walking else { return }
+                self.walkTargetX = nil
+                self.x = target
+                self.state = .turning
+                let turnOut = self.facing > 0 ? "cat_turn_r_front" : "cat_turn_l_front"
+                self.play(turnOut, loops: false) { [weak self] in
+                    guard let self, self.state == .turning else { return }
+                    self.state = .idle
+                    self.play("cat_idle", loops: true)
+                }
+            })
         }
         walkTargetX = target
-        UIView.animate(withDuration: duration, delay: 0,
-                       options: [.curveLinear, .beginFromCurrentState, .allowUserInteraction],
-                       animations: { self.catContainer.center.x = target + self.catSize.width / 2 },
-                       completion: { [weak self] finished in
-            guard let self, finished, self.state == .walking else { return }
-            self.walkTargetX = nil
-            self.x = target
-            self.state = .turning
-            let turnOut = self.facing > 0 ? "cat_turn_r_front" : "cat_turn_l_front"
-            self.play(turnOut, loops: false) { [weak self] in
-                guard let self, self.state == .turning else { return }
-                self.state = .idle
-                self.play("cat_idle", loops: true)
-            }
-        })
     }
 
     /// 打断走动时把 x 对齐到动画当前的真实位置，避免下一次 layout 瞬移回起点。
@@ -1075,7 +1139,7 @@ final class CompanionView: UIView {
 
     @objc private func handleTap() {
         onCompanionTap?()
-        // 点猫一声「喵」：仰头张嘴 + 自带 MEOW! 气泡
+        // 点猫一声「喵」：猫本体保持原大小，气泡显示在猫侧边
         performIdleAction("cat_meow")
     }
 
@@ -1108,7 +1172,11 @@ final class CompanionView: UIView {
             return
         }
         if state == .waking { return }
+        let wasPetted = state == .petted
         cancelReaction()
+        // 从长按呼噜（1.12 倍）切回普通尺寸时先完成重排，否则紧随其后的布局会把
+        // 刚启动的 0.24s 小步反馈当成尺寸变化打断掉。
+        if wasPetted { layoutIfNeeded() }
         state = .walking
         let (left, right) = walkLimits()
         var dir = facing
@@ -1126,7 +1194,7 @@ final class CompanionView: UIView {
              speed: walkPlaybackSpeed(pointsPerSecond: tapSpeed))
         walkTargetX = target
         UIView.animate(withDuration: 0.24, delay: 0,
-                       options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction],
+                       options: [.curveLinear, .beginFromCurrentState, .allowUserInteraction],
                        animations: { self.catContainer.center.x = target + self.catSize.width / 2 },
                        completion: { [weak self] finished in
             guard let self, finished, self.state == .walking else { return }
@@ -1287,7 +1355,7 @@ final class CompanionView: UIView {
         composingGroomWork?.cancel()
         composingGroomWork = nil
         composingIsGrooming = false
-        let needsResize = state == .petted || state == .pouncing || animationName == "cat_meow"
+        let needsResize = state == .petted
         clearBubble()
         freezeWalkPosition()
         cancelToolbarChase()

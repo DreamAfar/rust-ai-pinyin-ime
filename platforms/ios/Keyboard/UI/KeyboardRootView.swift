@@ -108,6 +108,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     var companion: CompanionView {
         if let existing = companionIfLoaded { return existing }
         let created = CompanionView(coat: companionViewCoat)
+        created.toolbar = toolbar
         companionIfLoaded = created
         insertSubview(created, belowSubview: preview)
         setNeedsLayout()
@@ -125,6 +126,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             return
         }
         let view = companion
+        view.toolbar = toolbar
         view.setCoat(companionViewCoat)
         view.setEnabled(true)
         view.setStripHeight(currentStripHeight)

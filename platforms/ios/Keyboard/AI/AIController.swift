@@ -838,7 +838,9 @@ final class AIController {
                 guard active.id != preferred.id else { return nil }
                 return "Nova 已回退\(Self.shortReason(novaFallbackReason))"
             case .loading:
-                return "正在加载 Nova…"
+                // 每次唤起键盘都会在后台加载 Nova：加载期间不在工具栏播报，避免每次呼出都闪提示；
+                // 加载失败 / 回退 / 内存不足仍由下面的状态提示。
+                return nil
             case .missing:
                 return "Nova 模型未内置"
             case .failed:
@@ -849,7 +851,7 @@ final class AIController {
             case .idle:
                 if novaRetryNotBefore != nil { return "正在恢复 Nova…" }
                 if novaRetryCount >= 3 { return "内存紧张，Nova 暂时停用" }
-                return "Nova 未加载"
+                return nil
             }
         }
     }
