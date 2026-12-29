@@ -251,20 +251,11 @@ final class KeyboardViewController: UIInputViewController {
     private var resignedWhileVisible = false
     /// 本轮输入是否进入过组合态：只在组合结束瞬间按需清理暂存快照，空闲态每次 `render()` 不再做磁盘 `stat`
     private var hadActiveComposition = false
-    /// 星语竖条备选栏的展开来源（每次输入重绘都收起）：点词块 / 点编码音节
+    /// 星语竖条备选栏的展开来源（每次输入重绘都收起）：点词块
     private enum NovaVerticalStripMode: Equatable {
         case block(Int)
-        case syllable(Int)
     }
     private var novaStripMode: NovaVerticalStripMode?
-    /// 点编码进入单字编辑时保存的整句词块快照：引擎切到该音节的局部候选后，
-    /// 候选栏仍继续画整句词块（目标单字黄色高亮），不画局部候选表，避免和竖条备选栏重复。
-    private struct NovaSyllableSentenceSnapshot {
-        let syllableIndex: Int
-        let inputKey: String
-        let blocks: [IMECandidateBlock]
-    }
-    private var novaSyllableSnapshot: NovaSyllableSentenceSnapshot?
     /// 短词备选自动展开：点备选要一次上屏；手动点词块展开仍保持「替换后继续组句」
     private var novaShortAlternativesAutoOpened = false
     /// 点音节改字时，展示下标 → pager 候选下标的 1:1 映射
@@ -1095,45 +1086,17 @@ final class KeyboardViewController: UIInputViewController {
                     let alignment = NovaBlockAlignment(blocks: blocks,
                                                        syllableCount: composition.syllables.count)
                     let widths = rootView.strip.alignedChipWidths
-                    if let activeSyllable = input.view.activeSyllableIndex {
-                        // 点编码改单字：候选栏保持整句词块，把目标音节对应的单字单独高亮黄色；
-                        // 竖条备选栏显示该音节的单字备选。仅在没有整句快照时（改拼音等其它进入
-                        // 局部候选的路径）才改画局部候选表。
+                    if input.view.activeSyllableIndex != nil {
+                        // 点音节改字：候选栏改画该音节的横向局部单字候选（保留编码栏可退格/追加），
+                        // 不弹竖条备选，避免挡住编码编辑与按键区。
                         rootView.novaOverlayIfLoaded?.close()
-                        if let snap = novaSyllableSnapshot,
-                           snap.syllableIndex == activeSyllable,
-                           snap.inputKey == novaInputKey(),
-                           !snap.blocks.isEmpty {
-                            let keepsSyllableStrip = novaStripMode == .syllable(activeSyllable)
-                            if !keepsSyllableStrip {
-                                rootView.novaVerticalStripIfLoaded?.close()
-                                novaStripMode = nil
-                                novaLocalCandidateIndices = []
-                            }
-                            novaShortAlternativesAutoOpened = false
-                            let shownBlocks = novaSentenceBlocks(highlighting: activeSyllable,
-                                                                 from: snap.blocks)
-                            let shownAlignment = NovaBlockAlignment(
-                                blocks: shownBlocks,
-                                syllableCount: composition.syllables.count)
-                            panel.show(shownBlocks, landscape: landscape, openedBlock: nil,
-                                       alignment: shownAlignment,
-                                       syllableWidths: widths,
-                                       inlineAlts: [])
-                            panel.highlightBlock(forSyllable: activeSyllable)
-                        } else {
-                            // 点音节改字：候选栏改画该音节的局部候选表，竖条备选栏也展示这份单字候选
-                            // （由 compositionStrip didTapSyllable 在 tapSyllable 之后打开，避免每次 render 重开重置页码）
-                            rootView.novaVerticalStripIfLoaded?.close()
-                            novaStripMode = nil
-                            novaSyllableSnapshot = nil
-                            novaShortAlternativesAutoOpened = false
-                            novaLocalCandidateIndices = Array(pager.candidates.indices)
-                            panel.showLocalCandidates(pager.candidates.map(\.text), landscape: landscape)
-                        }
+                        rootView.novaVerticalStripIfLoaded?.close()
+                        novaStripMode = nil
+                        novaShortAlternativesAutoOpened = false
+                        novaLocalCandidateIndices = Array(pager.candidates.indices)
+                        panel.showLocalCandidates(pager.candidates.map(\.text), landscape: landscape)
                     } else {
                         novaStripMode = nil
-                        novaSyllableSnapshot = nil
                         rootView.novaVerticalStripIfLoaded?.close()
                         novaLocalCandidateIndices = []
                         // 短词单块、至少 1 个备选：备选内联显示在首选后面（数量按词长封顶），点一下直接上屏。
@@ -2354,119 +2317,13 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
     }
 
     func compositionStrip(_ strip: CompositionStripView, didTapSyllable index: Int, anchorX: CGFloat) {
-        // 再点同一已展开竖条的音节 → 收起并回到整句
-        if novaStripMode == .syllable(index) {
-            dismissNovaVerticalStrip()
-            return
-        }
-        // 星语样式：点编码 = 选中该音节对应的单字。候选栏保留整句词块行并把该单字高亮黄色，
-        // 竖条展示该音节的单字备选（局部候选 pager）；点选后按单字替换，句子其余部分保持不变。
-        let key = novaInputKey()
-        var snapshot: NovaSyllableSentenceSnapshot?
-        if isNovaStyleOnScreen {
-            if let existing = novaSyllableSnapshot,
-               existing.inputKey == key,
-               !existing.blocks.isEmpty {
-                // 已在某个音节的单字编辑态：继续沿用最初的整句词块快照，
-                // 不能拿此刻的局部候选表当整句（否则切到另一个编码会错位并退回横向候选表）。
-                snapshot = NovaSyllableSentenceSnapshot(
-                    syllableIndex: index,
-                    inputKey: existing.inputKey,
-                    blocks: existing.blocks)
-            } else {
-                let blocks = novaBlocks()
-                if !blocks.isEmpty {
-                    snapshot = NovaSyllableSentenceSnapshot(
-                        syllableIndex: index,
-                        inputKey: key,
-                        blocks: blocks)
-                }
-            }
-        }
+        // 点编码 = 进入该音节的单字编辑态：候选栏由 render() 切成横向局部单字候选，
+        // 编码栏保持可退格、追加和切换音节；不再弹竖条备选（会挡住编码编辑）。
         rootView.novaVerticalStripIfLoaded?.close()
         rootView.novaOverlayIfLoaded?.close()
         novaStripMode = nil
         novaLocalCandidateIndices = []
-        novaSyllableSnapshot = snapshot
         input.tapSyllable(at: index)
-        guard isNovaStyleOnScreen,
-              input.view.activeSyllableIndex == index else {
-            novaSyllableSnapshot = nil
-            novaStripMode = nil
-            return
-        }
-        // 竖条备选：只取该音节的单字局部候选（pager 下标 1:1 映射到竖条下标）
-        var pool: [IMECandidateAlternative] = []
-        var indices: [Int] = []
-        for (i, candidate) in input.pager.candidates.enumerated() {
-            let text = candidate.text
-            guard text.count == 1, let ch = text.first, !ch.isASCII else { continue }
-            pool.append(IMECandidateAlternative(text: text, confidence: 0, from: nil))
-            indices.append(i)
-        }
-        guard !pool.isEmpty else { return }
-        feedback.keyDown()
-        novaLocalCandidateIndices = indices
-        novaStripMode = .syllable(index)
-        let stripView = rootView.novaVerticalStrip
-        stripView.delegate = self
-        stripView.show(pool, anchor: rootView.strip.frame.minX + anchorX,
-                       inset: rootView.strip.horizontalInset, hideConfidence: true)
-    }
-
-    /// 点编码时把整句词块按目标音节拆开：目标单字单独成块并置 focused（黄色高亮），
-    /// 原词块的前后文字保留为普通块，候选栏继续显示整句而不切到局部候选表。
-    private func novaSentenceBlocks(highlighting syllable: Int,
-                                    from blocks: [IMECandidateBlock]) -> [IMECandidateBlock] {
-        var result: [IMECandidateBlock] = []
-        var didSplit = false
-        for block in blocks {
-            let covers = syllable >= block.start && syllable < block.end
-            if !covers {
-                result.append(IMECandidateBlock(text: block.text, start: block.start, end: block.end,
-                                                confidence: block.confidence, pinned: block.pinned,
-                                                focused: false, corrected: block.corrected,
-                                                uncertain: block.uncertain, alternatives: block.alternatives))
-                continue
-            }
-            let chars = Array(block.text)
-            let offset = syllable - block.start
-            guard chars.count == block.end - block.start, offset >= 0, offset < chars.count else {
-                // 中英混输等文字数与音节数不一致的块无法安全拆字：整块高亮兜底
-                result.append(IMECandidateBlock(text: block.text, start: block.start, end: block.end,
-                                                confidence: block.confidence, pinned: block.pinned,
-                                                focused: true, corrected: block.corrected,
-                                                uncertain: block.uncertain, alternatives: block.alternatives))
-                didSplit = true
-                continue
-            }
-            if offset > 0 {
-                result.append(IMECandidateBlock(text: String(chars[..<offset]),
-                                                start: block.start, end: syllable,
-                                                confidence: block.confidence, pinned: block.pinned,
-                                                focused: false, corrected: block.corrected,
-                                                uncertain: block.uncertain, alternatives: []))
-            }
-            result.append(IMECandidateBlock(text: String(chars[offset]),
-                                            start: syllable, end: syllable + 1,
-                                            confidence: block.confidence, pinned: block.pinned,
-                                            focused: true, corrected: block.corrected,
-                                            uncertain: block.uncertain, alternatives: []))
-            if offset + 1 < chars.count {
-                result.append(IMECandidateBlock(text: String(chars[(offset + 1)...]),
-                                                start: syllable + 1, end: block.end,
-                                                confidence: block.confidence, pinned: block.pinned,
-                                                focused: false, corrected: block.corrected,
-                                                uncertain: block.uncertain, alternatives: []))
-            }
-            didSplit = true
-        }
-        return didSplit ? result : blocks
-    }
-
-    /// 点编码时的整句快照键：原始按键串或音节数变化（改了拼音）后快照失效
-    private func novaInputKey() -> String {
-        "\(input.view.rawInput ?? "")|\(input.view.syllableSpans.count)"
     }
 
     func t9CandidatePanel(_ panel: T9CandidatePanelView, didSelectCandidateAt index: Int) {
@@ -2569,25 +2426,8 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
 
     /// 点词块 / 在词块下滑：展开竖条备选栏；再次点已展开的同块则收起
     func novaPanel(_ panel: NovaCandidatePanelView, didTapBlock index: Int, anchorX: CGFloat) {
-        // 点编码的单字编辑态下候选栏显示的是整句快照（目标单字被拆成独立块）：
-        // 点其它块先退出单字编辑回到整句，再把点击位置换算回原始词块下标展开备选。
-        if let active = input.view.activeSyllableIndex {
-            let snap = novaSyllableSnapshot
-            let shown = snap.map { novaSentenceBlocks(highlighting: active, from: $0.blocks) }
-                ?? novaBlocks()
-            let targetSyllable = shown.indices.contains(index) ? shown[index].start : active
-            let originalIndex = snap?.blocks.firstIndex(where: {
-                targetSyllable >= $0.start && targetSyllable < $0.end
-            })
-            dismissNovaVerticalStrip()
-            if input.view.activeSyllableIndex == active {
-                input.tapSyllable(at: active)
-            }
-            if let originalIndex {
-                openNovaVerticalStrip(for: originalIndex, anchorX: anchorX)
-            }
-            return
-        }
+        // 点编码进入局部单字候选态时面板画的是横向候选表，不响应词块点击
+        guard input.view.activeSyllableIndex == nil else { return }
         if novaStripMode == .block(index) {
             dismissNovaVerticalStrip()
             return
@@ -2652,7 +2492,6 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
         let pool = input.engine?.novaBlockAltPool(start: block.start, end: block.end) ?? []
         guard !pool.isEmpty else { return }
         feedback.keyDown()
-        novaSyllableSnapshot = nil
         novaStripMode = .block(index)
         let panel = rootView.novaBar
         let (alignment, widths) = novaAlignmentAndWidths()
@@ -2675,27 +2514,11 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
 
     /// 收起竖条备选栏，恢复内联备选并清除音节 / 词块高亮
     private func dismissNovaVerticalStrip() {
-        let mode = novaStripMode
         novaStripMode = nil
-        novaSyllableSnapshot = nil
         rootView.novaVerticalStripIfLoaded?.close()
         rootView.strip.highlightSyllables(nil)
-        if case .syllable(let index) = mode {
-            // 点编码展开的竖条收起时，若引擎仍停在该音节的局部候选态，再点同音节回到整句；
-            // render() 会恢复整句词块行并清除黄色高亮
-            if input.view.activeSyllableIndex == index {
-                input.tapSyllable(at: index)
-                return
-            }
-            let (alignment, widths) = novaAlignmentAndWidths()
-            let blocks = novaBlocks()
-            let panel = rootView.novaBarIfLoaded
-            panel?.show(blocks, landscape: rootView.landscape, openedBlock: nil,
-                        alignment: alignment, syllableWidths: widths,
-                        inlineAlts: novaInlineAlternatives(for: blocks))
-            panel?.highlightBlock(forSyllable: nil)
-            return
-        }
+        // 点编码进入横向局部候选态时不把候选栏覆盖回整句，交给 render() 维护
+        guard input.view.activeSyllableIndex == nil else { return }
         let (alignment, widths) = novaAlignmentAndWidths()
         let blocks = novaBlocks()
         let panel = rootView.novaBarIfLoaded
@@ -2729,17 +2552,6 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
     func novaVerticalAltStrip(_ strip: NovaVerticalAltStripView, didPick alt: IMECandidateAlternative,
                               alternativeIndex: Int) {
         switch novaStripMode {
-        case .syllable:
-            // 点编码展开的单字备选：竖条第 alternativeIndex 项对应本轮 pager 的局部候选表，
-            // 选中的是该音节的单字，锁定后回到整句并保留句子其余部分。
-            guard novaLocalCandidateIndices.indices.contains(alternativeIndex) else {
-                dismissNovaVerticalStrip()
-                return
-            }
-            feedback.keyDown()
-            input.selectCandidate(at: novaLocalCandidateIndices[alternativeIndex])
-            dismissNovaVerticalStrip()
-            render()
         case .block(let blockIndex):
             let blocks = novaBlocks()
             guard blocks.indices.contains(blockIndex) else {

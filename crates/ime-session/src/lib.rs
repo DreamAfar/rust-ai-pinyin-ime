@@ -777,50 +777,137 @@ fn reorder_whole_input_english(
     true
 }
 
-/// 整串输入就是「内置英文词」（`ios` → `iOS`、`api` → `API`）时，把它固定排到首位。
+/// 整串输入同时是「内置英文词」和「同码中文」时的排序裁决。
 ///
-/// [`reorder_whole_input_english`] 管的是相反方向（手动词条英文让位给中文）；内置英文词本来
-/// 由词图直接排在首位，所以不需要它。但两件事会让内置英文词掉下首位：①双拼把 `ios` 切成
-/// 多段（`io` + `s`）时整串英文边不再占优，首位变成「戳死」这类中文读法；②Nova 整句把
-/// 中文读法提权（实测首选变成 100% 的「戳死」，`iOS` 只剩 0% 躲在备选里）。用户打的既然
-/// 是英文词本身（`[英文]` 标签、规范大小写），它就必须回到首位；中文读法照旧留在候选表与
-/// 备选池里，只是不抢首选。
+/// 以前这里无条件把 `[英文]` 规范大小写词（`iOS`/`API`/`Rust`/`GitHub`）提到首位，
+/// 结果小鹤下 `ai` → 爱、`code` → 错的、`bug` → 不过、`jpg` → 结构、`dns` → 雕塑
+/// 这类常用中文全被同码英文压到次选。现在改成按中文候选质量裁决：
 ///
-/// 判据只看「候选表里有没有覆盖整串输入的 `[英文]` 候选」，**不依赖音节切分与当前首位**，
-/// 所以两种候选模式、有无 Nova 都成立。返回 `true` 表示发生了换位。
-fn promote_whole_input_builtin_english(candidates: &mut Vec<Candidate>, input: &str) -> bool {
+/// - 当前候选顺序里最靠前的整串中文候选 `l1_cost <= 12.5`（词库 cost 标尺下常用词大约
+///   10~12.2，13 以上基本是生僻词/生硬拼词）→ 中文常用：中文提到首位，英文退到次选；
+/// - 中文候选不存在或只是生僻同音（`ios` → 戳死、`api` → 阿批、`web` → 威尔伯）→
+///   英文留在首位（全小写内置英文词不主动越过已有中文首选，只把常用中文从它下面提上来）；
+/// - `Smart` 策略下左侧上文是 ASCII（正在打英文）→ 英文优先；`ChineseFirst` 有中文就
+///   中文优先；`EnglishFirst` 保持旧行为无条件英文优先；
+/// - 首位是 `[记忆...]`（含 `[记忆·上文]` 用户在本文上下文中明确选过的词）时一律不动。
+///
+/// 只调整候选表内部顺序，不丢候选；被让位的英文仍会被
+/// [`Self::whole_input_ascii_heads`] / [`Self::append_whole_input_ascii_alts`] 放进备选池首位。
+/// 返回 `true` 表示发生了重排。
+const BUILTIN_WHOLE_INPUT_CHINESE_MAX_COST: f32 = 12.5;
+
+/// `lattice.rs` 的整串原样英文兜底边（`EnglishRaw`）代价是 `14.5 + n * 1.15`；
+/// 低过这个阈值的 `[英文]` 整串候选才来自内置英文词库，不是未知英文串兜底。
+fn whole_input_raw_english_cost_limit(total: usize) -> f32 {
+    14.5 + total as f32 * 1.15
+}
+
+fn reorder_whole_input_builtin_english(
+    candidates: &mut Vec<Candidate>,
+    input: &str,
+    context: &str,
+    policy: WholeInputEnglishPolicy,
+) -> bool {
     let code = input.trim_matches('\'');
     if code.is_empty() || !code.chars().all(|ch| ch.is_ascii_alphanumeric()) {
         return false;
     }
     let total = input.len();
-    // 首位已经是覆盖整串输入的 ASCII 候选（手动词条 `GitHub`、内置 `iOS`、原样的 `github`）：
-    // 说明排序已经合理（个人记忆/词库自己排出来的），不要用另一个内置写法把它顶掉——
-    // 否则 `github` 这种同词的小写条目会把用户教过的 `GitHub` 挤到次选。
-    if candidates.first().is_some_and(|c| {
-        c.consumed_len == total
-            && c.text.is_ascii()
-            && c.text.chars().any(|ch| ch.is_ascii_alphabetic())
-    }) {
+    // 用户在这个上文里明确选过词（比如刚把 `ai` 选成 `AI`），不再用中文质量把它顶下去。
+    if candidates.first().is_some_and(|c| c.tag.starts_with("[记忆")) {
         return false;
     }
-    let Some(idx) = candidates.iter().position(|c| {
+    // 规范大小写的内置写法（`iOS`/`API`/`Rust`/`GitHub`）：沿用旧行为，中文生僻/无中文时
+    // 要把它提到首位。
+    let canonical_idx = candidates.iter().position(|c| {
         c.tag == "[英文]"
             && c.consumed_len == total
             && c.text.is_ascii()
-            // 只要「规范大小写」的内置词（`iOS`/`API`/`Rust`/`GitHub`）：`[英文]` 标签同样用在
-            // 原样英文串（`keepassxcdeuujuku` 这种全小写整串兜底）上，把它提到首位会挤掉
-            // 真正该显示的混输/中文整句首选。
-            && c.text.chars().any(|ch| ch.is_ascii_uppercase())
+            && c.text.chars().any(|ch| ch.is_ascii_alphabetic())
             && c.text.eq_ignore_ascii_case(code)
-    }) else {
+            && c.text.chars().any(|ch| ch.is_ascii_uppercase())
+    });
+    // 全小写的内置英文词（`code`/`bug`/`ok`/`ai` 等）：只用于把常用中文从它下面提到首位，
+    // 不用于把未知英文串（`EnglishRaw` 兜底）或已有中文首选顶掉。
+    let lowercase_dictionary_idx = if canonical_idx.is_none() {
+        let raw_limit = whole_input_raw_english_cost_limit(total);
+        candidates.iter().position(|c| {
+            c.tag == "[英文]"
+                && c.consumed_len == total
+                && c.text.is_ascii()
+                && c.text.chars().any(|ch| ch.is_ascii_alphabetic())
+                && c.text.eq_ignore_ascii_case(code)
+                && !c.text.chars().any(|ch| ch.is_ascii_uppercase())
+                && c.l1_cost < raw_limit
+        })
+    } else {
+        None
+    };
+    // 当前候选顺序里第一个覆盖整串输入的中文候选（保持 AI 重排/用户词频/上文记忆排出的先后，
+    // 不能按 l1_cost 重新挑一个把 `我自己` 换成 `为自己`）；生僻度只看它的 cost。
+    let zh_idx = candidates.iter().position(|c| {
+        c.consumed_len == total
+            && c.text.chars().any(|ch| (ch as u32) >= 0x2E80)
+            && !c.tag.starts_with("[纠错")
+            && !c.tag.starts_with("[错音")
+    });
+    let chinese_common = zh_idx
+        .is_some_and(|i| candidates[i].l1_cost <= BUILTIN_WHOLE_INPUT_CHINESE_MAX_COST);
+    let context_english = context_prefers_english(context);
+
+    if let Some(eng_idx) = canonical_idx {
+        let english_first = match policy {
+            WholeInputEnglishPolicy::EnglishFirst => true,
+            WholeInputEnglishPolicy::ChineseFirst => zh_idx.is_none(),
+            WholeInputEnglishPolicy::Smart => context_english || !chinese_common,
+        };
+        if english_first {
+            // 首位已经是覆盖整串输入的 ASCII 候选（手动词条 `GitHub`、内置 `iOS`、原样的
+            // `github`）就保持既有排序，避免同词的小写条目把用户教过的写法顶掉。
+            if candidates.first().is_some_and(|c| {
+                c.consumed_len == total
+                    && c.text.is_ascii()
+                    && c.text.chars().any(|ch| ch.is_ascii_alphabetic())
+            }) {
+                return false;
+            }
+            if eng_idx == 0 {
+                return false;
+            }
+            let promoted = candidates.remove(eng_idx);
+            candidates.insert(0, promoted);
+            return true;
+        }
+        let Some(zh_idx) = zh_idx else {
+            return false;
+        };
+        if zh_idx == 0 {
+            return false;
+        }
+        let zh = candidates.remove(zh_idx);
+        candidates.insert(0, zh);
+        return true;
+    }
+
+    let Some(lower_idx) = lowercase_dictionary_idx else {
         return false;
     };
-    if idx == 0 {
+    // 全小写内置英文词：只有它当前就在首位、且中文常用、且不在英文上下文/英文优先策略下，
+    // 才把中文提到首位；首位本来已经是中文（如混输整句、用户记忆）时一律不动。
+    if lower_idx != 0 || !chinese_common || policy == WholeInputEnglishPolicy::EnglishFirst {
         return false;
     }
-    let promoted = candidates.remove(idx);
-    candidates.insert(0, promoted);
+    if policy == WholeInputEnglishPolicy::Smart && context_english {
+        return false;
+    }
+    let Some(zh_idx) = zh_idx else {
+        return false;
+    };
+    if zh_idx == 0 {
+        return false;
+    }
+    let zh = candidates.remove(zh_idx);
+    candidates.insert(0, zh);
     true
 }
 
@@ -4137,10 +4224,12 @@ impl KeySession {
         // 整串英文词 vs 同码中文的排序裁决（两端共用：PC 与 iOS 都走 KeySession）。
         // 手动词条（用户自己加的 `PC`/`MB`）不再无条件压过常用中文：默认中文在前、英文退到次选
         // 并保留在候选表里；智能模式按左侧上文语言决定（汉字/空 → 中文，ASCII → 英文）。
-        // 内置英文词（`iOS`/`API`/`Rust`）不参与，行为不变。
+        // 内置英文词（`iOS`/`API`/`Rust`）走 `reorder_whole_input_builtin_english`（按中文候选
+        // 是否常用裁决，见其文档），这里只处理手动词条。
         // 规则解码首选是否为「整串中文」：决定后面「手动词条英文 vs 同码中文」的裁决方向。
         // 内置英文词（`iOS`/`API`/`Rust`）由词库直接解出、规则首选本身就是英文，这里为 false，
-        // 于是它们完全不参与裁决；只有这串编码确实有中文解读（`pc` → 跑、`mb` → 民）时才让中文优先。
+        // 于是它们不参与手动词条这条裁决；只有这串编码确实有中文解读（`pc` → 跑、`mb` → 民）时
+        // 才让手动词条英文给中文让位。
         // 真正的裁决在 AI 重排之后做（手动词条是那一步才被提到首位的，见下方 4.x 调用）。
         let decode_top_is_chinese = l1.candidates.first().is_some_and(|c| {
             c.consumed_len == self.input_buffer.len()
@@ -4249,11 +4338,9 @@ impl KeySession {
             // （如「我在用Rust写API」→「我在咏Rust谢API」）。因此混输句照常请求 Nova 出候选、
             // 标词块置信度与备选，但不让模型抢规则首选（对齐 can_repick 的保护语义）。
             let has_literal = spans.iter().any(|s| s.text.chars().all(|c| c.is_ascii()));
-            // 整串编码的首选就是「原样英文词」（小鹤 `ios` → `iOS`）：用户打的是英文，
-            // 中文读法只是同一串键的另一种读法；模型整句只会往中文重排（见
-            // `top_is_whole_input_english_word`），与混输同理不让它抢首选。
-            // 判据只看规则首选：这里放行 repick 也不会让英文丢掉首选——Nova 合并之后的
-            // `promote_whole_input_builtin_english` 会把覆盖整串的 `[英文]` 候选强制置顶。
+            // 整串编码的规则首选是「原样英文词」（小鹤 `ios` → `iOS`）：先不让模型整句往
+            // 中文重排（见 `top_is_whole_input_english_word`），与混输同理；模型结果合并后
+            // 再由 `reorder_whole_input_builtin_english` 按中文候选质量决定是否让常用中文居首。
             let whole_input_is_english_word = l1_candidates
                 .first()
                 .is_some_and(|c| top_is_whole_input_english_word(&self.input_buffer, &c.text));
@@ -4576,7 +4663,8 @@ impl KeySession {
         // 必须放在 AI 重排之后：用户手动词条（`PC`/`MB`）是那一步才被提到首位的，
         // 在解码结果上裁决根本看不到它（解码表里只有「跑」「民」这些中文和内置英文词）。
         // 规则解码首选是中文 → 中文前置、英文退到次选并留在候选表/备选池里；
-        // 内置英文词（`iOS`/`API`）不参与；用户在上文里明确改选过的词（`[记忆·上文]`）不推翻。
+        // 内置英文词（`iOS`/`API`）不参与手动词条裁决，交给下面的 `reorder_whole_input_builtin_english`；
+        // 用户在上文里明确改选过的词（`[记忆·上文]`）不推翻。
         if self.pinned_segments.is_empty() {
             reorder_whole_input_english(
                 &mut l2.candidates,
@@ -4585,10 +4673,15 @@ impl KeySession {
                 context,
                 self.whole_input_english_policy,
             );
-            // 整串输入本身就是内置英文词（`ios` → `iOS`）时，它必须排首位：音节切分成
-            // `io` + `s` 或多段、Nova 整句把中文读法提权，都会把它挤下去（实测首选变成
-            // 100% 的「戳死」、`iOS` 只剩 0% 在备选里）。放在 Nova 提权之后，才盖得住。
-            promote_whole_input_builtin_english(&mut l2.candidates, &self.input_buffer);
+            // 整串内置英文词 vs 同码中文：中文候选常用（`ai` → 爱、`jpg` → 结构）时中文在前，
+            // 英文退到次选并进备选池；中文只是生僻同音（`ios` → 戳死、`api` → 阿批）或用户在
+            // 此上文选过记忆词时英文留在首位。放在 Nova 提权之后，才盖得住模型读法。
+            reorder_whole_input_builtin_english(
+                &mut l2.candidates,
+                &self.input_buffer,
+                context,
+                self.whole_input_english_policy,
+            );
         }
         if let Some(first) = l2.candidates.first() {
             self.last_full_sentence = first.text.clone();
@@ -11146,7 +11239,8 @@ mod tests {
         );
     }
 
-    /// 整串输入就是内置英文词时，两种候选模式都必须首选英文，中文读法留在候选表里。
+    /// 整串输入就是内置英文词、但同码中文只是生僻同音时（`ios` → iOS / 戳死），
+    /// 两种候选模式都必须首选英文，中文读法留在候选表里。
     #[test]
     fn whole_input_builtin_english_stays_first_in_both_modes() {
         for mode in [CandidateMode::Traditional, CandidateMode::Sentence] {
@@ -11166,26 +11260,185 @@ mod tests {
         }
     }
 
-    /// 内置英文词覆盖整串输入时必须回到首位；手动词条（`PC`）不参与这条规则。
+    /// 整串编码同为内置英文词和中文读法时：常用中文（`ai` → 爱、`jpg` → 结构）抢先，
+    /// 英文退到次选并仍进备选池；生僻中文（`ios` → 戳死）或英文语境时英文保持首位。
     #[test]
-    fn builtin_whole_input_english_is_promoted_to_top() {
-        let mut cands = vec![
-            ranked("戳死", "[词库]", 8.0, 3),
-            ranked("戳伤", "[词库]", 9.0, 3),
-            ranked("iOS", "[英文]", 9.5, 3),
+    fn whole_input_builtin_english_yields_to_common_chinese() {
+        // 生僻中文：英文回到首位，中文不丢
+        let mut rare = vec![
+            ranked("戳死", "[词库]", 15.28, 3),
+            ranked("戳伤", "[词库]", 16.89, 3),
+            ranked("iOS", "[英文]", 9.25, 3),
         ];
-        assert!(promote_whole_input_builtin_english(&mut cands, "ios"));
-        assert_eq!(cands[0].text, "iOS");
-        assert_eq!(cands.len(), 3, "中文读法不能丢");
+        assert!(reorder_whole_input_builtin_english(
+            &mut rare,
+            "ios",
+            "",
+            WholeInputEnglishPolicy::Smart
+        ));
+        assert_eq!(rare[0].text, "iOS");
+        assert_eq!(rare.len(), 3, "中文读法不能丢");
         // 已在首位：不动
-        assert!(!promote_whole_input_builtin_english(&mut cands, "ios"));
-        // 手动词条走智能裁决，不在这里被强行置顶
+        assert!(!reorder_whole_input_builtin_english(
+            &mut rare,
+            "ios",
+            "",
+            WholeInputEnglishPolicy::Smart
+        ));
+
+        // 常用中文：中文提到首位，英文退到次选且仍在表里
+        let mut common = vec![
+            ranked("AI", "[英文]", 9.10, 2),
+            ranked("爱", "[词库]", 10.34, 2),
+        ];
+        assert!(reorder_whole_input_builtin_english(
+            &mut common,
+            "ai",
+            "",
+            WholeInputEnglishPolicy::Smart
+        ));
+        assert_eq!(common[0].text, "爱");
+        assert_eq!(common[1].text, "AI");
+
+        // 智能策略：左侧上文是 ASCII → 英文优先
+        let mut english_ctx = vec![
+            ranked("爱", "[词库]", 10.34, 2),
+            ranked("AI", "[英文]", 9.10, 2),
+        ];
+        assert!(reorder_whole_input_builtin_english(
+            &mut english_ctx,
+            "ai",
+            "install on my ",
+            WholeInputEnglishPolicy::Smart
+        ));
+        assert_eq!(english_ctx[0].text, "AI");
+
+        // 中文优先策略：即使是英文上文也让常用中文居首
+        let mut chinese_first = vec![
+            ranked("AI", "[英文]", 9.10, 2),
+            ranked("爱", "[词库]", 10.34, 2),
+        ];
+        assert!(reorder_whole_input_builtin_english(
+            &mut chinese_first,
+            "ai",
+            "install on my ",
+            WholeInputEnglishPolicy::ChineseFirst
+        ));
+        assert_eq!(chinese_first[0].text, "爱");
+
+        // 英文优先策略：保持旧行为
+        let mut english_first = vec![
+            ranked("AI", "[英文]", 9.10, 2),
+            ranked("爱", "[词库]", 10.34, 2),
+        ];
+        assert!(!reorder_whole_input_builtin_english(
+            &mut english_first,
+            "ai",
+            "",
+            WholeInputEnglishPolicy::EnglishFirst
+        ));
+        assert_eq!(english_first[0].text, "AI");
+
+        // 上文记忆词（用户明确选过）不推翻
+        let mut memory = vec![
+            ranked("AI", "[记忆·上文]", 1.0, 2),
+            ranked("爱", "[词库]", 10.34, 2),
+        ];
+        assert!(!reorder_whole_input_builtin_english(
+            &mut memory,
+            "ai",
+            "",
+            WholeInputEnglishPolicy::Smart
+        ));
+        assert_eq!(memory[0].text, "AI");
+
+        // 手动词条（`[记忆·N次]`）走前面的智能裁决，不在内置英文这条里被强行置顶
         let mut manual = vec![
             ranked("跑", "[词库]", 11.0, 2),
             ranked("PC", "[记忆·2次]", 1.0, 2),
         ];
-        assert!(!promote_whole_input_builtin_english(&mut manual, "pc"));
+        assert!(!reorder_whole_input_builtin_english(
+            &mut manual,
+            "pc",
+            "",
+            WholeInputEnglishPolicy::Smart
+        ));
         assert_eq!(manual[0].text, "跑");
+    }
+
+    /// 内置英文词被常用中文让位后仍要进备选池：整句模式 `nova_focus_alts` 与传统模式
+    /// `nova_block_alt_pool` 都把 `AI` 放在备选池首位，点一下仍能上屏英文。
+    #[test]
+    fn whole_input_builtin_english_demoted_still_in_alternative_pool() {
+        for mode in [CandidateMode::Traditional, CandidateMode::Sentence] {
+            for scheme in [ShuangpinScheme::Xiaohe, ShuangpinScheme::None] {
+                let mut s = session_with(scheme);
+                s.candidate_mode = mode;
+                type_keys(&mut s, "ai");
+                let vm = s.build_view_model();
+                assert_eq!(
+                    vm.visible_candidates.first().map(|c| c.text.as_str()),
+                    Some("爱"),
+                    "{mode:?}/{scheme:?} 下 ai 应首选常用中文「爱」"
+                );
+                assert!(
+                    s.current_candidates.iter().any(|c| c.text == "AI"),
+                    "{mode:?}/{scheme:?} 下英文 AI 应留在候选表里"
+                );
+                let total = s.last_syllable_spans.len();
+                let pool: Vec<String> = s
+                    .nova_block_alt_pool(0, total)
+                    .into_iter()
+                    .map(|a| a.text)
+                    .collect();
+                assert_eq!(
+                    pool.first().map(|t| t.as_str()),
+                    Some("AI"),
+                    "{mode:?}/{scheme:?} 下 AI 应在备选池首位：{pool:?}"
+                );
+            }
+        }
+        // 小鹤 `jpg` 的同码中文「结构」很常用，英文 JPG 退到次选但仍在候选表/备选池
+        let mut s = session_with(ShuangpinScheme::Xiaohe);
+        type_keys(&mut s, "jpg");
+        assert_eq!(
+            s.current_candidates.first().map(|c| c.text.as_str()),
+            Some("结构"),
+            "jpg 应首选常用中文「结构」"
+        );
+        assert!(
+            s.current_candidates.iter().any(|c| c.text == "JPG"),
+            "JPG 仍应留在候选表里"
+        );
+        // 全小写内置英文词同样让位给常用中文（这条走 lowercase_dictionary 分支）
+        for (code, chinese, english) in [
+            ("code", "错的", "code"),
+            ("bug", "不过", "bug"),
+            ("vivo", "执着", "vivo"),
+        ] {
+            let mut s = session_with(ShuangpinScheme::Xiaohe);
+            type_keys(&mut s, code);
+            assert_eq!(
+                s.current_candidates.first().map(|c| c.text.as_str()),
+                Some(chinese),
+                "{code} 应首选常用中文「{chinese}」，实际候选={:?}",
+                s.current_candidates.iter().take(4).map(|c| c.text.as_str()).collect::<Vec<_>>()
+            );
+            assert!(
+                s.current_candidates.iter().any(|c| c.text == english),
+                "{code} 英文候选「{english}」仍应留在候选表里"
+            );
+        }
+        // 未知整串英文兜底（EnglishRaw）不参与：混输整句首选不能被原样小写英文顶掉
+        let mut mixed = session_with(ShuangpinScheme::Xiaohe);
+        mixed.candidate_mode = CandidateMode::Sentence;
+        assert!(mixed.core.add_user_word("keepassxc", "KeePassXC"));
+        type_keys(&mut mixed, "keepassxcdeuujuku");
+        assert_eq!(
+            mixed.current_candidates.first().map(|c| c.text.as_str()),
+            Some("KeePassXC 的数据库"),
+            "混输整句应保持首选，不能被 EnglishRaw 兜底英文顶掉"
+        );
     }
 
     /// 备选就是「整串输入的英文写法」时，点它必须整串上屏：双拼把 `ios` 切成 `io` + `s`
@@ -11623,8 +11876,8 @@ mod tests {
         );
 
         let mut sp = strict_session(lexicon, ShuangpinScheme::Xiaohe);
-        // 用 `iu`（小鹤 = chu）而不是 `ui`：`ui` 与内置英文词 `UI` 同形，会被
-        // `promote_whole_input_builtin_english` 提到首位，span 的 pinyin 就取自英文候选了。
+        // 用 `iu`（小鹤 = chu）而不是 `ui`：`ui` 与内置英文词 `UI` 同形，旧逻辑会把它
+        // 提到首位导致 span 的 pinyin 取自英文候选；现在常用中文已能赢过英文，仍保留此用例验证纯中文路径。
         type_str(&mut sp, "iu");
         assert_eq!(sp.last_syllable_spans.len(), 1, "小鹤 iu 应解码为 1 个音节");
         assert_eq!(sp.last_syllable_spans[0].pinyin, "chu");
