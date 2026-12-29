@@ -762,7 +762,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             var metrics = KeyboardGeometry.SplitMetrics()
             metrics.leftSafeInset = max(barInset, safeAreaInsets.left)
             metrics.rightSafeInset = max(barInset, safeAreaInsets.right)
-            // 两侧字母键与竖屏键盘同宽：半区只保留 5 个竖屏字母键，剩下的宽度全给中间列。
+            // 两侧字母键与竖屏键盘同宽：半区多留半个键做首行/二行的半键错位，剩下的宽度给中间列。
             metrics.letterKeyWidth = KeyboardGeometry.splitLetterKeyWidth(portraitWidth: effectivePortraitWidth)
             let columns = KeyboardGeometry.splitColumns(in: contentFrame, metrics: metrics)
             let center = columns.center

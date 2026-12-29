@@ -405,9 +405,9 @@ enum KeyboardGeometry {
         let bankWidth: CGFloat
         if requestedCenter > 0 || metrics.letterKeyWidth > 0 {
             if metrics.letterKeyWidth > 0 {
-                // 横屏三栏：半区只留出 5 个竖屏字母键 + padding/gap 的宽度，余量全部让给中间列，
-                // 这样字母键与竖屏键盘同宽，左右键区缩小、中间列变宽。
-                let targetBank = 5 * metrics.letterKeyWidth
+                // 横屏三栏：半区多留半个字母键的错位空间（首行贴外侧、第二三行向内侧错开半键），
+                // 字母键本身仍按竖屏 unitWidth 大小，剩余宽度全给中间列。
+                let targetBank = 5.5 * metrics.letterKeyWidth
                     + 2 * metrics.bankPadding + 4 * metrics.gap
                 bankWidth = max(60, min(metrics.maxBankWidth, targetBank))
             } else {
@@ -437,7 +437,10 @@ enum KeyboardGeometry {
         let rightBank = columns.right
         let valleyMidX = (leftBank.maxX + rightBank.minX) / 2
 
-        let unit = splitUnitWidth(bankWidth: leftBank.width, metrics: metrics)
+        let derivedUnit = splitUnitWidth(bankWidth: leftBank.width, metrics: metrics)
+        // 横屏三栏：半区多出半个字母键的错位空间，unit 仍严格等于竖屏字母键宽（受半区上限约束）。
+        let unit = metrics.letterKeyWidth > 0 ? min(metrics.letterKeyWidth, derivedUnit) : derivedUnit
+        let staggerInner = metrics.letterKeyWidth > 0
         let pitch = bounds.height / CGFloat(rows.count)
         let keyHeight = max(1, pitch - metrics.rowGap)
         var result: [KeyFrame] = []
@@ -455,9 +458,17 @@ enum KeyboardGeometry {
                 minFlexibleUnitRatio: 0.9
             )
             let leftUsed = leftWidths.reduce(0, +) + CGFloat(max(0, splitRow.left.count - 1)) * metrics.gap
+            let leftFlexible = splitRow.left.contains(where: { $0.width == .flexible })
+            let leftInner = leftBank.width - 2 * metrics.bankPadding
             var lx = leftBank.minX + max(metrics.bankPadding, (leftBank.width - leftUsed) / 2)
-            if splitRow.left.contains(where: { $0.width == .flexible }) {
+            if leftFlexible {
                 lx = leftBank.minX + metrics.bankPadding
+            } else if staggerInner && r == 0 {
+                // 首行贴外侧（左半区贴左），内侧留半键错位
+                lx = leftBank.minX + metrics.bankPadding
+            } else if staggerInner && r == 1 {
+                // 第二行整体向内侧错开半键（a-s-d-f-g 贴右侧内缘），与 PS 图一致
+                lx = leftBank.minX + metrics.bankPadding + max(0, leftInner - leftUsed)
             }
             for (i, width) in leftWidths.enumerated() {
                 let frame = CGRect(x: lx, y: rowTop + metrics.rowGap / 2, width: width, height: keyHeight)
@@ -471,7 +482,7 @@ enum KeyboardGeometry {
             }
 
             // 右半区（index: left.count ..< left.count + right.count）
-            let rightWidths = keyWidths(
+            var rightWidths = keyWidths(
                 splitRow.right,
                 totalWidth: rightBank.width,
                 sideInset: metrics.bankPadding,
@@ -479,10 +490,51 @@ enum KeyboardGeometry {
                 unit: unit,
                 minFlexibleUnitRatio: 0.9
             )
-            let rightUsed = rightWidths.reduce(0, +) + CGFloat(max(0, splitRow.right.count - 1)) * metrics.gap
-            var rx = rightBank.minX + max(metrics.bankPadding, (rightBank.width - rightUsed) / 2)
-            if splitRow.right.contains(where: { $0.width == .flexible }) {
-                rx = rightBank.minX + metrics.bankPadding
+            var rightUsed = rightWidths.reduce(0, +) + CGFloat(max(0, splitRow.right.count - 1)) * metrics.gap
+            let rightFlexible = splitRow.right.contains(where: { $0.width == .flexible })
+            let rightInner = rightBank.width - 2 * metrics.bankPadding
+            let rightGaps = CGFloat(max(0, splitRow.right.count - 1)) * metrics.gap
+            var rightOffset: CGFloat = 0
+            var rx: CGFloat
+            if staggerInner {
+                if r == 0 && !rightFlexible {
+                    // 首行贴外侧（右半区贴右），内侧留半键错位
+                    rightOffset = max(0, rightInner - rightUsed)
+                    rx = rightBank.minX + metrics.bankPadding + rightOffset
+                } else if r == 1 || r == 2 {
+                    // 第二/三行贴中缝侧（内缘）对齐：横屏分离字母区右侧 ghjkl / vbnm+删除
+                    // 设计上重复 g/v 凑满 5 列，整行占满 inner 宽度只多出半键余量，必须贴内缘；
+                    // 若某页该行不足 5 键，则最多相对首行错开半键，避免越出半区。
+                    let desired = unit + metrics.gap * 0.5
+                    if rightFlexible {
+                        let fixedMin = zip(splitRow.right, rightWidths).reduce(CGFloat(0)) { acc, pair in
+                            pair.0.width == .flexible ? acc + unit * 0.9 : acc + pair.1
+                        }
+                        rightOffset = min(desired, max(0, rightInner - fixedMin - rightGaps))
+                        if rightOffset > 0 {
+                            rightWidths = keyWidths(
+                                splitRow.right,
+                                totalWidth: rightBank.width - rightOffset,
+                                sideInset: metrics.bankPadding,
+                                gap: metrics.gap,
+                                unit: unit,
+                                minFlexibleUnitRatio: 0.9
+                            )
+                            rightUsed = rightWidths.reduce(0, +) + rightGaps
+                        }
+                    } else {
+                        let spare = max(0, rightInner - rightUsed)
+                        rightOffset = spare <= unit * 0.6 ? 0 : min(desired, spare)
+                    }
+                    rx = rightBank.minX + metrics.bankPadding + rightOffset
+                } else if rightFlexible {
+                    rx = rightBank.minX + metrics.bankPadding
+                } else {
+                    rx = rightBank.minX + max(metrics.bankPadding, (rightBank.width - rightUsed) / 2)
+                }
+            } else {
+                rx = rightBank.minX + max(metrics.bankPadding, (rightBank.width - rightUsed) / 2)
+                if rightFlexible { rx = rightBank.minX + metrics.bankPadding }
             }
             let baseIndex = splitRow.left.count
             for (i, width) in rightWidths.enumerated() {
@@ -571,6 +623,9 @@ struct KeyboardTouchTracker {
 
     struct Outcome: Equatable {
         var didTouchDown = false
+        /// 本次按下的键是删除键：删除有专门的点按 / 上滑 / 下滑 / 左滑反馈，
+        /// 视图层据此不触发通用的「按键小跑」反馈，避免先闪一帧侧身走路。
+        var touchDownIsBackspace = false
         var triggered: [KeyAction] = []
         var preview: Preview? = nil
         var hidePreview = false
@@ -754,6 +809,7 @@ struct KeyboardTouchTracker {
 
         tracked[id] = TrackedTouch(keyIndex: index, anchorPoint: point, lastPoint: point, isSwipedUp: false, consumed: false)
         out.didTouchDown = true
+        out.touchDownIsBackspace = spec.action == .backspace
         switch spec.action {
         case .globe:
             out.forwardGlobe = true

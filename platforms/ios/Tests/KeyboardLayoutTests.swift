@@ -273,10 +273,11 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertEqual(letters(split[0].left), "qwert")
         XCTAssertEqual(letters(split[0].right), "yuiop")
         XCTAssertEqual(letters(split[1].left), "asdfg")
-        XCTAssertEqual(letters(split[1].right), "hjkl")
+        // 分离键盘设计性重复边界字母 g / v，方便左右手就近点击
+        XCTAssertEqual(letters(split[1].right), "ghjkl")
         XCTAssertEqual(split[2].left.first?.action, .shift)
         XCTAssertEqual(letters(split[2].left), "zxcv")
-        XCTAssertEqual(letters(split[2].right), "bnm")
+        XCTAssertEqual(letters(split[2].right), "vbnm")
         XCTAssertEqual(split[2].right.last?.action, .backspace)
 
         // 底排左右各有一个空格键，方便左右拇指任意一侧直接上屏
@@ -286,15 +287,23 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertTrue(split[3].right.contains { $0.action == .toggleLanguage })
         XCTAssertEqual(split[3].right.last?.action, .returnKey)
 
-        // 26 个字母键及其上划副符号与整排模式逐一完全一致
+        // 分离键盘覆盖全部 26 个字母，并按设计额外重复 g / v（左右手就近点击）
         let mergedLetters = KeyboardLayout.rows(for: .letters, chineseMode: true, showsGlobe: true)
             .flatMap { $0 }
             .filter { if case .letter = $0.action { return true }; return false }
         let splitLetters = split
             .flatMap { $0.left + $0.right }
             .filter { if case .letter = $0.action { return true }; return false }
-        XCTAssertEqual(splitLetters.map(\.action), mergedLetters.map(\.action))
-        XCTAssertEqual(splitLetters.map(\.swipeUpAction), mergedLetters.map(\.swipeUpAction))
+        XCTAssertEqual(splitLetters.count, mergedLetters.count + 2)
+        for spec in splitLetters {
+            XCTAssertTrue(mergedLetters.contains { $0.action == spec.action },
+                          "分离布局不应出现整排键盘没有的字母：\(spec.action)")
+            let merged = mergedLetters.first { $0.action == spec.action }
+            XCTAssertEqual(spec.swipeUpAction, merged?.swipeUpAction,
+                           "\(spec.action) 的上划符号应与整排一致")
+        }
+        XCTAssertEqual(splitLetters.filter { $0.action == .letter("g") }.count, 2)
+        XCTAssertEqual(splitLetters.filter { $0.action == .letter("v") }.count, 2)
 
         for page in [KeyboardPage.letters, .numbers, .symbols] {
             let withoutGlobe = KeyboardLayout.splitRows(for: page, chineseMode: true, showsGlobe: false)
@@ -429,7 +438,7 @@ final class KeyboardLayoutTests: XCTestCase {
 
     func testSplitLandscapeMatchesPortraitKeySizeAndWidensCenterColumn() {
         // 横屏三栏：键盘总高 = 4 × 竖屏 rowPitch；字母键宽 = 竖屏 unitWidth；底排行高相同；
-        // 两侧 bank 只包住 5 个竖屏字母键，余量全部给中间列（比旧 32% 方案明显更宽）。
+        // 两侧 bank 包住 5 个字母键 + 半键错位空间，余量全部给中间列（比旧 32% 方案明显更宽）。
         let cases: [(landscape: CGFloat, portrait: CGFloat, leftSafe: CGFloat, rightSafe: CGFloat)] = [
             (667, 375, 0, 0),
             (852, 393, 59, 59),
@@ -472,6 +481,48 @@ final class KeyboardLayoutTests: XCTestCase {
                 XCTAssertEqual(f.frame.width, portraitKeyWidth, accuracy: 0.5,
                                "第二行字母键也应是竖屏字母键宽")
             }
+            // 错位排布：左侧第二行向内侧（右）错半键，右侧首行贴外侧、第二行相对首行错半键
+            XCTAssertEqual(secondRowLeft[0].frame.minX - firstRowLeft[0].frame.minX,
+                           portraitKeyWidth * 0.5, accuracy: 0.6,
+                           "左侧第二行应向中缝方向错开半键")
+            let rightRow0 = Array(result.frames.filter { $0.row == 0 }.suffix(rows[0].right.count))
+            XCTAssertEqual(rightRow0[0].frame.maxX, result.rightBankFrame.maxX - metrics.bankPadding,
+                           accuracy: 0.6, "右侧首行应贴外侧，内侧留半键")
+            let firstRowRight = Array(result.frames.filter { $0.row == 1 }.suffix(rows[1].right.count))
+            XCTAssertEqual(rows[1].right.count, 5, "右侧第二行应为 ghjkl 五键")
+            XCTAssertEqual(firstRowRight.count, 5)
+            XCTAssertEqual(firstRowRight[0].frame.minX,
+                           result.rightBankFrame.minX + metrics.bankPadding, accuracy: 0.6,
+                           "右侧第二行贴中缝侧，形成与首行的半键错位")
+            XCTAssertEqual(rightRow0[0].frame.minX - firstRowRight[0].frame.minX,
+                           portraitKeyWidth * 0.5, accuracy: 0.6,
+                           "右侧首行相对第二行应向屏幕外侧错开半键")
+            for f in firstRowRight {
+                XCTAssertEqual(f.frame.width, portraitKeyWidth, accuracy: 0.5,
+                               "右侧第二行字母键也应与竖屏同宽")
+            }
+            let secondRowRight = Array(result.frames.filter { $0.row == 2 }.suffix(rows[2].right.count))
+            XCTAssertEqual(rows[2].right.count, 5, "右侧第三行应为 vbnm + 删除五键")
+            XCTAssertEqual(secondRowRight[0].frame.minX,
+                           result.rightBankFrame.minX + metrics.bankPadding, accuracy: 0.6,
+                           "右侧第三行同样贴中缝侧")
+            for f in secondRowRight {
+                XCTAssertEqual(f.frame.width, portraitKeyWidth, accuracy: 0.5,
+                               "右侧第三行（含删除）也应为竖屏字母键宽")
+            }
+            // 所有按键都必须落在各自半区底板内（错位后不能越界/压到中缝）
+            for r in 0..<rows.count {
+                let rowFrames = result.frames.filter { $0.row == r }
+                let leftCount = rows[r].left.count
+                for f in rowFrames.prefix(leftCount) {
+                    XCTAssertGreaterThanOrEqual(f.frame.minX, result.leftBankFrame.minX + metrics.bankPadding - 0.6)
+                    XCTAssertLessThanOrEqual(f.frame.maxX, result.leftBankFrame.maxX - metrics.bankPadding + 0.6)
+                }
+                for f in rowFrames.suffix(rows[r].right.count) {
+                    XCTAssertGreaterThanOrEqual(f.frame.minX, result.rightBankFrame.minX + metrics.bankPadding - 0.6)
+                    XCTAssertLessThanOrEqual(f.frame.maxX, result.rightBankFrame.maxX - metrics.bankPadding + 0.6)
+                }
+            }
             // 底排（123/空格/中英/确认）与字母键同高
             for f in result.frames.filter({ $0.row == 3 }) {
                 XCTAssertEqual(f.frame.height, portraitKeyHeight, accuracy: 0.5,
@@ -480,9 +531,9 @@ final class KeyboardLayoutTests: XCTestCase {
 
             let oldCenter = KeyboardGeometry.splitCenterColumnWidth(
                 totalWidth: item.landscape, leftSafeInset: item.leftSafe, rightSafeInset: item.rightSafe)
-            XCTAssertGreaterThan(result.centerFrame.width, oldCenter + 40,
+            XCTAssertGreaterThan(result.centerFrame.width, oldCenter + 20,
                                  "\(item.landscape)pt 横向三栏中间列应更宽")
-            let expectedBankWidth = 5 * portraitKeyWidth + 2 * metrics.bankPadding + 4 * metrics.gap
+            let expectedBankWidth = 5.5 * portraitKeyWidth + 2 * metrics.bankPadding + 4 * metrics.gap
             XCTAssertEqual(result.leftBankFrame.width, expectedBankWidth, accuracy: 0.5)
             XCTAssertEqual(result.leftBankFrame.width, result.rightBankFrame.width, accuracy: 0.01)
         }
@@ -1186,6 +1237,17 @@ final class KeyboardLayoutTests: XCTestCase {
             XCTAssertLessThanOrEqual(a.frame.maxX, b.frame.minX + 0.01,
                                      "紧凑工具栏按钮不应重叠：\(a.frame) / \(b.frame)")
         }
+
+        // 中间列变宽后：设置/粘贴贴左、收起等贴右，与竖屏工具栏对齐，不再整组居中
+        toolbar.frame = CGRect(x: 0, y: 0, width: 320, height: 40)
+        toolbar.setNeedsLayout()
+        toolbar.layoutIfNeeded()
+        let wide = toolbar.subviews.compactMap { $0 as? UIButton }
+            .filter { !$0.isHidden }.sorted { $0.frame.minX < $1.frame.minX }
+        XCTAssertEqual(wide.first?.frame.minX ?? -1, 4, accuracy: 0.01,
+                       "最左按钮应贴左侧 4pt 边距")
+        XCTAssertEqual(wide.last?.frame.maxX ?? -1, 320, accuracy: 0.01,
+                       "最右收起按钮应贴右侧")
     }
 
     /// 删除键下滑必须一路报到撤销入口，且一次手势只撤销一次；右滑途中下沉不能被误判成撤销。
@@ -1194,13 +1256,14 @@ final class KeyboardLayoutTests: XCTestCase {
             var undoCount = 0
             var clearCount = 0
             var deleted = 0
+            var touchDownCount = 0
             func keyboardViewDidRequestUndoAll(_ keyboardView: KeyboardView) { undoCount += 1 }
             func keyboardViewDidRequestClearAll(_ keyboardView: KeyboardView) { clearCount += 1 }
             func keyboardView(_ keyboardView: KeyboardView, didSlideDelete steps: Int) {
                 if steps < 0 { deleted += -steps }
             }
             func keyboardView(_ keyboardView: KeyboardView, didTrigger action: KeyAction) {}
-            func keyboardViewDidTouchDownKey(_ keyboardView: KeyboardView) {}
+            func keyboardViewDidTouchDownKey(_ keyboardView: KeyboardView) { touchDownCount += 1 }
         }
 
         let bounds = CGRect(x: 0, y: 0, width: 402, height: 216)
@@ -1269,6 +1332,8 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertEqual(bridge.clearCount, 0, "横向已锁定，右滑还原途中往上带不能被判成清空")
         XCTAssertEqual(bridge.undoCount, 2)
         keyboardView.dispatchTouchEnd(id: "restoreLock")
+        XCTAssertEqual(bridge.touchDownCount, 0,
+                       "删除键不能触发通用按键盘侧身小跑，否则点按/滑动时会闪一下走路画面")
     }
 
     /// 字母键下滑：指尖跨过键帽底边时不能被「换键」抢走（否则变成下一行键的字母）。

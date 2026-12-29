@@ -520,7 +520,9 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    /// 紧凑布局：仅图标，无状态文字 / 联想词区域；按可见按钮数均分中间列宽度。
+    /// 紧凑布局：仅图标，无状态文字 / 联想词区域。
+    /// 对齐方式与竖屏整排工具栏一致：设置/粘贴贴左，剪贴板/常用语/语音/分离/收起贴右，
+    /// 不再把整组按钮居中（横屏分离键盘中间列变宽后居中会显得两边悬空）。
     private func layoutCompact() {
         let deadZone: CGFloat = isPanelOpen ? 0 : (bounds.height >= 46 ? 6 : 3)
         let safeButtons: [SafeHitButton] = [settingsButton, pasteButton, clipboardButton,
@@ -536,12 +538,21 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
             predictionScrollView?.frame = .zero
             return
         }
-        let slot = min(42, floor(available / CGFloat(controls.count)))
-        let total = slot * CGFloat(controls.count)
-        var x = horizontalInset + max(0, (available - total) / 2)
-        for control in controls {
-            control.frame = CGRect(x: x, y: 0, width: slot, height: bounds.height)
-            x += slot
+        // 留出左侧 4pt 外边距（与竖屏工具栏设置键 x = inset + 4 一致），再按可见按钮数均分槽位。
+        let leadingPad: CGFloat = 4
+        let slot = min(42, max(1, floor((available - leadingPad) / CGFloat(controls.count))))
+        let leftControls: [UIButton] = [settingsButton, pasteButton]
+        let rightControls: [UIButton] = [dismissButton, splitButton, voiceButton,
+                                         phraseButton, clipboardButton]
+        var leftX = horizontalInset + leadingPad
+        for control in leftControls where !control.isHidden {
+            control.frame = CGRect(x: leftX, y: 0, width: slot, height: bounds.height)
+            leftX += slot
+        }
+        var rightX = bounds.maxX - horizontalInset
+        for control in rightControls where !control.isHidden {
+            rightX -= slot
+            control.frame = CGRect(x: rightX, y: 0, width: slot, height: bounds.height)
         }
         for control in allControls where control.isHidden {
             control.frame = .zero

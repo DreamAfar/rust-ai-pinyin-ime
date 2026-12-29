@@ -690,7 +690,8 @@ final class KeyboardView: UIView {
     }
 
     private func applyOutcome(_ outcome: KeyboardTouchTracker.Outcome, event: UIEvent?) {
-        if outcome.didTouchDown {
+        if outcome.didTouchDown, !outcome.touchDownIsBackspace {
+            // 删除键有独立的受惊 / 转晕跌倒 / 叼回来反馈，不再先播一帧通用按键侧身小跑（会闪一下）。
             delegate?.keyboardViewDidTouchDownKey(self)
         }
         if outcome.startBackspaceRepeat {

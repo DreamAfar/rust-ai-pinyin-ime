@@ -289,7 +289,8 @@ enum KeyboardLayout {
             KeySpec(.letter("p"), swipeUp: .symbol("0")),
         ]
 
-        // 第二行左侧 5 键与首行同宽（1.0u），横屏三栏下与竖屏键盘字母键宽一致；右侧 4 键 1.0u 自然居中
+        // 第二行左侧 5 键 1.0u；右侧 h j k l 只有 4 个字母，但设计上额外重复一个 g（ghjkl）
+        // 填满中缝侧 5 列，让左右拇指都能就近点到 g，横屏错位排布与设计图一致。
         let row2Left: [KeySpec] = [
             KeySpec(.letter("a"), swipeUp: .symbol("`")),
             KeySpec(.letter("s"), swipeUp: .symbol("/")),
@@ -298,6 +299,7 @@ enum KeyboardLayout {
             KeySpec(.letter("g"), swipeUp: .symbol("(")),
         ]
         let row2Right: [KeySpec] = [
+            KeySpec(.letter("g"), swipeUp: .symbol("(")),
             KeySpec(.letter("h"), swipeUp: .symbol(")")),
             KeySpec(.letter("j"), swipeUp: .symbol("~")),
             KeySpec(.letter("k"), swipeUp: .symbol("“")),
@@ -311,11 +313,13 @@ enum KeyboardLayout {
             KeySpec(.letter("c"), swipeUp: .symbol("#")),
             KeySpec(.letter("v"), swipeUp: .symbol("\\")),
         ]
+        // 第三行右侧同样设计性重复 v（v b n m + 删除），5 个 1.0u 键填满中缝侧 5 列。
         let row3Right: [KeySpec] = [
+            KeySpec(.letter("v"), swipeUp: .symbol("\\")),
             KeySpec(.letter("b"), swipeUp: .symbol("?")),
             KeySpec(.letter("n"), swipeUp: .symbol("!")),
             KeySpec(.letter("m"), swipeUp: .symbol("...")),
-            KeySpec(.backspace, .flexible),
+            KeySpec(.backspace, .unit(1)),
         ]
 
         let bottomLeft: [KeySpec]
