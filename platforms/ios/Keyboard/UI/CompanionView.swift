@@ -27,7 +27,7 @@ final class CompanionView: UIView {
     }
 
     private enum State {
-        case idle, walking, turning, napping, waking, petted, reacting, chasing, pouncing
+        case idle, walking, turning, napping, waking, petted, reacting, chasing, pouncing, acting
     }
 
     private enum ReactionKind {
@@ -46,11 +46,16 @@ final class CompanionView: UIView {
         "cat_turn_l_front": (12, 22),
         "cat_settle": (20, 21),
         "cat_sleep": (36, 10),
-        "cat_wake": (20, 21),
+        "cat_wake": (32, 20),
         "cat_purr": (48, 20),
         "cat_pet": (24, 16),
         "cat_startle": (16, 26),
         "cat_pounce": (18, 30),
+        "cat_wash": (49, 20),
+        "cat_knead": (54, 20),
+        "cat_stumble": (73, 20),
+        "cat_swat": (28, 20),
+        "cat_meow": (24, 22),
     ]
 
     private let catContainer = UIView()
@@ -99,6 +104,9 @@ final class CompanionView: UIView {
     private var pounceDuration: TimeInterval = 0.52
     private var pounceLift: CGFloat = 9
     private var nextTreatIsFish = false
+
+    // 每次唤起键盘：先在最左边做伸懒腰醒来，再往右走起来
+    private var pendingEntranceWake = false
 
     // 组字态：小猫贴着最后一个编码位置后面走，不挡编码
     private var composingTailX: CGFloat?
@@ -224,6 +232,7 @@ final class CompanionView: UIView {
         if on {
             start()
         } else {
+            pendingEntranceWake = false
             stop()
         }
         updateHidden()
@@ -239,6 +248,7 @@ final class CompanionView: UIView {
         isComposing = composing
         if composing {
             // 进入组字态：停掉空闲走动 / 打盹 / 摸头气泡，等编码行给出末尾位置后贴过去
+            pendingEntranceWake = false
             isUserInteractionEnabled = false
             cancelReaction()
             walkTargetX = nil
@@ -285,7 +295,9 @@ final class CompanionView: UIView {
 
     func onAppear() {
         guard enabled else { return }
+        pendingEntranceWake = !isComposing
         start()
+        if pendingEntranceWake { setNeedsLayout() }
     }
 
     func onDisappear() {
@@ -300,8 +312,13 @@ final class CompanionView: UIView {
 
     private func start() {
         guard enabled, visible, behaviorTimer == nil else { return }
-        state = .idle
-        play("cat_idle", loops: true)
+        if pendingEntranceWake, didPlaceInitially, bounds.width > 0, !isHidden, !isComposing {
+            pendingEntranceWake = false
+            beginEntranceSequence()
+        } else {
+            state = .idle
+            play("cat_idle", loops: true)
+        }
         if isComposing {
             needsComposingSnap = true
             setNeedsLayout()
@@ -345,6 +362,9 @@ final class CompanionView: UIView {
         guard let info = Self.animations[name], let sheet = loadSheet(name)?.cgImage else {
             stopAnimation()
             showFallbackFrame()
+            if let completion {
+                DispatchQueue.main.async { completion() }
+            }
             return
         }
         displayLink?.invalidate()
@@ -671,6 +691,10 @@ final class CompanionView: UIView {
             let (left, right) = walkLimits()
             x = left + (right - left) * startFraction
         }
+        if pendingEntranceWake, bounds.width > 0, enabled, visible, !isHidden, !isComposing {
+            pendingEntranceWake = false
+            beginEntranceSequence()
+        }
         if isComposing, let tailX = composingTailX {
             let desired = composingDesiredX(tailX: tailX)
             composingTargetX = desired
@@ -747,16 +771,71 @@ final class CompanionView: UIView {
 
     // MARK: - 自主行为
 
+    /// 每次唤起键盘的入场：先出现在工具栏最左边，伸懒腰醒来，再往右走起来
+    private func beginEntranceSequence() {
+        cancelReaction()
+        let (left, _) = walkLimits()
+        x = left + 1
+        catContainer.transform = .identity
+        state = .waking
+        clearBubble()
+        if bounds.width > 0, bounds.height > 0 {
+            let centerY = catCenterY()
+            catContainer.center = CGPoint(x: x + catSize.width / 2, y: centerY)
+            layoutBubble(catHeight: catSize.height, centerY: centerY)
+        }
+        play("cat_wake", loops: false) { [weak self] in
+            guard let self, self.state == .waking, self.enabled, self.visible,
+                  !self.isComposing, !self.isHidden else { return }
+            self.state = .idle
+            self.walkRightAfterWake()
+        }
+    }
+
+    private func walkRightAfterWake() {
+        let (_, right) = walkLimits()
+        let span = right - x
+        guard span > 30 else {
+            state = .idle
+            play("cat_idle", loops: true)
+            return
+        }
+        let target = min(right, x + max(80, span * CGFloat.random(in: 0.45...0.65)))
+        let duration = TimeInterval(min(2.6, max(1.6, Double((target - x) / 60.0))))
+        walk(to: target, duration: duration)
+    }
+
     private func chooseBehavior() {
         guard enabled, !isHidden, !isComposing, state == .idle,
               !UIAccessibility.isReduceMotionEnabled else { return }
         let r = Double.random(in: 0..<1)
-        if r < 0.55 {
+        if r < 0.28 {
             walkRandom()
-        } else if r < 0.78 {
+        } else if r < 0.40 {
             pauseBriefly()
-        } else {
+        } else if r < 0.52 {
             nap()
+        } else if r < 0.64 {
+            performIdleAction("cat_wash")
+        } else if r < 0.76 {
+            performIdleAction("cat_knead")
+        } else if r < 0.83 {
+            performIdleAction("cat_stumble")
+        } else if r < 0.92 {
+            performIdleAction("cat_swat")
+        } else {
+            performIdleAction("cat_meow")
+        }
+    }
+
+    /// 播放一次性的专属动作（洗脸 / 踩奶 / 转晕跌倒 / 三连拍 / 喵一声），结束后回到待机
+    private func performIdleAction(_ sheet: String) {
+        cancelReaction()
+        state = .acting
+        play(sheet, loops: false) { [weak self] in
+            guard let self, self.state == .acting else { return }
+            self.state = .idle
+            self.play("cat_idle", loops: true)
         }
     }
 
@@ -851,7 +930,8 @@ final class CompanionView: UIView {
 
     @objc private func handleTap() {
         onCompanionTap?()
-        react(bubbleText: "喵~", kind: .happy)
+        // 点猫一声「喵」：仰头张嘴 + 自带 MEOW! 气泡
+        performIdleAction("cat_meow")
     }
 
     @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
