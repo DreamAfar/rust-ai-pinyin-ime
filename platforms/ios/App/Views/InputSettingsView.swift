@@ -168,12 +168,22 @@ struct InputSettingsView: View {
                 Toggle(isOn: settings.binding(\.companionEnabled)) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("候选栏显示小猫")
-                        Text("在顶部候选栏里踱步、停留、打盹，橘猫和小黑猫会一起跟着你，点一下或长按摸头会互动。仅自用趣味功能，默认关闭")
+                        Text("在顶部候选栏里踱步、停留、打盹，点一下或长按摸头会互动。可在下方切换小黑猫 / 橘猫，同一时间显示一只；仅自用趣味功能，默认关闭（开启后默认小黑猫）")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
                 }
                 .accessibilityIdentifier("toggle-companionEnabled")
+
+                if settings.companionEnabled {
+                    Picker("小猫角色", selection: settings.binding(\.companionCoat)) {
+                        ForEach(IMESettings.CompanionCoat.allCases, id: \.self) { coat in
+                            Text(coat.title).tag(coat)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityIdentifier("picker-companionCoat")
+                }
 
                 Toggle("按键音", isOn: settings.binding(\.keyClickSound))
                     .accessibilityIdentifier("toggle-keyClickSound")

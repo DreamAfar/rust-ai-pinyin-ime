@@ -698,7 +698,7 @@ final class KeyboardViewController: UIInputViewController {
             self.appearSetupPending = false
             let settingsStart = KeyboardTrace.now
             self.ensureSettingsLoaded()
-            self.rootView.setCompanionEnabled(self.settings.companionEnabled)
+            self.rootView.setCompanionEnabled(self.settings.companionEnabled, coat: self.settings.companionCoat)
             self.rootView.companionAppear()
             // 首帧之后、设置也读好之后再查剪贴板（冷启动路径上不查）：常见用法是先在别的应用里
             // 复制、再切回来打字，这里查一次，工具栏的「粘贴」键一呼出就在；放在设置之后是为了
@@ -1065,7 +1065,7 @@ final class KeyboardViewController: UIInputViewController {
                               encoding: settings.syllableFontSize)
         // 候选概率显示开关：控制星语词块与备选是否显示置信度百分比
         rootView.setShowsCandidateProbability(settings.showCandidateProbability)
-        rootView.setCompanionEnabled(settings.companionEnabled)
+        rootView.setCompanionEnabled(settings.companionEnabled, coat: settings.companionCoat)
 
         rootView.isComposing = composing
         if composing {
@@ -2790,6 +2790,9 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
         case .companion:
             settings.companionEnabled.toggle()
             panelNotice = settings.companionEnabled ? "候选小猫：开启" : "候选小猫：关闭"
+        case .companionCoat:
+            settings.companionCoat = settings.companionCoat == .black ? .orange : .black
+            panelNotice = "小猫角色：\(settings.companionCoat.title)"
         case .typoCorrection:
             guard settings.keyboardLayout != .nineKey else { return }
             settings.fuzzy.typoCorrection.toggle()

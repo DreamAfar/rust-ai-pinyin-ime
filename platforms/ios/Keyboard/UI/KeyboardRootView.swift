@@ -26,8 +26,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     private(set) var stripIfLoaded: CompositionStripView?
     private(set) var barIfLoaded: CandidateBarView?
     private(set) var companionIfLoaded: CompanionView?
-    /// 第二只小伙伴：PawCursor 同源小黑猫（随橘猫一起在工具栏 / 编码栏活动）
-    private(set) var blackCompanionIfLoaded: CompanionView?
+    /// 当前选中的小猫角色（默认小黑猫，可切换为橘猫；同一时间只显示一只）
+    private var companionCoat: IMESettings.CompanionCoat = .black
     /// 候选栏小猫开关（面板/语音等让位时仍保持开启，切回空闲态继续显示）
     private var companionEnabled = false
     /// 星语整句词块行与备选浮层（候选样式 = nova 时替代经典候选栏）
@@ -97,61 +97,60 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         return created
     }
 
+    private var companionViewCoat: CompanionView.Coat {
+        companionCoat == .orange ? .orange : .black
+    }
+
     /// 候选栏活动小猫：仅自用趣味功能，默认不创建（开关关闭时零开销）
     var companion: CompanionView {
         if let existing = companionIfLoaded { return existing }
-        let created = CompanionView(coat: .orange)
+        let created = CompanionView(coat: companionViewCoat)
         companionIfLoaded = created
         insertSubview(created, belowSubview: preview)
         setNeedsLayout()
         return created
     }
 
-    var blackCompanion: CompanionView {
-        if let existing = blackCompanionIfLoaded { return existing }
-        let created = CompanionView(coat: .black)
-        blackCompanionIfLoaded = created
-        insertSubview(created, belowSubview: preview)
-        setNeedsLayout()
-        return created
-    }
-
-    private var companionViews: [CompanionView] {
-        [companionIfLoaded, blackCompanionIfLoaded].compactMap { $0 }
-    }
-
-    func setCompanionEnabled(_ on: Bool) {
-        companionEnabled = on
+    func setCompanionEnabled(_ on: Bool, coat: IMESettings.CompanionCoat) {
+        companionCoat = coat
         if !on {
-            for existing in companionViews { existing.setEnabled(false) }
+            if let existing = companionIfLoaded {
+                existing.setCoat(companionViewCoat)
+                existing.setEnabled(false)
+            }
             applyCompanionVisibility()
             return
         }
-        let views = [companion, blackCompanion]
-        for view in views {
-            view.setEnabled(true)
-            view.setStripHeight(currentStripHeight)
-            insertSubview(view, belowSubview: preview)
-        }
+        let view = companion
+        view.setCoat(companionViewCoat)
+        view.setEnabled(true)
+        view.setStripHeight(currentStripHeight)
+        // 保证编码栏里的小猫不被后创建的视图盖住（已经在 preview 正下方就不重复调整层级，
+        // 避免每次 render / layout 都重排子视图触发多余布局）
+        ensureCompanionOnTop(view)
         // 首次创建时 CompanionView 的 visible 还是 false，必须立刻按当前界面状态同步一次，
         // 否则要等到下一次 updateVisibility()（比如第一次组字）才会显示
         applyCompanionVisibility()
         setNeedsLayout()
     }
 
-    func companionAppear() { companionViews.forEach { $0.onAppear() } }
-    func companionDisappear() { companionViews.forEach { $0.onDisappear() } }
-    func companionKeyTap() { companionViews.forEach { $0.onKeyTap() } }
-    func companionCommit() { companionViews.forEach { $0.onCommit() } }
-    func companionDelete() { companionViews.forEach { $0.onDelete() } }
+    private func ensureCompanionOnTop(_ view: CompanionView) {
+        guard let previewIndex = subviews.firstIndex(of: preview) else { return }
+        if let companionIndex = subviews.firstIndex(of: view), companionIndex == previewIndex - 1 { return }
+        insertSubview(view, belowSubview: preview)
+    }
+
+    func companionAppear() { companionIfLoaded?.onAppear() }
+    func companionDisappear() { companionIfLoaded?.onDisappear() }
+    func companionKeyTap() { companionIfLoaded?.onKeyTap() }
+    func companionCommit() { companionIfLoaded?.onCommit() }
+    func companionDelete() { companionIfLoaded?.onDelete() }
 
     /// 同步小猫显隐 / 组字态，并让空闲工具栏里的状态文字与联想词给小猫让位
     private func applyCompanionVisibility() {
         let visible = companionShouldBeVisible
-        for view in companionViews {
-            view.setVisible(visible)
-            view.setComposing(isComposing)
-        }
+        companionIfLoaded?.setVisible(visible)
+        companionIfLoaded?.setComposing(isComposing)
         toolbar.setCompanionHidesStatus(companionEnabled && visible)
     }
 
@@ -727,13 +726,15 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         letterSwipeConfigIfLoaded?.frame = bounds
         syncConfigIfLoaded?.frame = CGRect(x: 0, y: 0, width: width, height: syncHeight)
         toolbar.horizontalInset = barInset
-        for companion in companionViews {
-            companion.frame = toolbar.frame
+        if let companion = companionIfLoaded {
+            if companion.frame != toolbar.frame {
+                companion.frame = toolbar.frame
+            }
             companion.horizontalInset = barInset
             companion.setStripHeight(stripHeight)
-            // 组字时懒加载出来的音节条 / 候选栏会排在 preview 下方、小猫上方；每次布局把小猫
-            // 重新插回 preview 前，保证编码栏里的小猫不被后创建的视图盖住
-            insertSubview(companion, belowSubview: preview)
+            // 组字时懒加载出来的音节条 / 候选栏会排在 preview 下方、小猫上方；布局时只在层级
+            // 不对的情况下把小猫重新插回 preview 前，保证编码栏里的小猫不被后创建的视图盖住
+            ensureCompanionOnTop(companion)
         }
         stripIfLoaded?.horizontalInset = barInset
         barIfLoaded?.horizontalInset = barInset
@@ -930,11 +931,6 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             existing.stop()
             existing.removeFromSuperview()
             companionIfLoaded = nil
-        }
-        if let existing = blackCompanionIfLoaded, existing.isHidden {
-            existing.stop()
-            existing.removeFromSuperview()
-            blackCompanionIfLoaded = nil
         }
         if let existing = novaOverlayIfLoaded, existing.isHidden {
             existing.removeFromSuperview()

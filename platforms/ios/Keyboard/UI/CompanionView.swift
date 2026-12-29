@@ -7,8 +7,8 @@ import UIKit
 /// - 只覆盖顶部 50pt 走道，不改 preferredHeight，不参与键区触摸。
 /// - `hitTest` 只认猫身体那一小块矩形，其余触摸全部透传给候选栏 / 工具栏。
 /// - 动画素材是 PawCursor 同一套程序化姿态系统（Idle / Locomotion / Settle / Sleep /
-///   Wake / Purr / Pet / Startle）预渲染出的逐帧雪碧图，每帧 104×104；运行时只切
-///   `contentsRect`，隐藏或内存紧张时 stop() 释放当前雪碧图。
+///   Wake / Purr / Pet / Startle）预渲染出的逐帧雪碧图，每帧 104×104、按 12 列网格排布；
+///   运行时只切 `contentsRect`（显式关闭隐式动画），隐藏或内存紧张时 stop() 释放当前雪碧图。
 /// - 行为由低频 Timer 决策（走一段 / 停留 / 打盹），停顿或打盹结束自动回到待机帧。
 final class CompanionView: UIView {
     /// 毛色：橘猫（PawCursor coat 1）与小黑猫（coat 0），两者共用同一套姿态动画。
@@ -55,9 +55,10 @@ final class CompanionView: UIView {
     private let catContainer = UIView()
     private let spriteLayer = CALayer()
     private let bubble = UILabel()
-    private let coat: Coat
-    private let startFraction: CGFloat
+    private var coat: Coat
+    private var startFraction: CGFloat
     private var didPlaceInitially = false
+    private var lastLayoutCenterY: CGFloat = 0
 
     private var state: State = .idle
     private var enabled = false
@@ -117,6 +118,9 @@ final class CompanionView: UIView {
         spriteLayer.minificationFilter = .linear
         spriteLayer.isOpaque = false
         spriteLayer.backgroundColor = UIColor.clear.cgColor
+        // 关键：独立的 CALayer 默认会对 contents / contentsRect 做 0.25s 隐式动画。
+        // 切动作换图 + 逐帧改 contentsRect 同时发生时，会短暂叠影/切片，看起来就是闪烁。
+        spriteLayer.actions = ["contents": NSNull(), "contentsRect": NSNull()]
         catContainer.layer.addSublayer(spriteLayer)
 
         bubble.font = .systemFont(ofSize: 11, weight: .semibold)
@@ -158,6 +162,22 @@ final class CompanionView: UIView {
     }
 
     // MARK: - 外部配置与生命周期
+
+    /// 切换角色（黑猫 / 橘猫）：停掉当前动作与走动，换一套雪碧图并从起始位置重新开始。
+    func setCoat(_ newCoat: Coat) {
+        guard coat != newCoat else { return }
+        let wasVisible = visible
+        stop()
+        coat = newCoat
+        startFraction = newCoat.startFraction
+        didPlaceInitially = false
+        x = 90
+        if enabled {
+            start()
+            updateHidden()
+            if wasVisible { setNeedsLayout() }
+        }
+    }
 
     func setEnabled(_ on: Bool) {
         guard enabled != on else { return }
@@ -223,7 +243,7 @@ final class CompanionView: UIView {
         }
         timer.tolerance = 0.4
         behaviorTimer = timer
-        // 第一次出现稍等一下再动，避免刚弹出键盘就乱跑；黑猫错开节奏，两只不会同步动作
+        // 第一次出现稍等一下再动，避免刚弹出键盘就乱跑；黑猫节奏稍慢一些。
         scheduleReaction(delay: coat.initialDelay) { [weak self] in self?.chooseBehavior() }
     }
 
@@ -266,8 +286,11 @@ final class CompanionView: UIView {
         animationFrame = 0
         animationCompletion = completion
         animationStartTime = CACurrentMediaTime()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         spriteLayer.contents = sheet
         showCurrentFrame()
+        CATransaction.commit()
         let link = CADisplayLink(target: self, selector: #selector(animationTick(_:)))
         if #available(iOS 15.0, *) {
             link.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 60, preferred: 60)
@@ -282,12 +305,23 @@ final class CompanionView: UIView {
         spriteLayer.contents = image
     }
 
+    /// 雪碧图按 12 列（帧数不足 12 时按帧数铺满一行）排成网格，
+    /// 避免 48 帧横排成 4992px 宽超过旧设备 4096 纹理上限而被驱动分块。
+    private static let atlasColumns = 12
+
     private func showCurrentFrame() {
         guard animationFrameCount > 0 else { return }
-        let w = 1.0 / CGFloat(animationFrameCount)
+        let cols = min(animationFrameCount, Self.atlasColumns)
+        let rows = (animationFrameCount + cols - 1) / cols
+        let col = animationFrame % cols
+        let row = animationFrame / cols
+        let rect = CGRect(x: CGFloat(col) / CGFloat(cols),
+                          y: CGFloat(row) / CGFloat(rows),
+                          width: 1.0 / CGFloat(cols),
+                          height: 1.0 / CGFloat(rows))
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        spriteLayer.contentsRect = CGRect(x: w * CGFloat(animationFrame), y: 0, width: w, height: 1)
+        spriteLayer.contentsRect = rect
         CATransaction.commit()
     }
 
@@ -357,8 +391,24 @@ final class CompanionView: UIView {
                 centerY = bounds.height / 2 - height * 0.0433
             }
         }
+        // 正在走动（UIView 水平位移动画进行中）且尺寸/高度没变：键盘打字触发的
+        // 反复 layoutSubviews 绝不能把 catContainer.center 写回起点，否则会一帧帧来回闪跳。
+        let newSize = CGSize(width: height, height: height)
+        if walkTargetX != nil {
+            if newSize == catSize, abs(centerY - lastLayoutCenterY) < 0.1 {
+                return
+            }
+            // 模式/尺寸变了（如进入组字态）：先按当前 presentation 位置冻结，再平滑切回待机
+            if let presentation = catContainer.layer.presentation() {
+                x = presentation.position.x - catSize.width / 2
+            }
+            catContainer.layer.removeAllAnimations()
+            walkTargetX = nil
+            state = .idle
+            play("cat_idle", loops: true)
+        }
         // 雪碧图每帧是 104×104 正方形，猫本体在画布内留了透明边距
-        catSize = CGSize(width: height, height: height)
+        catSize = newSize
         catContainer.bounds = CGRect(origin: .zero, size: catSize)
         spriteLayer.frame = catContainer.bounds
         if !didPlaceInitially, bounds.width > 0 {
@@ -368,6 +418,7 @@ final class CompanionView: UIView {
         }
         clampPosition()
         catContainer.center = CGPoint(x: x + catSize.width / 2, y: centerY)
+        lastLayoutCenterY = centerY
         layoutBubble(catHeight: height, centerY: centerY)
     }
 

@@ -12,6 +12,8 @@ enum QuickSettingsToggle: CaseIterable {
     case singleCharFirstPage
     /// 候选栏里显示可互动的小猫（自用趣味功能，默认关闭）
     case companion
+    /// 小猫角色切换：小黑猫（默认）/ 橘猫，标题直接显示当前角色
+    case companionCoat
     case typoCorrection
     case keyClickSound
     case haptics
@@ -468,6 +470,13 @@ final class QuickSettingsPanelView: UIView,
                   isOn: s.singleCharFirstPage, dimmed: false, compact: compact)
         configure(.toggle(.companion), icon: "pawprint", title: "候选小猫",
                   isOn: s.companionEnabled, dimmed: false, compact: compact)
+        if s.companionEnabled {
+            configure(.toggle(.companionCoat),
+                      icon: "pawprint.fill",
+                      title: s.companionCoat.title,
+                      isOn: s.companionCoat == .black,
+                      dimmed: false, compact: compact)
+        }
         configure(.toggle(.typoCorrection), icon: "character.textbox", title: "拼写纠错",
                   isOn: s.fuzzy.typoCorrection, dimmed: false, compact: compact)
         // 按键音 / 触感在没开完全访问时是「开着但不生效」：颜色照旧点亮，整格压暗提示这一点
@@ -714,12 +723,16 @@ final class QuickSettingsPanelView: UIView,
                     .scheme, .toggle(.candidateStyle), .candidateSettings,
                     .toggle(.idlePrediction)]
         case .candidate:
-            return [.toggle(.candidateStyle), .candidateSettings,
-                    .toggle(.inlineAlternatives), .novaInlineSettings,
-                    .toggle(.candidateProbability), .toggle(.pairedSymbols),
-                    .toggle(.emoji), .toggle(.typoCorrection),
-                    .toggle(.candidateDatetime), .toggle(.singleCharFirstPage),
-                    .toggle(.companion)]
+            var items: [Item] = [.toggle(.candidateStyle), .candidateSettings,
+                                 .toggle(.inlineAlternatives), .novaInlineSettings,
+                                 .toggle(.candidateProbability), .toggle(.pairedSymbols),
+                                 .toggle(.emoji), .toggle(.typoCorrection),
+                                 .toggle(.candidateDatetime), .toggle(.singleCharFirstPage),
+                                 .toggle(.companion)]
+            if state.settings.companionEnabled {
+                items.append(.toggle(.companionCoat))
+            }
+            return items
         case .keyboard:
             var items: [Item] = [.keyboardLayout, .toggle(.splitKeyboard)]
             // 「输入编码 / 拼音编码」只在双拼下有区别：全拼本来敲的就是完整拼音，放这格只会误导。

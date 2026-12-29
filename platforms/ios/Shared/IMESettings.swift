@@ -73,6 +73,19 @@ struct IMESettings: Codable, Equatable {
         }
     }
 
+    /// 候选栏小猫的角色（毛色）：默认小黑猫，可切换为橘猫。
+    enum CompanionCoat: String, Codable, CaseIterable {
+        case black
+        case orange
+
+        var title: String {
+            switch self {
+            case .black: return "小黑猫"
+            case .orange: return "橘猫"
+            }
+        }
+    }
+
     /// 拼音串上面的音节提示显示什么：按键字母 / 对应拼音
     enum SyllableDisplay: String, Codable, CaseIterable {
         case keys
@@ -432,6 +445,8 @@ struct IMESettings: Codable, Equatable {
     var portraitIdleNextWordBar = false
     /// 候选栏里显示可互动的小猫（自用趣味功能，默认关闭，不影响输入第一优先级）
     var companionEnabled = false
+    /// 小猫角色（毛色）：默认小黑猫，也可切换成橘猫
+    var companionCoat: CompanionCoat = .black
     /// 折叠屏展开内屏（如 iPhone Duo）时自动采用左右两侧分离式键盘，方便双手拇指输入
     var splitUnfoldedKeyboard = true
     /// 直板机（及折叠屏合盖外屏）横屏时采用左右两侧分离式键盘
@@ -511,6 +526,7 @@ struct IMESettings: Codable, Equatable {
         singleCharFirstPage = c.value(.singleCharFirstPage) ?? d.singleCharFirstPage
         portraitIdleNextWordBar = c.value(.portraitIdleNextWordBar) ?? d.portraitIdleNextWordBar
         companionEnabled = c.value(.companionEnabled) ?? d.companionEnabled
+        companionCoat = c.value(.companionCoat) ?? d.companionCoat
         splitUnfoldedKeyboard = c.value(.splitUnfoldedKeyboard) ?? d.splitUnfoldedKeyboard
         splitLandscapeKeyboard = c.value(.splitLandscapeKeyboard) ?? d.splitLandscapeKeyboard
         keyboardLayout = c.value(.keyboardLayout) ?? d.keyboardLayout
