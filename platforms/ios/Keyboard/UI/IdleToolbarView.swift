@@ -3,7 +3,7 @@ import UIKit
 /// 没在输入时候选栏位置上的工具条：
 /// - 默认：左边是快捷设置按钮 + 状态文字，右边是收起键盘；
 /// - 快捷设置面板展开时：左边变为返回 `<`，中间显示面板标题或提示，右边变为关闭 `⊗`（同元输入法两级防误触交互）。
-final class IdleToolbarView: UIView {
+final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
     /// 折叠屏展开态右上角形态快捷切换按钮
     enum UnfoldedAccessory: Equatable {
         case hidden
@@ -29,6 +29,8 @@ final class IdleToolbarView: UIView {
     var onToggleSplit: (() -> Void)?
     var onDismiss: (() -> Void)?
     var onSelectIdlePrediction: ((String) -> Void)?
+    /// 点中工具栏空白区域（没点中任何按钮 / 联想词 / 滚动区）：用于逗猫，坐标是工具栏自身坐标
+    var onTapBlankArea: ((CGPoint) -> Void)?
 
     private var isPanelOpen = false
     private var showsVoiceButton = false
@@ -118,6 +120,24 @@ final class IdleToolbarView: UIView {
         addSubview(dismissButton)
 
         applyAppearance()
+
+        // 空白区域的逗猫点击：不吃掉按钮触摸，只观察没有落到控件上的轻点
+        let blankTap = UITapGestureRecognizer(target: self, action: #selector(handleBlankAreaTap(_:)))
+        blankTap.cancelsTouchesInView = false
+        blankTap.delegate = self
+        addGestureRecognizer(blankTap)
+    }
+
+    @objc private func handleBlankAreaTap(_ gesture: UITapGestureRecognizer) {
+        guard !isPanelOpen, gesture.state == .ended else { return }
+        onTapBlankArea?(gesture.location(in: self))
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldReceive touch: UITouch) -> Bool {
+        guard let view = touch.view else { return false }
+        // 按钮 / 联想词等控件正常响应，不当作逗猫点击
+        return !(view is UIControl) && !(view is UIScrollView)
     }
 
     required init?(coder: NSCoder) {

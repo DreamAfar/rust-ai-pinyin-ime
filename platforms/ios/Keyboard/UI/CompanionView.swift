@@ -27,7 +27,7 @@ final class CompanionView: UIView {
     }
 
     private enum State {
-        case idle, walking, turning, napping, waking, petted, reacting
+        case idle, walking, turning, napping, waking, petted, reacting, chasing, pouncing
     }
 
     private enum ReactionKind {
@@ -50,11 +50,15 @@ final class CompanionView: UIView {
         "cat_purr": (48, 20),
         "cat_pet": (24, 16),
         "cat_startle": (16, 26),
+        "cat_pounce": (18, 30),
     ]
 
     private let catContainer = UIView()
     private let spriteLayer = CALayer()
     private let bubble = UILabel()
+    // 逗猫指针：激光红点 / 小鱼干，二选一轮换
+    private let treatDot = UIView()
+    private let treatFish = UILabel()
     private var coat: Coat
     private var startFraction: CGFloat
     private var didPlaceInitially = false
@@ -87,6 +91,15 @@ final class CompanionView: UIView {
     // 走动位移状态（用于打断时从 presentation layer 接管当前位置）
     private var walkTargetX: CGFloat?
 
+    // 点击工具栏空白处逗猫：追过去 → 快到位置时飞扑跳跃到点击点
+    private var chaseTargetX: CGFloat = 0
+    private var chaseTargetPoint: CGPoint = .zero
+    private var pounceStartX: CGFloat = 0
+    private var pounceElapsed: TimeInterval = 0
+    private var pounceDuration: TimeInterval = 0.52
+    private var pounceLift: CGFloat = 9
+    private var nextTreatIsFish = false
+
     // 组字态：小猫贴着最后一个编码位置后面走，不挡编码
     private var composingTailX: CGFloat?
     private var composingTargetX: CGFloat = 0
@@ -115,6 +128,24 @@ final class CompanionView: UIView {
     }
 
     private func setupViews() {
+        // 逗猫指针放在猫下层，猫扑到点击点时自然把红点/小鱼干盖住
+        treatDot.isUserInteractionEnabled = false
+        treatDot.backgroundColor = UIColor(red: 1, green: 0.14, blue: 0.10, alpha: 1)
+        treatDot.layer.cornerRadius = 4
+        treatDot.layer.shadowColor = UIColor(red: 1, green: 0.1, blue: 0.05, alpha: 1).cgColor
+        treatDot.layer.shadowOpacity = 0.95
+        treatDot.layer.shadowRadius = 3.5
+        treatDot.layer.shadowOffset = .zero
+        treatDot.isHidden = true
+        addSubview(treatDot)
+
+        treatFish.isUserInteractionEnabled = false
+        treatFish.text = "🐟"
+        treatFish.font = .systemFont(ofSize: 17)
+        treatFish.textAlignment = .center
+        treatFish.isHidden = true
+        addSubview(treatFish)
+
         catContainer.isUserInteractionEnabled = false
         addSubview(catContainer)
 
@@ -293,6 +324,8 @@ final class CompanionView: UIView {
         napWakeWork = nil
         clearBubble()
         freezeWalkPosition()
+        cancelToolbarChase()
+        hideTreat()
         catContainer.layer.removeAllAnimations()
         catContainer.transform = .identity
         stopAnimation()
@@ -372,6 +405,7 @@ final class CompanionView: UIView {
         }
         lastTickTimestamp = now
         advanceComposingFollow(dt: dt)
+        advanceToolbarChase(dt: dt)
         guard animationFrameCount > 1, animationFPS > 0 else { return }
         var elapsed = now - animationStartTime
         if elapsed < 0 { elapsed = 0 }
@@ -447,6 +481,146 @@ final class CompanionView: UIView {
             state = .walking
             play(sheet, loops: true)
         }
+    }
+
+    // MARK: - 逗猫：点工具栏空白 → 追指针 → 飞扑跳跃
+
+    /// 用户点中空工具栏空白处：在点击位置放一个逗猫指针（激光红点 / 小鱼干轮换），
+    /// 小猫朝它跑过去，快要到达时飞扑跳跃到点击位置并落地。
+    func onToolbarTap(at point: CGPoint) {
+        guard enabled, visible, !isHidden, !isComposing, bounds.width > 0, bounds.height > 0 else { return }
+        cancelReaction()
+        let (left, right) = walkLimits()
+        let targetLeft = min(max(point.x - catSize.width / 2, left), right)
+        chaseTargetX = targetLeft
+        chaseTargetPoint = CGPoint(
+            x: min(max(point.x, 8), max(8, bounds.width - 8)),
+            y: min(max(point.y, 8), max(8, bounds.height - 8)))
+        catContainer.transform = .identity
+        clearBubble()
+        showTreat(at: chaseTargetPoint, fish: nextTreatIsFish)
+        nextTreatIsFish.toggle()
+        state = .chasing
+        facing = chaseTargetX >= x ? 1 : -1
+        let sheet = facing > 0 ? "cat_walk_r" : "cat_walk_l"
+        play(sheet, loops: true)
+    }
+
+    private func showTreat(at point: CGPoint, fish: Bool) {
+        hideTreat()
+        treatDot.center = point
+        treatFish.center = point
+        if fish {
+            treatFish.bounds = CGRect(x: 0, y: 0, width: 22, height: 22)
+            treatFish.center = point
+            treatFish.isHidden = false
+            let bob = CABasicAnimation(keyPath: "transform.translation.y")
+            bob.fromValue = 0
+            bob.toValue = -2.4
+            bob.duration = 0.42
+            bob.autoreverses = true
+            bob.repeatCount = .infinity
+            bob.timingFunction = CAMediaTimingFunction(name: .easeInOut)
+            treatFish.layer.add(bob, forKey: "treat.bob")
+        } else {
+            treatDot.bounds = CGRect(x: 0, y: 0, width: 8, height: 8)
+            treatDot.center = point
+            treatDot.isHidden = false
+            let pulse = CABasicAnimation(keyPath: "transform.scale")
+            pulse.fromValue = 0.85
+            pulse.toValue = 1.35
+            pulse.duration = 0.55
+            pulse.autoreverses = true
+            pulse.repeatCount = .infinity
+            pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            treatDot.layer.add(pulse, forKey: "treat.pulse")
+            let glow = CABasicAnimation(keyPath: "opacity")
+            glow.fromValue = 1.0
+            glow.toValue = 0.55
+            glow.duration = 0.55
+            glow.autoreverses = true
+            glow.repeatCount = .infinity
+            glow.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            treatDot.layer.add(glow, forKey: "treat.glow")
+        }
+    }
+
+    private func hideTreat() {
+        treatDot.isHidden = true
+        treatFish.isHidden = true
+        treatDot.layer.removeAllAnimations()
+        treatFish.layer.removeAllAnimations()
+    }
+
+    /// 取消正在进行的追逗猫指针 / 飞扑（打字、组字、摸头、切角色、隐藏时都要收干净）
+    private func cancelToolbarChase() {
+        guard state == .chasing || state == .pouncing else { return }
+        if state == .pouncing, let presentation = catContainer.layer.presentation() {
+            x = presentation.position.x - catSize.width / 2
+        }
+        catContainer.layer.removeAllAnimations()
+        catContainer.transform = .identity
+        hideTreat()
+        state = .idle
+    }
+
+    /// 由 CADisplayLink 每帧推进：追指针时右/左走；距离点击点约 26pt 内切飞扑动画，
+    /// 同时沿水平方向滑到点击点并叠加一段竖直抛物线（transform.translation.y），落地收指针。
+    private func advanceToolbarChase(dt: CGFloat) {
+        guard enabled, visible, !isHidden, !isComposing else { return }
+        switch state {
+        case .chasing:
+            let diff = chaseTargetX - x
+            if abs(diff) <= 0.5 {
+                startPounce()
+                return
+            }
+            let dir: CGFloat = diff > 0 ? 1 : -1
+            let step = min(abs(diff), 210 * dt)
+            x += dir * step
+            facing = dir
+            catContainer.center = CGPoint(x: x + catSize.width / 2, y: catCenterY())
+            let sheet = dir > 0 ? "cat_walk_r" : "cat_walk_l"
+            if animationName != sheet {
+                play(sheet, loops: true)
+            }
+            if abs(chaseTargetX - x) <= 26 {
+                startPounce()
+            }
+        case .pouncing:
+            pounceElapsed += TimeInterval(dt)
+            let progress = min(1.0, pounceElapsed / pounceDuration)
+            let eased = 1 - pow(1 - CGFloat(progress), 2.0)
+            x = pounceStartX + (chaseTargetX - pounceStartX) * eased
+            catContainer.center = CGPoint(x: x + catSize.width / 2, y: catCenterY())
+            let arc = CGFloat(sin(Double(progress) * Double.pi))
+            catContainer.transform = CGAffineTransform(translationX: 0, y: -arc * pounceLift)
+            if progress >= 1.0 {
+                catContainer.transform = .identity
+                x = chaseTargetX
+                hideTreat()
+                state = .idle
+                setNeedsLayout()
+                layoutIfNeeded()
+                play("cat_idle", loops: true)
+                showBubble("喵~", duration: 0.9)
+            }
+        default:
+            break
+        }
+    }
+
+    private func startPounce() {
+        guard state == .chasing else { return }
+        state = .pouncing
+        pounceElapsed = 0
+        pounceStartX = x
+        facing = chaseTargetX >= x ? 1 : -1
+        // 点击位置越靠上，飞扑的竖直弧线越高
+        let dy = catCenterY() - chaseTargetPoint.y
+        pounceLift = min(18, max(8, 9 + dy * 0.22))
+        pounceDuration = 0.52
+        play("cat_pounce", loops: false)
     }
 
     // MARK: - 布局与触摸边界
@@ -775,6 +949,7 @@ final class CompanionView: UIView {
         napWakeWork = nil
         clearBubble()
         freezeWalkPosition()
+        cancelToolbarChase()
         let wasPetted = state == .petted
         state = .idle
         if wasPetted { setNeedsLayout() }

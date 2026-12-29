@@ -605,6 +605,10 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             addSubview(view)
         }
         keyboard.preview = preview
+        toolbar.onTapBlankArea = { [weak self] point in
+            guard let self, self.companionShouldBeVisible else { return }
+            self.companionIfLoaded?.onToolbarTap(at: point)
+        }
         // 状态胶囊加在 preview 之后，保证压在所有按键 / 候选层之上；自身不吃触摸
         arcFanStatus.isHidden = true
         addSubview(arcFanStatus)

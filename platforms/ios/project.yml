@@ -156,6 +156,8 @@ targets:
         buildPhase: resources
       - path: Resources/Companion/cat_startle.png
         buildPhase: resources
+      - path: Resources/Companion/cat_pounce.png
+        buildPhase: resources
       - path: Resources/Companion/cat_black_idle.png
         buildPhase: resources
       - path: Resources/Companion/cat_black_walk_l.png
@@ -181,6 +183,8 @@ targets:
       - path: Resources/Companion/cat_black_pet.png
         buildPhase: resources
       - path: Resources/Companion/cat_black_startle.png
+        buildPhase: resources
+      - path: Resources/Companion/cat_black_pounce.png
         buildPhase: resources
       # 完整词库由 scripts/build-rust.sh 拷到这里（不进版本库）；键盘用只读 mmap 打开它。
       # 只打进调试构建：词库来自雾凇拼音（GPL-3.0-only），Release 构建不打（见下面 configs 里的
