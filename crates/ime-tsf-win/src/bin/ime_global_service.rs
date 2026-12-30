@@ -3642,8 +3642,25 @@ fn debug_log_caret(msg: &str) {
     }
 }
 
-/// 探测当前焦点窗口的输入插入符坐标（若目标应用未暴露 Win32 Caret 则回退至鼠标附近安全位置）
+/// 探测当前焦点窗口的输入插入符坐标（若目标应用未暴露 Win32 Caret 则回退至鼠标附近安全位置）。
+///
+/// 整个函数必须在 DPI_UNAWARE 上下文里执行：服务内部所有候选窗坐标（`CAND_W/CAND_H`、
+/// `clamp_to_work_area`、`cursor_pos_service_coords`）都按「逻辑像素」口径计算，最后
+/// `cand_logical_to_physical` 再乘一次 `CAND_DPI/96`。低层键盘钩子回调线程有时会残留
+/// PMv2 上下文（窗口过程 / 面板消息里线程 DPI 上下文可能被系统切到物理像素），此时
+/// `GetGUIThreadInfo` / `ClientToScreen` / `GetCursorPos` 直接返回物理坐标，再被
+/// `cand_logical_to_physical` 放大一次 → 高 DPI 下候选栏跑到错误位置、尺寸也偏大
+/// （用户词管理等同进程 PMv2 对话框里尤其明显）。入口统一切成 UNAWARE，结束后恢复。
 unsafe fn resolve_caret_screen_pos(default_pos: (i32, i32)) -> (i32, i32) {
+    let prev = set_thread_dpi_context(DPI_AWARENESS_CONTEXT_UNAWARE);
+    let out = resolve_caret_screen_pos_logical(default_pos);
+    if prev != 0 {
+        set_thread_dpi_context(prev);
+    }
+    out
+}
+
+unsafe fn resolve_caret_screen_pos_logical(default_pos: (i32, i32)) -> (i32, i32) {
     let hwnd_fg = GetForegroundWindow();
     let fg_exe = get_foreground_exe_name();
 
@@ -4537,6 +4554,9 @@ unsafe fn sync_ui_windows() {
     if inproc_ui_active {
         push_overlay_to_inproc_ui();
     }
+    // 用户词管理搜索框：输入法组合态变化（每敲一个拼音键、删键、上下屏）时，
+    // 列表按当前组合编码实时筛选；已提交中文/ASCII 的筛选由搜索框 EN_CHANGE 负责。
+    refresh_user_words_search_live();
 }
 
 /// 把候选栏外观套到候选窗上：不透明度用分层窗口，自定义圆角用窗口区域。
@@ -10999,8 +11019,14 @@ fn lexicon_dir() -> PathBuf {
         roots.push(cwd);
     }
     for root in roots {
-        for rel in ["data/compiled/merged_lexicon.bin", "merged_lexicon.bin"] {
-            let p = root.join(rel);
+        // 必须用 `join` 逐级拼，不能写 `join("data/compiled/...")`：
+        // Rust 在 Windows 上会保留字符串里的正斜杠，得到 `...\data/compiled` 这种混合路径；
+        // `Path::exists()` 能识别，但传给 explorer.exe 时正斜杠会被当成参数/开关解析，
+        // 结果打开系统「文档」目录而不是词库目录。
+        for p in [
+            root.join("data").join("compiled").join("merged_lexicon.bin"),
+            root.join("merged_lexicon.bin"),
+        ] {
             if p.exists() {
                 return p.parent().map(|d| d.to_path_buf()).unwrap_or(root);
             }
@@ -11018,7 +11044,14 @@ fn settings_data_dir() -> PathBuf {
 }
 
 fn open_folder(path: &std::path::Path) {
-    let _ = std::process::Command::new("explorer").arg(path).spawn();
+    // explorer.exe 对正斜杠路径不认（会回退打开系统「文档」目录），先按 Windows 路径
+    // 组件重新拼一遍，统一成反斜杠；并用绝对路径启动系统目录里的 explorer.exe。
+    let clean: PathBuf = path.components().collect();
+    let explorer = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("explorer.exe"))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("explorer.exe"));
+    let _ = std::process::Command::new(explorer).arg(&clean).spawn();
 }
 
 /// 当前页/子页签下可滚动内容的总高度（逻辑像素，含底部留白）。
@@ -13563,6 +13596,86 @@ struct UserWordRow {
 /// 当前窗口里过滤后的可见行，下标与 LISTBOX 条目一一对应
 static USER_WORDS_VIEW: Mutex<Vec<UserWordRow>> = Mutex::new(Vec::new());
 
+/// 最近一次已应用到 LISTBOX 的筛选签名 `(搜索框文本, 正在组合的全拼编码)`。
+/// 只在签名变化时重建 LISTBOX，避免候选刷新/每键 sync 重复 `LB_RESETCONTENT` 造成闪烁和滚动位置丢失。
+static USER_WORDS_LAST_FILTER: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+/// 搜索框编码统一口径：小写、去掉音节分隔符 `'` 和空白。
+/// 词库记录里的 `code_key` 可能是 `shui'shan`，也可能是连写 `shuisha`；
+/// 用户输入 `shuisha`、`shui'shan` 或小鹤按键 `uvuj`（组合态转全拼后）都应能匹配。
+fn normalize_user_words_code_query(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace() && *c != '\'' && *c != '-')
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// 读取输入法当前正在组合的编码（全拼）。双拼方案下把按键转成音节全拼，
+/// 例如小鹤 `uvuj` → 音节跨度 `shui`、`shan` → 查询串 `shuishan`，
+/// 与列表里的全拼编码列同口径。没有组合时返回 None。
+fn user_words_composition_code_query() -> Option<String> {
+    let guard = GLOBAL_STATE.lock().ok()?;
+    let st = guard.as_ref()?;
+    if st.session.input_buffer.is_empty() {
+        return None;
+    }
+    let mut pinyin = String::new();
+    for sp in &st.session.last_syllable_spans {
+        let raw = if !sp.pinyin.is_empty() {
+            sp.pinyin.as_str()
+        } else {
+            sp.code_key.as_str()
+        };
+        let canon = ime_core::pinyin::canonical_syllable(raw);
+        if !canon.is_empty() {
+            pinyin.push_str(canon);
+        }
+    }
+    let query = if pinyin.is_empty() {
+        st.session.input_buffer.to_lowercase()
+    } else {
+        pinyin
+    };
+    let norm = normalize_user_words_code_query(&query);
+    (!norm.is_empty()).then_some(norm)
+}
+
+/// 读取搜索框当前筛选条件：`(编辑框文本, 组合态全拼编码)`。
+/// 组合态只在焦点确实位于搜索框时参与，避免在别的输入框打字时误筛列表。
+unsafe fn user_words_filter_snapshot(edit: isize) -> (String, String) {
+    let edit_text = if edit != 0 {
+        get_ctrl_text(edit).to_lowercase()
+    } else {
+        String::new()
+    };
+    let composing = if edit != 0 && GetFocus() == edit {
+        user_words_composition_code_query().unwrap_or_default()
+    } else {
+        String::new()
+    };
+    (edit_text, composing)
+}
+
+/// 输入法组合态变化时刷新用户词列表（由 `sync_ui_windows` 在 UI 线程调用）。
+unsafe fn refresh_user_words_search_live() {
+    let hwnd = USER_WORDS_HWND.load(Ordering::Relaxed);
+    if hwnd == 0 || IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 {
+        return;
+    }
+    let edit = GetDlgItem(hwnd, ID_EDT_USER_WORD_SEARCH as i32);
+    if edit == 0 || GetFocus() != edit {
+        return;
+    }
+    let sig = user_words_filter_snapshot(edit);
+    let changed = USER_WORDS_LAST_FILTER
+        .lock()
+        .map(|g| g.as_ref() != Some(&sig))
+        .unwrap_or(true);
+    if changed {
+        refresh_user_words_list(hwnd);
+    }
+}
+
 /// 读取个人词库全部记录，按最近使用倒序（时间相同看序号，再看上屏次数）
 fn user_word_rows_snapshot() -> Vec<UserWordRow> {
     let mut rows: Vec<UserWordRow> = Vec::new();
@@ -13608,24 +13721,50 @@ fn format_user_word_time(updated: u64, now: u64) -> String {
 unsafe fn refresh_user_words_list(hwnd: isize) {
     let list = GetDlgItem(hwnd, ID_LIST_USER_WORDS as i32);
     let edit = GetDlgItem(hwnd, ID_EDT_USER_WORD_SEARCH as i32);
-    let query = if edit != 0 {
-        get_ctrl_text(edit).to_lowercase()
-    } else {
-        String::new()
-    };
+    // 注意：输入法正在组合时（例如刚敲 `shui` 还没按空格上屏），TSF 文本只存在于
+    // 组合态的 `session.input_buffer` / 音节跨度里，EDIT 控件本身仍是空的；只读
+    // `get_ctrl_text(edit)` 会永远得到空串，导致「输入编码无法筛选」。
+    // 同步读组合态的全拼编码，跟 `code_key` 走同一套规范化匹配；提交成汉字后
+    // EDIT 拿到中文，则自动改按词条文本匹配，两种搜索方式都保留。
+    let (edit_text, composing_code) = user_words_filter_snapshot(edit);
+    let edit_has_non_ascii = edit_text.chars().any(|c| !c.is_ascii());
+    let edit_code_norm = normalize_user_words_code_query(&edit_text);
+    let has_query = !edit_text.is_empty() || !composing_code.is_empty();
     let all = user_word_rows_snapshot();
     let total = all.len();
     let view: Vec<UserWordRow> = all
         .into_iter()
         .filter(|row| {
-            query.is_empty()
-                || row.text.to_lowercase().contains(&query)
-                || row.code_key.to_lowercase().contains(&query)
+            if !has_query {
+                return true;
+            }
+            // 1) 已提交的中文（或粘贴的任意文本）：匹配词条文本。
+            if edit_has_non_ascii && row.text.to_lowercase().contains(&edit_text) {
+                return true;
+            }
+            // 2) 编码：编辑框里的 ASCII 文本 + 当前组合态全拼都按 code_key 规范化匹配。
+            let mut code_hit = false;
+            if !edit_code_norm.is_empty() {
+                let row_code = normalize_user_words_code_query(&row.code_key);
+                if row_code.contains(&edit_code_norm) {
+                    code_hit = true;
+                }
+            }
+            if !composing_code.is_empty() {
+                let row_code = normalize_user_words_code_query(&row.code_key);
+                if row_code.contains(&composing_code) {
+                    code_hit = true;
+                }
+            }
+            code_hit
         })
         .collect();
     let shown = view.len();
     if let Ok(mut g) = USER_WORDS_VIEW.lock() {
         *g = view.clone();
+    }
+    if let Ok(mut g) = USER_WORDS_LAST_FILTER.lock() {
+        *g = Some((edit_text.clone(), composing_code));
     }
     if list != 0 {
         SendMessageW(list, LB_RESETCONTENT, 0, 0);
@@ -13642,7 +13781,7 @@ unsafe fn refresh_user_words_list(hwnd: isize) {
     }
     let count = GetDlgItem(hwnd, ID_STATIC_USER_WORD_COUNT as i32);
     if count != 0 {
-        let txt = if query.is_empty() {
+        let txt = if !has_query {
             format!("共 {total} 条")
         } else {
             format!("显示 {shown} / 共 {total} 条")
@@ -13808,8 +13947,15 @@ unsafe fn paint_user_words(hwnd: isize) {
         .map(|v| v.is_empty())
         .unwrap_or(true);
     if empty {
-        let edit = GetDlgItem(hwnd, ID_EDT_USER_WORD_SEARCH as i32);
-        let searching = edit != 0 && !get_ctrl_text(edit).is_empty();
+        // 组合态筛选时 EDIT 里还没有文字（编码在输入法 session 里），不能只看编辑框文本，
+        // 否则会误显示「还没有用户词记录」而不是「没有匹配的用户词」。
+        let searching = USER_WORDS_LAST_FILTER
+            .lock()
+            .map(|g| {
+                g.as_ref()
+                    .is_some_and(|(edit_text, composing)| !edit_text.is_empty() || !composing.is_empty())
+            })
+            .unwrap_or(false);
         let msg = if searching {
             "没有匹配的用户词"
         } else {
@@ -14249,6 +14395,9 @@ unsafe extern "system" fn wnd_proc_user_words(
             USER_WORDS_HWND.store(0, Ordering::Relaxed);
             if let Ok(mut g) = USER_WORDS_VIEW.lock() {
                 g.clear();
+            }
+            if let Ok(mut g) = USER_WORDS_LAST_FILTER.lock() {
+                *g = None;
             }
             0
         }

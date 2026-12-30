@@ -802,6 +802,28 @@ fn ensure_window(owner: Hwnd, scale: i32) -> Hwnd {
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         ];
+        // 必须在 owner 的 DPI 感知上下文里 CreateWindowExW。
+        //
+        // 服务进程清单是 DPI_UNAWARE + gdiScaling，正常宿主（Chrome/VS Code）里的
+        // 候选窗之所以能正常按物理像素绘制，是因为宿主 UI 线程本身是 PMv2，DLL 在其
+        // UI 线程上建窗时继承了 PMv2。但在**本输入法自己的设置窗 / 用户词管理对话框**
+        // 里，TSF 进程内 DLL 跑在服务进程的窗口线程上：owner 窗口按 PMv2 创建（
+        // GetDpiForWindow(owner) 返回 200%），建窗时线程上下文却还是 UNAWARE ——
+        // 窗口按未感知尺寸创建，字体/布局又按 200% 物理像素画，DWM 再整体放大 2 倍，
+        // 表现为候选面板约 4 倍巨大、位置也偏移（用户词管理页输入时覆盖整页）。
+        // 这里临时切到 owner 自己的 DPI 上下文（owner PMv2 → 窗口 PMv2；owner UNAWARE
+        // → 窗口 UNAWARE，配合 host_anchor_to_window_coords 的逻辑坐标换算仍然自洽）。
+        let owner_dpi_ctx = if owner != 0 {
+            GetWindowDpiAwarenessContext(owner)
+        } else {
+            0
+        };
+        let prev_dpi_ctx = if owner_dpi_ctx != 0 {
+            SetThreadDpiAwarenessContext(owner_dpi_ctx)
+        } else {
+            0
+        };
+        debug_log_overlay(&format!("owner_dpi_ctx={} prev={}", owner_dpi_ctx, prev_dpi_ctx));
         'outer: for ex_style in ex_styles {
             for cand_owner in &owner_candidates {
                 let cand_owner = *cand_owner;
@@ -831,6 +853,9 @@ fn ensure_window(owner: Hwnd, scale: i32) -> Hwnd {
                     break 'outer;
                 }
             }
+        }
+        if prev_dpi_ctx != 0 {
+            SetThreadDpiAwarenessContext(prev_dpi_ctx);
         }
         // 语义 owner 仍是 active view；实际创建可能已退到顶层窗口。
     }

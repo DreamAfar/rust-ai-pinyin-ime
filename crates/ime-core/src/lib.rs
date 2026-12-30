@@ -765,7 +765,18 @@ impl ImeCoreEngine {
             }
         } else if !in_uppercase_english {
             let lower_slice = raw_slice.to_ascii_lowercase();
-            let canon_slice = crate::pinyin::canonical_syllable(&lower_slice);
+            // 双拼的局部备选查询拿到的是原始按键（如小鹤 `uj`），必须先按当前方案
+            // 解码成全拼音节（`shan`）再查词库；否则词库查不到这个音节，只能依赖
+            // 整句解码晶格图里被截断的少数单字，低频字（如「杉」）会彻底缺席。
+            let decoded_shuangpin = if lattice.shuangpin != crate::pinyin::ShuangpinScheme::None {
+                crate::pinyin::decode_shuangpin_key(&lower_slice, lattice.shuangpin)
+            } else {
+                None
+            };
+            let canon_owned = decoded_shuangpin
+                .clone()
+                .unwrap_or_else(|| crate::pinyin::canonical_syllable(&lower_slice).to_string());
+            let canon_slice = canon_owned.as_str();
             let exact_ids = self.lexicon.syllable_trie().exact_lookup(canon_slice);
             let (lookup_ids, is_abbrev_initial) = if exact_ids.is_empty() && lower_slice.len() == 1 {
                 (self.lexicon.abbrev_trie().exact_lookup(&lower_slice), true)

@@ -984,6 +984,72 @@ fn lexicon_raw_weight(lexicon: &CompiledLexicon, text: &str, syllables: &str) ->
     None
 }
 
+/// 星语 `mid_scatter_guard` / `tail_real_word_guard` 的本地对应：规则首选由词库真实词组成时，
+/// 模型整句不能把其中某个多字词改成词库外的同音散字组合。
+///
+/// 反例（用户实测 `uvujuurufa`，小鹤 = `shui shan shu ru fa`）：词库首选是「水杉 + 输入法」，
+/// GPT-2 不认识「水杉」这个专名，整句候选给「谁删输入法 / 水删输入法」，并且因为音节数 ≥3
+/// 被 `nova_can_repick` 提权到首位，用户看到的就是词库明明有词却出现奇怪组合。
+/// 星语在 `nova_lm.cc` 里用 `tail_real_word_guard`（句尾真实词不改成词库外散字）和
+/// `mid_scatter_guard`（非句尾真实词只有整句 MAP 或模型极确定才允许改）防止这种情况；
+/// 本地原来只保护「整串恰好一个词库词」，多词组成的句子会漏过去。
+///
+/// 判定按规则首选的**分词块**对齐生成文本的字符区间：只要某个多字词库块在模型整句里
+/// 被改成了词库查不到的写法，就返回 true；若模型换成另一个同音词库词（真正重切分）则放行。
+fn rule_top_scatters_lexicon_word(
+    lexicon: &CompiledLexicon,
+    rule_top: &Candidate,
+    generated_text: &str,
+) -> bool {
+    let gen_chars: Vec<char> = generated_text.chars().collect();
+    let rule_chars: Vec<char> = rule_top.text.chars().collect();
+    if gen_chars.is_empty() || gen_chars.len() != rule_chars.len() || rule_top.segment_spans.is_empty() {
+        return false;
+    }
+    // 分词块文本拼起来必须严格等于规则首选文本，否则坐标对不齐，宁可放弃保护也不误伤。
+    let joined: String = rule_top.segment_spans.iter().map(|s| s.text.as_str()).collect();
+    if joined != rule_top.text {
+        return false;
+    }
+    let mut cursor = 0usize;
+    for seg in &rule_top.segment_spans {
+        let seg_chars: Vec<char> = seg.text.chars().collect();
+        let end = cursor + seg_chars.len();
+        if end > gen_chars.len() {
+            return false;
+        }
+        // 只保护真正含多字词库词的分词块；单字换同音字是正常选字。
+        if seg_chars.len() >= 2 && !seg_chars.iter().any(|c| c.is_ascii()) {
+            // 用规则首选的音节跨度拼出该块的全拼音节键（双拼下 segment_spans.code_key 可能是按键）。
+            let code = rule_top
+                .syllable_spans
+                .iter()
+                .filter(|sp| sp.start >= seg.start && sp.end <= seg.end && !sp.pinyin.is_empty())
+                .map(|sp| sp.pinyin.as_str())
+                .collect::<Vec<_>>()
+                .join("'");
+            let code = if code.split('\'').filter(|s| !s.is_empty()).count() == seg_chars.len() {
+                code
+            } else {
+                seg.code_key.clone()
+            };
+            // 规则块本身必须在词库中（单字/用户词/英文段不参与这条散字保护）。
+            if lexicon_raw_weight(lexicon, &seg.text, &code).is_none() {
+                cursor = end;
+                continue;
+            }
+            let generated_slice: String = gen_chars[cursor..end].iter().collect();
+            if generated_slice != seg.text
+                && lexicon_raw_weight(lexicon, &generated_slice, &code).is_none()
+            {
+                return true;
+            }
+        }
+        cursor = end;
+    }
+    false
+}
+
 /// 模型整句把一个长尾整词（词库里的「忒宽了」，原始权重 3333）抬到高频词 + 后缀组合
 /// （「退款 + 了」，退款权重 63750）前面时，不让模型靠 logprob 抢首选。
 ///
@@ -4015,6 +4081,127 @@ impl KeySession {
         out
     }
 
+    /// 聚焦音节的「上下文成词」单字偏好：如果当前显示文本里紧邻该音节的字与某个同音字
+    /// 能组成词库里的双字词（如 `水|删`、光标在 `删` 上时词库有「水杉」），把这些字排在前面。
+    ///
+    /// 星语备选列本身按单字词频排（`char_alternatives`/`words_from`），遇到「水杉」这种
+    /// 前字固定、后字是低频字（杉在 shan 里排第 9）的情况会被挤到第二页；这里利用词库里
+    /// **真实成词**的先后搭配做一次性排序，不新增候选、不改变其他场景顺序。
+    fn contextual_single_char_preferences(&self, syl_idx: usize, displayed_text: &str) -> Vec<String> {
+        let spans = &self.last_syllable_spans;
+        if syl_idx >= spans.len() {
+            return Vec::new();
+        }
+        let chars: Vec<char> = strip_whitespace(displayed_text).chars().collect();
+        // 混输英文词占多个字符但只有一个音节，字符数与音节数对不齐时放弃推断。
+        if chars.len() != spans.len() {
+            return Vec::new();
+        }
+        let current = chars[syl_idx];
+        if current.is_ascii() {
+            return Vec::new();
+        }
+        let span_pinyin = |sp: &SegmentSpan| -> String {
+            let raw = if !sp.pinyin.is_empty() {
+                sp.pinyin.as_str()
+            } else {
+                sp.code_key.as_str()
+            };
+            ime_core::pinyin::canonical_syllable(raw).to_string()
+        };
+        let cur_py = span_pinyin(&spans[syl_idx]);
+        if cur_py.is_empty() {
+            return Vec::new();
+        }
+        // (词库代价, 方向优先 0=前字成词 / 1=后字成词, 候选字)
+        let mut ranked: Vec<(f32, usize, String)> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut push_word_pair = |other_char: char,
+                                   other_py: &str,
+                                   prefer_second: bool,
+                                   direction: usize,
+                                   ranked: &mut Vec<(f32, usize, String)>| {
+            if other_char.is_ascii() || other_py.is_empty() {
+                return;
+            }
+            let key = if prefer_second {
+                format!("{}'{}", other_py, cur_py)
+            } else {
+                format!("{}'{}", cur_py, other_py)
+            };
+            for id in self.core.lexicon.syllable_trie().exact_lookup(&key).iter() {
+                let entry = self.core.lexicon.entry(id);
+                let pair: Vec<char> = entry.text().chars().collect();
+                if pair.len() != 2 {
+                    continue;
+                }
+                let cand = if prefer_second {
+                    // 上一个是 other_char，当前音节选 pair[1]；如 水 + 杉。
+                    if pair[0] != other_char {
+                        continue;
+                    }
+                    pair[1]
+                } else {
+                    // 下一个是 other_char，当前音节选 pair[0]；如 杉 + 木。
+                    if pair[1] != other_char {
+                        continue;
+                    }
+                    pair[0]
+                };
+                if cand == current {
+                    continue;
+                }
+                let text = cand.to_string();
+                if seen.insert(text.clone()) {
+                    ranked.push((entry.cost(), direction, text));
+                }
+            }
+        };
+        if syl_idx > 0 {
+            let prev_py = span_pinyin(&spans[syl_idx - 1]);
+            push_word_pair(chars[syl_idx - 1], &prev_py, true, 0, &mut ranked);
+        }
+        if syl_idx + 1 < spans.len() {
+            let next_py = span_pinyin(&spans[syl_idx + 1]);
+            push_word_pair(chars[syl_idx + 1], &next_py, false, 1, &mut ranked);
+        }
+        ranked.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        ranked.into_iter().take(4).map(|(_, _, text)| text).collect()
+    }
+
+    /// 把与相邻字成词的单字备选提到该音节备选最前面（只重排现有条目，不增删）。
+    fn prioritize_contextual_single_char_alts(
+        &self,
+        alts: &mut Vec<CandidateBlockAlternative>,
+        syl_idx: usize,
+        displayed_text: &str,
+    ) {
+        let prefs = self.contextual_single_char_preferences(syl_idx, displayed_text);
+        if prefs.is_empty() {
+            return;
+        }
+        let rank_of = |text: &str| prefs.iter().position(|p| p == text);
+        let mut promoted = Vec::new();
+        let mut rest = Vec::with_capacity(alts.len());
+        for alt in alts.drain(..) {
+            let single_chinese = alt.text.chars().count() == 1 && !alt.text.chars().any(|c| c.is_ascii());
+            let from_this_syllable = alt.from.is_none_or(|from| from == syl_idx);
+            if single_chinese && from_this_syllable && rank_of(&alt.text).is_some() {
+                promoted.push(alt);
+            } else {
+                rest.push(alt);
+            }
+        }
+        promoted.sort_by_key(|a| rank_of(&a.text).unwrap_or(usize::MAX));
+        alts.extend(promoted);
+        alts.extend(rest);
+    }
+
     /// 星语词块备选池：按星语 `alternatives` 规则用词库补齐同长度词 / 更短更长词，
     /// 去重并截断到 `NOVA_ALT_POOL_MAX`。`seen` 里已有的文本（模型备选、首个候选本身）不再重复加入。
     fn fill_block_alt_pool(
@@ -4230,6 +4417,8 @@ impl KeySession {
             let mut dedup = std::collections::HashSet::new();
             alts.retain(|a| !a.text.is_empty() && dedup.insert(a.text.clone()));
         }
+        // 上下文成词优先：与整句焦点备选池保持同一口径（如「水杉」点开 shan 时「杉」靠前）。
+        self.prioritize_contextual_single_char_alts(&mut alts, start_syl, &first_text);
         alts.truncate(NOVA_ALT_POOL_MAX);
         // 块覆盖整串输入时，把整串英文候选（手动词条 `PC`、内置 `iOS`/`Rust`…）提到池首，
         // 与整句模式的 `nova_focus_alts` 完全同一口径：iOS 竖条备选、PC 焦点池、传统模式
@@ -4466,6 +4655,13 @@ impl KeySession {
             // 词库可信整词 / 个人记忆首选与模型生造句不一致时，模型候选不占用提权位
             // （base_cost - 1.0），否则即便 l2 首位不顶它，它也会在 l1 池里排在整词/用户词之前。
             // 给一个略高于首选的代价，让它留在首选之后、其它候选之前。
+            let scatters_lexicon_word = |text: &str| {
+                !has_literal
+                    && rule_top.as_ref().is_some_and(|top| {
+                        top.text != text
+                            && rule_top_scatters_lexicon_word(lexicon, top, text)
+                    })
+            };
             let generated_is_rival = |text: &str| {
                 protected_memory_text
                     .as_deref()
@@ -4475,6 +4671,7 @@ impl KeySession {
                         .is_some_and(|word| word.as_str() != text)
                         && !has_left_context)
                     || weak_rival_text.as_deref() == Some(text)
+                    || scatters_lexicon_word(text)
             };
             for (rank, hit) in hits.into_iter().take(4).enumerate() {
                 if hit.text.chars().count() != spans.len() || !hit.score.is_finite() {
@@ -4571,6 +4768,13 @@ impl KeySession {
                                         !has_left_context && word.as_str() != generated.text.as_str()
                                     })
                                     .cloned()
+                            })
+                            .or_else(|| {
+                                // 词库多字词被模型散成词库外组合（如「水杉输入法」→「谁删输入法」）：
+                                // 保持规则首选（星语 real-word guard 语义），模型句保留为候选。
+                                scatters_lexicon_word(&generated.text)
+                                    .then(|| rule_top.as_ref().map(|top| top.text.clone()))
+                                    .flatten()
                             })
                             .or(protected_rule_text)
                             .unwrap_or_else(|| generated.text.clone()),
@@ -5106,6 +5310,9 @@ impl KeySession {
                         let allow_current = syl_idx < block_end - 1;
                         let mut has_current = false;
                         let mut char_alts: Vec<String> = Vec::new();
+                        // 给从该音节起的多字词组预留 8 个槽位：全部同音单字可能有 40 个以上
+                        // （如 shi），不设单字上限会把 48 项池子占满，词组备选整列消失。
+                        let max_char_alts = NOVA_ALT_POOL_MAX.saturating_sub(8).max(1);
                         // 只认「跨度精确覆盖当前音节」的 1 字候选：词库在同音节查询里还会给
                         // 从该音节起的整词（如 de → 得了/的了/德勒），不能当单字备选混进来。
                         let cover_current = |c: &Candidate| {
@@ -5129,7 +5336,7 @@ impl KeySession {
                             if !char_alts.iter().any(|t| t == &c.text) {
                                 char_alts.push(c.text.clone());
                             }
-                            if char_alts.len() >= NOVA_ALT_POOL_MAX {
+                            if char_alts.len() >= max_char_alts {
                                 break;
                             }
                         }
@@ -5196,6 +5403,9 @@ impl KeySession {
                             &alt_conf,
                         );
                     }
+                    // 上下文成词优先（例如「水杉」里把光标移到 shan 音节时，把词库搭配的
+                    // 「杉」提前到备选第一页），必须在截断到 6 项/页之前做。
+                    self.prioritize_contextual_single_char_alts(&mut alts, syl_idx, &first_text);
                     // 整串拼音换了焦点块时回到第 1 页，避免停在新块的越界页上；
                     // 输入与焦点都没变（如 AI 结果到达后的重算）时保留用户正在看的页码。
                     let anchor = (self.input_buffer.clone(), Some(syl_idx));
@@ -10758,6 +10968,72 @@ mod tests {
         assert_eq!(session.nova_alt_page, 1, "PageUp 应回到上一页");
     }
 
+    /// 回归 `uvujuurufa`（小鹤 = shui shan shu ru fa）：词库首选是「水杉 + 输入法」，
+    /// 模型把它散成词库外的「谁删输入法 / 水删输入法」时，必须判定为散字保护，
+    /// 不能让模型整句提权到首位（对应星语 `mid_scatter_guard` / `tail_real_word_guard`）。
+    #[test]
+    fn rule_top_scatters_protects_lexicon_words_in_multi_segment_phrase() {
+        let mut session = new_test_session();
+        session.set_shuangpin(ShuangpinScheme::Xiaohe);
+        session.candidate_mode = CandidateMode::Sentence;
+        type_str(&mut session, "uvujuurufa");
+        let top = session.current_candidates.first().cloned().expect("应有首选");
+        assert_eq!(
+            top.text, "水杉输入法",
+            "词库首选应为「水杉输入法」：{:?}",
+            session.current_candidates.iter().take(6).map(|c| c.text.as_str()).collect::<Vec<_>>()
+        );
+        let lexicon = &session.core.lexicon;
+        assert!(
+            !rule_top_scatters_lexicon_word(lexicon, &top, "水杉输入法"),
+            "原样一致不能判成散字"
+        );
+        assert!(
+            rule_top_scatters_lexicon_word(lexicon, &top, "谁删输入法"),
+            "「水杉」被改成「谁删」应判散字"
+        );
+        assert!(
+            rule_top_scatters_lexicon_word(lexicon, &top, "水删输入法"),
+            "「水杉」被改成「水删」应判散字"
+        );
+        assert!(
+            !rule_top_scatters_lexicon_word(lexicon, &top, "谁删"),
+            "长度不同（异常输入）时不应误判"
+        );
+    }
+
+    /// 回归：聚焦 `uj`（shan）且显示文本是「水删输入法」时，备选第一页应出现与
+    /// 前一个字「水」成词的同音字「杉」，而不是只剩山/闪/善/扇/衫/珊。
+    #[test]
+    fn contextual_alt_prefers_lexicon_word_partner() {
+        let mut session = new_test_session();
+        session.set_shuangpin(ShuangpinScheme::Xiaohe);
+        session.candidate_mode = CandidateMode::Sentence;
+        type_str(&mut session, "uvujuurufa");
+        let prefs = session.contextual_single_char_preferences(1, "水删输入法");
+        assert_eq!(
+            prefs.first().map(String::as_str),
+            Some("杉"),
+            "「水」后面的 shan 应优先「杉」：{prefs:?}"
+        );
+        let mut alts: Vec<CandidateBlockAlternative> =
+            ["山", "闪", "善", "扇", "衫", "珊", "擅", "杉"]
+                .into_iter()
+                .map(|t| CandidateBlockAlternative {
+                    text: t.to_string(),
+                    confidence: 0.0,
+                    from: Some(1),
+                })
+                .collect();
+        session.prioritize_contextual_single_char_alts(&mut alts, 1, "水删输入法");
+        assert_eq!(alts[0].text, "杉", "「杉」应排到备选池最前");
+        assert_eq!(
+            alts.iter().take(6).map(|a| a.text.as_str()).collect::<Vec<_>>(),
+            vec!["杉", "山", "闪", "善", "扇", "衫"],
+            "第一页 6 项应包含「杉」"
+        );
+    }
+
     /// 整句模式按 ←：照搬星语 nova_tree_keys/focused_index：
     /// ← 每次只移动一个字母编码，焦点落在光标左侧字母所在音节对应的词块，
     /// 从右往左逐音节移动，并在焦点块上展开备选；整句候选本身保持不变。
@@ -13174,6 +13450,31 @@ mod tests {
             "只应删掉这一条记忆: {:?}",
             s.core.user_dict.records.keys().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn focus_shan_alt_pool_contains_low_frequency_char() {
+        let mut session = new_test_session();
+        session.set_shuangpin(ShuangpinScheme::Xiaohe);
+        session.candidate_mode = CandidateMode::Sentence;
+        type_str(&mut session, "uvujuurufa");
+        let local = session.core.query_segment_alternatives_with_context(
+            &session.input_buffer,
+            2,
+            4,
+            Some("水"),
+            None,
+        );
+        let chars: Vec<&str> = local
+            .iter()
+            .filter(|c| c.text.chars().count() == 1)
+            .map(|c| c.text.as_str())
+            .collect();
+        assert!(
+            chars.contains(&"杉"),
+            "双拼 `uj`（shan）的焦点单字备选应按全拼补齐词库全部同音字，不能漏掉「杉」：{chars:?}"
+        );
+        assert!(chars.contains(&"山"), "常用同音单字「山」也不能丢：{chars:?}");
     }
 
 }
