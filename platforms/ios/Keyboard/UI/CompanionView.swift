@@ -11,10 +11,11 @@ import UIKit
 ///   运行时只切 `contentsRect`（显式关闭隐式动画），隐藏或内存紧张时 stop() 释放当前雪碧图。
 /// - 行为由低频 Timer 决策（走一段 / 停留 / 打盹），停顿或打盹结束自动回到待机帧。
 final class CompanionView: UIView {
-    /// 可选角色：橘猫 / 小黑猫（PawCursor coat 0/1）+ 程序化绘制的小狗 / 仓鼠 / 兔子。
+    /// 可选角色：橘猫 / 小黑猫（PawCursor coat 0/1）+ 小狗 / 白柴汤圆 / 仓鼠 / 兔子
+    /// （PawCursor AnimalBook 的柴犬/兔子/仓鼠，与猫共用同一套 Cat 渲染器）。
     /// 所有角色共用同一套「cat_*」动作名与 104×104 帧网格，由 sheetPrefix 映射到各自雪碧图。
     enum Coat {
-        case orange, black, dog, hamster, rabbit
+        case orange, black, dog, tangyuan, hamster, rabbit
 
         var isCat: Bool { self == .orange || self == .black }
 
@@ -23,6 +24,7 @@ final class CompanionView: UIView {
             case .orange: return "cat_"
             case .black: return "cat_black_"
             case .dog: return "dog_"
+            case .tangyuan: return "dog_tangyuan_"
             case .hamster: return "hamster_"
             case .rabbit: return "rabbit_"
             }
@@ -32,7 +34,7 @@ final class CompanionView: UIView {
         var voiceBubble: String {
             switch self {
             case .orange, .black: return "喵~"
-            case .dog: return "汪~"
+            case .dog, .tangyuan: return "汪~"
             case .hamster: return "吱~"
             case .rabbit: return "嗯~"
             }
@@ -43,6 +45,7 @@ final class CompanionView: UIView {
             case .black: return 0.68
             case .orange: return 0.28
             case .dog: return 0.42
+            case .tangyuan: return 0.5
             case .hamster: return 0.58
             case .rabbit: return 0.34
             }
@@ -53,6 +56,7 @@ final class CompanionView: UIView {
             case .black: return 1.5
             case .orange: return 0.8
             case .dog: return 1.2
+            case .tangyuan: return 1.1
             case .hamster: return 1.0
             case .rabbit: return 0.9
             }
@@ -63,8 +67,19 @@ final class CompanionView: UIView {
             case .black: return 2.6
             case .orange: return 2.2
             case .dog: return 2.4
+            case .tangyuan: return 2.3
             case .hamster: return 2.5
             case .rabbit: return 2.2
+            }
+        }
+
+        /// 发现目标后潜行叼住的专属零食（与 catch 雪碧图里叼住的同一件）。
+        var treatAsset: String {
+            switch self {
+            case .orange, .black: return "fish_toy"
+            case .dog, .tangyuan: return "bone_toy"
+            case .hamster: return "broccoli_toy"
+            case .rabbit: return "carrot_toy"
             }
         }
 
@@ -110,13 +125,17 @@ final class CompanionView: UIView {
         "cat_startle": (16, 26),
         "cat_pounce": (12, 24),
         "cat_pounce_l": (12, 24),
-        // 工具栏逗猫追 pointer 的大步跳跑循环（照 PawCursor gallop 步态：蓄力→蹬地→腾空伸展→落地收腹），
-        // 由飞扑雪碧图前段重排并给腾空帧留出帧内上移量，8 帧 16fps ≈ 0.5s 一个完整跳跃步幅。
+        // 落地后嘴里叼着小老鼠（小老鼠由 PawCursor CursorToys 原生图标绘制在嘴部）：8 帧 10fps 轻微呼吸循环。
+        "cat_catch_r": (8, 10),
+        "cat_catch_l": (8, 10),
+        // 工具栏逗猫追 pointer 的完整 gallop 步态：PawCursor `Moves.Locomotion(1, phase, Dash)`
+        // + 动物专属 Travel（如仓鼠的半跳步态），8 帧 16fps ≈ 0.5s 一个完整跳跃步幅。
         "cat_gallop_r": (8, 16),
         "cat_gallop_l": (8, 16),
-        // 看见小老鼠后贴地潜行（由飞扑前段低伏帧组成 4 帧慢循环，8fps ≈ 0.5s 一小步）
-        "cat_stalk_r": (4, 8),
-        "cat_stalk_l": (4, 8),
+        // 看见小老鼠后贴地潜行：PawCursor 飞扑低伏蓄力姿态混合 12 帧行走步态/四肢求解，
+        // 完整一步循环（12 帧 25fps ≈ 0.48s）；五角色同源，姿态/画风与其它动作一致。
+        "cat_stalk_r": (12, 25),
+        "cat_stalk_l": (12, 25),
         "cat_wash": (49, 20),
         "cat_knead": (54, 20),
         "cat_stumble": (73, 20),
@@ -130,9 +149,8 @@ final class CompanionView: UIView {
     // 逗猫指针：激光红点 / 小鱼干 / 小老鼠，轮换
     private let treatDot = UIView()
     private let treatFish = UILabel()
-    private let treatMouse = UILabel()
-    /// 猫叼在嘴里的小老鼠：挂在 catContainer 上跟着猫走，落地后再显示一会儿
-    private let caughtMouse = UILabel()
+    /// 诱饵小老鼠：直接用 PawCursor CursorToys 的原生图标，不再用 emoji。
+    private let treatMouse = UIImageView()
     private var coat: Coat
     private var startFraction: CGFloat
     private var didPlaceInitially = false
@@ -245,9 +263,8 @@ final class CompanionView: UIView {
         addSubview(treatFish)
 
         treatMouse.isUserInteractionEnabled = false
-        treatMouse.text = "🐭"
-        treatMouse.font = .systemFont(ofSize: 16)
-        treatMouse.textAlignment = .center
+        treatMouse.image = loadStandaloneAsset(coat.treatAsset)
+        treatMouse.contentMode = .scaleAspectFit
         treatMouse.isHidden = true
         addSubview(treatMouse)
 
@@ -264,13 +281,6 @@ final class CompanionView: UIView {
         // 切动作换图 + 逐帧改 contentsRect 同时发生时，会短暂叠影/切片，看起来就是闪烁。
         spriteLayer.actions = ["contents": NSNull(), "contentsRect": NSNull()]
         catContainer.layer.addSublayer(spriteLayer)
-
-        caughtMouse.isUserInteractionEnabled = false
-        caughtMouse.text = "🐭"
-        caughtMouse.font = .systemFont(ofSize: 10)
-        caughtMouse.textAlignment = .center
-        caughtMouse.isHidden = true
-        catContainer.addSubview(caughtMouse)
 
         bubble.font = .systemFont(ofSize: 11, weight: .semibold)
         bubble.textColor = UIColor(red: 1, green: 0.55, blue: 0.37, alpha: 1)
@@ -294,6 +304,17 @@ final class CompanionView: UIView {
         // 兼容 Xcode group（根目录）与 folder reference（Companion/ 子目录）两种资源添加方式
         let actual = coat.sheetName(for: name)
         for path in ["Companion/\(actual)", actual] {
+            if let file = Bundle.main.path(forResource: path, ofType: "png"),
+               let img = UIImage(contentsOfFile: file) {
+                return img
+            }
+        }
+        return nil
+    }
+
+    /// 不随动作变化、按角色切换的零食道具图（fish_toy / bone_toy / broccoli_toy / carrot_toy）。
+    private func loadStandaloneAsset(_ name: String) -> UIImage? {
+        for path in ["Companion/\(name)", name] {
             if let file = Bundle.main.path(forResource: path, ofType: "png"),
                let img = UIImage(contentsOfFile: file) {
                 return img
@@ -330,6 +351,8 @@ final class CompanionView: UIView {
         let wasVisible = visible
         stop()
         coat = newCoat
+        treatMouse.layer.removeAllAnimations()
+        treatMouse.image = loadStandaloneAsset(newCoat.treatAsset)
         startFraction = newCoat.startFraction
         didPlaceInitially = false
         x = 90
@@ -808,9 +831,9 @@ final class CompanionView: UIView {
         }
     }
 
-    /// 空闲时猫偶尔自己发现一只小老鼠：在离当前位置较远的一侧生成目标并开始潜行突袭。
+    /// 空闲时角色偶尔自己发现专属零食：在离当前位置较远的一侧生成目标并开始潜行突袭。
     private func startMouseAmbush() {
-        guard coat.isCat, enabled, visible, !isHidden, !isComposing, state == .idle,
+        guard enabled, visible, !isHidden, !isComposing, state == .idle,
               bounds.width > 140, bounds.height > 0 else { return }
         let (left, right) = walkLimits()
         guard right > left else { return }
@@ -824,7 +847,7 @@ final class CompanionView: UIView {
     }
 
     private func nextTreatKind() -> TreatKind {
-        let kinds: [TreatKind] = coat.isCat ? [.dot, .fish, .mouse] : [.dot, .fish]
+        let kinds: [TreatKind] = coat.isCat ? [.dot, .fish, .mouse] : [.dot, .mouse]
         let kind = kinds[nextTreatIndex % kinds.count]
         nextTreatIndex += 1
         return kind
@@ -833,8 +856,9 @@ final class CompanionView: UIView {
     /// 空闲工具栏里追逗猫指针的速度：配合 8 帧 16fps 的大步跳跑循环，
     /// 0.5s 一个步幅约 110pt，既能明显看到蹬地腾空，又不会追得太拖沓。
     private static let toolbarChaseSpeed: CGFloat = 220
-    /// 潜行接近小老鼠的速度：脚步轻、慢，配合 4 帧 8fps 的贴地潜行循环。
-    private static let toolbarStalkSpeed: CGFloat = 46
+    /// 潜行接近小老鼠的速度：脚步轻、慢，按 12 帧 25fps 的潜行步幅（约 0.48s 一循环）
+    /// 匹配位移速度，避免贴地匍匐时脚底打滑。
+    private static let toolbarStalkSpeed: CGFloat = 28
 
     /// 工具栏态所有动作统一使用的精灵缩放。相比旧的 1.25，留出约 16% 的上下余量，
     /// 给大步跳跑和飞扑的腾空帧预留空间；呼噜、洗脸等动作也用同一尺寸，避免缩放跳变。
@@ -876,7 +900,7 @@ final class CompanionView: UIView {
             bob.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             treatFish.layer.add(bob, forKey: "treat.bob")
         case .mouse:
-            treatMouse.bounds = CGRect(x: 0, y: 0, width: 24, height: 24)
+            treatMouse.bounds = CGRect(x: 0, y: 0, width: 26, height: 26)
             treatMouse.center = point
             treatMouse.isHidden = false
             // 小老鼠警觉地左右张望、轻微挪动，吸引猫去扑
@@ -906,31 +930,9 @@ final class CompanionView: UIView {
         treatMouse.layer.removeAllAnimations()
     }
 
-    /// 猫嘴里叼住小老鼠：跟随猫身（侧身朝右时在右脸/嘴边，朝左时镜像到左边）
-    private func showCaughtMouse() {
-        caughtMouse.isHidden = false
-        layoutCaughtMouse()
-        caughtMouse.layer.removeAllAnimations()
-        let wiggle = CAKeyframeAnimation(keyPath: "transform.rotation.z")
-        wiggle.values = [-0.22, 0.22, -0.14, 0.18, -0.22]
-        wiggle.duration = 0.42
-        wiggle.repeatCount = .infinity
-        wiggle.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        caughtMouse.layer.add(wiggle, forKey: "caught.wiggle")
-    }
-
+    /// 嘴里叼住的小老鼠已经烘焙在 cat_catch_r/l 雪碧图里，这里只清理状态即可。
     private func clearCaughtMouse() {
         mouseCaught = false
-        caughtMouse.isHidden = true
-        caughtMouse.layer.removeAllAnimations()
-    }
-
-    private func layoutCaughtMouse() {
-        let side: CGFloat = facing > 0 ? 0.74 : 0.26
-        let w: CGFloat = 14
-        caughtMouse.frame = CGRect(x: catSize.width * side - w / 2,
-                                   y: catSize.height * 0.57 - w / 2,
-                                   width: w, height: w)
     }
 
     /// 取消正在进行的追逗猫指针 / 飞扑（打字、组字、摸头、切角色、隐藏时都要收干净）
@@ -995,11 +997,10 @@ final class CompanionView: UIView {
             let lift: CGFloat = pounceIsMouseCatch ? 3.4 : 2.2
             let arc = CGFloat(sin(Double.pi * progress)) * lift
             catContainer.center = CGPoint(x: x + catSize.width / 2, y: catCenterY() - arc)
-            // 突袭小老鼠：前爪落地前（约 72% 行程）把 🐭 叼到嘴边，之后一直跟着猫身
+            // 突袭小老鼠：前爪落地前（约 72% 行程）收起诱饵，落地后切 cat_catch_r/l（嘴里已叼着）。
             if pounceIsMouseCatch, !mouseCaught, progress >= 0.72 {
                 mouseCaught = true
                 hideTreat()
-                showCaughtMouse()
                 layoutBubble()
             }
             layoutBubble()
@@ -1039,16 +1040,11 @@ final class CompanionView: UIView {
         catContainer.center = CGPoint(x: x + catSize.width / 2, y: catCenterY())
         chaseSpeed = 0
         if wasMouse {
-            if !mouseCaught {
-                mouseCaught = true
-                hideTreat()
-                showCaughtMouse()
-            } else {
-                hideTreat()
-            }
-            // 咬住小老鼠后先原地叼一会儿，再放下恢复待机
+            hideTreat()
+            mouseCaught = true
+            // 咬住小老鼠后原地叼一会儿（cat_catch_r/l 里小老鼠与猫一起逐帧播放），再放下恢复待机
             state = .reacting
-            play("cat_idle", loops: true)
+            play(facing > 0 ? "cat_catch_r" : "cat_catch_l", loops: true)
             showBubble("抓到啦！", duration: 1.2)
             scheduleReaction(delay: 1.8) { [weak self] in
                 guard let self, self.state == .reacting else { return }
@@ -1078,7 +1074,7 @@ final class CompanionView: UIView {
             // 空闲态（含飞扑 / 跳跑 / 呼噜 / 摸头等所有工具栏动作）共用同一尺寸：
             // 旧版飞扑用 1.25、呼噜单独用 1.12，切换动作会忽大忽小。统一缩到 1.08 后，
             // 猫本体几乎垂直居中，上下各留出腾空余量，高姿态帧也不会顶到工具栏上缘。
-            let height = max(20, bounds.height * Self.toolbarSpriteScale)
+            height = max(20, bounds.height * Self.toolbarSpriteScale)
             centerY = bounds.height / 2
         }
         // 正在走动（UIView 水平位移动画进行中）且尺寸/高度没变：键盘打字触发的
@@ -1102,7 +1098,6 @@ final class CompanionView: UIView {
         catContainer.bounds = CGRect(origin: .zero, size: catSize)
         spriteLayer.frame = catContainer.bounds
         crossfadeSnapshot?.frame = spriteLayer.bounds
-        layoutCaughtMouse()
         if !didPlaceInitially, bounds.width > 0 {
             didPlaceInitially = true
             let (left, right) = walkLimits()
@@ -1245,12 +1240,12 @@ final class CompanionView: UIView {
         guard enabled, !isHidden, !isComposing, state == .idle,
               !UIAccessibility.isReduceMotionEnabled else { return }
         let r = Double.random(in: 0..<1)
-        // 猫角色偶尔自己发现小老鼠，跑一遍「潜行 → 蹬地腾空 → 落地叼住」完整动作
-        if coat.isCat, r < 0.08 {
+        // 角色偶尔自己发现专属零食，跑一遍「潜行 → 蹬地腾空 → 落地叼住」完整动作
+        if r < 0.08 {
             startMouseAmbush()
             return
         }
-        let p = coat.isCat ? (r - 0.08) / 0.92 : r
+        let p = (r - 0.08) / 0.92
         if p < 0.28 {
             walkRandom()
         } else if p < 0.40 {

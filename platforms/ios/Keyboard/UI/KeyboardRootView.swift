@@ -107,9 +107,13 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         switch companionCoat {
         case .orange: return .orange
         case .dog: return .dog
+        case .tangyuan: return .tangyuan
         case .hamster: return .hamster
         case .rabbit: return .rabbit
         case .black: return .black
+        // `.random` 只作为用户偏好保存；控制器在每次唤起时解析成实际角色后再下发，
+        // 这里留一个兜底避免穷举失败。
+        case .random: return .black
         }
     }
 

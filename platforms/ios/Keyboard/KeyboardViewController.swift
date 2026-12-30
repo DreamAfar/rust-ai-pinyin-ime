@@ -243,6 +243,11 @@ final class KeyboardViewController: UIInputViewController {
     private var clearMemoryActionArmedAt: CFTimeInterval = 0
     /// 键盘当前是否处在显示周期内（viewDidAppear 到 viewWillDisappear 之间）
     private var isVisible = false
+    /// 当前实际显示的小伙伴角色（永远不是 `.random`）。设置里选 `.random` 时，
+    /// 每次键盘唤起由 `resolvedCompanionCoat()` 抽一只；显示期间保持不变。
+    private var activeCompanionCoat: IMESettings.CompanionCoat = .black
+    /// 本次唤起是否还没抽随机角色（`viewWillAppear` 置位，首次解析时消费）
+    private var pendingCompanionRoll = false
     private var didRegisterWithCoordinator = false
     /// `viewWillAppear` 到 `viewDidAppear` 异步收尾完成期间置为 true，避免同步到达的 `NSExtensionHostDidBecomeActive` 重复加载设置与引擎
     private var appearSetupPending = false
@@ -648,6 +653,8 @@ final class KeyboardViewController: UIInputViewController {
         super.viewWillAppear(animated)
         appearStartedAt = KeyboardTrace.now
         appearSetupPending = true
+        // 每次键盘唤起都重新抽一次「随机」角色（固定角色在解析时直接覆盖，不受影响）
+        pendingCompanionRoll = true
         resignedWhileVisible = false
         let isWarm = input.engine != nil
         KeyboardTrace.event("appear.will",
@@ -704,7 +711,8 @@ final class KeyboardViewController: UIInputViewController {
             self.appearSetupPending = false
             let settingsStart = KeyboardTrace.now
             self.ensureSettingsLoaded()
-            self.rootView.setCompanionEnabled(self.settings.companionEnabled, coat: self.settings.companionCoat)
+            self.rootView.setCompanionEnabled(self.settings.companionEnabled,
+                                              coat: self.resolvedCompanionCoat())
             self.rootView.companionAppear()
             // 首帧之后、设置也读好之后再查剪贴板（冷启动路径上不查）：常见用法是先在别的应用里
             // 复制、再切回来打字，这里查一次，工具栏的「粘贴」键一呼出就在；放在设置之后是为了
@@ -1089,7 +1097,7 @@ final class KeyboardViewController: UIInputViewController {
                               encoding: settings.syllableFontSize)
         // 候选概率显示开关：控制星语词块与备选是否显示置信度百分比
         rootView.setShowsCandidateProbability(settings.showCandidateProbability)
-        rootView.setCompanionEnabled(settings.companionEnabled, coat: settings.companionCoat)
+        rootView.setCompanionEnabled(settings.companionEnabled, coat: resolvedCompanionCoat())
 
         rootView.isComposing = composing
         if composing {
@@ -1714,6 +1722,42 @@ extension KeyboardViewController: KeyboardViewDelegate {
         page = .letters
         shift.reset()
         panelNotice = layout == .nineKey ? "已切换为九宫格拼音" : "已切换为 26 键全键盘"
+        render()
+    }
+
+    /// 把设置里的小伙伴偏好解析成实际角色：
+    /// - 固定角色：直接用它；
+    /// - `.random`：本次唤起（`pendingCompanionRoll`）抽一只，且尽量避开当前这只；同一显示周期内每次 render 返回同一只。
+    /// 设置还没加载时不动 pending，避免冷启动首帧用默认值误消费掉随机机会。
+    private func resolvedCompanionCoat() -> IMESettings.CompanionCoat {
+        guard hasLoadedSettings else { return activeCompanionCoat }
+        let configured = settings.companionCoat
+        if configured != .random {
+            activeCompanionCoat = configured
+            pendingCompanionRoll = false
+        } else if pendingCompanionRoll {
+            activeCompanionCoat = IMESettings.CompanionCoat.random(excluding: activeCompanionCoat)
+            pendingCompanionRoll = false
+        }
+        return activeCompanionCoat
+    }
+
+    /// 快捷设置「小伙伴角色」子页面里选中角色 / 随机：落盘并立即刷新键盘显示。
+    /// 选「随机」时当场先抽一只；之后每次重新唤起键盘还会再抽（且避开当前这只）。
+    private func applyCompanionCoat(_ coat: IMESettings.CompanionCoat) {
+        panelNotice = nil
+        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        settings.companionCoat = coat
+        settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        markAutoSyncDirty()
+        pendingCompanionRoll = false
+        if coat == .random {
+            activeCompanionCoat = IMESettings.CompanionCoat.random(excluding: activeCompanionCoat)
+            panelNotice = "小伙伴：随机（本次 \(activeCompanionCoat.title)）"
+        } else {
+            activeCompanionCoat = coat
+            panelNotice = "小伙伴：\(coat.title)"
+        }
         render()
     }
 
@@ -2747,11 +2791,6 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
         case .companion:
             settings.companionEnabled.toggle()
             panelNotice = settings.companionEnabled ? "候选小猫：开启" : "候选小猫：关闭"
-        case .companionCoat:
-            let all = IMESettings.CompanionCoat.allCases
-            let nextIndex = ((all.firstIndex(of: settings.companionCoat) ?? -1) + 1) % all.count
-            settings.companionCoat = all[nextIndex]
-            panelNotice = "小伙伴：\(settings.companionCoat.title)"
         case .typoCorrection:
             guard settings.keyboardLayout != .nineKey else { return }
             settings.fuzzy.typoCorrection.toggle()
@@ -2852,6 +2891,14 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
         guard panelAcceptsTouches else { return }
         feedback.keyDown()
         applyShuangpin(scheme)
+    }
+
+    /// 快捷设置「小伙伴角色」子页面里选中某个角色或随机。
+    func quickSettingsPanel(_ panel: QuickSettingsPanelView,
+                            didSelectCompanionCoat coat: IMESettings.CompanionCoat) {
+        guard panelAcceptsTouches else { return }
+        feedback.keyDown()
+        applyCompanionCoat(coat)
     }
 
     func quickSettingsPanelDidTapRestartModel(_ panel: QuickSettingsPanelView) {

@@ -12,8 +12,6 @@ enum QuickSettingsToggle: CaseIterable {
     case singleCharFirstPage
     /// 候选栏里显示可互动的小猫（自用趣味功能，默认关闭）
     case companion
-    /// 小猫角色切换：小黑猫（默认）/ 橘猫，标题直接显示当前角色
-    case companionCoat
     case typoCorrection
     case keyClickSound
     case haptics
@@ -70,6 +68,9 @@ protocol QuickSettingsPanelDelegate: AnyObject {
     /// 输入方案子页面里选了某个方案（全拼 / 八种双拼；调用方负责保存并刷新键盘）
     func quickSettingsPanel(_ panel: QuickSettingsPanelView,
                             didSelectShuangpin scheme: IMESettings.ShuangpinScheme)
+    /// 角色子页面里选了某个小伙伴角色或「随机」（调用方负责保存并刷新键盘）
+    func quickSettingsPanel(_ panel: QuickSettingsPanelView,
+                            didSelectCompanionCoat coat: IMESettings.CompanionCoat)
     /// 用户点了两次「清空记忆」确认：清空全部个人记忆（系统词库不受影响）
     func quickSettingsPanelDidTapClearMemory(_ panel: QuickSettingsPanelView)
     func quickSettingsPanelDidTouchDownLink(_ panel: QuickSettingsPanelView)
@@ -139,6 +140,8 @@ extension QuickSettingsPanelDelegate {
     func quickSettingsPanelDidFinishSpaceArcFanSettings(_ panel: QuickSettingsPanelView) {}
     func quickSettingsPanel(_ panel: QuickSettingsPanelView,
                             didSelectShuangpin scheme: IMESettings.ShuangpinScheme) {}
+    func quickSettingsPanel(_ panel: QuickSettingsPanelView,
+                            didSelectCompanionCoat coat: IMESettings.CompanionCoat) {}
 }
 
 /// 点击工具栏齿轮后，在按键区原位展开的快捷配置面板（不改变键盘高度、不跳出宿主应用）。
@@ -152,7 +155,8 @@ extension QuickSettingsPanelDelegate {
 /// 一格只回答「这是什么、开没开」。
 final class QuickSettingsPanelView: UIView,
                                     CandidateSettingsViewDelegate, NovaInlineSettingsViewDelegate,
-                                    SpaceArcFanSettingsViewDelegate, InputSchemeSettingsViewDelegate {
+                                    SpaceArcFanSettingsViewDelegate, InputSchemeSettingsViewDelegate,
+                                    CompanionCoatSettingsViewDelegate {
     struct State: Equatable {
         var settings = IMESettings()
         var hasFullAccess = false
@@ -169,6 +173,7 @@ final class QuickSettingsPanelView: UIView,
     private enum Item {
         case mode(IMESettings.AIMode)
         case scheme
+        case companionCoatSettings
         case keyboardLayout
         case toggle(QuickSettingsToggle)
         case restartModel
@@ -202,11 +207,13 @@ final class QuickSettingsPanelView: UIView,
     /// 在原面板范围内切换显示，键盘高度不变
     private enum Subpage: Equatable {
         case inputScheme
+        case companionCoat
         case candidateSettings
         case novaInlineSettings
         case spaceArcFanSettings
     }
     private let inputSchemeSettingsView = InputSchemeSettingsView()
+    private let companionCoatSettingsView = CompanionCoatSettingsView()
     private let candidateSettingsView = CandidateSettingsView()
     private let novaInlineSettingsView = NovaInlineSettingsView()
     private let spaceArcFanSettingsView = SpaceArcFanSettingsView()
@@ -250,6 +257,9 @@ final class QuickSettingsPanelView: UIView,
         inputSchemeSettingsView.isHidden = true
         inputSchemeSettingsView.delegate = self
         addSubview(inputSchemeSettingsView)
+        companionCoatSettingsView.isHidden = true
+        companionCoatSettingsView.delegate = self
+        addSubview(companionCoatSettingsView)
         candidateSettingsView.isHidden = true
         candidateSettingsView.delegate = self
         addSubview(candidateSettingsView)
@@ -471,7 +481,7 @@ final class QuickSettingsPanelView: UIView,
         configure(.toggle(.companion), icon: "pawprint", title: "候选小猫",
                   isOn: s.companionEnabled, dimmed: false, compact: compact)
         if s.companionEnabled {
-            configure(.toggle(.companionCoat),
+            configure(.companionCoatSettings,
                       icon: "pawprint.fill",
                       title: s.companionCoat.title,
                       isOn: true,
@@ -548,6 +558,8 @@ final class QuickSettingsPanelView: UIView,
         switch activeSubpage {
         case .inputScheme:
             inputSchemeSettingsView.apply(s, landscape: compact)
+        case .companionCoat:
+            companionCoatSettingsView.apply(s, landscape: compact)
         case .candidateSettings:
             candidateSettingsView.apply(s, landscape: compact)
         case .novaInlineSettings:
@@ -594,6 +606,7 @@ final class QuickSettingsPanelView: UIView,
         switch item {
         case .mode(let mode): return "mode.\(mode.rawValue)"
         case .scheme: return "scheme"
+        case .companionCoatSettings: return "companionCoatSettings"
         case .keyboardLayout: return "keyboardLayout"
         case .toggle(let item): return "toggle.\(item)"
         case .restartModel: return "restartModel"
@@ -646,6 +659,8 @@ final class QuickSettingsPanelView: UIView,
             delegate?.quickSettingsPanel(self, didSelectAIMode: mode)
         case .scheme:
             showSubpage(.inputScheme)
+        case .companionCoatSettings:
+            showSubpage(.companionCoat)
         case .keyboardLayout:
             let next: IMESettings.KeyboardLayoutMode = state.settings.keyboardLayout == .qwerty ? .nineKey : .qwerty
             delegate?.quickSettingsPanel(self, didSelectKeyboardLayout: next)
@@ -730,7 +745,7 @@ final class QuickSettingsPanelView: UIView,
                                  .toggle(.candidateDatetime), .toggle(.singleCharFirstPage),
                                  .toggle(.companion)]
             if state.settings.companionEnabled {
-                items.append(.toggle(.companionCoat))
+                items.append(.companionCoatSettings)
             }
             return items
         case .keyboard:
@@ -831,6 +846,8 @@ final class QuickSettingsPanelView: UIView,
 
         inputSchemeSettingsView.frame = bounds
         inputSchemeSettingsView.isHidden = activeSubpage != .inputScheme
+        companionCoatSettingsView.frame = bounds
+        companionCoatSettingsView.isHidden = activeSubpage != .companionCoat
         candidateSettingsView.frame = bounds
         candidateSettingsView.isHidden = activeSubpage != .candidateSettings
         novaInlineSettingsView.frame = bounds
@@ -849,6 +866,8 @@ final class QuickSettingsPanelView: UIView,
         switch subpage {
         case .inputScheme:
             inputSchemeSettingsView.apply(state.settings, landscape: state.landscape)
+        case .companionCoat:
+            companionCoatSettingsView.apply(state.settings, landscape: state.landscape)
         case .candidateSettings:
             candidateSettingsView.apply(state.settings, landscape: state.landscape)
         case .novaInlineSettings:
@@ -862,6 +881,8 @@ final class QuickSettingsPanelView: UIView,
         layoutLinkHost()
         switch subpage {
         case .inputScheme:
+            break
+        case .companionCoat:
             break
         case .candidateSettings:
             delegate?.quickSettingsPanelDidOpenCandidateSettings(self)
@@ -939,6 +960,18 @@ final class QuickSettingsPanelView: UIView,
     }
 
     func inputSchemeSettingsViewDidFinish(_ view: InputSchemeSettingsView) {
+        resetToGrid()
+    }
+
+    // MARK: - 小伙伴角色子页面
+
+    func companionCoatSettingsView(_ view: CompanionCoatSettingsView,
+                                   didSelect coat: IMESettings.CompanionCoat) {
+        state.settings.companionCoat = coat
+        delegate?.quickSettingsPanel(self, didSelectCompanionCoat: coat)
+    }
+
+    func companionCoatSettingsViewDidFinish(_ view: CompanionCoatSettingsView) {
         resetToGrid()
     }
 

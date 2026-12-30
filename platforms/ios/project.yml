@@ -220,7 +220,7 @@ targets:
         buildPhase: resources
       - path: Resources/Companion/cat_black_meow.png
         buildPhase: resources
-      # 小猫潜行（老鼠突袭前段）+ 小狗 / 仓鼠 / 兔子三种可切换新角色（程序化绘制，风格与猫一致）
+      # 潜行（发现小老鼠前段）+ 小狗 / 仓鼠 / 兔子三种可切换新角色（全部由 PawCursor 渲染器导出，画风一致）
       - path: Resources/Companion/cat_stalk_r.png
         buildPhase: resources
       - path: Resources/Companion/cat_stalk_l.png
@@ -276,6 +276,58 @@ targets:
       - path: Resources/Companion/dog_walk_r.png
         buildPhase: resources
       - path: Resources/Companion/dog_wash.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_catch_l.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_catch_r.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_gallop_l.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_gallop_r.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_idle.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_knead.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_meow.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_pet.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_pounce_l.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_pounce.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_purr.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_settle.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_sleep.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_stalk_l.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_stalk_r.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_startle.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_stumble.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_swat.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_turn_l_front.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_turn_l.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_turn_r_front.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_turn_r.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_wake.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_walk_l.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_walk_r.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_tangyuan_wash.png
         buildPhase: resources
       - path: Resources/Companion/hamster_gallop_l.png
         buildPhase: resources
@@ -372,6 +424,36 @@ targets:
       - path: Resources/Companion/rabbit_walk_r.png
         buildPhase: resources
       - path: Resources/Companion/rabbit_wash.png
+        buildPhase: resources
+      # 发现小老鼠：落地后嘴里叼着 PawCursor CursorToys 小老鼠的循环；mouse_toy.png 是诱饵目标道具。
+      - path: Resources/Companion/cat_catch_r.png
+        buildPhase: resources
+      - path: Resources/Companion/cat_catch_l.png
+        buildPhase: resources
+      - path: Resources/Companion/cat_black_catch_r.png
+        buildPhase: resources
+      - path: Resources/Companion/cat_black_catch_l.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_catch_r.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_catch_l.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_catch_r.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_catch_l.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_catch_r.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_catch_l.png
+        buildPhase: resources
+      # 猎捕目标与叼住的道具按角色切换：猫=鱼、狗=骨头、仓鼠=西兰花、兔子=胡萝卜。
+      - path: Resources/Companion/fish_toy.png
+        buildPhase: resources
+      - path: Resources/Companion/bone_toy.png
+        buildPhase: resources
+      - path: Resources/Companion/broccoli_toy.png
+        buildPhase: resources
+      - path: Resources/Companion/carrot_toy.png
         buildPhase: resources
       # 完整词库由 scripts/build-rust.sh 拷到这里（不进版本库）；键盘用只读 mmap 打开它。
       # 只打进调试构建：词库来自雾凇拼音（GPL-3.0-only），Release 构建不打（见下面 configs 里的

@@ -1,0 +1,916 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PawCursor 角色动画预览器</title>
+<style>
+  :root {
+    --bg: #f4f1ec;
+    --panel: #fffdf9;
+    --panel-2: #f8f4ec;
+    --ink: #2a2520;
+    --muted: #857b70;
+    --line: #e5ddd1;
+    --accent: #e8793a;
+    --accent-soft: #fff0e4;
+    --accent-2: #3d7a6b;
+    --shadow: 0 12px 30px rgba(74, 54, 35, .08);
+    --radius: 18px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background:
+      radial-gradient(circle at 12% -10%, #ffe6d0 0, transparent 36%),
+      radial-gradient(circle at 95% 8%, #e4f1ea 0, transparent 30%),
+      var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    min-height: 100vh;
+    padding: 24px clamp(16px, 3vw, 40px) 48px;
+  }
+  header {
+    max-width: 1320px;
+    margin: 0 auto 18px;
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .brand-mark {
+    width: 44px; height: 44px; border-radius: 14px;
+    background: linear-gradient(145deg, #f39a5c, #e46b2f);
+    color: #fff; display: grid; place-items: center;
+    font-size: 23px; box-shadow: 0 6px 16px rgba(228, 107, 47, .28);
+  }
+  h1 { margin: 0; font-size: clamp(20px, 2.2vw, 27px); letter-spacing: -.02em; }
+  .sub { color: var(--muted); font-size: 12.5px; margin-top: 3px; }
+  .status-pill {
+    border: 1px solid var(--line); background: rgba(255, 253, 249, .8);
+    border-radius: 999px; padding: 7px 12px; font-size: 12px; color: var(--muted);
+    display: inline-flex; align-items: center; gap: 7px;
+  }
+  .status-dot { width: 8px; height: 8px; border-radius: 50%; background: #53a377; }
+  .status-pill.bad .status-dot { background: #d85d4a; }
+  main { max-width: 1320px; margin: 0 auto; display: grid; gap: 16px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: var(--radius); box-shadow: var(--shadow);
+  }
+  .controls {
+    padding: 14px 16px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 14px 22px;
+  }
+  .field { display: flex; align-items: center; gap: 9px; }
+  .field-label { font-size: 12px; color: var(--muted); white-space: nowrap; }
+  .segmented {
+    display: inline-flex; background: var(--panel-2); border: 1px solid var(--line);
+    border-radius: 11px; padding: 3px; gap: 2px;
+  }
+  .segmented button {
+    border: 0; background: transparent; color: #6e6358; padding: 6px 11px;
+    border-radius: 8px; font: inherit; font-size: 12.5px; cursor: pointer;
+    transition: .15s;
+  }
+  .segmented button:hover { color: var(--ink); }
+  .segmented button.active {
+    background: #fff; color: var(--accent); box-shadow: 0 1px 4px rgba(0,0,0,.08);
+    font-weight: 650;
+  }
+  .species-tabs button { display: inline-flex; align-items: center; gap: 6px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  input[type=range] { accent-color: var(--accent); cursor: pointer; }
+  input[type=checkbox] { accent-color: var(--accent); width: 15px; height: 15px; }
+  .hero {
+    display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(280px, .65fr);
+    gap: 16px;
+  }
+  @media (max-width: 900px) { .hero { grid-template-columns: 1fr; } }
+  .stage { padding: 16px; min-width: 0; }
+  .stage-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .stage-title { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .stage-title strong { font-size: 18px; }
+  .meta { color: var(--muted); font-size: 12px; }
+  .meta b { color: var(--accent); font-weight: 650; }
+  .transport { display: flex; align-items: center; gap: 6px; }
+  .icon-btn {
+    width: 34px; height: 34px; border-radius: 10px; border: 1px solid var(--line);
+    background: var(--panel-2); color: var(--ink); cursor: pointer; font-size: 14px;
+    display: grid; place-items: center;
+  }
+  .icon-btn:hover { border-color: #d8c9b7; background: #fff; }
+  .icon-btn.play {
+    width: 42px; height: 42px; background: var(--accent); color: #fff;
+    border-color: var(--accent); box-shadow: 0 5px 14px rgba(232, 121, 58, .28);
+    font-size: 16px;
+  }
+  .icon-btn.play:hover { background: #dc6b2e; }
+  .canvas-shell {
+    margin-top: 14px; height: clamp(250px, 38vh, 380px); border-radius: 14px;
+    display: grid; place-items: center; overflow: hidden; position: relative;
+    border: 1px solid var(--line);
+  }
+  .bg-light { background: #fffdf9; }
+  .bg-checker {
+    background-color: #f5f2ed;
+    background-image: linear-gradient(45deg, #e6e0d7 25%, transparent 25%),
+      linear-gradient(-45deg, #e6e0d7 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, #e6e0d7 75%),
+      linear-gradient(-45deg, transparent 75%, #e6e0d7 75%);
+    background-size: 20px 20px;
+    background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+  }
+  .bg-dark { background: #25211e; }
+  #mainCanvas { display: block; max-width: 100%; max-height: 100%; }
+  .cat-rig { position: relative; display: inline-block; line-height: 0; will-change: transform; }
+  .stage-mouse {
+    position: absolute; left: 50%; top: 58%; width: 60px; height: 60px;
+    object-fit: contain; pointer-events: none; user-select: none; display: none;
+    transform: translate(-50%, -50%); filter: drop-shadow(0 2px 2px rgba(40,30,20,.18));
+  }
+  .scrub-row { margin-top: 12px; display: flex; align-items: center; gap: 12px; }
+  .scrub-row input { flex: 1; min-width: 0; }
+  .frame-readout { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 12px; min-width: 78px; text-align: right; }
+  .side { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+  .side h3 { margin: 0; font-size: 14px; }
+  .side-desc { color: var(--muted); font-size: 12px; line-height: 1.55; margin: -4px 0 0; }
+  .seq-buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .seq-btn {
+    text-align: left; padding: 10px 11px; border-radius: 11px; border: 1px solid var(--line);
+    background: var(--panel-2); cursor: pointer; font: inherit; color: var(--ink);
+    line-height: 1.35; transition: .15s;
+  }
+  .seq-btn:hover { border-color: #e3b08f; background: var(--accent-soft); }
+  .seq-btn small { display: block; font-size: 10.5px; color: var(--muted); margin-top: 2px; }
+  .seq-status {
+    margin-top: auto; background: var(--panel-2); border: 1px dashed var(--line);
+    border-radius: 11px; padding: 10px 12px; font-size: 12px; color: var(--muted);
+    line-height: 1.55; min-height: 54px;
+  }
+  .seq-status b { color: var(--accent-2); }
+  .view-tabs { display: flex; gap: 8px; align-items: center; margin: 6px 2px 0; flex-wrap: wrap; }
+  .view-tab {
+    border: 1px solid var(--line); background: rgba(255,253,249,.8); color: #6e6358;
+    padding: 8px 15px; border-radius: 999px; cursor: pointer; font: inherit; font-size: 13px;
+  }
+  .view-tab.active { background: var(--ink); border-color: var(--ink); color: #fff; }
+  .view-hint { color: var(--muted); font-size: 12px; margin-left: auto; }
+  .action-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); gap: 12px;
+  }
+  .action-card {
+    padding: 10px; border-radius: 14px; border: 1px solid var(--line); background: var(--panel);
+    cursor: pointer; transition: .15s; text-align: center;
+    box-shadow: 0 3px 10px rgba(74, 54, 35, .04);
+  }
+  .action-card:hover { transform: translateY(-1px); border-color: #e3b08f; }
+  .action-card.active { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(232, 121, 58, .13); }
+  .action-card canvas {
+    width: 104px; height: 104px; display: block; margin: 0 auto 6px;
+    border-radius: 10px; background: #faf7f2;
+  }
+  .action-name { font-size: 12.5px; font-weight: 650; }
+  .action-info { color: var(--muted); font-size: 10.5px; margin-top: 2px; }
+  .compare-panel { padding: 16px; }
+  .compare-toolbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+  .species-select, select {
+    font: inherit; font-size: 12.5px; padding: 7px 10px; border-radius: 9px;
+    border: 1px solid var(--line); background: var(--panel-2); color: var(--ink);
+  }
+  .compare-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px;
+  }
+  @media (max-width: 850px) { .compare-grid { grid-template-columns: repeat(2, 1fr); } }
+  .compare-card {
+    border: 1px solid var(--line); border-radius: 14px; background: var(--panel-2);
+    padding: 12px 8px 10px; text-align: center;
+  }
+  .compare-card canvas {
+    width: 156px; height: 156px; max-width: 100%; display: block; margin: 0 auto 4px;
+  }
+  .compare-card strong { font-size: 13px; }
+  .compare-card span { display: block; color: var(--muted); font-size: 11px; margin-top: 2px; }
+  .footer-note {
+    max-width: 1320px; margin: 4px auto 0; color: var(--muted); font-size: 11.5px;
+    line-height: 1.6; padding: 0 4px;
+  }
+  .fade { opacity: .38; pointer-events: none; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="brand-mark">🐾</div>
+    <div>
+      <h1>PawCursor 角色动画预览器</h1>
+      <div class="sub">直接读取 iOS 键盘的 104×104 雪碧图 · 帧数 / 帧率与 CompanionView.swift 保持一致</div>
+    </div>
+  </div>
+  <div class="status-pill" id="assetStatus"><span class="status-dot"></span><span id="assetStatusText">正在检查素材…</span></div>
+</header>
+
+<main>
+  <section class="card controls">
+    <div class="field">
+      <span class="field-label">角色</span>
+      <div class="segmented species-tabs" id="speciesTabs"></div>
+    </div>
+    <div class="field">
+      <span class="field-label">放大</span>
+      <div class="segmented" id="scaleTabs">
+        <button type="button" data-scale="1">1× 实际</button>
+        <button type="button" data-scale="1.5">1.5×</button>
+        <button type="button" data-scale="2">2×</button>
+        <button type="button" data-scale="3">3×</button>
+      </div>
+    </div>
+    <div class="field">
+      <span class="field-label">背景</span>
+      <div class="segmented" id="bgTabs">
+        <button type="button" data-bg="bg-light">浅色</button>
+        <button type="button" data-bg="bg-checker">棋盘格</button>
+        <button type="button" data-bg="bg-dark">深色</button>
+      </div>
+    </div>
+    <div class="field">
+      <span class="field-label">速度</span>
+      <input type="range" id="speedRange" min="0.25" max="2" step="0.05" value="1" style="width:110px">
+      <span class="frame-readout" id="speedLabel">1.00×</span>
+    </div>
+    <div class="field">
+      <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;color:#6e6358;cursor:pointer">
+        <input type="checkbox" id="loopCheck" checked> 循环播放
+      </label>
+    </div>
+  </section>
+
+  <section class="hero">
+    <div class="card stage">
+      <div class="stage-head">
+        <div class="stage-title">
+          <strong id="stageTitle">待机</strong>
+          <span class="meta" id="stageMeta"></span>
+        </div>
+        <div class="transport">
+          <button class="icon-btn" id="prevFrame" title="上一帧">⏮</button>
+          <button class="icon-btn play" id="playBtn" title="播放 / 暂停">⏸</button>
+          <button class="icon-btn" id="nextFrame" title="下一帧">⏭</button>
+        </div>
+      </div>
+      <div class="canvas-shell bg-checker" id="mainShell">
+        <div class="cat-rig" id="catRig">
+          <canvas id="mainCanvas" width="208" height="208"></canvas>
+        </div>
+        <img class="stage-mouse" id="stageMouse" src="../../platforms/ios/Resources/Companion/fish_toy.png?v=20261230e" alt="专属零食">
+      </div>
+      <div class="scrub-row">
+        <input type="range" id="frameScrub" min="0" max="47" value="0">
+        <span class="frame-readout" id="frameReadout">帧 1 / 48</span>
+      </div>
+    </div>
+
+    <div class="card side">
+      <h3>互动流程演示</h3>
+      <p class="side-desc">把几个关键动作连起来播放，模拟键盘里实际出现的效果。手动点其它动作会自动结束流程。</p>
+      <div class="seq-buttons">
+        <button class="seq-btn" data-seq="entrance">开场登场<small>wake → 随机互动动作</small></button>
+        <button class="seq-btn" data-seq="chase">追激光 / 小鱼干<small>gallop → pounce</small></button>
+        <button class="seq-btn" data-seq="mouse">发现零食<small>匍匐潜行 → 蹬地腾空 → 叼住</small></button>
+        <button class="seq-btn" data-seq="pet">摸一摸<small>pet → purr</small></button>
+        <button class="seq-btn" data-seq="wash">洗脸 / 甩毛<small>wash</small></button>
+        <button class="seq-btn" data-seq="knead">踩奶 / 刨地 / 吃<small>knead</small></button>
+        <button class="seq-btn" data-seq="stumble">转晕跌倒<small>stumble</small></button>
+        <button class="seq-btn" data-seq="swat">三连拍<small>swat</small></button>
+        <button class="seq-btn" data-seq="meow">叫一声<small>meow</small></button>
+        <button class="seq-btn" data-seq="startle">吓一跳<small>startle</small></button>
+      </div>
+      <div class="seq-status" id="seqStatus">当前播放：<b id="seqStatusText">手动选择动作</b></div>
+    </div>
+  </section>
+
+  <div class="view-tabs">
+    <button class="view-tab active" data-view="actions">全部动作</button>
+    <button class="view-tab" data-view="compare">六角色对比</button>
+    <span class="view-hint" id="viewHint">点击任意动作卡片可切到上方放大预览</span>
+  </div>
+
+  <section id="actionsView">
+    <div class="action-grid" id="actionGrid"></div>
+  </section>
+
+  <section id="compareView" class="card compare-panel" hidden>
+    <div class="compare-toolbar">
+      <div class="field">
+        <span class="field-label">对比动作</span>
+        <select id="compareAction"></select>
+      </div>
+      <div class="field">
+        <span class="field-label">放大</span>
+        <div class="segmented" id="compareScaleTabs">
+          <button type="button" data-scale="1.5">1.5×</button>
+          <button type="button" data-scale="2">2×</button>
+          <button type="button" data-scale="3">3×</button>
+        </div>
+      </div>
+      <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;color:#6e6358;cursor:pointer">
+        <input type="checkbox" id="compareSync" checked> 同步播放
+      </label>
+      <span class="meta">六个角色帧数、帧率统一；踩奶/伸懒腰、洗脸/甩毛、撒欢、转晕等动作由 PawCursor 按物种专属演绎。</span>
+    </div>
+    <div class="compare-grid" id="compareGrid"></div>
+  </section>
+</main>
+
+<div class="footer-note">
+  说明：素材来自 <code>platforms/ios/Resources/Companion</code>，每帧 104×104、12 列网格排布。
+  切换动作、尺寸、帧率时与 <code>CompanionView.swift</code> 中的 <code>animations</code> 表实时对照；
+  “1× 实际”对应键盘里 104pt 的显示大小，放大倍数只影响预览展示。
+</div>
+
+<script>
+// ===== 数据：与 platforms/ios/Keyboard/UI/CompanionView.swift 的 animations 表保持一致 =====
+const ACTIONS = [
+  { id: 'idle',         label: '待机',         frames: 48, fps: 12, group: '日常' },
+  { id: 'walk_r',       label: '向右走',       frames: 12, fps: 16, group: '移动' },
+  { id: 'walk_l',       label: '向左走',       frames: 12, fps: 16, group: '移动' },
+  { id: 'turn_r',       label: '右转起步',     frames: 10, fps: 20, group: '移动' },
+  { id: 'turn_l',       label: '左转起步',     frames: 10, fps: 20, group: '移动' },
+  { id: 'turn_r_front', label: '右转面向',     frames: 12, fps: 22, group: '移动' },
+  { id: 'turn_l_front', label: '左转面向',     frames: 12, fps: 22, group: '移动' },
+  { id: 'settle',       label: '趴下',         frames: 20, fps: 21, group: '休息' },
+  { id: 'sleep',        label: '睡觉',         frames: 36, fps: 10, group: '休息' },
+  { id: 'wake',         label: '醒来 / 伸懒腰', frames: 32, fps: 20, group: '休息' },
+  { id: 'purr',         label: '呼噜',         frames: 48, fps: 20, group: '互动' },
+  { id: 'pet',          label: '被摸',         frames: 24, fps: 16, group: '互动' },
+  { id: 'startle',      label: '炸毛吓一跳',   frames: 16, fps: 26, group: '互动' },
+  { id: 'pounce',       label: '向右飞扑',     frames: 12, fps: 24, group: '追捕' },
+  { id: 'pounce_l',     label: '向左飞扑',     frames: 12, fps: 24, group: '追捕' },
+  { id: 'catch_r',      label: '叼住零食→', frames: 8,  fps: 10, group: '追捕' },
+  { id: 'catch_l',      label: '←叼住零食',  frames: 8,  fps: 10, group: '追捕' },
+  { id: 'gallop_r',     label: '向右大步跑',   frames: 8,  fps: 16, group: '追捕' },
+  { id: 'gallop_l',     label: '向左大步跑',   frames: 8,  fps: 16, group: '追捕' },
+  { id: 'stalk_r',      label: '向右潜行',     frames: 12, fps: 25, group: '追捕' },
+  { id: 'stalk_l',      label: '向左潜行',     frames: 12, fps: 25, group: '追捕' },
+  { id: 'wash',         label: '理毛 / 甩毛',  frames: 49, fps: 20, group: '日常' },
+  { id: 'knead',        label: '物种专属互动', frames: 54, fps: 20, group: '互动' },
+  { id: 'stumble',      label: '转晕跌倒',     frames: 73, fps: 20, group: '互动' },
+  { id: 'swat',         label: '三连拍',       frames: 28, fps: 20, group: '互动' },
+  { id: 'meow',         label: '叫一声',       frames: 24, fps: 22, group: '互动' },
+];
+
+const SPECIES = [
+  { id: 'orange',  label: '橘猫',   prefix: 'cat_',       color: '#ee8b3f', treat: 'fish_toy',     treatLabel: '小鱼',
+    actionLabels: { knead: '踩奶', wash: '洗脸', purr: '呼噜转圈', stumble: '绊倒' } },
+  { id: 'black',   label: '黑猫',   prefix: 'cat_black_', color: '#38323a', treat: 'fish_toy',     treatLabel: '小鱼',
+    actionLabels: { knead: '踩奶', wash: '洗脸', purr: '呼噜转圈', stumble: '绊倒' } },
+  { id: 'dog',     label: '小狗',   prefix: 'dog_',       color: '#d68b4d', treat: 'bone_toy',     treatLabel: '骨头',
+    actionLabels: { knead: '低趴弯腰 · 邀玩鞠躬', wash: '甩毛', purr: '转圈呼噜', stumble: '绊倒' } },
+  { id: 'tangyuan', label: '汤圆（白柴）', prefix: 'dog_tangyuan_', color: '#e9c69b', treat: 'bone_toy', treatLabel: '骨头',
+    actionLabels: { knead: '低趴弯腰 · 邀玩鞠躬', wash: '甩毛', purr: '转圈呼噜', stumble: '绊倒' } },
+  { id: 'hamster', label: '仓鼠',   prefix: 'hamster_',   color: '#c99a68', treat: 'broccoli_toy', treatLabel: '西兰花',
+    actionLabels: { knead: '捧着吃', wash: '洗脸理毛', purr: '开心捧手', stumble: '晕头转向' } },
+  { id: 'rabbit',  label: '兔子',   prefix: 'rabbit_',    color: '#e8a6a6', treat: 'carrot_toy',   treatLabel: '胡萝卜',
+    actionLabels: { knead: '刨刨地', wash: '洗脸理毛', purr: '开心蹦跳', stumble: '晕头转向' } },
+];
+
+const ASSET_BASE = '../../platforms/ios/Resources/Companion/';
+// 雪碧图原地更新后同名文件会被浏览器缓存，带版本号强制重新读取，避免还显示旧的正面飞扑。
+const ASSET_VERSION = '20261230i';
+const FRAME_SIZE = 104;
+const ATLAS_COLS = 12;
+
+const seqDefs = {
+  entrance: [
+    { action: 'wake', loop: false },
+    { action: 'purr', loop: true, duration: 1.4 },
+    { action: 'idle', loop: true, stop: true },
+  ],
+  chase: [
+    { action: 'gallop_r', loop: true, duration: 1.3 },
+    { action: 'pounce', loop: false },
+    { action: 'idle', loop: true, stop: true },
+  ],
+  mouse: [
+    // 匍匐潜行（12 帧 25fps × 3 周期）→ 蓄力蹬地、四脚离地腾空、前爪落地（12 帧）→ 嘴里叼住小老鼠
+    { action: 'stalk_r', loop: true, duration: 1.44 },
+    { action: 'pounce', loop: false },
+    { action: 'catch_r', loop: true, duration: 1.8 },
+  ],
+  pet: [
+    { action: 'pet', loop: true, duration: 1.6 },
+    { action: 'purr', loop: true, duration: 1.5 },
+    { action: 'idle', loop: true, stop: true },
+  ],
+  wash:   [{ action: 'wash', loop: true }],
+  knead:  [{ action: 'knead', loop: true }],
+  stumble:[{ action: 'stumble', loop: true }],
+  swat:   [{ action: 'swat', loop: true }],
+  meow:   [{ action: 'meow', loop: true }],
+  startle:[{ action: 'startle', loop: true }],
+};
+
+const actionById = Object.fromEntries(ACTIONS.map(a => [a.id, a]));
+const speciesById = Object.fromEntries(SPECIES.map(s => [s.id, s]));
+
+const imgCache = new Map();
+function sheetUrl(species, actionId) {
+  return ASSET_BASE + species.prefix + actionId + '.png?v=' + ASSET_VERSION;
+}
+function loadSheet(species, actionId) {
+  const url = sheetUrl(species, actionId);
+  if (imgCache.has(url)) return imgCache.get(url);
+  const entry = { img: null, loaded: false, failed: false, waiters: [] };
+  const img = new Image();
+  img.onload = () => {
+    entry.img = img; entry.loaded = true;
+    entry.waiters.splice(0).forEach(fn => fn(true));
+    if (url === sheetUrl(speciesById[state.species], state.action)) drawMain();
+    updateAssetStatus();
+  };
+  img.onerror = () => {
+    entry.failed = true;
+    entry.waiters.splice(0).forEach(fn => fn(false));
+    if (url === sheetUrl(speciesById[state.species], state.action)) drawMain();
+    updateAssetStatus();
+  };
+  img.src = url;
+  imgCache.set(url, entry);
+  return entry;
+}
+function whenSheet(species, actionId, cb) {
+  const e = loadSheet(species, actionId);
+  if (e.loaded || e.failed) cb(e.loaded);
+  else e.waiters.push(cb);
+}
+
+function updateAssetStatus() {
+  const all = imgCache.size;
+  const ok = [...imgCache.values()].filter(e => e.loaded).length;
+  const fail = [...imgCache.values()].some(e => e.failed);
+  const pill = document.getElementById('assetStatus');
+  const text = document.getElementById('assetStatusText');
+  pill.classList.toggle('bad', fail);
+  if (fail && ok === 0) text.textContent = '素材加载失败，请从仓库目录用浏览器打开本文件';
+  else if (all === 0) text.textContent = '正在加载素材…';
+  else text.textContent = `素材已就绪 · ${ok} 张雪碧图已校验`;
+}
+
+// ===== 播放状态 =====
+const state = {
+  species: 'orange',
+  action: 'idle',
+  scale: 2,
+  bg: 'bg-checker',
+  speed: 1,
+  loop: true,
+  playing: true,
+  // 播放时间轴（秒，未经速度缩放）
+  baseTime: 0,       // 暂停时停在此处；播放时由 now 推算
+  startedAt: 0,
+  currentFrame: 0,
+};
+
+let seq = null; // { steps, index, stepStart, name }
+const mouseDemo = { active: false, caught: false, treat: null };
+
+function resetMouseDemo() {
+  mouseDemo.active = false;
+  mouseDemo.caught = false;
+  mouseDemo.treat = null;
+  const rig = document.getElementById('catRig');
+  const stageMouse = document.getElementById('stageMouse');
+  if (rig) rig.style.transform = '';
+  if (stageMouse) stageMouse.style.display = 'none';
+}
+function mouseMetrics() {
+  const s = state.scale;
+  // 与 iOS 一致：猫嘴位于精灵中心右侧约 26/104 处，小老鼠落点正好在嘴前。
+  return { start: -72 * s, ambush: 9 * s, mouse: 56 * s, land: 30 * s, jump: 18 * s };
+}
+function updateMouseDemo(now) {
+  if (!seq || seq.name !== 'mouse') {
+    if (mouseDemo.active) resetMouseDemo();
+    return;
+  }
+  const step = seq.steps[seq.index];
+  if (!step) return;
+  const rig = document.getElementById('catRig');
+  const stageMouse = document.getElementById('stageMouse');
+  const status = document.getElementById('seqStatusText');
+  const m = mouseMetrics();
+  const sp = speciesById[state.species];
+  if (mouseDemo.treat !== sp.treat) {
+    mouseDemo.treat = sp.treat;
+    stageMouse.src = ASSET_BASE + sp.treat + '.png?v=' + ASSET_VERSION;
+    stageMouse.alt = sp.treatLabel;
+  }
+  const mouseSize = 30 * state.scale;
+  stageMouse.style.width = mouseSize + 'px';
+  stageMouse.style.height = mouseSize + 'px';
+  const elapsed = Math.max(0, (now - seq.stepStart) / 1000 * state.speed);
+  if (!mouseDemo.active) { mouseDemo.active = true; mouseDemo.caught = false; }
+
+  if (step.action === 'stalk_r') {
+    const dur = step.duration ?? actionDuration(actionById[step.action]);
+    const t = Math.min(1, elapsed / dur);
+    const x = m.start + (m.ambush - m.start) * t;
+    const bob = Math.abs(Math.sin(t * Math.PI * 2 * 3)) * 1.1 * state.scale;
+    rig.style.transform = `translate(${x}px, ${-bob}px)`;
+    const wiggle = Math.sin(elapsed * 16) * 1.6 * state.scale;
+    stageMouse.style.display = 'block';
+    stageMouse.style.transform = `translate(${m.mouse + wiggle}px, -4px)`;
+    status.textContent = `发现${sp.treatLabel} · 匍匐潜行（12 帧循环）`;
+  } else if (step.action === 'pounce') {
+    const dur = actionDuration(actionById.pounce);
+    const p = Math.min(1, elapsed / dur);
+    const eased = p < .5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2;
+    const x = m.ambush + (m.land - m.ambush) * eased;
+    const arc = Math.sin(Math.PI * p) * m.jump;
+    rig.style.transform = `translate(${x}px, ${-arc}px)`;
+    if (p >= .72 && !mouseDemo.caught) {
+      mouseDemo.caught = true;
+      stageMouse.style.display = 'none';
+    }
+    if (!mouseDemo.caught) {
+      stageMouse.style.display = 'block';
+      stageMouse.style.transform = `translate(${m.mouse}px, -4px)`;
+    }
+    status.textContent = mouseDemo.caught ? `前爪落地 · 咬住${sp.treatLabel}` : '后腿蹬地 · 四脚离地伸展腾空';
+  } else {
+    rig.style.transform = `translate(${m.land}px, 0px)`;
+    stageMouse.style.display = 'none';
+    mouseDemo.caught = true;
+    status.textContent = `嘴里叼着${sp.treatLabel}（PawCursor 原生渲染）`;
+  }
+}
+
+function actionDuration(a) { return a.frames / a.fps; }
+
+function setAction(actionId, opts = {}) {
+  const a = actionById[actionId];
+  if (!a) return;
+  if (!opts.keepSequence) { seq = null; resetMouseDemo(); }
+  state.action = actionId;
+  state.loop = opts.loop !== undefined ? opts.loop : document.getElementById('loopCheck').checked;
+  state.playing = opts.playing !== undefined ? opts.playing : true;
+  state.baseTime = 0;
+  state.startedAt = performance.now();
+  state.currentFrame = 0;
+  document.getElementById('playBtn').textContent = state.playing ? '⏸' : '▶';
+  document.getElementById('stageTitle').textContent = a.label;
+  document.getElementById('stageMeta').innerHTML = `帧率 <b>${a.fps}</b> fps · 共 <b>${a.frames}</b> 帧 · ${a.group}`;
+  const scrub = document.getElementById('frameScrub');
+  scrub.max = a.frames - 1;
+  scrub.value = 0;
+  document.getElementById('frameReadout').textContent = `帧 1 / ${a.frames}`;
+  // 更新动作卡片高亮
+  document.querySelectorAll('.action-card').forEach(card => {
+    card.classList.toggle('active', card.dataset.action === actionId);
+  });
+  syncCompareAction();
+  drawMain();
+  // 同步拉取同动作的其它角色，供六角色对比立即显示
+  SPECIES.forEach(s => loadSheet(s, actionId));
+}
+
+function currentTime(now) {
+  if (!state.playing) return state.baseTime;
+  return state.baseTime + (now - state.startedAt) / 1000 * state.speed;
+}
+
+function frameAt(a, timeSec) {
+  const raw = Math.floor(timeSec * a.fps + 0.0001);
+  if (state.loop) return ((raw % a.frames) + a.frames) % a.frames;
+  return Math.max(0, Math.min(a.frames - 1, raw));
+}
+
+function drawSprite(canvas, entry, a, frame, scale) {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const cssSize = FRAME_SIZE * scale;
+  const px = Math.round(cssSize * dpr);
+  if (canvas.width !== px || canvas.height !== px) {
+    canvas.width = px; canvas.height = px;
+    canvas.style.width = cssSize + 'px';
+    canvas.style.height = cssSize + 'px';
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, px, px);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  if (!entry || !entry.loaded) {
+    if (entry && entry.failed) {
+      ctx.fillStyle = '#b9aa9d';
+      ctx.font = `${Math.round(12 * dpr)}px sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.fillText('素材加载失败', px / 2, px / 2);
+    }
+    return;
+  }
+  const cols = Math.min(a.frames, ATLAS_COLS);
+  const col = frame % cols;
+  const row = Math.floor(frame / cols);
+  const sx = col * FRAME_SIZE, sy = row * FRAME_SIZE;
+  ctx.drawImage(entry.img, sx, sy, FRAME_SIZE, FRAME_SIZE, 0, 0, px, px);
+}
+
+function drawMain() {
+  const species = speciesById[state.species];
+  const a = actionById[state.action];
+  const entry = loadSheet(species, state.action);
+  const frame = state.currentFrame;
+  drawSprite(document.getElementById('mainCanvas'), entry, a, frame, state.scale);
+  document.getElementById('frameReadout').textContent = `帧 ${frame + 1} / ${a.frames}`;
+  const scrub = document.getElementById('frameScrub');
+  if (document.activeElement !== scrub) scrub.value = frame;
+}
+
+// ===== 序列播放 =====
+function startSequence(name) {
+  const steps = seqDefs[name];
+  if (!steps) return;
+  resetMouseDemo();
+  seq = { name, steps, index: -1, stepStart: 0 };
+  const statusText = {
+    entrance: '开场登场', chase: '追激光 / 小鱼干', mouse: '发现零食',
+    pet: '摸一摸', wash: '洗脸 / 甩毛', knead: '踩奶 / 刨地 / 吃',
+    stumble: '转晕跌倒', swat: '三连拍', meow: '叫一声', startle: '炸毛吓一跳',
+  }[name] || name;
+  document.getElementById('seqStatusText').textContent = statusText;
+  advanceSequence(performance.now());
+}
+function advanceSequence(now) {
+  if (!seq) return;
+  seq.index++;
+  if (seq.index >= seq.steps.length) {
+    seq = null;
+    setAction('idle', { loop: true, playing: true });
+    document.getElementById('seqStatusText').textContent = '流程结束 · 回到待机';
+    return;
+  }
+  const step = seq.steps[seq.index];
+  seq.stepStart = now;
+  setAction(step.action, { loop: step.loop, playing: true, keepSequence: true });
+}
+function updateSequence(now) {
+  if (!seq) return;
+  const step = seq.steps[seq.index];
+  if (!step) return;
+  const a = actionById[step.action];
+  const elapsed = (now - seq.stepStart) / 1000 * state.speed;
+  const limit = step.duration !== undefined ? step.duration : actionDuration(a);
+  if (elapsed >= limit) advanceSequence(now);
+}
+
+// ===== 动作卡片与六角色对比 =====
+const cardCanvases = [];
+function labelForAction(a) {
+  const sp = speciesById[state.species];
+  return (sp && sp.actionLabels && sp.actionLabels[a.id]) || a.label;
+}
+function refreshActionLabels() {
+  cardCanvases.forEach(({ card, action }) => {
+    const el = card.querySelector('.action-name');
+    if (el) el.textContent = labelForAction(action);
+  });
+}
+
+function buildActionGrid() {
+  const grid = document.getElementById('actionGrid');
+  grid.innerHTML = '';
+  cardCanvases.length = 0;
+  ACTIONS.forEach(a => {
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'action-card';
+    card.dataset.action = a.id;
+    card.innerHTML = `<canvas width="104" height="104"></canvas>
+      <div class="action-name">${labelForAction(a)}</div>
+      <div class="action-info">${a.id} · ${a.frames} 帧 / ${a.fps} fps</div>`;
+    card.addEventListener('click', () => {
+      setAction(a.id, { loop: document.getElementById('loopCheck').checked, playing: true });
+      document.getElementById('seqStatusText').textContent = '手动选择动作';
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+    grid.appendChild(card);
+    cardCanvases.push({ card, canvas: card.querySelector('canvas'), action: a });
+  });
+}
+
+const compareCanvases = [];
+function buildCompareGrid() {
+  const grid = document.getElementById('compareGrid');
+  grid.innerHTML = '';
+  compareCanvases.length = 0;
+  SPECIES.forEach(sp => {
+    const card = document.createElement('div');
+    card.className = 'compare-card';
+    card.innerHTML = `<canvas width="156" height="156"></canvas><strong>${sp.label}</strong><span>${sp.prefix}*.png</span>`;
+    grid.appendChild(card);
+    compareCanvases.push({ canvas: card.querySelector('canvas'), species: sp, index: compareCanvases.length });
+  });
+  const select = document.getElementById('compareAction');
+  select.innerHTML = ACTIONS.map(a => `<option value="${a.id}">${a.label} · ${a.id}</option>`).join('');
+  select.value = state.action;
+  select.addEventListener('change', () => {
+    setAction(select.value, { loop: document.getElementById('loopCheck').checked, playing: true });
+  });
+}
+function syncCompareAction() {
+  const select = document.getElementById('compareAction');
+  if (select) select.value = state.action;
+  compareCanvases.forEach(c => loadSheet(c.species, state.action));
+}
+let compareScale = 2;
+
+function updateActionCards(now) {
+  if (document.getElementById('actionsView').hidden) return;
+  cardCanvases.forEach(({ canvas, action }) => {
+    const sp = speciesById[state.species];
+    const entry = loadSheet(sp, action.id);
+    const t = now / 1000 * state.speed;
+    const frame = Math.floor(t * action.fps) % action.frames;
+    if (entry.loaded) drawSprite(canvas, entry, action, frame, 1);
+  });
+}
+
+function updateCompare(now) {
+  if (document.getElementById('compareView').hidden) return;
+  const a = actionById[state.action];
+  compareCanvases.forEach(({ canvas, species, index }) => {
+    const offset = compareSync.checked ? 0 : index * 0.14;
+    const t = now / 1000 * state.speed + offset;
+    const frame = Math.floor(t * a.fps) % a.frames;
+    const entry = loadSheet(species, state.action);
+    drawSprite(canvas, entry, a, frame, compareScale);
+  });
+}
+const compareSync = { checked: true };
+
+// ===== 事件绑定 =====
+function buildSpeciesTabs() {
+  const tabs = document.getElementById('speciesTabs');
+  tabs.innerHTML = SPECIES.map(s =>
+    `<button type="button" data-species="${s.id}"><span class="dot" style="background:${s.color}"></span>${s.label}</button>`
+  ).join('');
+  tabs.addEventListener('click', e => {
+    const btn = e.target.closest('button[data-species]');
+    if (!btn) return;
+    state.species = btn.dataset.species;
+    updateControls();
+    refreshActionLabels();
+    // 让所有当前动作立即按新角色重绘；预加载所有动作以便快速切换
+    ACTIONS.forEach(a => loadSheet(speciesById[state.species], a.id));
+    drawMain();
+  });
+  updateControls();
+}
+function updateControls() {
+  document.querySelectorAll('#speciesTabs button').forEach(b =>
+    b.classList.toggle('active', b.dataset.species === state.species));
+  document.querySelectorAll('#scaleTabs button').forEach(b =>
+    b.classList.toggle('active', Number(b.dataset.scale) === state.scale));
+  document.querySelectorAll('#bgTabs button').forEach(b =>
+    b.classList.toggle('active', b.dataset.bg === state.bg));
+  document.querySelectorAll('#compareScaleTabs button').forEach(b =>
+    b.classList.toggle('active', Number(b.dataset.scale) === compareScale));
+  document.getElementById('mainShell').className = 'canvas-shell ' + state.bg;
+}
+
+function bindEvents() {
+  document.getElementById('scaleTabs').addEventListener('click', e => {
+    const btn = e.target.closest('button[data-scale]');
+    if (!btn) return;
+    state.scale = Number(btn.dataset.scale);
+    updateControls();
+    drawMain();
+  });
+  document.getElementById('bgTabs').addEventListener('click', e => {
+    const btn = e.target.closest('button[data-bg]');
+    if (!btn) return;
+    state.bg = btn.dataset.bg;
+    updateControls();
+  });
+  document.getElementById('speedRange').addEventListener('input', e => {
+    const now = performance.now();
+    const old = state.speed;
+    const t = currentTime(now);
+    state.speed = Number(e.target.value);
+    state.baseTime = t;
+    state.startedAt = now;
+    document.getElementById('speedLabel').textContent = state.speed.toFixed(2) + '×';
+    void old;
+  });
+  document.getElementById('loopCheck').addEventListener('change', e => {
+    state.loop = e.target.checked;
+  });
+  document.getElementById('playBtn').addEventListener('click', () => {
+    const now = performance.now();
+    if (state.playing) {
+      state.baseTime = currentTime(now);
+      state.playing = false;
+    } else {
+      state.baseTime = state.currentFrame / actionById[state.action].fps;
+      state.playing = true;
+      state.startedAt = now;
+    }
+    document.getElementById('playBtn').textContent = state.playing ? '⏸' : '▶';
+  });
+  document.getElementById('prevFrame').addEventListener('click', () => stepFrame(-1));
+  document.getElementById('nextFrame').addEventListener('click', () => stepFrame(1));
+  function stepFrame(delta) {
+    const a = actionById[state.action];
+    const now = performance.now();
+    let f = state.currentFrame + delta;
+    f = ((f % a.frames) + a.frames) % a.frames;
+    state.playing = false;
+    state.currentFrame = f;
+    state.baseTime = f / a.fps;
+    state.startedAt = now;
+    document.getElementById('playBtn').textContent = '▶';
+    seq = null;
+    const scrub = document.getElementById('frameScrub');
+    scrub.value = f;
+    drawMain();
+  }
+  document.getElementById('frameScrub').addEventListener('input', e => {
+    const a = actionById[state.action];
+    const f = Number(e.target.value);
+    const now = performance.now();
+    state.currentFrame = f;
+    state.baseTime = f / a.fps;
+    state.startedAt = now;
+    if (!state.playing) { state.currentFrame = f; }
+    seq = null;
+    drawMain();
+  });
+  document.querySelectorAll('.seq-btn').forEach(btn =>
+    btn.addEventListener('click', () => startSequence(btn.dataset.seq)));
+  document.querySelectorAll('.view-tab').forEach(tab => {
+    tab.addEventListener('click', () => {
+      document.querySelectorAll('.view-tab').forEach(t => t.classList.toggle('active', t === tab));
+      const view = tab.dataset.view;
+      document.getElementById('actionsView').hidden = view !== 'actions';
+      document.getElementById('compareView').hidden = view !== 'compare';
+      document.getElementById('viewHint').textContent = view === 'actions'
+        ? '点击任意动作卡片可切到上方放大预览'
+        : '切换动作查看六个角色是否保持统一画风与比例';
+      if (view === 'compare') syncCompareAction();
+    });
+  });
+  document.getElementById('compareScaleTabs').addEventListener('click', e => {
+    const btn = e.target.closest('button[data-scale]');
+    if (!btn) return;
+    compareScale = Number(btn.dataset.scale);
+    updateControls();
+  });
+  document.getElementById('compareSync').addEventListener('change', e => {
+    compareSync.checked = e.target.checked;
+  });
+}
+
+// ===== 主循环 =====
+let lastNow = 0;
+function tick(now) {
+  updateSequence(now);
+  updateMouseDemo(now);
+  const a = actionById[state.action];
+  if (state.playing) {
+    const t = currentTime(now);
+    let raw = Math.floor(t * a.fps + 0.0001);
+    if (!state.loop && raw >= a.frames) {
+      raw = a.frames - 1;
+      state.playing = false;
+      state.baseTime = a.frames / a.fps;
+      document.getElementById('playBtn').textContent = '▶';
+      if (seq) advanceSequence(now);
+    }
+    state.currentFrame = ((raw % a.frames) + a.frames) % a.frames;
+  }
+  drawMain();
+  updateActionCards(now);
+  updateCompare(now);
+  lastNow = now;
+  requestAnimationFrame(tick);
+}
+
+// ===== 初始化 =====
+buildSpeciesTabs();
+buildActionGrid();
+buildCompareGrid();
+bindEvents();
+document.getElementById('speedLabel').textContent = '1.00×';
+setAction('idle', { loop: true, playing: true });
+updateControls();
+updateAssetStatus();
+// 只预热当前角色全部动作 + 当前动作的六个角色，避免桌面预览一次解码 120 张图
+ACTIONS.forEach(a => loadSheet(speciesById[state.species], a.id));
+SPECIES.forEach(s => loadSheet(s, state.action));
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

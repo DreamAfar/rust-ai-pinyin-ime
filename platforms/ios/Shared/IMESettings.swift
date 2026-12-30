@@ -73,22 +73,40 @@ struct IMESettings: Codable, Equatable {
         }
     }
 
-    /// 候选栏小伙伴的角色：小黑猫 / 橘猫 / 小狗 / 仓鼠 / 兔子，默认小黑猫。
+    /// 候选栏小伙伴的角色：小黑猫 / 橘猫 / 小狗 / 汤圆（白柴）/ 仓鼠 / 兔子 / 随机，默认小黑猫。
+    /// `.random` 只作为用户偏好保存：每次键盘唤起（viewWillAppear → 首帧后设置就绪）时
+    /// 由 KeyboardViewController 从 `playable` 里抽一只实际角色，键盘显示期间保持不变。
     enum CompanionCoat: String, Codable, CaseIterable {
         case black
         case orange
         case dog
+        case tangyuan
         case hamster
         case rabbit
+        case random
 
         var title: String {
             switch self {
             case .black: return "小黑猫"
             case .orange: return "橘猫"
             case .dog: return "小狗"
+            case .tangyuan: return "汤圆"
             case .hamster: return "仓鼠"
             case .rabbit: return "兔子"
+            case .random: return "随机"
             }
+        }
+
+        /// 实际可显示的角色（不含 `.random`）。
+        static var playable: [CompanionCoat] { [.black, .orange, .dog, .tangyuan, .hamster, .rabbit] }
+
+        /// 快捷设置子页面里的顺序：实际角色在前，随机垫底。
+        static var pickerOrder: [CompanionCoat] { playable + [.random] }
+
+        /// 随机抽一只；给一个 `excluding` 时尽量不和当前这只重复（“每次唤起不一样”）。
+        static func random(excluding previous: CompanionCoat? = nil) -> CompanionCoat {
+            let pool = playable.filter { $0 != previous }
+            return pool.randomElement() ?? playable.randomElement() ?? .black
         }
     }
 
