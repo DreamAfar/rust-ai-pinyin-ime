@@ -123,8 +123,8 @@ final class CompanionView: UIView {
         "cat_purr": (48, 20),
         "cat_pet": (24, 16),
         "cat_startle": (16, 26),
-        "cat_pounce": (12, 24),
-        "cat_pounce_l": (12, 24),
+        "cat_pounce": (12, 34),
+        "cat_pounce_l": (12, 34),
         // 落地后嘴里叼着小老鼠（小老鼠由 PawCursor CursorToys 原生图标绘制在嘴部）：8 帧 10fps 轻微呼吸循环。
         "cat_catch_r": (8, 10),
         "cat_catch_l": (8, 10),
@@ -257,7 +257,7 @@ final class CompanionView: UIView {
 
         treatFish.isUserInteractionEnabled = false
         treatFish.text = "🐟"
-        treatFish.font = .systemFont(ofSize: 17)
+        treatFish.font = .systemFont(ofSize: 13)
         treatFish.textAlignment = .center
         treatFish.isHidden = true
         addSubview(treatFish)
@@ -856,9 +856,13 @@ final class CompanionView: UIView {
     /// 空闲工具栏里追逗猫指针的速度：配合 8 帧 16fps 的大步跳跑循环，
     /// 0.5s 一个步幅约 110pt，既能明显看到蹬地腾空，又不会追得太拖沓。
     private static let toolbarChaseSpeed: CGFloat = 220
-    /// 潜行接近小老鼠的速度：脚步轻、慢，按 12 帧 25fps 的潜行步幅（约 0.48s 一循环）
-    /// 匹配位移速度，避免贴地匍匐时脚底打滑。
-    private static let toolbarStalkSpeed: CGFloat = 28
+    /// 潜行接近小老鼠的速度：贴地匍匐但保持跟手，约 100pt/s 时常见 150~250pt 距离
+    /// 1~2 秒逼近，随后 0.35 秒飞扑；配 12 帧 25fps 的潜行循环（约 0.48s 一循环）。
+    private static let toolbarStalkSpeed: CGFloat = 100
+    /// 开始飞扑的提前距离：蓄力扑击要留出约一个身位的腾空距离，不能贴到目标边上才起跳。
+    /// 小老鼠按接近一个精灵宽度（约 1.4 个猫身宽）起扑；激光点/小鱼干稍近一些。
+    private static let mousePounceDistance: CGFloat = 96
+    private static let lurePounceDistance: CGFloat = 72
 
     /// 工具栏态所有动作统一使用的精灵缩放。相比旧的 1.25，留出约 16% 的上下余量，
     /// 给大步跳跑和飞扑的腾空帧预留空间；呼噜、洗脸等动作也用同一尺寸，避免缩放跳变。
@@ -866,6 +870,10 @@ final class CompanionView: UIView {
 
     private func showTreat(at point: CGPoint, kind: TreatKind) {
         hideTreat()
+        // 猎物按角色显示尺寸等比缩放（约 30% 精灵边长，与预览器 30/104 一致）：
+        // 工具栏里猫本体只有约 30pt，旧版 22~26pt 的鱼/骨头几乎和猫一样大，显得不真实。
+        let spriteSide = catSize.height > 0 ? catSize.height : 47
+        let preySize = max(12, min(18, spriteSide * 0.30))
         switch kind {
         case .dot:
             treatDot.bounds = CGRect(x: 0, y: 0, width: 8, height: 8)
@@ -888,7 +896,7 @@ final class CompanionView: UIView {
             glow.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             treatDot.layer.add(glow, forKey: "treat.glow")
         case .fish:
-            treatFish.bounds = CGRect(x: 0, y: 0, width: 22, height: 22)
+            treatFish.bounds = CGRect(x: 0, y: 0, width: preySize, height: preySize)
             treatFish.center = point
             treatFish.isHidden = false
             let bob = CABasicAnimation(keyPath: "transform.translation.y")
@@ -900,7 +908,7 @@ final class CompanionView: UIView {
             bob.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             treatFish.layer.add(bob, forKey: "treat.bob")
         case .mouse:
-            treatMouse.bounds = CGRect(x: 0, y: 0, width: 26, height: 26)
+            treatMouse.bounds = CGRect(x: 0, y: 0, width: preySize, height: preySize)
             treatMouse.center = point
             treatMouse.isHidden = false
             // 小老鼠警觉地左右张望、轻微挪动，吸引猫去扑
@@ -954,7 +962,7 @@ final class CompanionView: UIView {
         }
     }
 
-    /// 由 CADisplayLink 每帧推进：追指针时右/左走；距离点击点约 26pt 内（小老鼠约 46pt 内）切飞扑动画，
+    /// 由 CADisplayLink 每帧推进：追指针时右/左走；进入起扑距离（小老鼠约 96pt、红点/小鱼约 72pt）便切飞扑，
     /// 同时沿水平方向滑到点击点（腾空姿态由侧面飞扑帧本身表现），落地收指针。
     /// 起跑用 chaseSpeed 做一小段加速，不再一帧内从静止跳到全速，动作更顺。
     private func advanceToolbarChase(dt: CGFloat) {
@@ -963,7 +971,7 @@ final class CompanionView: UIView {
         case .chasing:
             let isMouse = chaseKind == .mouse
             let diff = chaseTargetX - x
-            let stopDistance: CGFloat = isMouse ? 46 : 26
+            let stopDistance: CGFloat = isMouse ? Self.mousePounceDistance : Self.lurePounceDistance
             if abs(diff) <= stopDistance {
                 startPounce()
                 return
