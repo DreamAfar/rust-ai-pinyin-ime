@@ -104,7 +104,13 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     }
 
     private var companionViewCoat: CompanionView.Coat {
-        companionCoat == .orange ? .orange : .black
+        switch companionCoat {
+        case .orange: return .orange
+        case .dog: return .dog
+        case .hamster: return .hamster
+        case .rabbit: return .rabbit
+        case .black: return .black
+        }
     }
 
     /// 候选栏活动小猫：仅自用趣味功能，默认不创建（开关关闭时零开销）

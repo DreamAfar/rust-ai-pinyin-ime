@@ -474,7 +474,7 @@ final class QuickSettingsPanelView: UIView,
             configure(.toggle(.companionCoat),
                       icon: "pawprint.fill",
                       title: s.companionCoat.title,
-                      isOn: s.companionCoat == .black,
+                      isOn: true,
                       dimmed: false, compact: compact)
         }
         configure(.toggle(.typoCorrection), icon: "character.textbox", title: "拼写纠错",

@@ -167,8 +167,8 @@ struct InputSettingsView: View {
 
                 Toggle(isOn: settings.binding(\.companionEnabled)) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("候选栏显示小猫")
-                        Text("在顶部候选栏里踱步、停留、打盹，点一下或长按摸头会互动。可在下方切换小黑猫 / 橘猫，同一时间显示一只；仅自用趣味功能，默认关闭（开启后默认小黑猫）")
+                        Text("候选栏显示小伙伴")
+                        Text("在顶部候选栏里踱步、停留、打盹，点一下或长按摸头会互动。可在下方切换小黑猫 / 橘猫 / 小狗 / 仓鼠 / 兔子，同一时间显示一只；仅自用趣味功能，默认关闭（开启后默认小黑猫）")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -176,7 +176,7 @@ struct InputSettingsView: View {
                 .accessibilityIdentifier("toggle-companionEnabled")
 
                 if settings.settings.companionEnabled {
-                    Picker("小猫角色", selection: settings.binding(\.companionCoat)) {
+                    Picker("小伙伴角色", selection: settings.binding(\.companionCoat)) {
                         ForEach(IMESettings.CompanionCoat.allCases, id: \.self) { coat in
                             Text(coat.title).tag(coat)
                         }

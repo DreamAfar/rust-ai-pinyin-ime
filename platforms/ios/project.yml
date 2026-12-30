@@ -162,6 +162,10 @@ targets:
         buildPhase: resources
       - path: Resources/Companion/cat_pounce_l.png
         buildPhase: resources
+      - path: Resources/Companion/cat_gallop_r.png
+        buildPhase: resources
+      - path: Resources/Companion/cat_gallop_l.png
+        buildPhase: resources
       - path: Resources/Companion/cat_wash.png
         buildPhase: resources
       - path: Resources/Companion/cat_knead.png
@@ -202,6 +206,10 @@ targets:
         buildPhase: resources
       - path: Resources/Companion/cat_black_pounce_l.png
         buildPhase: resources
+      - path: Resources/Companion/cat_black_gallop_r.png
+        buildPhase: resources
+      - path: Resources/Companion/cat_black_gallop_l.png
+        buildPhase: resources
       - path: Resources/Companion/cat_black_wash.png
         buildPhase: resources
       - path: Resources/Companion/cat_black_knead.png
@@ -211,6 +219,159 @@ targets:
       - path: Resources/Companion/cat_black_swat.png
         buildPhase: resources
       - path: Resources/Companion/cat_black_meow.png
+        buildPhase: resources
+      # 小猫潜行（老鼠突袭前段）+ 小狗 / 仓鼠 / 兔子三种可切换新角色（程序化绘制，风格与猫一致）
+      - path: Resources/Companion/cat_stalk_r.png
+        buildPhase: resources
+      - path: Resources/Companion/cat_stalk_l.png
+        buildPhase: resources
+      - path: Resources/Companion/cat_black_stalk_r.png
+        buildPhase: resources
+      - path: Resources/Companion/cat_black_stalk_l.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_gallop_l.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_gallop_r.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_idle.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_knead.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_meow.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_pet.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_pounce.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_pounce_l.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_purr.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_settle.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_sleep.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_stalk_l.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_stalk_r.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_startle.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_stumble.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_swat.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_turn_l.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_turn_l_front.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_turn_r.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_turn_r_front.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_wake.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_walk_l.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_walk_r.png
+        buildPhase: resources
+      - path: Resources/Companion/dog_wash.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_gallop_l.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_gallop_r.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_idle.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_knead.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_meow.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_pet.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_pounce.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_pounce_l.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_purr.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_settle.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_sleep.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_stalk_l.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_stalk_r.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_startle.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_stumble.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_swat.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_turn_l.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_turn_l_front.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_turn_r.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_turn_r_front.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_wake.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_walk_l.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_walk_r.png
+        buildPhase: resources
+      - path: Resources/Companion/hamster_wash.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_gallop_l.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_gallop_r.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_idle.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_knead.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_meow.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_pet.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_pounce.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_pounce_l.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_purr.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_settle.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_sleep.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_stalk_l.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_stalk_r.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_startle.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_stumble.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_swat.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_turn_l.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_turn_l_front.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_turn_r.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_turn_r_front.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_wake.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_walk_l.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_walk_r.png
+        buildPhase: resources
+      - path: Resources/Companion/rabbit_wash.png
         buildPhase: resources
       # 完整词库由 scripts/build-rust.sh 拷到这里（不进版本库）；键盘用只读 mmap 打开它。
       # 只打进调试构建：词库来自雾凇拼音（GPL-3.0-only），Release 构建不打（见下面 configs 里的

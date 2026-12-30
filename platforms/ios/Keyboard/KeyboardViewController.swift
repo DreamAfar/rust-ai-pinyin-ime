@@ -2748,8 +2748,10 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
             settings.companionEnabled.toggle()
             panelNotice = settings.companionEnabled ? "候选小猫：开启" : "候选小猫：关闭"
         case .companionCoat:
-            settings.companionCoat = settings.companionCoat == .black ? .orange : .black
-            panelNotice = "小猫角色：\(settings.companionCoat.title)"
+            let all = IMESettings.CompanionCoat.allCases
+            let nextIndex = ((all.firstIndex(of: settings.companionCoat) ?? -1) + 1) % all.count
+            settings.companionCoat = all[nextIndex]
+            panelNotice = "小伙伴：\(settings.companionCoat.title)"
         case .typoCorrection:
             guard settings.keyboardLayout != .nineKey else { return }
             settings.fuzzy.typoCorrection.toggle()

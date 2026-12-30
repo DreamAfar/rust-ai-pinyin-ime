@@ -73,15 +73,21 @@ struct IMESettings: Codable, Equatable {
         }
     }
 
-    /// 候选栏小猫的角色（毛色）：默认小黑猫，可切换为橘猫。
+    /// 候选栏小伙伴的角色：小黑猫 / 橘猫 / 小狗 / 仓鼠 / 兔子，默认小黑猫。
     enum CompanionCoat: String, Codable, CaseIterable {
         case black
         case orange
+        case dog
+        case hamster
+        case rabbit
 
         var title: String {
             switch self {
             case .black: return "小黑猫"
             case .orange: return "橘猫"
+            case .dog: return "小狗"
+            case .hamster: return "仓鼠"
+            case .rabbit: return "兔子"
             }
         }
     }
