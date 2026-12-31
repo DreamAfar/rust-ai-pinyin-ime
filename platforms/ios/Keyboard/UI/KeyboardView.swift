@@ -516,6 +516,7 @@ final class KeyboardView: UIView {
             case .emoji: return "表情"
             case .candidateDatetime: return "日期"
             case .singleCharFirstPage: return "单字"
+            case .novaRerankShortInputs: return "重排"
             case .companion: return "小猫"
             case .typoCorrection: return "纠错"
             case .keyClickSound: return "按键"
