@@ -36,7 +36,7 @@ pub enum NovaEngine {
     Gpt2Charmap,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NovaConfig {
     pub enabled: bool,
     /// 本机 llama-server 地址，必须是回环 HTTP。

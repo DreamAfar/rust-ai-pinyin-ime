@@ -10,6 +10,8 @@ enum QuickSettingsToggle: CaseIterable {
     case candidateDatetime
     /// 词组输入时把首音节高频单字提前插进第一页（默认关闭）
     case singleCharFirstPage
+    /// 短输入启用 Nova 快速重排（2–7 码短输入用 Nova 重排规则候选，默认关闭）
+    case novaRerankShortInputs
     /// 候选栏里显示可互动的小猫（自用趣味功能，默认关闭）
     case companion
     case typoCorrection
@@ -478,6 +480,8 @@ final class QuickSettingsPanelView: UIView,
                   isOn: s.datetimeCandidates, dimmed: false, compact: compact)
         configure(.toggle(.singleCharFirstPage), icon: "character", title: "单字提前",
                   isOn: s.singleCharFirstPage, dimmed: false, compact: compact)
+        configure(.toggle(.novaRerankShortInputs), icon: "bolt", title: "快速重排",
+                  isOn: s.novaRerankShortInputs, dimmed: false, compact: compact)
         configure(.toggle(.companion), icon: "pawprint", title: "候选小猫",
                   isOn: s.companionEnabled, dimmed: false, compact: compact)
         if s.companionEnabled {
@@ -740,9 +744,10 @@ final class QuickSettingsPanelView: UIView,
         case .candidate:
             var items: [Item] = [.toggle(.candidateStyle), .candidateSettings,
                                  .toggle(.inlineAlternatives), .novaInlineSettings,
-                                 .toggle(.candidateProbability), .toggle(.pairedSymbols),
+                                 .toggle(.candidateProbability),
                                  .toggle(.emoji), .toggle(.typoCorrection),
                                  .toggle(.candidateDatetime), .toggle(.singleCharFirstPage),
+                                 .toggle(.novaRerankShortInputs),
                                  .toggle(.companion)]
             if state.settings.companionEnabled {
                 items.append(.companionCoatSettings)
@@ -756,7 +761,7 @@ final class QuickSettingsPanelView: UIView,
             }
             items.append(contentsOf: [.letterSwipe, .toggle(.keyClickSound),
                                       .toggle(.haptics), .toggle(.keyPreview),
-                                      .toggle(.idlePrediction)])
+                                      .toggle(.pairedSymbols), .toggle(.idlePrediction)])
             return items
         case .toolbar:
             var items: [Item] = [.toggle(.toolbarQuickSettings), .toggle(.toolbarClipboard),

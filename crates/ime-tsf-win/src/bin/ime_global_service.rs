@@ -1146,6 +1146,7 @@ extern "system" {
     ) -> i32;
     fn GlobalLock(h_mem: isize) -> *mut std::ffi::c_void;
     fn GlobalUnlock(h_mem: isize) -> i32;
+    fn GlobalSize(h_mem: isize) -> usize;
     fn GetLogicalProcessorInformationEx(
         relationship_type: u32,
         buffer: *mut std::ffi::c_void,
@@ -2569,6 +2570,8 @@ const ID_BTN_OPEN_NOVA_EDITOR: isize = 1063;
 const ID_BTN_RESET_NOVA_THEME: isize = 1064;
 /// 「整句样式」页：显示 / 隐藏词块和备选格右侧的模型概率。
 const ID_CHK_NOVA_SHOW_SHARE: isize = 1065;
+/// 「数据与隐私」页：自动记录剪贴板历史（默认关闭，关闭时清空本机记录）。
+const ID_CHK_CLIPBOARD_HISTORY: isize = 1066;
 // ---- WebDAV 同步页控件 ID（独立区间，避开 1000-1422 已有控件） ----
 const ID_EDT_SYNC_URL: isize = 1500;
 const ID_EDT_SYNC_USER: isize = 1501;
@@ -2678,6 +2681,8 @@ struct SettingsControls {
     chk_sync_clipboard: isize,
     chk_sync_user_words: isize,
     chk_sync_auto: isize,
+    // ---- 数据与隐私页 ----
+    chk_clipboard_history: isize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2738,6 +2743,9 @@ struct GlobalImeState {
     /// 与 `session.core` 共享同一份词库映射；设置页切换 GPT-2 模式时用它重建生成器。
     lexicon: CompiledLexicon,
     persistent_cfg: ImePersistentConfig,
+    /// 当前已装载的 Nova 生成器所用的配置；与最新配置一致时设置页保存可跳过重建
+    /// （重建要重新加载 GGUF / 分配 KV，放在保存按钮里会让设置窗「未响应」）。
+    nova_loaded_config: Option<NovaConfig>,
     chinese_punct_mode: bool,
     shift_tap_armed: bool,
     tsf_mode_active: bool,
@@ -6480,6 +6488,8 @@ const PHRASE_EDIT_H: i32 = 22;
 
 static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
 static PANEL_HOTKEY_HELD: AtomicBool = AtomicBool::new(false);
+/// 本机剪贴板历史开关（默认关）。由 `SyncConfig.clipboard_history_enabled` 在启动和保存设置时同步过来。
+static CLIPBOARD_HISTORY_ENABLED: AtomicBool = AtomicBool::new(false);
 static PHRASE_EDIT_TEXT_HWND: AtomicIsize = AtomicIsize::new(0);
 static PHRASE_EDIT_ALIAS_HWND: AtomicIsize = AtomicIsize::new(0);
 
@@ -6633,9 +6643,62 @@ unsafe fn panel_reload_data() {
     }
 }
 
+/// 许可格式是 DWORD：读不出来或不足 4 字节、或者值为 0，都按拒绝记录处理。
+fn clipboard_permission_denied(size: usize, value: u32) -> bool {
+    size < 4 || value == 0
+}
+
+/// 剪贴板是否带 Windows 隐私标记（密码管理器 / 系统剪贴板历史约定）。
+/// 命中就整条丢弃：`ExcludeClipboardContentFromMonitorProcessing`、`Clipboard Viewer Ignore`
+/// 只要出现就跳过；`CanIncludeInClipboardHistory` / `CanUploadToCloudClipboard` 是 DWORD，
+/// 值为 0 或读不出来时也按拒绝处理（KeePass、1Password、Bitwarden 等会设置这些格式）。
+unsafe fn clipboard_privacy_excluded() -> bool {
+    let registered = |name: &str| -> u32 {
+        let w = to_wide(name);
+        RegisterClipboardFormatW(w.as_ptr())
+    };
+    for name in [
+        "ExcludeClipboardContentFromMonitorProcessing",
+        "Clipboard Viewer Ignore",
+    ] {
+        let fmt = registered(name);
+        if fmt != 0 && IsClipboardFormatAvailable(fmt) != 0 {
+            return true;
+        }
+    }
+    for name in ["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"] {
+        let fmt = registered(name);
+        if fmt == 0 || IsClipboardFormatAvailable(fmt) == 0 {
+            continue;
+        }
+        let handle = GetClipboardData(fmt);
+        if handle == 0 {
+            return true;
+        }
+        let ptr = GlobalLock(handle) as *const u8;
+        if ptr.is_null() {
+            return true;
+        }
+        let size = GlobalSize(handle);
+        let mut bytes = [0u8; 4];
+        if size >= bytes.len() {
+            std::ptr::copy_nonoverlapping(ptr, bytes.as_mut_ptr(), bytes.len());
+        }
+        GlobalUnlock(handle);
+        if clipboard_permission_denied(size, u32::from_le_bytes(bytes)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// 读取系统剪贴板的纯文本（调用方负责在后台线程执行，避免剪贴板被占用时卡住 UI）
 unsafe fn read_clipboard_text() -> Option<String> {
     if OpenClipboard(0) == 0 {
+        return None;
+    }
+    if clipboard_privacy_excluded() {
+        CloseClipboard();
         return None;
     }
     let handle = GetClipboardData(13 /* CF_UNICODETEXT */);
@@ -6662,14 +6725,17 @@ unsafe fn read_clipboard_text() -> Option<String> {
 /// `trigger_sync` 为 true 时（打开面板），采集结束后立即触发一次自动同步，
 /// 保证本地新剪贴板先落盘再同步，避免与同步线程互相覆盖。
 unsafe fn spawn_clipboard_ingest(trigger_sync: bool) {
+    let capture = CLIPBOARD_HISTORY_ENABLED.load(Ordering::Relaxed);
     let hwnd_panel = PANEL_HWND.load(Ordering::Relaxed);
     std::thread::spawn(move || {
-        if let Some(text) = unsafe { read_clipboard_text() } {
-            if ime_tsf_win::sync::add_clipboard_text(&text) {
-                mark_auto_sync_dirty();
-                if hwnd_panel != 0 {
-                    unsafe {
-                        PostMessageW(hwnd_panel, WM_APP_PANEL_REFRESH, 0, 0);
+        if capture {
+            if let Some(text) = unsafe { read_clipboard_text() } {
+                if ime_tsf_win::sync::add_clipboard_text(&text) {
+                    mark_auto_sync_dirty();
+                    if hwnd_panel != 0 {
+                        unsafe {
+                            PostMessageW(hwnd_panel, WM_APP_PANEL_REFRESH, 0, 0);
+                        }
                     }
                 }
             }
@@ -7842,7 +7908,9 @@ unsafe extern "system" fn wnd_proc_status(
             0
         }
         WM_CLIPBOARDUPDATE => {
-            spawn_clipboard_ingest(false);
+            if CLIPBOARD_HISTORY_ENABLED.load(Ordering::Relaxed) {
+                spawn_clipboard_ingest(false);
+            }
             0
         }
         0x0113 /* WM_TIMER */ if w_param == STATUS_AUTOHIDE_TIMER_ID => {
@@ -8280,6 +8348,8 @@ extern "system" {
     fn OpenClipboard(h_wnd_new_owner: isize) -> i32;
     fn CloseClipboard() -> i32;
     fn GetClipboardData(u_format: u32) -> isize;
+    fn IsClipboardFormatAvailable(format: u32) -> i32;
+    fn RegisterClipboardFormatW(lpsz_format: *const u16) -> u32;
     fn AddClipboardFormatListener(h_wnd: isize) -> i32;
     fn SetFocus(h_wnd: isize) -> isize;
     fn GetFocus() -> isize;
@@ -8530,6 +8600,10 @@ static SETTINGS_PAINT_DX: AtomicI32 = AtomicI32::new(0);
 static SETTINGS_PAINT_DY: AtomicI32 = AtomicI32::new(0);
 /// 是否正在拖动设置页滚动条滑块。
 static SETTINGS_SCROLL_DRAGGING: AtomicBool = AtomicBool::new(false);
+/// 设置页控件句柄缓存（只读快照）。绘制页面 / 保存设置时会被频繁读取，
+/// 不能每次都去锁 `GLOBAL_STATE`：保存流程本身正持有该锁，同步重绘（RDW_UPDATENOW）
+/// 时再取同一把非重入锁会自锁死，表现为点击「保存设置」后窗口无响应。
+static SETTINGS_CTRLS_CACHE: Mutex<Option<SettingsControls>> = Mutex::new(None);
 
 #[derive(Clone, Copy)]
 struct SettingsCtrlEntry {
@@ -8811,22 +8885,32 @@ fn nova_inproc_active() -> bool {
 }
 
 /// 模式切换后重建 Nova 调度器；Qwen / 关闭模式下彻底卸载。
+/// 仅当模型配置真的变了（模式、档位、引擎等）或当前还没装好调度器时才重建，
+/// 纯策略开关（如短输入快速重排）由 `apply_persistent_config` 热更新即可。
 unsafe fn sync_nova_generator(st: &mut GlobalImeState) -> Result<(), String> {
     if st.persistent_cfg.local_model_mode != LocalModelMode::NovaGpt2 {
         st.session.set_nova_generator(None);
+        st.nova_loaded_config = None;
         NOVA_INPROC_ACTIVE.store(false, Ordering::Relaxed);
         return Ok(());
     }
     let tier = ManagedLocalLlm::nova_tier_for_config(&st.persistent_cfg.nova_config)
         .unwrap_or(NovaModelTier::Gpt2V1);
     ManagedLocalLlm::apply_nova_tier_config(&mut st.persistent_cfg.nova_config, tier)?;
+    if st.session.has_nova_generator()
+        && st.nova_loaded_config.as_ref() == Some(&st.persistent_cfg.nova_config)
+    {
+        return Ok(());
+    }
     match build_nova_generator(&st.persistent_cfg.nova_config, &st.lexicon) {
         Ok(generator) => {
             st.session.set_nova_generator(Some(generator));
+            st.nova_loaded_config = Some(st.persistent_cfg.nova_config.clone());
             Ok(())
         }
         Err(e) => {
             st.session.set_nova_generator(None);
+            st.nova_loaded_config = None;
             Err(e)
         }
     }
@@ -8861,6 +8945,8 @@ unsafe fn start_nova_tier_download(tier: NovaModelTier, lbl: isize) -> bool {
                             st.persistent_cfg.nova_config = nova_cfg;
                             st.persistent_cfg.normalize_model_mode();
                             st.session.apply_persistent_config(&st.persistent_cfg);
+                            // 新下载/导入的模型文件可能替换了同档位旧文件，强制重建调度器。
+                            st.nova_loaded_config = None;
                             if let Err(e) = sync_nova_generator(st) {
                                 generator_ok = false;
                                 set_ctrl_text(lbl, &format!("模型已下载，但生成器加载失败：{e}"));
@@ -8886,6 +8972,11 @@ fn sres() -> SettingsRes {
 }
 
 fn settings_ctrls_snapshot() -> SettingsControls {
+    if let Ok(g) = SETTINGS_CTRLS_CACHE.lock() {
+        if let Some(ctrls) = *g {
+            return ctrls;
+        }
+    }
     GLOBAL_STATE
         .lock()
         .ok()
@@ -9768,8 +9859,8 @@ unsafe fn paint_page_data(hdc: isize, r: &SettingsRes) {
         DT_WORDBREAK,
     );
 
-    // 卡片 B：隐私说明
-    s_card(hdc, 212, 360);
+    // 卡片 B：隐私说明与剪贴板历史开关
+    s_card(hdc, 212, 420);
     s_text(hdc, r.f_heading, C_TEXT(), IN_L, 222, IN_R, 244, "隐私说明", T_LINE);
     for (i, line) in [
         "· 打字内容、候选与个人记忆仅保存在本机，不上传云端。",
@@ -9780,21 +9871,21 @@ unsafe fn paint_page_data(hdc: isize, r: &SettingsRes) {
     .iter()
     .enumerate()
     {
-        let y = 252 + i as i32 * 24;
+        let y = 304 + i as i32 * 24;
         s_text(hdc, r.f_small, C_TEXT2(), IN_L, y, IN_R, y + 22, line, T_LINE);
     }
 
     // 卡片 C：重置
-    s_card(hdc, 372, 470);
-    s_text(hdc, r.f_heading, C_TEXT(), IN_L, 382, IN_R - 140, 404, "重置全部设置", T_LINE);
+    s_card(hdc, 432, 530);
+    s_text(hdc, r.f_heading, C_TEXT(), IN_L, 442, IN_R - 140, 464, "重置全部设置", T_LINE);
     s_text(
         hdc,
         r.f_small,
         C_MUTED(),
         IN_L,
-        410,
+        470,
         IN_R - 140,
-        458,
+        518,
         "把双拼方案、候选栏样式、模糊音、按键纠错与智能选词恢复默认。\n个人输入记忆不受影响，需要时请到「词库」页清空。",
         DT_WORDBREAK,
     );
@@ -9933,6 +10024,7 @@ fn is_toggle_id(id: isize) -> bool {
             | ID_CHK_SYNC_CLIPBOARD
             | ID_CHK_SYNC_USER_WORDS
             | ID_CHK_SYNC_AUTO
+            | ID_CHK_CLIPBOARD_HISTORY
     )
 }
 
@@ -10427,6 +10519,20 @@ unsafe fn populate_settings_controls(ctrls: &SettingsControls, cfg: &ImePersiste
     set_toggle(ctrls.chk_sync_clipboard, sc.sync_clipboard);
     set_toggle(ctrls.chk_sync_user_words, sc.sync_user_words);
     set_toggle(ctrls.chk_sync_auto, sc.auto_sync);
+    set_toggle(ctrls.chk_clipboard_history, sc.clipboard_history_enabled);
+}
+
+/// 应用「剪贴板历史」开关：关掉时立即清空本机 clipboard.json 并刷新已打开的面板。
+unsafe fn apply_clipboard_history_switch(enabled: bool) {
+    CLIPBOARD_HISTORY_ENABLED.store(enabled, Ordering::Relaxed);
+    if !enabled {
+        ime_tsf_win::sync::clear_clipboard_file();
+        panel_reload_data();
+        let panel = PANEL_HWND.load(Ordering::Relaxed);
+        if panel != 0 {
+            InvalidateRect(panel, null(), 0);
+        }
+    }
 }
 
 /// 读取同步页输入框与勾选项，保留 base 中已有的上次同步信息
@@ -10444,6 +10550,7 @@ unsafe fn collect_sync_config(
     cfg.sync_clipboard = get_toggle(ctrls.chk_sync_clipboard);
     cfg.sync_user_words = get_toggle(ctrls.chk_sync_user_words);
     cfg.auto_sync = get_toggle(ctrls.chk_sync_auto);
+    cfg.clipboard_history_enabled = get_toggle(ctrls.chk_clipboard_history);
     cfg
 }
 
@@ -10477,6 +10584,7 @@ unsafe fn apply_sync_outcome_global(
     outcome: &ime_tsf_win::sync::SyncOutcome,
 ) -> Option<(SettingsControls, ImePersistentConfig)> {
     let mut updated: Option<(SettingsControls, ImePersistentConfig)> = None;
+    let mut refresh_cfg: Option<ImePersistentConfig> = None;
     if let Ok(mut guard) = GLOBAL_STATE.lock() {
         if let Some(st) = guard.as_mut() {
             if let Some(settings) = outcome.settings.as_ref() {
@@ -10485,8 +10593,8 @@ unsafe fn apply_sync_outcome_global(
                 if let Err(e) = sync_nova_generator(st) {
                     eprintln!("[nova] 同步后重建 Nova 调度器失败：{e}");
                 }
-                refresh_builtin_tier_state(&st.persistent_cfg);
                 let _ = st.persistent_cfg.save();
+                refresh_cfg = Some(st.persistent_cfg.clone());
             }
             if !outcome.user_words_remove.is_empty() || !outcome.user_words_add.is_empty() {
                 for (code, text) in &outcome.user_words_remove {
@@ -10499,6 +10607,10 @@ unsafe fn apply_sync_outcome_global(
             }
             updated = Some((st.settings_ctrls, st.persistent_cfg.clone()));
         }
+    }
+    // 重绘画设置页会去读控件快照/全局状态，必须在释放 GLOBAL_STATE 之后做。
+    if let Some(cfg) = refresh_cfg {
+        refresh_builtin_tier_state(&cfg);
     }
     updated
 }
@@ -11084,7 +11196,7 @@ unsafe fn settings_content_height(page: usize, tab: usize) -> i32 {
         }
         PAGE_LIB => 474,
         PAGE_AI => 526,
-        PAGE_DATA => 470,
+        PAGE_DATA => 540,
         PAGE_SYNC => 590,
         PAGE_ABOUT => 556,
         _ => 0,
@@ -11990,7 +12102,16 @@ unsafe extern "system" fn wnd_proc_settings(
 
             // ---- 第 5 页：数据与隐私 ----
             let _btn_open_data_dir = btn("打开数据目录", IN_R - 128, 128, 128, 32, ID_BTN_OPEN_DATA_DIR, PAGE_DATA);
-            let _btn_reset_all = btn("重置全部设置", IN_R - 128, 404, 128, 32, ID_BTN_RESET_ALL, PAGE_DATA);
+            let chk_clipboard_history = btn(
+                "剪贴板历史\n默认关闭；关闭时清空本机记录；密码管理器标记的内容不记录",
+                IN_L,
+                250,
+                IN_R - IN_L,
+                44,
+                ID_CHK_CLIPBOARD_HISTORY,
+                PAGE_DATA,
+            );
+            let _btn_reset_all = btn("重置全部设置", IN_R - 128, 464, 128, 32, ID_BTN_RESET_ALL, PAGE_DATA);
 
             // ---- 第 6 页：同步数据（WebDAV） ----
             let sync_edit = |y: i32, id: isize, extra: u32| -> isize {
@@ -12134,8 +12255,12 @@ unsafe extern "system" fn wnd_proc_settings(
                 chk_sync_clipboard,
                 chk_sync_user_words,
                 chk_sync_auto,
+                chk_clipboard_history,
             };
 
+            if let Ok(mut g) = SETTINGS_CTRLS_CACHE.lock() {
+                *g = Some(ctrls);
+            }
             let mut init_cfg = ImePersistentConfig::default();
             if let Ok(mut guard) = GLOBAL_STATE.lock() {
                 if let Some(st) = guard.as_mut() {
@@ -12611,6 +12736,8 @@ unsafe extern "system" fn wnd_proc_settings(
                                             st.persistent_cfg.nova_config = nova_cfg;
                                             st.persistent_cfg.normalize_model_mode();
                                             st.session.apply_persistent_config(&st.persistent_cfg);
+                                            // 导入了新模型文件，同档位也要强制重建调度器。
+                                            st.nova_loaded_config = None;
                                             if let Err(e) = sync_nova_generator(st) {
                                                 generator_ok = false;
                                                 set_ctrl_text(
@@ -12765,6 +12892,7 @@ unsafe extern "system" fn wnd_proc_settings(
                         set_ctrl_text(ctrls.lbl_status, &format!("保存同步配置失败：{e}"));
                         return 0;
                     }
+                    apply_clipboard_history_switch(cfg.clipboard_history_enabled);
                     if !cfg.is_valid() {
                         SYNC_OP_IN_PROGRESS.store(false, Ordering::SeqCst);
                         set_ctrl_text(
@@ -12798,6 +12926,7 @@ unsafe extern "system" fn wnd_proc_settings(
                         set_ctrl_text(ctrls.lbl_status, &format!("保存同步配置失败：{e}"));
                         return 0;
                     }
+                    apply_clipboard_history_switch(cfg.clipboard_history_enabled);
                     if !cfg.is_valid() {
                         SYNC_OP_IN_PROGRESS.store(false, Ordering::SeqCst);
                         set_ctrl_text(
@@ -12949,6 +13078,7 @@ unsafe extern "system" fn wnd_proc_settings(
                     let need_nova_download = next_mode == LocalModelMode::NovaGpt2
                         && !ManagedLocalLlm::is_nova_tier_downloaded(next_nova_tier);
                     let mut saved_msg = None;
+                    let mut ui_cfg: Option<(isize, ImePersistentConfig)> = None;
                     if let Ok(mut guard) = GLOBAL_STATE.lock() {
                         if let Some(st) = guard.as_mut() {
                             st.persistent_cfg = updated_cfg;
@@ -12961,13 +13091,13 @@ unsafe extern "system" fn wnd_proc_settings(
                             st.session.apply_persistent_config(&st.persistent_cfg);
                             if need_nova_download {
                                 st.session.set_nova_generator(None);
+                                st.nova_loaded_config = None;
                             } else if let Err(e) = sync_nova_generator(st) {
                                 saved_msg = Some(format!("本地模型模式已保存，但 Nova 生成器加载失败：{e}"));
                             }
-                            set_cand_appearance(&st.persistent_cfg.candidate_appearance);
-                            apply_cand_window_style(st.hwnd_cand, &st.persistent_cfg.candidate_appearance);
-                            refresh_builtin_tier_state(&st.persistent_cfg);
                             let ok = st.persistent_cfg.save().is_ok();
+                            let mode_label = st.persistent_cfg.local_model_mode.label();
+                            ui_cfg = Some((st.hwnd_cand, st.persistent_cfg.clone()));
                             if saved_msg.is_none() {
                                 saved_msg = Some(if ok {
                                     if need_nova_download {
@@ -12976,16 +13106,20 @@ unsafe extern "system" fn wnd_proc_settings(
                                             next_nova_tier.display_name()
                                         )
                                     } else {
-                                        format!(
-                                            "设置已保存并生效。本地模型模式：{}。",
-                                            st.persistent_cfg.local_model_mode.label()
-                                        )
+                                        format!("设置已保存并生效。本地模型模式：{mode_label}。")
                                     }
                                 } else {
                                     "设置已生效，但写入 ime_config.json 失败，请检查磁盘权限。".to_string()
                                 });
                             }
                         }
+                    }
+                    // 窗口外观与设置页重绘必须放在 GLOBAL_STATE 锁之外：
+                    // 同步重绘会重新绘制页面（读取控件快照/全局状态），持锁重绘会自锁卡死。
+                    if let Some((hwnd_cand, cfg)) = ui_cfg {
+                        set_cand_appearance(&cfg.candidate_appearance);
+                        apply_cand_window_style(hwnd_cand, &cfg.candidate_appearance);
+                        refresh_builtin_tier_state(&cfg);
                     }
                     match next_mode {
                         LocalModelMode::QwenRerank if next_api_base.contains("18434") => {
@@ -13031,6 +13165,7 @@ unsafe extern "system" fn wnd_proc_settings(
                     if let Err(e) = sync_cfg.save() {
                         set_ctrl_text(ctrls.lbl_status, &format!("同步配置保存失败：{e}"));
                     } else {
+                        apply_clipboard_history_switch(sync_cfg.clipboard_history_enabled);
                         mark_auto_sync_dirty();
                     }
                     sync_ui_windows();
@@ -14563,6 +14698,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let entry_count = lexicon.entry_count();
     LEXICON_ENTRY_COUNT.store(entry_count, Ordering::Relaxed);
     let mut persistent_cfg = ImePersistentConfig::load_or_default();
+    if !is_self_test {
+        // 旧版明文的本机数据（剪贴板/常用语/同步配置与基线）启动即迁移为 DPAPI 密文，不等打开面板。
+        ime_tsf_win::sync::encrypt_legacy_local_files();
+        // 剪贴板历史默认关闭；关闭状态不允许本机留有任何旧记录。
+        let startup_sync_cfg = ime_tsf_win::sync::SyncConfig::load();
+        CLIPBOARD_HISTORY_ENABLED.store(
+            startup_sync_cfg.clipboard_history_enabled,
+            Ordering::Relaxed,
+        );
+        if !startup_sync_cfg.clipboard_history_enabled {
+            ime_tsf_win::sync::clear_clipboard_file();
+        }
+    }
     // 候选栏外观（字体、行高、不透明度、预编辑显示）在绘制前就要就位
     set_cand_appearance(&persistent_cfg.candidate_appearance);
     // Nova 整句生成器按配置显式安装；配置关闭或词库/服务异常时静默回退到原有路径。
@@ -14574,6 +14722,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let nova_loaded_config = nova_generator
+        .as_ref()
+        .map(|_| persistent_cfg.nova_config.clone());
     let mut core = ImeCoreEngine::new(lexicon.clone());
     core.fuzzy_config = persistent_cfg.fuzzy_config.clone();
     core.set_shuangpin(persistent_cfg.shuangpin);
@@ -14655,6 +14806,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             session,
             lexicon,
             persistent_cfg,
+            nova_loaded_config,
             chinese_punct_mode: true,
             shift_tap_armed: false,
             tsf_mode_active: tsf_registered,
@@ -15066,10 +15218,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_sentinel_caret_point, overlay_page_flags, panel_hit_at, pick_inproc_registration,
-        CandidateWindowViewModel, PanelHit, PanelState, PhraseEditState, PANEL_FOOTER_H, PANEL_H,
-        PANEL_W,
+        clipboard_permission_denied, is_sentinel_caret_point, overlay_page_flags, panel_hit_at,
+        pick_inproc_registration, settings_ctrls_snapshot, CandidateWindowViewModel, PanelHit,
+        PanelState, PhraseEditState, SettingsControls, GLOBAL_STATE, PANEL_FOOTER_H, PANEL_H,
+        PANEL_W, SETTINGS_CTRLS_CACHE,
     };
+
+    /// 回归：设置页控件快照不得依赖 GLOBAL_STATE。
+    /// 保存设置在持有 GLOBAL_STATE 时会同步重绘设置页，重绘里的控件快照若再锁同一把锁会自锁死。
+    #[test]
+    fn settings_ctrls_snapshot_does_not_need_global_state_lock() {
+        let ctrls = SettingsControls {
+            btn_scheme_sp: 4242,
+            ..Default::default()
+        };
+        *SETTINGS_CTRLS_CACHE.lock().unwrap() = Some(ctrls);
+        let guard = GLOBAL_STATE.lock().unwrap();
+        assert_eq!(settings_ctrls_snapshot().btn_scheme_sp, 4242);
+        drop(guard);
+        *SETTINGS_CTRLS_CACHE.lock().unwrap() = None;
+    }
+
+    /// 剪贴板许可格式（CanIncludeInClipboardHistory / CanUploadToCloudClipboard）：
+    /// 0 或读不出 DWORD 都按拒绝记录，非 0 才允许。
+    #[test]
+    fn clipboard_privacy_permission_denials() {
+        assert!(clipboard_permission_denied(0, 0));
+        assert!(clipboard_permission_denied(3, 1));
+        assert!(clipboard_permission_denied(4, 0));
+        assert!(!clipboard_permission_denied(4, 1));
+        assert!(!clipboard_permission_denied(8, 0xFFFF_FFFF));
+    }
 
     /// 回归：后台进程（Chrome 关窗口后托盘继续运行）残留的注册不能劫持候选窗。
     ///

@@ -1984,6 +1984,10 @@ pub struct KeySession {
     pub nova_rerank_max_input_len: usize,
     pub nova_rerank_top_k: usize,
     pub nova_rerank_len_bonus: f64,
+    /// 短输入快速重排要求规则候选池里至少有这么多「覆盖完整输入」的不同候选；
+    /// 整词同音候选太少（qianfa→签发、lile→离了/理了、zhetai→这台、bandiao→搬掉）时
+    /// 模型没有足够候选可选，交回整句 beam 按音节重排。480 集实测 6 最好。
+    pub nova_rerank_min_full_candidates: usize,
     /// 整串输入既能出中文、又能出英文时的排序策略（由持久化配置同步）。
     pub whole_input_english_policy: WholeInputEnglishPolicy,
     /// 显式保护词（内置专名表 + 外部配置）：规则首选含这些词时，Nova 只能修改其余位置。
@@ -2087,6 +2091,34 @@ pub struct KeySession {
     touch_pick_reorder: bool,
 }
 
+fn rerank_full_candidate_indices(
+    candidates: &[Candidate],
+    input_len: usize,
+    top_k: usize,
+) -> Vec<usize> {
+    let mut seen = std::collections::HashSet::new();
+    let mut idxs = Vec::with_capacity(top_k.min(candidates.len()));
+    for (i, c) in candidates.iter().enumerate() {
+        // 只取覆盖完整输入的候选：top-8 里常混入首音节单字（bandiao 的「办」consumed=3），
+        // 让它们参与重排会把半截候选提到首选，上屏只剩一个字。
+        if c.consumed_len != input_len
+            || c.text.trim().is_empty()
+            || !seen.insert(c.text.as_str())
+        {
+            continue;
+        }
+        idxs.push(i);
+        if idxs.len() >= top_k {
+            break;
+        }
+    }
+    idxs
+}
+
+fn rerank_full_candidate_count(candidates: &[Candidate], input_len: usize, top_k: usize) -> usize {
+    rerank_full_candidate_indices(candidates, input_len, top_k).len()
+}
+
 impl KeySession {
     pub fn new(core: ImeCoreEngine, ai: DualModeAiOrchestrator) -> Self {
         Self {
@@ -2109,6 +2141,10 @@ impl KeySession {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(15.0),
+            nova_rerank_min_full_candidates: std::env::var("IME_NOVA_RERANK_MIN_FULL")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(6),
             whole_input_english_policy: WholeInputEnglishPolicy::default(),
             protected_words: parse_protected_words(include_str!("../assets/proper_nouns.txt")),
             english_passthrough_mode: false,
@@ -2155,6 +2191,11 @@ impl KeySession {
             last_t9_syllables: Vec::new(),
             touch_pick_reorder: false,
         }
+    }
+
+    /// 当前会话是否已装好 Nova 调度器（设置页据此判断能否跳过重建，避免每次保存都重新加载模型）。
+    pub fn has_nova_generator(&self) -> bool {
+        self.nova.is_some()
     }
 
     /// 安装 Nova 式拼音约束整句生成器（自动改为异步调度）。未安装时不改变任何现有行为。
@@ -4665,25 +4706,20 @@ impl KeySession {
         decoded.candidates.into_iter().find(|c| c.consumed_len == n && c.text == choice.text)
     }
 
-    /// 短输入快速重排：取当前候选前 K 个去重文本交给 Nova 调度器打分；命中缓存时按分数
+    /// 短输入快速重排：取覆盖完整输入的前 K 个去重整词候选交给 Nova 调度器打分；命中缓存时按分数
     /// 重排这些位置（不动后续候选），未命中时提交后台任务并保持规则顺序。结果回来后由
     /// 现有 notify → refresh 路径再次进入 recompute，此时即可命中缓存完成重排。
-    fn apply_nova_rerank_short_input(&self, candidates: &mut Vec<Candidate>, context: &str) {
+    fn apply_nova_rerank_short_input(
+        &self,
+        candidates: &mut Vec<Candidate>,
+        context: &str,
+        input_len: usize,
+    ) {
         let Some(nova) = self.nova.as_ref() else {
             return;
         };
         let top_k = self.nova_rerank_top_k.clamp(1, 20);
-        let mut idxs: Vec<usize> = Vec::with_capacity(top_k);
-        let mut seen = std::collections::HashSet::new();
-        for (i, c) in candidates.iter().enumerate() {
-            if c.text.trim().is_empty() || !seen.insert(c.text.clone()) {
-                continue;
-            }
-            idxs.push(i);
-            if idxs.len() >= top_k {
-                break;
-            }
-        }
+        let idxs = rerank_full_candidate_indices(candidates, input_len, top_k);
         if idxs.len() < 2 {
             return;
         }
@@ -4788,7 +4824,8 @@ impl KeySession {
             && self.input_buffer.len() < self.nova_rerank_max_input_len
             && self.input_buffer.bytes().all(|b| b.is_ascii_lowercase())
             && l1.candidates.first().is_some_and(|c| {
-                c.text.chars().any(|ch| (ch as u32) >= 0x2E80)
+                c.consumed_len == self.input_buffer.len()
+                    && c.text.chars().any(|ch| (ch as u32) >= 0x2E80)
                     // 单音节短输入（le/de/ma 等）重排池里混有简拼长词（le→老二），
                     // 且单字首选与同音词只差一个 logprob，快速重排不稳定；交回 beam。
                     && c.syllable_spans.len() >= 2
@@ -4796,7 +4833,15 @@ impl KeySession {
                     // 常被并成跨词组合（qianfa→前+发、lile→里+了），这类组合词 beam
                     // 能按音节重排、top-8 规则池里未必有正确组合，重排会选错同音词。
                     && c.segment_spans.len() == 1
-            });
+            })
+            // 规则 top-8 里覆盖完整输入的候选太少（少于 6 个）时，快速重排只是在少数几个
+            // 整词同音里挑一个（qianfa→签发、lile→离了/理了、zhetai→这台、bandiao→搬掉），
+            // 正确读法常常是规则词库没收录的跨词组合；这种情况交回整句 beam，别把候选表锁死。
+            && rerank_full_candidate_count(
+                &l1.candidates,
+                self.input_buffer.len(),
+                self.nova_rerank_top_k.clamp(1, 20),
+            ) >= self.nova_rerank_min_full_candidates.max(2);
         let decode_top_is_chinese = l1.candidates.first().is_some_and(|c| {
             c.consumed_len == self.input_buffer.len()
                 && c.text.chars().any(|ch| (ch as u32) >= 0x2E80)
@@ -5317,7 +5362,11 @@ impl KeySession {
         }
         if nova_rerank_route {
             let rerank_context = context.to_string();
-            self.apply_nova_rerank_short_input(&mut l2.candidates, &rerank_context);
+            self.apply_nova_rerank_short_input(
+                &mut l2.candidates,
+                &rerank_context,
+                self.input_buffer.len(),
+            );
         }
         if let Some(first) = l2.candidates.first() {
             self.last_full_sentence = first.text.clone();
@@ -11235,6 +11284,30 @@ mod tests {
         c.l1_cost = cost;
         c.consumed_len = consumed;
         c
+    }
+
+    #[test]
+    fn rerank_full_candidate_indices_skips_partial_and_counts_unique_full_candidates() {
+        // bandiao：top-8 里「办」只覆盖 ban（consumed=3），不能进重排池；整词只有 2 个，
+        // 低于最小整词候选门槛，应交回整句 beam。
+        let cands = vec![
+            ranked("搬掉", "[词库]", 15.16, 7),
+            ranked("半调", "[词库]", 15.53, 7),
+            ranked("办", "[词库]", 17.05, 3),
+            ranked("搬掉", "[词库]", 19.25, 7),
+        ];
+        let idxs = rerank_full_candidate_indices(&cands, 7, 8);
+        assert_eq!(idxs, vec![0, 1]);
+        assert_eq!(rerank_full_candidate_count(&cands, 7, 8), 2);
+        assert_eq!(rerank_full_candidate_indices(&cands, 7, 1), vec![0]);
+        // 空串不参与；整词候选达到 6 个时才够快速重排
+        let mut cands2 = cands.clone();
+        cands2.push(ranked("班调", "[词库]", 20.0, 7));
+        cands2.push(ranked("版调", "[词库]", 21.0, 7));
+        cands2.push(ranked("办掉", "[词库]", 22.0, 7));
+        cands2.push(ranked("半吊", "[词库]", 23.0, 7));
+        cands2.push(ranked("", "[词库]", 99.0, 7));
+        assert_eq!(rerank_full_candidate_count(&cands2, 7, 8), 6);
     }
 
     #[test]

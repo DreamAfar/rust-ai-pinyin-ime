@@ -922,6 +922,7 @@ final class KeyboardLayoutTests: XCTestCase {
             // 候选分类里的两个动态/排序开关：时间日期动态候选、词组第一页预留单字（默认关）
             XCTAssertNotNil(quickSettingsTile("时间日期", in: panel))
             XCTAssertNotNil(quickSettingsTile("单字提前", in: panel))
+            XCTAssertNotNil(quickSettingsTile("快速重排", in: panel))
 
             if let typoTile = quickSettingsTile("拼写纠错", in: panel) {
                 final class SpyDelegate: QuickSettingsPanelDelegate {

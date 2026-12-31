@@ -2792,6 +2792,9 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
         case .singleCharFirstPage:
             settings.singleCharFirstPage.toggle()
             panelNotice = settings.singleCharFirstPage ? "单字提前：开启" : "单字提前：关闭"
+        case .novaRerankShortInputs:
+            settings.novaRerankShortInputs.toggle()
+            panelNotice = settings.novaRerankShortInputs ? "快速重排：开启" : "快速重排：关闭"
         case .companion:
             settings.companionEnabled.toggle()
             panelNotice = settings.companionEnabled ? "候选小猫：开启" : "候选小猫：关闭"

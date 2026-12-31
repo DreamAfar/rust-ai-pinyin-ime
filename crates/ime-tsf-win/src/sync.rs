@@ -15,6 +15,7 @@
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use pbkdf2::pbkdf2_hmac_array;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
@@ -23,6 +24,177 @@ use std::path::{Path, PathBuf};
 
 use ime_core::{FuzzyPinyinConfig, ShuangpinScheme};
 use ime_session::{CandidateAppearance, CandidateLayout, CandidateMode, ImePersistentConfig};
+
+/// 本机落盘加密前缀：`clipboard.json` / `phrases.json` / `sync_config.json` / `sync_state.json`
+/// 都用 Windows DPAPI（当前用户）加密后以 `<前缀><base64url(密文)>` 保存。
+/// 旧版明文文件读取时自动迁移为密文；换用户账户或换机器后无法解密（按空数据兜底）。
+const LOCAL_ENC_PREFIX: &str = "AIPINYIN-LOCAL-ENC1:";
+
+#[cfg(windows)]
+mod local_dpapi {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const DataBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            p_data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const DataBlob,
+            pv_reserved: *mut c_void,
+            p_prompt_struct: *mut c_void,
+            dw_flags: u32,
+            p_data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    /// 不弹任何系统 UI（后台服务/无焦点场景）。
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    fn blob(bytes: &[u8]) -> DataBlob {
+        DataBlob {
+            cb_data: bytes.len() as u32,
+            pb_data: bytes.as_ptr() as *mut u8,
+        }
+    }
+
+    fn take_blob(out: DataBlob) -> Vec<u8> {
+        if out.pb_data.is_null() || out.cb_data == 0 {
+            return Vec::new();
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(out.pb_data, out.cb_data as usize).to_vec() };
+        unsafe {
+            LocalFree(out.pb_data as *mut c_void);
+        }
+        bytes
+    }
+
+    pub fn protect(plain: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String> {
+        let input = blob(plain);
+        let ent = blob(entropy);
+        let mut out = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &input,
+                std::ptr::null(),
+                &ent,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        };
+        if ok == 0 {
+            return Err(format!("DPAPI 加密失败：{}", std::io::Error::last_os_error()));
+        }
+        Ok(take_blob(out))
+    }
+
+    pub fn unprotect(sealed: &[u8], entropy: &[u8]) -> Result<Vec<u8>, String> {
+        let input = blob(sealed);
+        let ent = blob(entropy);
+        let mut out = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &input,
+                std::ptr::null_mut(),
+                &ent,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        };
+        if ok == 0 {
+            return Err(format!("DPAPI 解密失败：{}", std::io::Error::last_os_error()));
+        }
+        Ok(take_blob(out))
+    }
+}
+
+#[cfg(not(windows))]
+mod local_dpapi {
+    pub fn protect(_plain: &[u8], _entropy: &[u8]) -> Result<Vec<u8>, String> {
+        Err("本机数据加密仅支持 Windows DPAPI".to_string())
+    }
+    pub fn unprotect(_sealed: &[u8], _entropy: &[u8]) -> Result<Vec<u8>, String> {
+        Err("本机数据加密仅支持 Windows DPAPI".to_string())
+    }
+}
+
+fn local_entropy(file_tag: &str) -> String {
+    // 把密文与具体文件名绑定，防止把 clipboard.json 的密文原样复制成 phrases.json 重放。
+    format!("RustAiPinyinIME:local-v1:{file_tag}")
+}
+
+fn protect_local_bytes(plain: &[u8], file_tag: &str) -> Result<Vec<u8>, String> {
+    let sealed = local_dpapi::protect(plain, local_entropy(file_tag).as_bytes())?;
+    let mut out = Vec::with_capacity(LOCAL_ENC_PREFIX.len() + sealed.len() * 4 / 3 + 4);
+    out.extend_from_slice(LOCAL_ENC_PREFIX.as_bytes());
+    out.extend_from_slice(base64url_encode(&sealed).as_bytes());
+    Ok(out)
+}
+
+fn unprotect_local_bytes(raw: &[u8], file_tag: &str) -> Result<Vec<u8>, String> {
+    let text = std::str::from_utf8(raw).map_err(|_| "本机数据文件不是有效的 UTF-8 / 密文".to_string())?;
+    if let Some(enc) = text.trim_start_matches('\u{feff}').strip_prefix(LOCAL_ENC_PREFIX) {
+        let sealed = base64url_decode(enc.trim())?;
+        return local_dpapi::unprotect(&sealed, local_entropy(file_tag).as_bytes());
+    }
+    // 旧版明文 JSON：原样交给调用方解析，读取成功后由 read_local_json 迁移成密文。
+    Ok(raw.to_vec())
+}
+
+fn read_local_json<T: DeserializeOwned + Serialize>(path: &Path, file_tag: &str) -> Option<T> {
+    let raw = std::fs::read(path).ok()?;
+    let encrypted = std::str::from_utf8(&raw)
+        .ok()
+        .map(|s| s.trim_start_matches('\u{feff}').starts_with(LOCAL_ENC_PREFIX))
+        .unwrap_or(false);
+    let plain = unprotect_local_bytes(&raw, file_tag).ok()?;
+    let value: T = serde_json::from_slice(&plain).ok()?;
+    if !encrypted {
+        // 旧明文文件第一次读到就加密落盘，不留明文副本。
+        let _ = write_local_json(path, &value, file_tag);
+    }
+    Some(value)
+}
+
+fn write_local_json<T: Serialize>(path: &Path, value: &T, file_tag: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let plain = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    let sealed = protect_local_bytes(&plain, file_tag)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, sealed).map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("写入 {} 失败：{e}", path.display()))
+}
 
 const DEVICE_NAME: &str = "Windows";
 const SETTINGS_PC_FILE: &str = "settings-pc.json";
@@ -224,18 +396,6 @@ fn clipboard_path() -> PathBuf {
     data_dir().join("clipboard.json")
 }
 
-fn write_json_atomic<T: Serialize>(path: &Path, value: &T) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(bytes) = serde_json::to_vec_pretty(value) {
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 本机同步配置
 // ---------------------------------------------------------------------------
@@ -252,6 +412,8 @@ pub struct SyncConfig {
     pub sync_phrases: bool,
     pub sync_clipboard: bool,
     pub sync_user_words: bool,
+    /// 是否自动记录本机剪贴板历史（默认关闭；关闭时清空本机 clipboard.json，并暂停剪贴板同步）。
+    pub clipboard_history_enabled: bool,
     /// 是否自动同步（后台静默执行；数据变化后延迟同步，并定期检查远端）
     pub auto_sync: bool,
     /// 上次成功同步的时间（Unix 毫秒）
@@ -270,6 +432,7 @@ impl Default for SyncConfig {
             sync_phrases: true,
             sync_clipboard: true,
             sync_user_words: true,
+            clipboard_history_enabled: false,
             auto_sync: true,
             last_sync_at: 0,
             last_result: String::new(),
@@ -279,21 +442,11 @@ impl Default for SyncConfig {
 
 impl SyncConfig {
     pub fn load() -> Self {
-        std::fs::read_to_string(config_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        read_local_json::<SyncConfig>(&config_path(), "sync_config.json").unwrap_or_default()
     }
 
     pub fn save(&self) -> Result<(), String> {
-        if let Some(parent) = config_path().parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let path = config_path();
-        let tmp = path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&tmp, bytes).map_err(|e| format!("写入同步配置失败：{e}"))?;
-        std::fs::rename(&tmp, &path).map_err(|e| format!("写入同步配置失败：{e}"))
+        write_local_json(&config_path(), self, "sync_config.json")
     }
 
     pub fn normalized_url(&self) -> String {
@@ -341,9 +494,7 @@ pub struct PcClipboardEntry {
 }
 
 pub fn load_phrases() -> Vec<PcPhrase> {
-    let mut items: Vec<PcPhrase> = std::fs::read_to_string(phrases_path())
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<PcPhrase>>(&s).ok())
+    let mut items: Vec<PcPhrase> = read_local_json::<Vec<PcPhrase>>(&phrases_path(), "phrases.json")
         .unwrap_or_default()
         .into_iter()
         .filter(|p| !p.text.trim().is_empty())
@@ -355,13 +506,12 @@ pub fn load_phrases() -> Vec<PcPhrase> {
 }
 
 fn save_phrases(items: &[PcPhrase]) {
-    write_json_atomic(&phrases_path(), &items);
+    let _ = write_local_json(&phrases_path(), &items, "phrases.json");
 }
 
 pub fn load_clipboard() -> Vec<PcClipboardEntry> {
-    let mut items: Vec<PcClipboardEntry> = std::fs::read_to_string(clipboard_path())
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<PcClipboardEntry>>(&s).ok())
+    let mut items: Vec<PcClipboardEntry> =
+        read_local_json::<Vec<PcClipboardEntry>>(&clipboard_path(), "clipboard.json")
         .unwrap_or_default()
         .into_iter()
         .filter(|e| !e.text.trim().is_empty())
@@ -373,7 +523,22 @@ pub fn load_clipboard() -> Vec<PcClipboardEntry> {
 }
 
 fn save_clipboard(items: &[PcClipboardEntry]) {
-    write_json_atomic(&clipboard_path(), &items);
+    let _ = write_local_json(&clipboard_path(), &items, "clipboard.json");
+}
+
+/// 关闭剪贴板历史时清空本机记录（连同可能残留的临时文件）。
+pub fn clear_clipboard_file() {
+    let path = clipboard_path();
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("json.tmp"));
+}
+
+/// 服务启动时主动迁移一次：旧版明文的本机文件即使还没被打开/同步，也立即改写成 DPAPI 密文。
+pub fn encrypt_legacy_local_files() {
+    let _ = load_phrases();
+    let _ = load_clipboard();
+    let _ = SyncConfig::load();
+    let _ = SyncState::load();
 }
 
 // ---------------------------------------------------------------------------
@@ -1094,14 +1259,11 @@ struct SyncState {
 
 impl SyncState {
     fn load() -> Self {
-        std::fs::read_to_string(state_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        read_local_json::<SyncState>(&state_path(), "sync_state.json").unwrap_or_default()
     }
 
     fn save(&self) {
-        write_json_atomic(&state_path(), self);
+        let _ = write_local_json(&state_path(), self, "sync_state.json");
     }
 }
 
@@ -1675,7 +1837,8 @@ pub fn sync(
         parts.push("常用语");
     }
 
-    if config.sync_clipboard {
+    // 本机剪贴板历史关闭时既不采集也不参与同步，避免远端记录把清空后的本机文件又写回来。
+    if config.sync_clipboard && config.clipboard_history_enabled {
         let existing = load_clipboard();
         let local_items: Vec<SyncItem> = existing
             .iter()
@@ -1846,6 +2009,42 @@ mod tests {
         }
     }
 
+    /// 回归：本机剪贴板 / 常用语 / 同步配置 / 同步基线落盘必须是 DPAPI 密文；
+    /// 旧版明文文件第一次读取时自动迁移成密文，且密文与文件名绑定。
+    #[test]
+    fn local_files_are_dpapi_encrypted_and_legacy_plaintext_migrates() {
+        let sealed = protect_local_bytes("机密常用语".as_bytes(), "phrases.json").expect("protect");
+        let sealed_text = String::from_utf8(sealed.clone()).expect("utf8");
+        assert!(sealed_text.starts_with(LOCAL_ENC_PREFIX));
+        assert!(!sealed_text.contains("机密常用语"));
+        assert_eq!(
+            unprotect_local_bytes(&sealed, "phrases.json").expect("unprotect"),
+            "机密常用语".as_bytes()
+        );
+        assert!(unprotect_local_bytes(&sealed, "clipboard.json").is_err());
+
+        let dir = std::env::temp_dir().join(format!(
+            "ime_local_enc_test_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("phrases.json");
+        let legacy =
+            r#"[{"id":"A657ED69-718A-4F1B-AE31-63ED6998DA49","text":"机密常用语","alias":"mi"}]"#;
+        std::fs::write(&path, legacy.as_bytes()).unwrap();
+        let parsed: Vec<PcPhrase> = read_local_json(&path, "phrases.json").expect("legacy readable");
+        assert_eq!(parsed[0].text, "机密常用语");
+        let raw = std::fs::read(&path).unwrap();
+        let text = String::from_utf8(raw).unwrap();
+        assert!(text.starts_with(LOCAL_ENC_PREFIX));
+        assert!(!text.contains("机密常用语"));
+        let again: Vec<PcPhrase> = read_local_json(&path, "phrases.json").expect("decrypt");
+        assert_eq!(again[0].text, "机密常用语");
+        assert!(read_local_json::<Vec<PcPhrase>>(&path, "clipboard.json").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn tombstone_item(key: &str, updated_at: i64) -> SyncItem {
         SyncItem {
             key: key.to_string(),
@@ -1996,8 +2195,12 @@ mod tests {
         .expect("旧版配置应能解析");
         assert!(cfg.auto_sync);
         assert!(cfg.sync_phrases);
+        assert!(!cfg.clipboard_history_enabled);
         assert!(cfg.encryption_passphrase.is_empty());
         assert!(!cfg.is_valid()); // 旧配置缺加密口令时必须要求用户补齐
+        let enabled: SyncConfig =
+            serde_json::from_str(r#"{"clipboard_history_enabled":true}"#).unwrap();
+        assert!(enabled.clipboard_history_enabled);
     }
 
     #[test]
