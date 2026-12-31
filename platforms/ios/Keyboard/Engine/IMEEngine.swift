@@ -326,12 +326,15 @@ protocol IMEEngine: AnyObject {
     func resetNovaTree()
     /// 引擎当前是否正在等待异步 AI 重排结果（仅用于匿名聚合耗时统计）
     var aiPending: Bool { get }
+    /// 暂停（true）/ 继续（false）本地模型正在算的选词。处理下一次按键时、或者过 0.3 秒自动继续
+    func holdAI(_ held: Bool)
 }
 
 extension IMEEngine {
     /// 默认返回空池；仅 RustEngine 覆盖为引擎现算的完整备选。
     func novaBlockAltPool(start: Int, end: Int) -> [IMECandidateAlternative] { [] }
     var aiPending: Bool { false }
+    func holdAI(_ held: Bool) {}
     func compositionSnapshot() -> String? { nil }
     func restoreComposition(_ snapshot: String) -> IMEResult { .passThrough }
     func selectT9Syllable(_ syllable: String, start: Int, end: Int) -> IMEResult { .passThrough }

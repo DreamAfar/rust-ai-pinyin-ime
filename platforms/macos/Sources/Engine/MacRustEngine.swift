@@ -141,38 +141,48 @@ final class MacRustEngine {
         modelURL: URL,
         loraURL: URL? = nil,
         loraScale: Float = 1.0,
+        fixedPrefix: String = "",
         prompt: String,
+        draft: String = "",
         contextSize: Int32 = 768,
         maxTokens: Int32 = 160,
         stop: String? = "<|im_end|>"
     ) -> String? {
-        guard ime_llm_supported(), !prompt.isEmpty else { return nil }
+        guard ime_llm_supported(), !prompt.isEmpty || !fixedPrefix.isEmpty else { return nil }
         var errorMessage: UnsafeMutablePointer<CChar>?
+        let fixedText = fixedPrefix
+        let draftText = draft
         let raw: UnsafeMutablePointer<CChar>? = modelURL.path.withCString { modelC in
-            prompt.withCString { promptC in
-                let invoke: (UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? = { loraC, stopC in
-                    ime_local_llm_generate(
-                        modelC,
-                        loraC,
-                        loraScale,
-                        promptC,
-                        contextSize,
-                        maxTokens,
-                        stopC,
-                        &errorMessage
-                    )
-                }
-                if let loraPath = loraURL?.path, !loraPath.isEmpty {
-                    return loraPath.withCString { loraC in
-                        if let stop, !stop.isEmpty {
-                            return stop.withCString { stopC in invoke(loraC, stopC) }
+            fixedText.withCString { fixedC in
+                prompt.withCString { promptC in
+                    draftText.withCString { draftC in
+                        let invoke: (UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? = { loraC, stopC in
+                            ime_local_llm_generate(
+                                modelC,
+                                loraC,
+                                loraScale,
+                                fixedC,
+                                promptC,
+                                draftC,
+                                contextSize,
+                                maxTokens,
+                                stopC,
+                                &errorMessage
+                            )
                         }
-                        return invoke(loraC, nil)
+                        if let loraPath = loraURL?.path, !loraPath.isEmpty {
+                            return loraPath.withCString { loraC in
+                                if let stop, !stop.isEmpty {
+                                    return stop.withCString { stopC in invoke(loraC, stopC) }
+                                }
+                                return invoke(loraC, nil)
+                            }
+                        } else if let stop, !stop.isEmpty {
+                            return stop.withCString { stopC in invoke(nil, stopC) }
+                        } else {
+                            return invoke(nil, nil)
+                        }
                     }
-                } else if let stop, !stop.isEmpty {
-                    return stop.withCString { stopC in invoke(nil, stopC) }
-                } else {
-                    return invoke(nil, nil)
                 }
             }
         }
@@ -281,6 +291,7 @@ final class MacRustEngine {
             "context_memory": settings.input.contextMemory,
             "emoji": settings.input.emojiCandidates,
             "datetime": settings.input.datetimeCandidates,
+            "nova_rerank_short_inputs": settings.input.novaRerankShortInputs,
             "touch_syllable_editing": false,
             "ghost_text": false,
             "chooser_memory": "taught",

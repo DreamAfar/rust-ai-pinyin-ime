@@ -8,6 +8,7 @@
 //! 3. **候选框视图模型 (`CandidateWindowViewModel`)**：分页候选、Preedit 拼音串与 AI 语境提示标签。
 //! 4. **触屏键盘入口**：按下标选词、设置页大小、由宿主注入光标前文本、直接设置场景、取消组合与查询组合状态。
 
+use ime_ai::inprocess::ignoring_person;
 use ime_ai::{
     DualModeAiOrchestrator, NovaBlock, NovaCandidate, NovaConfig, NovaGenerator, NovaScheduler,
     OpenAiCompatibleConfig, UserMemory,
@@ -15,7 +16,9 @@ use ime_ai::{
 
 pub mod datetime;
 pub mod emoji;
+pub mod l0_guard;
 pub mod paired_punctuation;
+pub mod proper_noun_case;
 pub mod punctuation;
 pub mod typing_log;
 pub use paired_punctuation::{
@@ -24,7 +27,7 @@ pub use paired_punctuation::{
 pub use punctuation::{
     smart_chinese_punctuation, win32_vk_to_ascii, win32_vk_to_punct_ascii, SmartPunctuationContext,
 };
-use ime_core::user_dict::UserWordRecord;
+use ime_core::user_dict::{SentenceChoice, UserWordRecord};
 use ime_core::{
     AppScene, Candidate, FuzzyPinyinConfig, ImeCoreEngine, SegmentSpan, ShuangpinScheme, T9SyllableOption,
 };
@@ -263,6 +266,9 @@ pub struct ImePersistentConfig {
     /// 默认开启，不进个人词库；仅 Windows 设置页持久化。
     #[serde(default = "default_true")]
     pub datetime_candidates: bool,
+    /// 短输入（2..<8 码的单词输入）走 Nova 快速重排，长输入仍走整句 beam；默认关闭。
+    #[serde(default)]
+    pub nova_rerank_short_inputs: bool,
 }
 
 impl Default for ImePersistentConfig {
@@ -281,6 +287,7 @@ impl Default for ImePersistentConfig {
             whole_input_english_policy: WholeInputEnglishPolicy::default(),
             datetime_candidates: true,
             single_char_first_page: false,
+            nova_rerank_short_inputs: false,
         }
     }
 }
@@ -971,6 +978,212 @@ fn prepend_whole_input_ascii_blocks(
     first_block.alternatives = head;
 }
 
+/// L0 护栏命中时，把原始输入作为原样候选放到候选表首位（并压过 AI 重排）。
+fn promote_l0_raw_candidate(
+    candidates: &mut Vec<Candidate>,
+    raw_input: &str,
+    code: &str,
+    reason: &str,
+) {
+    let raw_text = raw_input.to_string();
+    let tag = format!("[原样:{reason}]");
+    if let Some(pos) = candidates
+        .iter()
+        .position(|c| c.text == raw_text && c.consumed_len == raw_input.len())
+    {
+        let mut item = candidates.remove(pos);
+        item.tag = tag;
+        item.final_score = 200.0;
+        item.ai_boosted = false;
+        candidates.insert(0, item);
+        return;
+    }
+    let span = SegmentSpan::plain(0, raw_input.len(), raw_text.clone(), code.to_string());
+    candidates.insert(
+        0,
+        Candidate {
+            text: raw_text.clone(),
+            preedit: code.to_string(),
+            consumed_len: raw_input.len(),
+            l1_cost: -100.0,
+            final_score: 200.0,
+            ai_boosted: false,
+            tag,
+            pronunciation_hint: None,
+            segments: vec![raw_text],
+            segment_spans: vec![span.clone()],
+            syllable_spans: vec![span],
+            l1_colloc_bonus: 0.0,
+            l1_inferred_colloc_bonus: 0.0,
+            l1_reading_penalty: 0.0,
+        },
+    );
+}
+
+/// 解析专名保护表：每行一个词，`#` 开头为注释，忽略单字词。
+fn parse_protected_words(src: &str) -> Vec<String> {
+    let mut words: Vec<String> = src
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#') && line.chars().count() >= 2)
+        .map(str::to_string)
+        .collect();
+    words.sort();
+    words.dedup();
+    words
+}
+
+/// 在规则首选文本里找出受保护词的字符区间：最长匹配优先，重叠区间只保留一个。
+fn protected_word_ranges(rule_text: &str, protected_words: &[String]) -> Vec<(usize, usize, String)> {
+    if rule_text.is_empty() || protected_words.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<char> = rule_text.chars().collect();
+    let mut hits: Vec<(usize, usize, String)> = Vec::new();
+    for word in protected_words {
+        let w: Vec<char> = word.chars().collect();
+        if w.len() < 2 || w.len() > chars.len() {
+            continue;
+        }
+        for start in 0..=chars.len() - w.len() {
+            if chars[start..start + w.len()] == w[..] {
+                hits.push((start, start + w.len(), word.clone()));
+            }
+        }
+    }
+    // 先长词后短词：例如保护「水杉输入法」时不再拆成「水杉」+「输入法」。
+    hits.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.0.cmp(&b.0)));
+    let mut ranges: Vec<(usize, usize, String)> = Vec::new();
+    for hit in hits {
+        if ranges.iter().any(|(s, e, _)| hit.0 < *e && hit.1 > *s) {
+            continue;
+        }
+        ranges.push(hit);
+    }
+    ranges.sort_by_key(|hit| hit.0);
+    ranges
+}
+
+/// 把模型整句里被改坏的保护词按规则首选局部替换回去，其余位置保持模型输出不变。
+/// 只在规则/模型文本等长、且至少一个保护词确实被改坏时返回修补结果。
+fn patch_protected_words_in_text(
+    generated_text: &str,
+    rule_top_text: &str,
+    protected_words: &[String],
+) -> Option<(String, Vec<(usize, usize)>)> {
+    let gen_chars: Vec<char> = generated_text.chars().collect();
+    let rule_chars: Vec<char> = rule_top_text.chars().collect();
+    if gen_chars.is_empty() || gen_chars.len() != rule_chars.len() {
+        return None;
+    }
+    let ranges = protected_word_ranges(rule_top_text, protected_words);
+    if ranges.is_empty() {
+        return None;
+    }
+    let mut patched = gen_chars.clone();
+    let mut changed: Vec<(usize, usize)> = Vec::new();
+    for (start, end, word) in ranges {
+        let slice: String = patched[start..end].iter().collect();
+        if slice == word {
+            continue;
+        }
+        let word_chars: Vec<char> = word.chars().collect();
+        if word_chars.len() == end - start {
+            patched[start..end].copy_from_slice(&word_chars);
+            changed.push((start, end));
+        }
+    }
+    if changed.is_empty() {
+        return None;
+    }
+    Some((patched.into_iter().collect(), changed))
+}
+
+/// 修补模型文本后同步词块：按修补边界重切，受保护词合并成一个无纠错/无备选的整块。
+fn patch_nova_blocks_for_protected_words(
+    blocks: &[NovaBlock],
+    patched_text: &str,
+    ranges: &[(usize, usize)],
+) -> Vec<NovaBlock> {
+    if blocks.is_empty() || ranges.is_empty() {
+        return blocks.to_vec();
+    }
+    let chars: Vec<char> = patched_text.chars().collect();
+    let mut boundaries = vec![0usize, chars.len()];
+    for b in blocks {
+        boundaries.push(b.start.min(chars.len()));
+        boundaries.push(b.end.min(chars.len()));
+    }
+    for &(s, e) in ranges {
+        boundaries.push(s.min(chars.len()));
+        boundaries.push(e.min(chars.len()));
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    let mut pieces: Vec<NovaBlock> = Vec::new();
+    for pair in boundaries.windows(2) {
+        let (s, e) = (pair[0], pair[1]);
+        if s >= e {
+            continue;
+        }
+        let source = blocks.iter().find(|b| b.start <= s && b.end >= e);
+        let in_range = ranges.iter().any(|&(rs, re)| s >= rs && e <= re);
+        let text: String = chars[s..e].iter().collect();
+        let mut piece = source.cloned().unwrap_or(NovaBlock {
+            text: String::new(),
+            start: s,
+            end: e,
+            confidence: 0.0,
+            alternatives: Vec::new(),
+            pinned: false,
+            focused: false,
+            corrected: false,
+            uncertain: false,
+        });
+        piece.text = text;
+        piece.start = s;
+        piece.end = e;
+        if in_range {
+            piece.alternatives.clear();
+            piece.corrected = false;
+            piece.uncertain = false;
+        }
+        pieces.push(piece);
+    }
+    let mut out: Vec<NovaBlock> = Vec::with_capacity(pieces.len());
+    let mut i = 0usize;
+    while i < pieces.len() {
+        let range = ranges
+            .iter()
+            .copied()
+            .find(|&(rs, re)| pieces[i].start >= rs && pieces[i].end <= re);
+        if let Some((rs, re)) = range {
+            let mut j = i + 1;
+            let mut conf = pieces[i].confidence;
+            while j < pieces.len() && pieces[j].start >= rs && pieces[j].end <= re {
+                conf = conf.min(pieces[j].confidence);
+                j += 1;
+            }
+            out.push(NovaBlock {
+                text: chars[rs..re].iter().collect(),
+                start: rs,
+                end: re,
+                confidence: conf,
+                alternatives: Vec::new(),
+                pinned: false,
+                focused: false,
+                corrected: false,
+                uncertain: false,
+            });
+            i = j;
+        } else {
+            out.push(pieces[i].clone());
+            i += 1;
+        }
+    }
+    out
+}
+
 /// 查词库里「文本 + 全拼音节键」对应条目的原始词频权重（未经长度折扣）。
 fn lexicon_raw_weight(lexicon: &CompiledLexicon, text: &str, syllables: &str) -> Option<f64> {
     let key = syllables.trim_matches('\'');
@@ -982,72 +1195,6 @@ fn lexicon_raw_weight(lexicon: &CompiledLexicon, text: &str, syllables: &str) ->
         }
     }
     None
-}
-
-/// 星语 `mid_scatter_guard` / `tail_real_word_guard` 的本地对应：规则首选由词库真实词组成时，
-/// 模型整句不能把其中某个多字词改成词库外的同音散字组合。
-///
-/// 反例（用户实测 `uvujuurufa`，小鹤 = `shui shan shu ru fa`）：词库首选是「水杉 + 输入法」，
-/// GPT-2 不认识「水杉」这个专名，整句候选给「谁删输入法 / 水删输入法」，并且因为音节数 ≥3
-/// 被 `nova_can_repick` 提权到首位，用户看到的就是词库明明有词却出现奇怪组合。
-/// 星语在 `nova_lm.cc` 里用 `tail_real_word_guard`（句尾真实词不改成词库外散字）和
-/// `mid_scatter_guard`（非句尾真实词只有整句 MAP 或模型极确定才允许改）防止这种情况；
-/// 本地原来只保护「整串恰好一个词库词」，多词组成的句子会漏过去。
-///
-/// 判定按规则首选的**分词块**对齐生成文本的字符区间：只要某个多字词库块在模型整句里
-/// 被改成了词库查不到的写法，就返回 true；若模型换成另一个同音词库词（真正重切分）则放行。
-fn rule_top_scatters_lexicon_word(
-    lexicon: &CompiledLexicon,
-    rule_top: &Candidate,
-    generated_text: &str,
-) -> bool {
-    let gen_chars: Vec<char> = generated_text.chars().collect();
-    let rule_chars: Vec<char> = rule_top.text.chars().collect();
-    if gen_chars.is_empty() || gen_chars.len() != rule_chars.len() || rule_top.segment_spans.is_empty() {
-        return false;
-    }
-    // 分词块文本拼起来必须严格等于规则首选文本，否则坐标对不齐，宁可放弃保护也不误伤。
-    let joined: String = rule_top.segment_spans.iter().map(|s| s.text.as_str()).collect();
-    if joined != rule_top.text {
-        return false;
-    }
-    let mut cursor = 0usize;
-    for seg in &rule_top.segment_spans {
-        let seg_chars: Vec<char> = seg.text.chars().collect();
-        let end = cursor + seg_chars.len();
-        if end > gen_chars.len() {
-            return false;
-        }
-        // 只保护真正含多字词库词的分词块；单字换同音字是正常选字。
-        if seg_chars.len() >= 2 && !seg_chars.iter().any(|c| c.is_ascii()) {
-            // 用规则首选的音节跨度拼出该块的全拼音节键（双拼下 segment_spans.code_key 可能是按键）。
-            let code = rule_top
-                .syllable_spans
-                .iter()
-                .filter(|sp| sp.start >= seg.start && sp.end <= seg.end && !sp.pinyin.is_empty())
-                .map(|sp| sp.pinyin.as_str())
-                .collect::<Vec<_>>()
-                .join("'");
-            let code = if code.split('\'').filter(|s| !s.is_empty()).count() == seg_chars.len() {
-                code
-            } else {
-                seg.code_key.clone()
-            };
-            // 规则块本身必须在词库中（单字/用户词/英文段不参与这条散字保护）。
-            if lexicon_raw_weight(lexicon, &seg.text, &code).is_none() {
-                cursor = end;
-                continue;
-            }
-            let generated_slice: String = gen_chars[cursor..end].iter().collect();
-            if generated_slice != seg.text
-                && lexicon_raw_weight(lexicon, &generated_slice, &code).is_none()
-            {
-                return true;
-            }
-        }
-        cursor = end;
-    }
-    false
 }
 
 /// 模型整句把一个长尾整词（词库里的「忒宽了」，原始权重 3333）抬到高频词 + 后缀组合
@@ -1099,6 +1246,9 @@ fn nova_is_low_freq_whole_word_rival(
 /// 读的也是这一条的记忆强度和主动改选标记：一条很久以前主动改选的记录（先验 3 × 0.5）赢过一条近期空格上屏的记录（1.3）时，这个词在 Contested
 /// 的计数里按 0.5 算、不算近期用过。只有简拼输入、而且两条记录恰好落在这个强度区间时才会这样，影响的只是要不要
 /// 问 Apple 端侧模型，所以没有为此再拆一个字段
+/// 和改过的整句只差在「他」「她」「它」的句子，记忆强度比那一句少多少（折算成先验是 3 nat）。
+const OTHER_PERSON_BOOST_GAP: f32 = 4.0;
+
 fn user_memory(
     user_dict: &ime_core::UserDict,
     code: &str,
@@ -1827,8 +1977,17 @@ pub struct KeySession {
     /// 候选栏显示模式（由持久化配置同步）。整句模式下光标移到句中音节时保留整句候选与
     /// 词块，只按星语规则切换焦点块并展开该块的备选，而不是把候选列表换成局部音节候选。
     pub candidate_mode: CandidateMode,
+    /// 实验开关：短输入（编码长度 < `nova_rerank_max_input_len`）不再等整句 Nova beam，
+    /// 改用 Nova-1 对规则候选 top-K 做前缀树逐字打分重排；长输入仍走整句 beam。
+    /// 默认关闭，可由环境变量 `IME_NOVA_RERANK_HYBRID=1` 开启。
+    pub nova_rerank_short_inputs: bool,
+    pub nova_rerank_max_input_len: usize,
+    pub nova_rerank_top_k: usize,
+    pub nova_rerank_len_bonus: f64,
     /// 整串输入既能出中文、又能出英文时的排序策略（由持久化配置同步）。
     pub whole_input_english_policy: WholeInputEnglishPolicy,
+    /// 显式保护词（内置专名表 + 外部配置）：规则首选含这些词时，Nova 只能修改其余位置。
+    protected_words: Vec<String>,
     pub english_passthrough_mode: bool,
     pub input_buffer: String,
     /// 当前拼音光标在 `input_buffer` 中的字节位置 (`0..=input_buffer.len()`)
@@ -1937,7 +2096,21 @@ impl KeySession {
             nova_notify: None,
             local_model_mode: LocalModelMode::Off,
             candidate_mode: CandidateMode::Traditional,
+            nova_rerank_short_inputs: std::env::var_os("IME_NOVA_RERANK_HYBRID").is_some(),
+            nova_rerank_max_input_len: std::env::var("IME_NOVA_RERANK_MAX_LEN")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(8),
+            nova_rerank_top_k: std::env::var("IME_NOVA_RERANK_TOP_K")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(8),
+            nova_rerank_len_bonus: std::env::var("IME_NOVA_RERANK_LEN_BONUS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(15.0),
             whole_input_english_policy: WholeInputEnglishPolicy::default(),
+            protected_words: parse_protected_words(include_str!("../assets/proper_nouns.txt")),
             english_passthrough_mode: false,
             input_buffer: String::new(),
             cursor_pos: 0,
@@ -2004,6 +2177,29 @@ impl KeySession {
             self.local_model_mode = LocalModelMode::NovaGpt2;
         }
         self.reinstall_nova_notify();
+    }
+
+    /// 替换显式专名保护表（会覆盖内置表；空表表示只保留手动词条保护）。
+    pub fn set_protected_words(&mut self, words: Vec<String>) {
+        let mut words: Vec<String> = words
+            .into_iter()
+            .map(|w| w.trim().to_string())
+            .filter(|w| w.chars().count() >= 2)
+            .collect();
+        words.sort();
+        words.dedup();
+        self.protected_words = words;
+    }
+
+    /// 当前生效的保护词：专名表 + 用户词库手动词条。
+    /// `manual_words()` 只扫描用户词库一次；调用点仅在 Nova 有结果时执行，
+    /// 与紧随其后的 `merge_user_word_blocks` 同量级，不会落在无模型的纯规则击键路径上。
+    fn effective_protected_words(&self) -> Vec<String> {
+        let mut words = self.protected_words.clone();
+        words.extend(self.core.user_dict.manual_words());
+        words.sort();
+        words.dedup();
+        words
     }
 
     /// 把持久保存的 UI 唤醒回调装到当前调度器上。
@@ -4446,6 +4642,92 @@ impl KeySession {
         alts
     }
 
+    /// 用户改过的整句不在候选里（当时是一段段拼出来的）：照当时的分段把每一段都锁定，再解码一次拼回来。
+    /// 九宫格下用户锁定了音节时不拼，免得越过锁定的读音
+    fn rebuild_corrected_sentence(&self, choice: &SentenceChoice, context: &str) -> Option<Candidate> {
+        if !self.t9_locked_syllables.is_empty() {
+            return None;
+        }
+        let pins = choice.pins()?;
+        let decoded = if self.is_t9_composing() {
+            self.core.decode_t9_with_pins_and_anchors(
+                &self.input_buffer,
+                self.active_scene,
+                context,
+                &pins,
+                &self.t9_locked_syllables,
+                &self.t9_soft_anchors,
+            )
+        } else {
+            self.core.decode_with_pins(&self.input_buffer, self.active_scene, context, &pins)
+        };
+        let n = self.input_buffer.len();
+        decoded.candidates.into_iter().find(|c| c.consumed_len == n && c.text == choice.text)
+    }
+
+    /// 短输入快速重排：取当前候选前 K 个去重文本交给 Nova 调度器打分；命中缓存时按分数
+    /// 重排这些位置（不动后续候选），未命中时提交后台任务并保持规则顺序。结果回来后由
+    /// 现有 notify → refresh 路径再次进入 recompute，此时即可命中缓存完成重排。
+    fn apply_nova_rerank_short_input(&self, candidates: &mut Vec<Candidate>, context: &str) {
+        let Some(nova) = self.nova.as_ref() else {
+            return;
+        };
+        let top_k = self.nova_rerank_top_k.clamp(1, 20);
+        let mut idxs: Vec<usize> = Vec::with_capacity(top_k);
+        let mut seen = std::collections::HashSet::new();
+        for (i, c) in candidates.iter().enumerate() {
+            if c.text.trim().is_empty() || !seen.insert(c.text.clone()) {
+                continue;
+            }
+            idxs.push(i);
+            if idxs.len() >= top_k {
+                break;
+            }
+        }
+        if idxs.len() < 2 {
+            return;
+        }
+        let texts: Vec<String> = idxs.iter().map(|&i| candidates[i].text.clone()).collect();
+        let bonus_cap_chars = candidates
+            .first()
+            .map(|c| c.syllable_spans.len())
+            .unwrap_or(0)
+            .max(1);
+        let Some(scores) = nova.request_rerank(
+            context,
+            &texts,
+            self.nova_rerank_len_bonus,
+            bonus_cap_chars,
+        ) else {
+            return;
+        };
+        if scores.len() != texts.len() {
+            return;
+        }
+        let mut order: Vec<(usize, f64, usize)> = idxs
+            .iter()
+            .enumerate()
+            .map(|(rank, &orig)| (orig, scores[rank], rank))
+            .collect();
+        order.sort_by(|a, b| {
+            let sa = if a.1.is_finite() { a.1 } else { f64::NEG_INFINITY };
+            let sb = if b.1.is_finite() { b.1 } else { f64::NEG_INFINITY };
+            sb.partial_cmp(&sa)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.2.cmp(&b.2))
+        });
+        if order.first().map(|x| x.0) == idxs.first().copied() {
+            return;
+        }
+        let sorted: Vec<Candidate> = order
+            .iter()
+            .map(|(orig, _, _)| candidates[*orig].clone())
+            .collect();
+        for (slot, &orig) in idxs.iter().enumerate() {
+            candidates[orig] = sorted[slot].clone();
+        }
+    }
+
     pub fn recompute_candidates(&mut self) {
         self.cursor_pos = self.cursor_pos.min(self.input_buffer.len());
         self.nova_blocks_by_text.clear();
@@ -4458,6 +4740,15 @@ impl KeySession {
             .as_deref()
             .unwrap_or(&self.committed_history);
         let is_t9 = self.is_t9_composing();
+        // L0 原样护栏：URL/路径/邮箱/快捷键/标识符/CLI 等明显不是拼音的输入直接置顶原文，
+        // 并跳过 Nova 请求（确定性、零延迟）。只对非 T9、未锁定词块、非空输入生效。
+        let l0_reason = if is_t9 || !self.pinned_segments.is_empty() || self.input_buffer.is_empty() {
+            None
+        } else {
+            l0_guard::check_l0_passthrough(&self.input_buffer, |word| {
+                !self.core.query_english_words_for_code(word).is_empty()
+            })
+        };
         let lexicon = &self.core.lexicon;
         let l1 = if is_t9 {
             self.core.decode_t9_with_pins_and_anchors(
@@ -4486,6 +4777,26 @@ impl KeySession {
         // 于是它们不参与手动词条这条裁决；只有这串编码确实有中文解读（`pc` → 跑、`mb` → 民）时
         // 才让手动词条英文给中文让位。
         // 真正的裁决在 AI 重排之后做（手动词条是那一步才被提到首位的，见下方 4.x 调用）。
+        // 短输入快速重排路由：仅当显式开启、Nova 已安装、非九宫格、未锁词、非 L0 原样串、
+        // 输入为 2..(阈值) 个小写拼音字母，且规则首选是中文时启用。长输入仍走 Nova 整句 beam。
+        let nova_rerank_route = self.nova_rerank_short_inputs
+            && self.nova.is_some()
+            && !is_t9
+            && self.pinned_segments.is_empty()
+            && l0_reason.is_none()
+            && self.input_buffer.len() >= 2
+            && self.input_buffer.len() < self.nova_rerank_max_input_len
+            && self.input_buffer.bytes().all(|b| b.is_ascii_lowercase())
+            && l1.candidates.first().is_some_and(|c| {
+                c.text.chars().any(|ch| (ch as u32) >= 0x2E80)
+                    // 单音节短输入（le/de/ma 等）重排池里混有简拼长词（le→老二），
+                    // 且单字首选与同音词只差一个 logprob，快速重排不稳定；交回 beam。
+                    && c.syllable_spans.len() >= 2
+                    // 只有规则已解成「一个词」的输入才走快速重排；外部混合流里连续拼音
+                    // 常被并成跨词组合（qianfa→前+发、lile→里+了），这类组合词 beam
+                    // 能按音节重排、top-8 规则池里未必有正确组合，重排会选错同音词。
+                    && c.segment_spans.len() == 1
+            });
         let decode_top_is_chinese = l1.candidates.first().is_some_and(|c| {
             c.consumed_len == self.input_buffer.len()
                 && c.text.chars().any(|ch| (ch as u32) >= 0x2E80)
@@ -4499,18 +4810,22 @@ impl KeySession {
         // 既不吞掉改选，也让模型继续参与打分与推荐（见下方 apply_pins_to_nova_candidate）。
         // 中英混输分段：中文 span 走 charmap beam，英文/数字 span 逐字符作为固定字面步注入。
         // 纯中文时 aligned_spans 与原 syllable_spans 完全一致；纯英文（has_pinyin=false）跳过 Nova。
-        let nova_mixed = self.nova.as_ref().and_then(|_| {
-            l1.candidates.first().and_then(|c| {
-                if c.consumed_len != self.input_buffer.len() || c.syllable_spans.is_empty() {
-                    return None;
-                }
-                let (steps, mask, aligned, has_pinyin) = mixed_nova_input(&c.syllable_spans)?;
-                if !has_pinyin {
-                    return None;
-                }
-                Some((steps, mask, aligned))
+        let nova_mixed = if l0_reason.is_some() || nova_rerank_route {
+            None
+        } else {
+            self.nova.as_ref().and_then(|_| {
+                l1.candidates.first().and_then(|c| {
+                    if c.consumed_len != self.input_buffer.len() || c.syllable_spans.is_empty() {
+                        return None;
+                    }
+                    let (steps, mask, aligned, has_pinyin) = mixed_nova_input(&c.syllable_spans)?;
+                    if !has_pinyin {
+                        return None;
+                    }
+                    Some((steps, mask, aligned))
+                })
             })
-        });
+        };
         let nova_spans = nova_mixed.as_ref().map(|(_, _, aligned)| aligned.clone());
         // 缓存命中时把 Nova 候选并入 L1 池，让后续 Qwen 重排一起裁决；未命中时只提交后台请求。
         let nova_hit = self.nova.as_ref().and_then(|nova| {
@@ -4560,6 +4875,11 @@ impl KeySession {
             })
             .map(|c| c.text.clone());
         let mut nova_promoted: Option<String> = None;
+        let protected_words = if nova_hit.is_some() {
+            self.effective_protected_words()
+        } else {
+            Vec::new()
+        };
         if let (Some(hits), Some(spans)) = (nova_hit, nova_spans.as_ref()) {
             // base_cost 取去重前的 L1 首选，保持 Nova 提权幅度与旧逻辑一致。
             let rule_top = l1_candidates.first().cloned();
@@ -4655,13 +4975,6 @@ impl KeySession {
             // 词库可信整词 / 个人记忆首选与模型生造句不一致时，模型候选不占用提权位
             // （base_cost - 1.0），否则即便 l2 首位不顶它，它也会在 l1 池里排在整词/用户词之前。
             // 给一个略高于首选的代价，让它留在首选之后、其它候选之前。
-            let scatters_lexicon_word = |text: &str| {
-                !has_literal
-                    && rule_top.as_ref().is_some_and(|top| {
-                        top.text != text
-                            && rule_top_scatters_lexicon_word(lexicon, top, text)
-                    })
-            };
             let generated_is_rival = |text: &str| {
                 protected_memory_text
                     .as_deref()
@@ -4671,7 +4984,6 @@ impl KeySession {
                         .is_some_and(|word| word.as_str() != text)
                         && !has_left_context)
                     || weak_rival_text.as_deref() == Some(text)
-                    || scatters_lexicon_word(text)
             };
             for (rank, hit) in hits.into_iter().take(4).enumerate() {
                 if hit.text.chars().count() != spans.len() || !hit.score.is_finite() {
@@ -4679,7 +4991,7 @@ impl KeySession {
                 }
                 // 用户锁定词块后，把生成结果按 pin 覆盖成「用户选字 + 模型其余推荐」：
                 // 模型继续打分/推荐，用户改选的字也不会被模型整句改回去。
-                let generated = apply_pins_to_nova_candidate(
+                let mut generated = apply_pins_to_nova_candidate(
                     &hit,
                     spans,
                     &self.pinned_segments,
@@ -4687,6 +4999,22 @@ impl KeySession {
                     &self.core.lexicon,
                     &self.core.user_dict,
                 );
+                // 显式专名保护：只把规则首选里受保护词被改坏的区间修补回来，模型顺带纠正的
+                // 其他位置保留；不按置信度阈值，没进表/没改坏就不触发。
+                let mut protected_patched = false;
+                if let Some(rule_text) = rule_top_text.as_deref() {
+                    if let Some((patched_text, ranges)) =
+                        patch_protected_words_in_text(&generated.text, rule_text, &protected_words)
+                    {
+                        generated.blocks = patch_nova_blocks_for_protected_words(
+                            &generated.blocks,
+                            &patched_text,
+                            &ranges,
+                        );
+                        generated.text = patched_text;
+                        protected_patched = true;
+                    }
+                }
                 // 束搜索 + 词库候选可能给出同一文本（如两个 侧），同一文本只保留排位靠前的一份。
                 if !inserted_texts.insert(generated.text.clone()) {
                     continue;
@@ -4769,16 +5097,14 @@ impl KeySession {
                                     })
                                     .cloned()
                             })
-                            .or_else(|| {
-                                // 词库多字词被模型散成词库外组合（如「水杉输入法」→「谁删输入法」）：
-                                // 保持规则首选（星语 real-word guard 语义），模型句保留为候选。
-                                scatters_lexicon_word(&generated.text)
-                                    .then(|| rule_top.as_ref().map(|top| top.text.clone()))
-                                    .flatten()
-                            })
                             .or(protected_rule_text)
                             .unwrap_or_else(|| generated.text.clone()),
                     );
+                }
+                if protected_patched {
+                    // 修补后的文本可能正好变回规则首选/已有候选（如整句实际无误），去掉旧副本再由
+                    // 带 Nova 词块与提权分数的版本补回，避免候选表出现同文本两份。
+                    l1_candidates.retain(|c| c.text != generated.text);
                 }
                 let (new_segment_spans, new_syllable_spans) =
                     build_nova_candidate_spans(&generated.text, spans);
@@ -4823,9 +5149,18 @@ impl KeySession {
                 );
             }
         }
+        // 用户敲这些键时改过的整句
+        let mut corrected: Option<&SentenceChoice> = None;
         if self.context_memory_enabled && self.pinned_segments.is_empty() {
             let n = self.input_buffer.len();
-            if is_t9 {
+            corrected = user_dict.sentence_choice(&self.input_buffer);
+            let position_of =
+                |list: &[Candidate], text: &str| list.iter().position(|c| c.consumed_len == n && c.text == text);
+            if let Some(choice) = corrected.filter(|choice| position_of(&l1_candidates, &choice.text).is_none()) {
+                l1_candidates.extend(self.rebuild_corrected_sentence(choice, context));
+            }
+            // 用户曾在同样的上文末尾为这串拼音改选过：直接把那个词放到首位
+            let same_context = if is_t9 {
                 // 九宫格下按各合法全长候选自身的拼音读音（如 `zhedan` / `nadan` / `xiantianqi`）匹配上文纠正记忆：
                 // 1) 仅从已通过当前显式分词与音节锁定校验的 `l1_candidates` 中挑选，绝不越过锁定音节；
                 // 2) 若多条异读候选都曾在该上文改选过，取全局序号 `seq` 最新的一条晋升首位。
@@ -4851,27 +5186,24 @@ impl KeySession {
                         }
                     }
                 }
-                if let Some((pos, _)) = best_ctx_hit {
-                    let mut item = l1_candidates.remove(pos);
-                    item.tag = "[记忆·上文]".to_string();
-                    item.final_score = 150.0;
-                    let top_text = item.text.clone();
-                    l1_candidates.insert(0, item);
-                    l1_candidates.retain(|c| c.tag != "[联想补全]" || c.text.starts_with(&top_text));
-                }
-            } else if let Some(chosen) = user_dict.context_choice(context, code) {
-                // 全键盘：用户曾在同样的上文末尾为这串拼音改选过，直接把那个词放到首位
-                if let Some(pos) = l1_candidates
-                    .iter()
-                    .position(|c| c.consumed_len == n && c.text == chosen)
-                {
-                    let mut item = l1_candidates.remove(pos);
-                    item.tag = "[记忆·上文]".to_string();
-                    item.final_score = 150.0;
-                    let top_text = item.text.clone();
-                    l1_candidates.insert(0, item);
-                    l1_candidates.retain(|c| c.tag != "[联想补全]" || c.text.starts_with(&top_text));
-                }
+                best_ctx_hit.map(|(pos, _)| pos)
+            } else {
+                user_dict
+                    .context_choice(context, code)
+                    .and_then(|text| position_of(&l1_candidates, text))
+            };
+            // 换了上文（或者根本没有上文）：整句照样先排首位。有上文时大模型会带着这份记忆再裁决一次
+            let hit = same_context.map(|pos| (pos, "[记忆·上文]")).or_else(|| {
+                let pos = position_of(&l1_candidates, &corrected?.text)?;
+                Some((pos, "[记忆·整句]"))
+            });
+            if let Some((pos, tag)) = hit {
+                let mut item = l1_candidates.remove(pos);
+                item.tag = tag.to_string();
+                item.final_score = 150.0;
+                let top_text = item.text.clone();
+                l1_candidates.insert(0, item);
+                l1_candidates.retain(|c| c.tag != "[联想补全]" || c.text.starts_with(&top_text));
             }
         }
         // T9 下为每个全长候选保留其自身规范化拼音读音，确保端侧大模型也能读到跨读音候选的真实个人记忆先验
@@ -4909,7 +5241,23 @@ impl KeySession {
                 v.extend(user_dict.prefix_matches(code));
                 v
             });
-            user_memory(user_dict, eff_code, text, recalled)
+            let word = user_memory(user_dict, eff_code, text, recalled);
+            let sentence = match corrected {
+                Some(choice) if choice.text == text => UserMemory {
+                    boost: choice.boost(),
+                    explicit: true,
+                },
+                Some(choice) if ignoring_person(&choice.text) == ignoring_person(text) => UserMemory {
+                    boost: choice.boost() - OTHER_PERSON_BOOST_GAP,
+                    explicit: true,
+                },
+                _ => UserMemory::default(),
+            };
+            if sentence.prior() > word.prior() {
+                sentence
+            } else {
+                word
+            }
         };
         let report = self.ai.rerank_with_user_priors(
             code,
@@ -4952,6 +5300,24 @@ impl KeySession {
                 context,
                 self.whole_input_english_policy,
             );
+        }
+        // 中英混排专名大小写规范化：只改「汉字+拉丁字母」候选，且跳过 CLI/代码/URL；
+        // 映射只含等长替换，不改变候选字节长度与分词/音节偏移。
+        if self.pinned_segments.is_empty() {
+            for candidate in &mut l2.candidates {
+                let canonical = proper_noun_case::canonicalize_mixed_text(&candidate.text);
+                if canonical != candidate.text {
+                    candidate.text = canonical;
+                }
+            }
+        }
+        // L0 原样护栏置顶：URL/路径/邮箱/快捷键/标识符/CLI 等直接保留用户原串。
+        if let Some(reason) = l0_reason {
+            promote_l0_raw_candidate(&mut l2.candidates, &self.input_buffer, code, reason);
+        }
+        if nova_rerank_route {
+            let rerank_context = context.to_string();
+            self.apply_nova_rerank_short_input(&mut l2.candidates, &rerank_context);
         }
         if let Some(first) = l2.candidates.first() {
             self.last_full_sentence = first.text.clone();
@@ -5797,6 +6163,9 @@ impl KeySession {
         self.whole_input_english_policy = cfg.whole_input_english_policy;
         self.datetime_candidates_enabled = cfg.datetime_candidates;
         self.single_char_first_page = cfg.single_char_first_page;
+        // 配置文件里的开关是产品设置；评测/调试仍可用环境变量强制打开。
+        self.nova_rerank_short_inputs = cfg.nova_rerank_short_inputs
+            || std::env::var_os("IME_NOVA_RERANK_HYBRID").is_some();
         self.core.decoder_config.single_char_first_page = cfg.single_char_first_page;
         if cfg.local_model_mode != LocalModelMode::NovaGpt2 {
             // 切到 Qwen / 关闭时，彻底卸载 Nova 调度器，避免旧后台结果与缓存继续改候选。
@@ -5856,6 +6225,9 @@ impl KeySession {
             self.core
                 .commit_candidate_ex(&full_syl_code, &full_text, None, changed_by_user);
         }
+        if changed_by_user {
+            self.learn_correction(&full_code, &full_text, &full_segments);
+        }
         if has_pins {
             for pair in full_segments.windows(2) {
                 self.core.learn_bigram(&pair[0].text, &pair[1].text);
@@ -5879,6 +6251,21 @@ impl KeySession {
             committed_text: full_text,
             ghost_text: ghost,
         }
+    }
+
+    /// 用户没要显示的首选，这串拼音定下来的是 `text`（点选的，或者一段段拼出来的）：
+    /// 记住在这段上文下是它；够长的整句另外不分上文记一份
+    fn learn_correction(&mut self, code: &str, text: &str, segments: &[SegmentSpan]) {
+        if !self.context_memory_enabled || code.is_empty() {
+            return;
+        }
+        let context = self.context_before_cursor().to_string();
+        self.core.learn_context_choice(&context, code, text);
+        let segments = segments
+            .iter()
+            .map(|s| (s.start, s.end, s.text.chars().filter(|c| !c.is_whitespace()).count()))
+            .collect();
+        self.core.learn_sentence_choice(&self.input_buffer, text, segments);
     }
 
     fn commit_candidate_at_visible_index(&mut self, visible_idx: usize) -> KeyAction {
@@ -6111,16 +6498,9 @@ impl KeySession {
             || (!self.pinned_segments.is_empty()
                 && strip_whitespace(&chosen.text) != strip_whitespace(&self.sentence_before_pins));
 
-        if self.context_memory_enabled
-            && !consumed_code.is_empty()
-            && global_idx > 0
-            && consumed == n
-            && self.pinned_segments.is_empty()
-        {
-            // 用户没要首选、改选了别的整词：记住在这段上文下选的是它
-            let context = self.context_before_cursor().to_string();
-            self.core
-                .learn_context_choice(&context, &consumed_code, &chosen.text);
+        if is_explicit && consumed == n && !consumed_code.is_empty() {
+            // 用户没要首选、改选了别的整词或整句：记住这段上文下的选择；够长的整句另外不分上文记一份
+            self.learn_correction(&consumed_code, &chosen.text, &input_spans);
         }
 
         self.ai.invalidate_cache_for_pinyin(&consumed_code);
@@ -8551,6 +8931,17 @@ mod tests {
         session.apply_persistent_config(&ImePersistentConfig::default());
         assert!(!session.single_char_first_page);
         assert!(!session.core.decoder_config.single_char_first_page);
+
+        // 「短输入 Nova 快速重排」默认关闭，显式 true 可持久化并同步到会话
+        assert!(!ImePersistentConfig::default().nova_rerank_short_inputs);
+        assert!(!legacy.nova_rerank_short_inputs);
+        let on_rerank: ImePersistentConfig =
+            serde_json::from_str(r#"{"nova_rerank_short_inputs":true}"#).unwrap();
+        assert!(on_rerank.nova_rerank_short_inputs);
+        session.apply_persistent_config(&on_rerank);
+        assert!(session.nova_rerank_short_inputs);
+        session.apply_persistent_config(&ImePersistentConfig::default());
+        assert!(!session.nova_rerank_short_inputs);
     }
 
     #[test]
@@ -8793,6 +9184,133 @@ mod tests {
         s.set_context_before_cursor("宿主");
         s.on_foreground_process_changed("Code.exe");
         assert_eq!(s.context_before_cursor(), "");
+    }
+
+    /// 在 `context` 后面敲 `keys`，把整句 `want` 定下来：在候选里就直接点；不在就从左到右，每次点能接上的最长一段
+    fn settle_on(s: &mut KeySession, context: &str, keys: &str, want: &str) {
+        s.set_context_before_cursor(context);
+        type_str(s, keys);
+        let mut rest = want.to_string();
+        while s.is_composing() {
+            let whole = s.current_candidates.iter().position(|c| c.text == want && c.consumed_len == keys.len());
+            let next = whole.or_else(|| {
+                (0..s.current_candidates.len())
+                    .filter(|&i| rest.starts_with(&s.current_candidates[i].text))
+                    .max_by_key(|&i| s.current_candidates[i].text.len())
+            });
+            let index = next.unwrap_or_else(|| panic!("「{want}」还差「{rest}」，候选里没有能接上的"));
+            rest = rest.trim_start_matches(&s.current_candidates[index].text).to_string();
+            s.select_candidate(index);
+        }
+        assert!(s.committed_history.ends_with(want), "上屏的是 {}", s.committed_history);
+    }
+
+    /// 在 `context` 后面敲 `keys` 时的首选：文字和标签
+    fn top_after(s: &mut KeySession, context: &str, keys: &str) -> (String, String) {
+        s.set_context_before_cursor(context);
+        type_str(s, keys);
+        let top = s.current_candidates[0].clone();
+        s.cancel_composition();
+        (top.text, top.tag)
+    }
+
+    #[test]
+    fn test_a_corrected_sentence_comes_first_the_next_time() {
+        for (t9, keys) in [(false, "womenxiacizaitaolunshiyan"), (true, "9663694224924826586744926")] {
+            let mut s = new_test_session();
+            s.t9_mode = t9;
+            s.context_memory_enabled = true;
+            let shown = top_after(&mut s, "", keys).0;
+            // 点选列表里的另一句
+            type_str(&mut s, keys);
+            let picked = s
+                .current_candidates
+                .iter()
+                .find(|c| c.consumed_len == keys.len() && c.text != shown && c.text.chars().count() >= 7)
+                .unwrap_or_else(|| panic!("候选里应有另一个整句"))
+                .text
+                .clone();
+            s.cancel_composition();
+            settle_on(&mut s, "", keys, &picked);
+            let remembered = (picked.clone(), "[记忆·整句]".to_string());
+            assert_eq!(top_after(&mut s, "", keys), remembered);
+            // 换了上文也记得（这里没有装模型）；敲的键不同就不算
+            assert_eq!(top_after(&mut s, "你说得对，", keys), remembered);
+            assert_ne!(top_after(&mut s, "", &keys[..keys.len() - 1]).1, "[记忆·整句]");
+
+            // 一段段拼出列表里没有的一句：以后也排在首位，而且只算一次改动
+            let pieced = "我们下次再讨论誓言";
+            type_str(&mut s, keys);
+            assert!(s.current_candidates.iter().all(|c| c.text != pieced), "这一句要靠拼");
+            s.cancel_composition();
+            settle_on(&mut s, "", keys, pieced);
+            assert_eq!(top_after(&mut s, "", keys), (pieced.to_string(), "[记忆·整句]".to_string()));
+            assert_eq!(s.core.user_dict.sentence_choices.len(), 1);
+            assert_eq!(s.core.user_dict.sentence_choice(keys).unwrap().count, 1);
+            // 长句不进词表
+            assert!(s.core.user_dict.records.values().all(|r| r.text != pieced));
+
+            // 按空格接受它不算又改了一次；同样的上文另有记录时，以那条为准
+            type_str(&mut s, keys);
+            assert!(matches!(s.process_key(VirtualKey::Space), KeyAction::EatAndCommit { .. }));
+            assert_eq!(s.core.user_dict.sentence_choice(keys).unwrap().count, 1);
+            settle_on(&mut s, "你说得对，", keys, &picked);
+            settle_on(&mut s, "", keys, pieced);
+            assert_eq!(top_after(&mut s, "你说得对，", keys), (picked.clone(), "[记忆·上文]".to_string()));
+            assert_eq!(top_after(&mut s, "", keys).0, pieced);
+
+            // 关掉之后不用、也不记
+            s.context_memory_enabled = false;
+            assert_ne!(top_after(&mut s, "", keys).1, "[记忆·整句]");
+            settle_on(&mut s, "", keys, &picked);
+            assert_eq!(s.core.user_dict.sentence_choice(keys).unwrap().text, pieced);
+        }
+    }
+
+    #[test]
+    fn test_a_corrected_sentence_does_not_override_locked_syllables() {
+        let mut s = new_test_session();
+        s.t9_mode = true;
+        s.context_memory_enabled = true;
+        let keys = "9663694224924826586744926";
+        settle_on(&mut s, "", keys, "我们下次再讨论誓言");
+        type_str(&mut s, keys);
+        assert_eq!(s.current_candidates[0].text, "我们下次再讨论誓言");
+        // 用户把第一个音节锁定成 yo：改过的整句读音对不上，不能再出现
+        s.t9_locked_syllables.insert(0, (2, "yo".to_string()));
+        s.recompute_candidates();
+        assert!(s.current_candidates.iter().all(|c| c.text != "我们下次再讨论誓言"));
+    }
+
+    #[test]
+    fn test_the_model_weighs_a_corrected_sentence_against_the_context() {
+        let keys = "womenxiacizaitaolunshiyan";
+        let pieced = "我们下次再讨论誓言";
+        // 改过一次的整句相当于 4.9 nat：模型只高 3 nat 时保持不变，高 8 nat（上文明确支持另一句）时让模型换掉
+        for (lead, kept) in [(3.0, true), (8.0, false)] {
+            let mut s = new_test_session();
+            s.context_memory_enabled = true;
+            settle_on(&mut s, "", keys, pieced);
+            // 隔离模型裁决路径：逐段拼句时学到的「讨论→誓言」二元搭配会把同句其他写法挤出规则候选，
+            // 这里清掉搭配，只留下整句记忆，验证记忆先验与大模型分数如何裁决
+            s.core.user_dict.user_bigrams.clear();
+            let scorer = std::sync::Arc::new(PreferSecond::leading_by(lead));
+            s.ai.set_candidate_scorer(Some(scorer.clone()));
+            s.ai.cloud_client.config.enabled = true;
+            // 换一段不含已学二元词「讨论」的上文，规则候选不会被搭配奖金挤掉，可交给打分器裁决
+            s.set_context_before_cursor("王先生生病了，");
+            type_str(&mut s, keys);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while s.ai.inprocess_result_pending() {
+                assert!(std::time::Instant::now() < deadline, "打分一直没有结束");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            s.refresh_candidates();
+            let pools = scorer.pools.lock().unwrap().clone();
+            assert!(pools.iter().any(|p| p[0] == pieced), "整句应当交给打分器一起裁决: {pools:?}");
+            assert_eq!(s.current_candidates[0].text == pieced, kept, "领先 {lead} nat：{}", s.current_candidates[0].text);
+            assert!(s.current_candidates[..2].iter().any(|c| c.text == pieced));
+        }
     }
 
     #[test]
@@ -10968,40 +11486,6 @@ mod tests {
         assert_eq!(session.nova_alt_page, 1, "PageUp 应回到上一页");
     }
 
-    /// 回归 `uvujuurufa`（小鹤 = shui shan shu ru fa）：词库首选是「水杉 + 输入法」，
-    /// 模型把它散成词库外的「谁删输入法 / 水删输入法」时，必须判定为散字保护，
-    /// 不能让模型整句提权到首位（对应星语 `mid_scatter_guard` / `tail_real_word_guard`）。
-    #[test]
-    fn rule_top_scatters_protects_lexicon_words_in_multi_segment_phrase() {
-        let mut session = new_test_session();
-        session.set_shuangpin(ShuangpinScheme::Xiaohe);
-        session.candidate_mode = CandidateMode::Sentence;
-        type_str(&mut session, "uvujuurufa");
-        let top = session.current_candidates.first().cloned().expect("应有首选");
-        assert_eq!(
-            top.text, "水杉输入法",
-            "词库首选应为「水杉输入法」：{:?}",
-            session.current_candidates.iter().take(6).map(|c| c.text.as_str()).collect::<Vec<_>>()
-        );
-        let lexicon = &session.core.lexicon;
-        assert!(
-            !rule_top_scatters_lexicon_word(lexicon, &top, "水杉输入法"),
-            "原样一致不能判成散字"
-        );
-        assert!(
-            rule_top_scatters_lexicon_word(lexicon, &top, "谁删输入法"),
-            "「水杉」被改成「谁删」应判散字"
-        );
-        assert!(
-            rule_top_scatters_lexicon_word(lexicon, &top, "水删输入法"),
-            "「水杉」被改成「水删」应判散字"
-        );
-        assert!(
-            !rule_top_scatters_lexicon_word(lexicon, &top, "谁删"),
-            "长度不同（异常输入）时不应误判"
-        );
-    }
-
     /// 回归：聚焦 `uj`（shan）且显示文本是「水删输入法」时，备选第一页应出现与
     /// 前一个字「水」成词的同音字「杉」，而不是只剩山/闪/善/扇/衫/珊。
     #[test]
@@ -12599,6 +13083,59 @@ mod tests {
     /// 中英混输分段映射：中文 span 走拼音步、英文 span 逐字符展开为字面步并保留大小写；
     /// 三者等长且与输出字符一一对应；纯中文时 aligned_spans 与原 spans 完全一致。
     #[test]
+    fn explicit_protected_words_patch_only_the_named_span() {
+        // 专名表解析：默认表里带「水杉」，注释和单字忽略。
+        let parsed = parse_protected_words("# 注释\n水杉\n\n的\n");
+        assert_eq!(parsed, vec!["水杉".to_string()]);
+        assert!(parse_protected_words(include_str!("../assets/proper_nouns.txt"))
+            .iter()
+            .any(|w| w == "水杉"));
+
+        let protected = vec!["水杉".to_string()];
+        // 规则首选「今天去水杉公园玩」，模型改成「今天去谁删公园完」：
+        // 只恢复「水杉」，模型把「玩」纠成「完」的结果必须保留。
+        let (patched, ranges) =
+            patch_protected_words_in_text("今天去谁删公园完", "今天去水杉公园玩", &protected)
+                .expect("protected word should be patched");
+        assert_eq!(patched, "今天去水杉公园完");
+        assert_eq!(ranges, vec![(3, 5)]);
+        // 模型已经把保护词写对时不做任何修改。
+        assert!(patch_protected_words_in_text("今天去水杉公园完", "今天去水杉公园玩", &protected)
+            .is_none());
+        // 未列入保护表的错字不触发修补。
+        assert!(patch_protected_words_in_text("今天去谁删公园完", "今天去水杉公园玩", &[])
+            .is_none());
+
+        // 修词文本后，受保护词合并成一个整块，旧备选/纠错标记清掉，周围模型块保留。
+        use ime_ai::NovaAlternative;
+        let mk = |text: &str, start: usize, end: usize, corrected: bool| NovaBlock {
+            text: text.to_string(),
+            start,
+            end,
+            confidence: 0.6,
+            alternatives: vec![NovaAlternative { text: "旧备选".to_string(), confidence: 0.2 }],
+            pinned: false,
+            focused: false,
+            corrected,
+            uncertain: corrected,
+        };
+        let blocks = vec![
+            mk("今天去", 0, 3, false),
+            mk("谁删", 3, 5, true),
+            mk("公园完", 5, 8, false),
+        ];
+        let rebuilt = patch_nova_blocks_for_protected_words(&blocks, &patched, &ranges);
+        let joined: String = rebuilt.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(joined, patched);
+        let protected_block = rebuilt.iter().find(|b| b.text == "水杉").expect("merged protected block");
+        assert_eq!((protected_block.start, protected_block.end), (3, 5));
+        assert!(protected_block.alternatives.is_empty());
+        assert!(!protected_block.corrected && !protected_block.uncertain);
+        assert!(rebuilt.iter().any(|b| b.text == "今天去"));
+        assert!(rebuilt.iter().any(|b| b.text == "公园完"));
+    }
+
+    #[test]
     fn mixed_nova_input_splits_pinyin_and_literal_chars() {
         let spans = vec![
             SegmentSpan::with_pinyin(0, 2, "我", "wo", "wo"),
@@ -13475,6 +14012,27 @@ mod tests {
             "双拼 `uj`（shan）的焦点单字备选应按全拼补齐词库全部同音字，不能漏掉「杉」：{chars:?}"
         );
         assert!(chars.contains(&"山"), "常用同音单字「山」也不能丢：{chars:?}");
+    }
+
+    #[test]
+    fn l0_guard_promotes_url_verbatim_and_casing_normalizes_mixed_candidate() {
+        let mut session = new_test_session();
+        session.set_shuangpin(ShuangpinScheme::None);
+
+        type_str(&mut session, "https://github.com/abc/xyz");
+        let vm = session.build_view_model();
+        assert_eq!(
+            vm.visible_candidates.first().map(|c| c.text.as_str()),
+            Some("https://github.com/abc/xyz")
+        );
+
+        session.cancel_composition();
+        type_str(&mut session, "wozaiyonggithubxiedaima");
+        let vm = session.build_view_model();
+        assert_eq!(
+            vm.visible_candidates.first().map(|c| c.text.as_str()),
+            Some("我在用 GitHub 写代码")
+        );
     }
 
 }

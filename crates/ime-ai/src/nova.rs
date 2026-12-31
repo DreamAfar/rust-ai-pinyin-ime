@@ -1151,6 +1151,153 @@ impl NovaGenerator {
         prompt
     }
 
+    /// 快速候选重排：对一页候选在上下文之后做前缀树逐字打分，返回每个候选的累计对数概率。
+    ///
+    /// 不生成整句，也不走 beam：上下文只前向一次，候选按公共前缀共享节点，每一层所有候选字一次
+    /// 批量 `append`。词表（charmap）里没有的字对应候选返回 `-inf`（永不选中）。
+    pub fn rerank_candidates(
+        &self,
+        context: &str,
+        candidates: &[String],
+        length_bonus: f64,
+        bonus_cap_chars: usize,
+    ) -> Result<Vec<f64>, String> {
+        let Some(scorer) = self.scorer.as_ref() else {
+            return Err("未安装 Nova 打分器".to_string());
+        };
+        let mut scores = vec![f64::NEG_INFINITY; candidates.len()];
+        let mut seqs: Vec<Vec<i64>> = Vec::with_capacity(candidates.len());
+        for text in candidates {
+            let mut ids = Vec::new();
+            let mut ok = true;
+            for ch in text.chars() {
+                if ch.is_whitespace() {
+                    continue;
+                }
+                let id = self
+                    .char_tokens
+                    .get(&ch)
+                    .and_then(|v| v.first())
+                    .copied()
+                    .or_else(|| {
+                        if ch.is_ascii_alphabetic() {
+                            self.char_tokens
+                                .get(&ch.to_ascii_lowercase())
+                                .and_then(|v| v.first())
+                                .copied()
+                        } else {
+                            None
+                        }
+                    });
+                match id {
+                    Some(id) => ids.push(id),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && !ids.is_empty() {
+                seqs.push(ids);
+            } else {
+                seqs.push(Vec::new());
+            }
+        }
+
+        struct TrieNode {
+            children: Vec<(i64, usize)>,
+            ends: Vec<usize>,
+        }
+        let mut trie = vec![TrieNode { children: Vec::new(), ends: Vec::new() }];
+        for (ci, ids) in seqs.iter().enumerate() {
+            if ids.is_empty() {
+                continue;
+            }
+            let mut cur = 0usize;
+            for &tok in ids {
+                let nxt = match trie[cur].children.iter().find(|(t, _)| *t == tok) {
+                    Some(&(_, n)) => n,
+                    None => {
+                        let n = trie.len();
+                        trie.push(TrieNode { children: Vec::new(), ends: Vec::new() });
+                        trie[cur].children.push((tok, n));
+                        n
+                    }
+                };
+                cur = nxt;
+            }
+            trie[cur].ends.push(ci);
+        }
+
+        let base = self.gpt2_prefix_tokens(context);
+        let mut session = self
+            .begin_scorer_with_retry(scorer, &base, &|| false)
+            .map_err(|e| e.to_string())?;
+        let root_handle = session.root();
+        // (trie node, session node handle, accumulated logprob)
+        let mut frontier: Vec<(usize, usize, f64)> = vec![(0, root_handle, 0.0)];
+        let mut created: Vec<usize> = Vec::new();
+        loop {
+            let mut items: Vec<(usize, i64)> = Vec::new();
+            let mut pending: Vec<(usize, f64)> = Vec::new();
+            for &(trie_idx, handle, acc) in &frontier {
+                let children = &trie[trie_idx].children;
+                if children.is_empty() {
+                    continue;
+                }
+                let targets: Vec<i64> = children.iter().map(|(t, _)| *t).collect();
+                let lps = session
+                    .logprob(handle, &targets)
+                    .map_err(|e| format!("Nova 重排 logprob 失败: {e}"))?;
+                for ((tok, child_trie), lp) in children.iter().zip(lps.into_iter()) {
+                    items.push((handle, *tok));
+                    pending.push((*child_trie, if lp.is_finite() { acc + lp } else { f64::NEG_INFINITY }));
+                }
+            }
+            if items.is_empty() {
+                break;
+            }
+            let handles = session
+                .append(&items)
+                .map_err(|e| format!("Nova 重排 append 失败: {e}"))?;
+            if handles.len() != pending.len() {
+                return Err("Nova 重排 append 返回的节点数不一致".to_string());
+            }
+            let mut next: Vec<(usize, usize, f64)> = Vec::new();
+            for ((child_trie, acc), handle) in pending.into_iter().zip(handles.into_iter()) {
+                created.push(handle);
+                for &ci in &trie[child_trie].ends {
+                    // 原始累计对数概率天然偏向短前缀（少算后续负项）；用每字长度奖励
+                    // 调平长度，具体权重由调用方按集调参。
+                    let n = seqs[ci].len().max(1) as f64;
+                    // 长度奖励最多只奖到「输入音节数」这么多字：短输入重排池里混有简拼
+                    // 拉长的词（zheduan→这段时间、nine→nineteenth），不封顶会把它们顶到首位。
+                    let n_bonus = if bonus_cap_chars > 0 {
+                        n.min(bonus_cap_chars as f64)
+                    } else {
+                        n
+                    };
+                    scores[ci] = if acc.is_finite() {
+                        acc + length_bonus * n_bonus
+                    } else {
+                        f64::NEG_INFINITY
+                    };
+                }
+                if !trie[child_trie].children.is_empty() {
+                    next.push((child_trie, handle, acc));
+                }
+            }
+            frontier = next;
+            if frontier.is_empty() {
+                break;
+            }
+        }
+        for node in created.into_iter().rev() {
+            session.release(node);
+        }
+        Ok(scores)
+    }
+
     /// 把整句文本逐字换成 GPT-2 单字 token；有词表里没有的字时返回 `None`。
     fn gpt2_text_tokens(&self, text: &str) -> Option<Vec<i64>> {
         let mut ids = Vec::with_capacity(text.chars().count());
@@ -2399,11 +2546,28 @@ struct NovaJob {
     literal_mask: Vec<bool>,
 }
 
+/// 短输入快速重排任务：只对规则候选逐字打分，不做整句 beam 生成。
+struct NovaRerankJob {
+    gen_id: u64,
+    cache_key: String,
+    context: String,
+    candidates: Vec<String>,
+    length_bonus: f64,
+    bonus_cap_chars: usize,
+}
+
 enum NovaMessage {
     Job(NovaJob),
+    Rerank(NovaRerankJob),
     Cancel,
     /// 等 worker 手上的生成结束后再重置前缀树；调用方会等回执，避免节点句柄失效。
     Reset(mpsc::Sender<()>),
+}
+
+/// worker 一次要处理的任务（beam 或快速重排）。
+enum NovaWork {
+    Beam(NovaJob),
+    Rerank(NovaRerankJob),
 }
 
 struct NovaInner {
@@ -2413,6 +2577,8 @@ struct NovaInner {
     generation: AtomicU64,
     pending: Mutex<Option<u64>>,
     cache: Mutex<HashMap<String, Vec<NovaCandidate>>>,
+    /// 短输入快速重排的分数缓存：key 与 beam 缓存分开，值按候选顺序对应。
+    rerank_cache: Mutex<HashMap<String, Vec<f64>>>,
     /// 最近一次写入结果缓存的 key（context + 音节序列）。评测逐键模式用它确定性地
     /// 判断「末键结果是否已就绪」，避免被中间帧的 notify/pending 间歇误判。
     last_written_key: Mutex<Option<String>>,
@@ -2429,6 +2595,9 @@ fn reset_prefix_tree(inner: &NovaInner) {
     }
     inner.generator.clear_beam_reuse();
     if let Ok(mut cache) = inner.cache.lock() {
+        cache.clear();
+    }
+    if let Ok(mut cache) = inner.rerank_cache.lock() {
         cache.clear();
     }
     if let Ok(mut pending) = inner.pending.lock() {
@@ -2449,6 +2618,7 @@ impl NovaScheduler {
             generation: AtomicU64::new(0),
             pending: Mutex::new(None),
             cache: Mutex::new(HashMap::new()),
+            rerank_cache: Mutex::new(HashMap::new()),
             last_written_key: Mutex::new(None),
             notify: Mutex::new(None),
         });
@@ -2465,8 +2635,9 @@ impl NovaScheduler {
         let streaming = nova_streaming();
         std::thread::spawn(move || {
             'outer: while let Ok(message) = rx.recv() {
-                let mut job = match message {
-                    NovaMessage::Job(job) => job,
+                let mut work = match message {
+                    NovaMessage::Job(job) => NovaWork::Beam(job),
+                    NovaMessage::Rerank(job) => NovaWork::Rerank(job),
                     NovaMessage::Cancel => {
                         if let Ok(mut pending) = worker_inner.pending.lock() {
                             pending.take();
@@ -2489,7 +2660,10 @@ impl NovaScheduler {
                         let remaining = quiet_until.saturating_duration_since(Instant::now());
                         match rx.recv_timeout(remaining) {
                             Ok(NovaMessage::Job(next)) => {
-                                job = next;
+                                work = NovaWork::Beam(next);
+                            }
+                            Ok(NovaMessage::Rerank(next)) => {
+                                work = NovaWork::Rerank(next);
                             }
                             Ok(NovaMessage::Cancel) => {
                                 if let Ok(mut pending) = worker_inner.pending.lock() {
@@ -2510,10 +2684,11 @@ impl NovaScheduler {
                 // 逐帧跑完只会让末键结果排队延后（长句体感「打完 1~2 秒后才刷新替换」）。
                 // 队列空闲时仍逐键计算，保留前缀树逐帧预热；worker 落后时才合并。
                 // Reset 必须按队列顺序立即执行，不能被合并掉。
-                let mut newest_job = Some(job);
+                let mut newest_work = Some(work);
                 loop {
                     match rx.try_recv() {
-                        Ok(NovaMessage::Job(next)) => newest_job = Some(next),
+                        Ok(NovaMessage::Job(next)) => newest_work = Some(NovaWork::Beam(next)),
+                        Ok(NovaMessage::Rerank(next)) => newest_work = Some(NovaWork::Rerank(next)),
                         Ok(NovaMessage::Cancel) => {
                             if let Ok(mut pending) = worker_inner.pending.lock() {
                                 pending.take();
@@ -2522,53 +2697,84 @@ impl NovaScheduler {
                         Ok(NovaMessage::Reset(reply)) => {
                             reset_prefix_tree(&worker_inner);
                             let _ = reply.send(());
-                            newest_job = None;
+                            newest_work = None;
                         }
                         Err(mpsc::TryRecvError::Empty) => break,
                         Err(mpsc::TryRecvError::Disconnected) => return,
                     }
                 }
-                let job = match newest_job {
-                    Some(job) => job,
+                let work = match newest_work {
+                    Some(work) => work,
                     None => continue,
                 };
-                if worker_inner.generation.load(Ordering::SeqCst) != job.gen_id {
-                    continue;
-                }
-                let cancelled = || {
-                    !worker_inner.persistent
-                        && worker_inner.generation.load(Ordering::SeqCst) != job.gen_id
+                let (gen_id, cache_key, notify) = match work {
+                    NovaWork::Beam(job) => {
+                        if worker_inner.generation.load(Ordering::SeqCst) != job.gen_id {
+                            continue;
+                        }
+                        let cancelled = || {
+                            !worker_inner.persistent
+                                && worker_inner.generation.load(Ordering::SeqCst) != job.gen_id
+                        };
+                        let result = worker_inner.generator.generate_mixed_with_cancel(
+                            &job.context,
+                            &job.syllables,
+                            &job.literal_mask,
+                            &cancelled,
+                        );
+                        if worker_inner.generation.load(Ordering::SeqCst) != job.gen_id {
+                            continue;
+                        }
+                        if let Ok(mut cache) = worker_inner.cache.lock() {
+                            if cache.len() > 128 {
+                                cache.clear();
+                            }
+                            cache.insert(job.cache_key.clone(), result);
+                        }
+                        (job.gen_id, job.cache_key, true)
+                    }
+                    NovaWork::Rerank(job) => {
+                        if worker_inner.generation.load(Ordering::SeqCst) != job.gen_id {
+                            continue;
+                        }
+                        let scores = worker_inner
+                            .generator
+                            .rerank_candidates(&job.context, &job.candidates, job.length_bonus, job.bonus_cap_chars)
+                            .unwrap_or_else(|err| {
+                                if worker_inner.generation.load(Ordering::SeqCst) == job.gen_id {
+                                    eprintln!("[nova] rerank failed: {err}");
+                                }
+                                Vec::new()
+                            });
+                        if worker_inner.generation.load(Ordering::SeqCst) != job.gen_id {
+                            continue;
+                        }
+                        if let Ok(mut cache) = worker_inner.rerank_cache.lock() {
+                            if cache.len() > 256 {
+                                cache.clear();
+                            }
+                            cache.insert(job.cache_key.clone(), scores);
+                        }
+                        (job.gen_id, job.cache_key, true)
+                    }
                 };
-                let result = worker_inner.generator.generate_mixed_with_cancel(
-                    &job.context,
-                    &job.syllables,
-                    &job.literal_mask,
-                    &cancelled,
-                );
-                if worker_inner.generation.load(Ordering::SeqCst) != job.gen_id {
-                    continue;
-                }
-                if let Ok(mut cache) = worker_inner.cache.lock() {
-                    if cache.len() > 128 {
-                        cache.clear();
+                if notify {
+                    if let Ok(mut last) = worker_inner.last_written_key.lock() {
+                        *last = Some(cache_key);
                     }
-                    cache.insert(job.cache_key.clone(), result);
-                }
-                if let Ok(mut last) = worker_inner.last_written_key.lock() {
-                    *last = Some(job.cache_key.clone());
-                }
-                if let Ok(mut pending) = worker_inner.pending.lock() {
-                    if pending.as_ref() == Some(&job.gen_id) {
-                        pending.take();
+                    if let Ok(mut pending) = worker_inner.pending.lock() {
+                        if pending.as_ref() == Some(&gen_id) {
+                            pending.take();
+                        }
                     }
-                }
-                let callback = worker_inner
-                    .notify
-                    .lock()
-                    .ok()
-                    .and_then(|guard| guard.clone());
-                if let Some(callback) = callback {
-                    callback();
+                    let callback = worker_inner
+                        .notify
+                        .lock()
+                        .ok()
+                        .and_then(|guard| guard.clone());
+                    if let Some(callback) = callback {
+                        callback();
+                    }
                 }
             }
         });
@@ -2607,8 +2813,12 @@ impl NovaScheduler {
 
     pub fn cancel_pending(&self) {
         self.inner.generation.fetch_add(1, Ordering::SeqCst);
-        if let Some(scorer) = self.inner.generator.scorer() {
-            scorer.cancel();
+        // 只有非持久后端才打断在途推理；tree_lm 的持久任务要继续跑完才能把
+        // 已算出的前缀写进跨击键缓存，提前 set_cancel 会让它报「打分请求已取消」。
+        if !self.inner.persistent {
+            if let Some(scorer) = self.inner.generator.scorer() {
+                scorer.cancel();
+            }
         }
         if let Ok(mut pending) = self.inner.pending.lock() {
             pending.take();
@@ -2618,10 +2828,15 @@ impl NovaScheduler {
 
     pub fn clear_cache(&self) {
         self.inner.generation.fetch_add(1, Ordering::SeqCst);
-        if let Some(scorer) = self.inner.generator.scorer() {
-            scorer.cancel();
+        if !self.inner.persistent {
+            if let Some(scorer) = self.inner.generator.scorer() {
+                scorer.cancel();
+            }
         }
         if let Ok(mut cache) = self.inner.cache.lock() {
+            cache.clear();
+        }
+        if let Ok(mut cache) = self.inner.rerank_cache.lock() {
             cache.clear();
         }
         if let Ok(mut pending) = self.inner.pending.lock() {
@@ -2700,6 +2915,54 @@ impl NovaScheduler {
             context: context.to_string(),
             syllables: syllables.to_vec(),
             literal_mask: literal_mask.to_vec(),
+        }));
+        None
+    }
+
+    /// 短输入快速重排：命中缓存直接返回各候选分数；否则提交后台打分并返回 `None`，
+    /// 算完后按与其他 Nova 结果相同的方式触发 notify 回调，等待下一次 recompute 取缓存。
+    pub fn request_rerank(
+        &self,
+        context: &str,
+        candidates: &[String],
+        length_bonus: f64,
+        bonus_cap_chars: usize,
+    ) -> Option<Vec<f64>> {
+        let cache_key = format!(
+            "R\t{}\t{}\t{}\t{}",
+            context,
+            length_bonus.to_bits(),
+            bonus_cap_chars,
+            candidates.join("\u{1f}")
+        );
+        if let Some(hit) = self
+            .inner
+            .rerank_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&cache_key).cloned())
+        {
+            if let Ok(mut pending) = self.inner.pending.lock() {
+                pending.take();
+            }
+            return Some(hit);
+        }
+        if !self.inner.persistent {
+            if let Some(scorer) = self.inner.generator.scorer() {
+                scorer.cancel();
+            }
+        }
+        let gen_id = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut pending) = self.inner.pending.lock() {
+            *pending = Some(gen_id);
+        }
+        let _ = self.tx.send(NovaMessage::Rerank(NovaRerankJob {
+            gen_id,
+            cache_key,
+            context: context.to_string(),
+            candidates: candidates.to_vec(),
+            length_bonus,
+            bonus_cap_chars,
         }));
         None
     }

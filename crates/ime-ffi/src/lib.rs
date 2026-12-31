@@ -66,7 +66,10 @@ use std::time::{Duration, Instant, SystemTime};
 /// 8：新增 `ime_engine_reset_nova_tree`（上屏/取消亦会自动清 Nova 前缀树）
 /// 9：`ime_engine_load_nova` 增加 `tree_cap` 参数
 /// 10：新增 `ime_engine_list_user_entries`（全部个人词条：手动添加 + 打字学来的）
-pub const IME_FFI_ABI_VERSION: i32 = 11;
+/// 11：`ime_engine_configure` 新增 `candidate_mode`（traditional / sentence）
+/// 12：新增 `ime_engine_hold_ai`（按住下一个字母键时暂停进程内 AI 打分）
+/// 13：`ime_local_llm_generate` 新增 `fixed_prefix` / `draft`（固定提示词前缀复用、草稿加速）
+pub const IME_FFI_ABI_VERSION: i32 = 13;
 
 pub const IME_KEY_CHAR: i32 = 0;
 pub const IME_KEY_SPACE: i32 = 1;
@@ -189,6 +192,8 @@ struct SettingsIn {
     datetime: Option<bool>,
     /// 词组输入时把首音节高频单字提前插进第一页（默认 false：完全按分数排）
     single_char_first_page: Option<bool>,
+    /// 短输入走 Nova 快速重排（默认 false：仍走整句 beam）
+    nova_rerank_short_inputs: Option<bool>,
     /// 触屏音节改写模式（iOS 默认 true；桌面端可设为 false）
     touch_syllable_editing: Option<bool>,
     /// 上屏后 Tab 续写预测（默认 false）
@@ -1077,6 +1082,10 @@ impl ImeEngine {
             session.single_char_first_page = enabled;
             session.core.decoder_config.single_char_first_page = enabled;
         }
+        if let Some(enabled) = settings.nova_rerank_short_inputs {
+            policy_changed |= session.nova_rerank_short_inputs != enabled;
+            session.nova_rerank_short_inputs = enabled;
+        }
         // 候选栏模式：iOS 按候选样式下发（星语 → sentence），两端因此共用同一份视图模型。
         // 切换时按新模式重算一次候选，池（`nova_focus_alts` / `nova_inline_alts`）与
         // 整句面板的词块备选才会立刻按新口径生成，不必等下一次击键。
@@ -1607,6 +1616,11 @@ impl ImeEngine {
     /// 评测工具和测试用它来等结果；界面不需要它，等回调即可
     pub fn ai_result_pending(&self) -> bool {
         self.session().ai.inprocess_result_pending()
+    }
+
+    /// 手指按到下一个字母键上（`true`）时暂停在途的进程内 AI 打分，`false` 或下一次击键时继续
+    pub fn hold_ai(&self, held: bool) {
+        self.session().ai.hold_llm_work(held);
     }
 
     /// Nova 整句结果是否仍在后台计算（没装 Nova 时恒为 false）。和 [`Self::ai_result_pending`]
@@ -2585,6 +2599,17 @@ pub unsafe extern "C" fn ime_engine_ai_pending(engine: *const ime_engine) -> boo
 }
 
 /// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_hold_ai(engine: *mut ime_engine, held: bool) {
+    // SAFETY: 调用方保证指针有效
+    let Some(engine) = (unsafe { engine.as_ref() }) else {
+        return;
+    };
+    let _ = catch_unwind(AssertUnwindSafe(|| engine.hold_ai(held)));
+}
+
+/// # Safety
 /// `engine` 必须是 NULL 或有效的引擎指针；`settings_json` 必须是 NULL 或以 NUL 结尾的字符串
 #[no_mangle]
 pub unsafe extern "C" fn ime_engine_configure(
@@ -2860,13 +2885,16 @@ pub unsafe extern "C" fn ime_is_local_model_cached(model_path: *const c_char) ->
 }
 
 /// # Safety
-/// `model_path` 与 `prompt` 必须是以 NUL 结尾的 UTF-8 字符串；`lora_path`、`stop_str`、`error_out` 可为 NULL
+/// `model_path` 与 `prompt` 必须是以 NUL 结尾的 UTF-8 字符串；`lora_path`、`fixed_prefix`、`draft`、`stop_str`、
+/// `error_out` 可为 NULL
 #[no_mangle]
 pub unsafe extern "C" fn ime_local_llm_generate(
     model_path: *const c_char,
     lora_path: *const c_char,
     lora_scale: f32,
+    fixed_prefix: *const c_char,
     prompt: *const c_char,
+    draft: *const c_char,
     n_ctx: i32,
     max_tokens: i32,
     stop_str: *const c_char,
@@ -2881,15 +2909,15 @@ pub unsafe extern "C" fn ime_local_llm_generate(
             let lora = unsafe { borrow_str(lora_path) }
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from);
-            let stop = unsafe { borrow_str(stop_str) }
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            let owned = |s: Option<&str>| s.filter(|s| !s.is_empty()).map(str::to_string);
             let opts = GenerateOptions {
                 context_size: if n_ctx <= 0 { 768 } else { n_ctx as u32 },
                 max_tokens: if max_tokens <= 0 { 160 } else { max_tokens as u32 },
-                stop,
+                stop: owned(unsafe { borrow_str(stop_str) }),
                 lora_path: lora,
                 lora_scale: if lora_scale > 0.0 { lora_scale } else { 1.0 },
+                fixed_prefix: owned(unsafe { borrow_str(fixed_prefix) }),
+                draft: owned(unsafe { borrow_str(draft) }),
             };
             catch_unwind(AssertUnwindSafe(|| {
                 local_llm_generate(Path::new(model), prompt_str, &opts)

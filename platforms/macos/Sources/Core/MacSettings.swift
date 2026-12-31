@@ -182,6 +182,8 @@ struct MacSettings: Codable, Equatable {
         var emojiCandidates: Bool = true
         /// 「时间 / 日期 / 星期 / 今天…」后面跟当前的日期时间（打 shijian，「时间」后面是 09:05）
         var datetimeCandidates: Bool = true
+        /// 短输入走 Nova 快速重排（默认关闭）
+        var novaRerankShortInputs: Bool = false
         var contextMemory: Bool = true
         var perAppEnglishMemory: Bool = true
         var autoEnglishBundleIDs: [String] = InputBehavior.defaultAutoEnglishBundleIDs
@@ -197,6 +199,7 @@ struct MacSettings: Codable, Equatable {
             minusEqualPaging = c.safeValue(.minusEqualPaging) ?? d.minusEqualPaging
             emojiCandidates = c.safeValue(.emojiCandidates) ?? d.emojiCandidates
             datetimeCandidates = c.safeValue(.datetimeCandidates) ?? d.datetimeCandidates
+            novaRerankShortInputs = c.safeValue(.novaRerankShortInputs) ?? d.novaRerankShortInputs
             contextMemory = c.safeValue(.contextMemory) ?? d.contextMemory
             perAppEnglishMemory = c.safeValue(.perAppEnglishMemory) ?? d.perAppEnglishMemory
             autoEnglishBundleIDs = c.safeValue(.autoEnglishBundleIDs) ?? d.autoEnglishBundleIDs

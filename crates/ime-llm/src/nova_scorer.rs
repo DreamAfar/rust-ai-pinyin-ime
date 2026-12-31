@@ -197,6 +197,7 @@ impl NovaScorer for NovaLlmScorer {
                     token: t as i32,
                     pos: i as i32,
                     seq: 0,
+                    n_seq: 1,
                     want_logits: i + 1 == n,
                 })
                 .collect();
@@ -269,6 +270,7 @@ impl NovaScoreSession for Session {
                 token: token as i32,
                 pos: parent_node.next_pos,
                 seq,
+                n_seq: 1,
                 want_logits: true,
             });
             new_nodes.push(Node {
@@ -361,7 +363,7 @@ mod tests {
     /// 只验证 KV 复用、行号映射与释放逻辑；数值正确性由 `FakeBackend` 的参考实现保证。
     #[test]
     fn prefix_tree_append_logprob_release() {
-        let limits = BackendLimits { n_ctx: 256, n_batch: 16, n_seq_max: 8, n_outputs_max: 8 };
+        let limits = BackendLimits { n_ctx: 256, n_batch: 16, n_seq_max: 8, n_seq_ids: 8, n_outputs_max: 8 };
         let backend = FakeBackend::new(limits);
         let scorer = NovaLlmScorer::with_backend(Box::new(backend));
         let mut session = scorer.begin(&[101, 4906]).expect("begin");

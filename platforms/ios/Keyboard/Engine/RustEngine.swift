@@ -322,7 +322,7 @@ final class RustEngine: IMEEngine {
         let json = """
         {"fuzzy":{"z_zh":\(f.zZh),"c_ch":\(f.cCh),"s_sh":\(f.sSh),"n_l":\(f.nL),"f_h":\(f.fH),\
         "in_ing":\(f.inIng),"en_eng":\(f.enEng),"an_ang":\(f.anAng),"typo_correction":\(f.typoCorrection)},\
-        "emoji":\(settings.emojiCandidates),"datetime":\(settings.datetimeCandidates),"single_char_first_page":\(settings.singleCharFirstPage),"t9_mode":\(t9Mode),"shuangpin":"\(shuangpin)",\
+        "emoji":\(settings.emojiCandidates),"datetime":\(settings.datetimeCandidates),"single_char_first_page":\(settings.singleCharFirstPage),"nova_rerank_short_inputs":\(settings.novaRerankShortInputs),"t9_mode":\(t9Mode),"shuangpin":"\(shuangpin)",\
         "candidate_mode":"\(candidateMode)"}
         """
         let status = ime_engine_configure(handle, json)
@@ -415,6 +415,10 @@ final class RustEngine: IMEEngine {
     /// 界面用不着它（等 onAsyncUpdate 即可）；评测和测试用它判断什么时候读结果
     var aiPending: Bool { ime_engine_ai_pending(handle) }
 
+    func holdAI(_ held: Bool) {
+        ime_engine_hold_ai(handle, held)
+    }
+
     /// 把一段设置 JSON 直接交给引擎（格式见 ime_ffi.h 的 ime_engine_configure）。
     /// apply(_:) 覆盖不到的开关用它，例如评测时切换个人记忆的处理策略。引擎不接受时返回 false
     @discardableResult
@@ -460,38 +464,48 @@ final class RustEngine: IMEEngine {
         modelURL: URL,
         loraURL: URL? = nil,
         loraScale: Float = 1.0,
+        fixedPrefix: String = "",
         prompt: String,
+        draft: String = "",
         contextSize: Int32 = 768,
         maxTokens: Int32 = 160,
         stop: String? = "<|im_end|>"
     ) -> String? {
-        guard ime_llm_supported(), !prompt.isEmpty else { return nil }
+        guard ime_llm_supported(), !prompt.isEmpty || !fixedPrefix.isEmpty else { return nil }
         var errorMessage: UnsafeMutablePointer<CChar>?
+        let fixedText = fixedPrefix
+        let draftText = draft
         let raw: UnsafeMutablePointer<CChar>? = modelURL.path.withCString { modelC in
-            prompt.withCString { promptC in
-                let invoke: (UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? = { loraC, stopC in
-                    ime_local_llm_generate(
-                        modelC,
-                        loraC,
-                        loraScale,
-                        promptC,
-                        contextSize,
-                        maxTokens,
-                        stopC,
-                        &errorMessage
-                    )
-                }
-                if let loraPath = loraURL?.path, !loraPath.isEmpty {
-                    return loraPath.withCString { loraC in
-                        if let stop, !stop.isEmpty {
-                            return stop.withCString { stopC in invoke(loraC, stopC) }
+            fixedText.withCString { fixedC in
+                prompt.withCString { promptC in
+                    draftText.withCString { draftC in
+                        let invoke: (UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? = { loraC, stopC in
+                            ime_local_llm_generate(
+                                modelC,
+                                loraC,
+                                loraScale,
+                                fixedC,
+                                promptC,
+                                draftC,
+                                contextSize,
+                                maxTokens,
+                                stopC,
+                                &errorMessage
+                            )
                         }
-                        return invoke(loraC, nil)
+                        if let loraPath = loraURL?.path, !loraPath.isEmpty {
+                            return loraPath.withCString { loraC in
+                                if let stop, !stop.isEmpty {
+                                    return stop.withCString { stopC in invoke(loraC, stopC) }
+                                }
+                                return invoke(loraC, nil)
+                            }
+                        } else if let stop, !stop.isEmpty {
+                            return stop.withCString { stopC in invoke(nil, stopC) }
+                        } else {
+                            return invoke(nil, nil)
+                        }
                     }
-                } else if let stop, !stop.isEmpty {
-                    return stop.withCString { stopC in invoke(nil, stopC) }
-                } else {
-                    return invoke(nil, nil)
                 }
             }
         }

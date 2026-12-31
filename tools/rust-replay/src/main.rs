@@ -57,6 +57,15 @@ fn main() {
     let ai_on = args.get(3).map(|s| s.as_str()).unwrap_or("on") != "off";
     let ctx_on = args.get(4).map(|s| s.as_str()).unwrap_or("ctx") != "noctx";
     let limit: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let rerank_top_k: usize = env::var("NOVA_EVAL_RERANK_TOPK")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let rerank_len_bonus: f64 = env::var("NOVA_EVAL_RERANK_LEN_BONUS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+    let rerank_dump = env::var_os("NOVA_EVAL_RERANK_DUMP").is_some();
 
     let cases = load_cases(dataset, mode, limit);
     let mut cfg = ImePersistentConfig::load_or_default();
@@ -71,6 +80,11 @@ fn main() {
     }
     if let Ok(model) = env::var("NOVA_EVAL_MODEL") {
         cfg.ai_config.model = model;
+    }
+    if let Ok(ms) = env::var("NOVA_EVAL_AI_TIMEOUT_MS")
+        .and_then(|s| s.parse::<u64>().map_err(|_| env::VarError::NotPresent))
+    {
+        cfg.ai_config.timeout_ms = ms;
     }
     if ai_on {
         eprintln!(
@@ -102,9 +116,24 @@ fn main() {
     session.context_memory_enabled = false;
     session.emoji_candidates_enabled = false;
     session.ghost_text_enabled = false;
+    // 评测 A/B：NOVA_EVAL_PROTECTED_WORDS 用逗号分隔覆盖专名保护表（空串表示关闭专名表，
+    // 但仍保留用户词库手动词条保护；不设置则使用产品默认 assets/proper_nouns.txt）。
+    if let Ok(raw) = env::var("NOVA_EVAL_PROTECTED_WORDS") {
+        let words: Vec<String> = raw
+            .split(',')
+            .map(|w| w.trim().to_string())
+            .filter(|w| !w.is_empty())
+            .collect();
+        eprintln!("protected_words override: {:?}", words);
+        session.set_protected_words(words);
+    }
 
-    let nova_enabled = env::var_os("NOVA_EVAL_NOVA").is_some();
-    if nova_enabled {
+    let mut nova_enabled = env::var_os("NOVA_EVAL_NOVA").is_some();
+    let mut rerank_generator: Option<NovaGenerator> = None;
+    if rerank_top_k > 0 {
+        session.set_page_size(rerank_top_k.clamp(1, 20));
+    }
+    if nova_enabled || rerank_top_k > 0 {
         cfg.nova_config.enabled = true;
         if let Ok(base) = env::var("NOVA_EVAL_NOVA_API_BASE") {
             cfg.nova_config.api_base = base;
@@ -176,13 +205,25 @@ fn main() {
                 generator.set_scorer(Some(Arc::new(scorer) as Arc<dyn ime_ai::NovaScorer>));
             }
         }
-        session.set_nova_generator(Some(generator));
-        eprintln!(
-            "Nova: {} / {} / beam={} / timeout={}ms / prefix={:?} / model_path={:?} / charmap={:?}",
-            cfg.nova_config.api_base, cfg.nova_config.model, cfg.nova_config.beam_width,
-            cfg.nova_config.timeout_ms, cfg.nova_config.prompt_prefix,
-            cfg.nova_config.model_path, cfg.nova_config.charmap_path
-        );
+        if rerank_top_k > 0 {
+            eprintln!("RERANK: rule top-{} -> Nova prefix-tree scoring (no beam generation)", rerank_top_k);
+            rerank_generator = Some(generator);
+            nova_enabled = false;
+        } else {
+            session.set_nova_generator(Some(generator));
+            eprintln!(
+                "Nova: {} / {} / beam={} / timeout={}ms / prefix={:?} / model_path={:?} / charmap={:?}",
+                cfg.nova_config.api_base, cfg.nova_config.model, cfg.nova_config.beam_width,
+                cfg.nova_config.timeout_ms, cfg.nova_config.prompt_prefix,
+                cfg.nova_config.model_path, cfg.nova_config.charmap_path
+            );
+        }
+    }
+
+    // 会话层混合路由试验：短输入走 Nova 快速重排（异步 worker + notify），长输入仍走整句 beam。
+    // 用 `NOVA_EVAL_RERANK_HYBRID=1` 开启；独立探针 `NOVA_EVAL_RERANK_TOPK` 仍走上面的同步打分路径。
+    if rerank_top_k == 0 && env::var_os("NOVA_EVAL_RERANK_HYBRID").is_some() {
+        session.nova_rerank_short_inputs = true;
     }
 
     // PC/TSF 的真实路径：HTTP 结果写入缓存后会触发异步通知，候选窗收到通知再 refresh。
@@ -220,6 +261,7 @@ fn main() {
     // 再额外重复刷新两次看首位会不会继续动（同一会话反复刷新的稳定性）。
     let report_jitter = env::var("NOVA_EVAL_JITTER").map(|v| v == "1").unwrap_or(false);
     let mut jitter_n = 0usize;
+    let mut case_latency_ms: Option<f64> = None;
     let mut jitter_jumps = 0usize;
     let mut jitter_fix = 0usize; // 跳变把错的改对
     let mut jitter_break = 0usize; // 跳变把对的改错
@@ -227,6 +269,7 @@ fn main() {
     let mut repeat_flap_cases = 0usize;
     let mut repeat_flaps = 0usize;
     let mut out = BufWriter::new(File::create(output).expect("create output"));
+    let emit_latency = env::var("NOVA_EVAL_LATENCY_COL").map(|v| v == "1").unwrap_or(false);
     let mut timeouts = 0usize;
     let mut notified = 0usize;
     // 逐键体感核心指标：末键按下 → 候选就绪的增量延迟（用户真正感知的等待）。
@@ -245,10 +288,15 @@ fn main() {
         // 逐键体感模式：每键都挂 scorer，让 nova.request 投递后台任务写前缀缓存。
         // 中间键只 sleep 击键间隔，不等待/不采纳结果（generation 会让旧结果失效）。
         let mut last_key_pressed: Option<Instant> = None;
+        let mut last_key_done_latency: Option<f64> = None;
+        let mut ai_last_key_pressed: Option<Instant> = None;
         let mut pre_last_key: Option<String> = None;
         for (i, ch) in chars.iter().enumerate() {
             let last = i + 1 == chars.len();
             session.ai.cloud_client.config.enabled = ai_on && last;
+            if ai_on && last {
+                ai_last_key_pressed = Some(Instant::now());
+            }
             if per_key {
                 // 全程持有 scheduler；每键 process_key 都会投递一个新的 Nova job。
                 if nova_scheduler.is_some() && session.nova.is_none() {
@@ -260,6 +308,20 @@ fn main() {
                     last_key_pressed = Some(Instant::now()); // 末键按下打点
                 }
                 session.process_key(VirtualKey::Char(*ch));
+                if last {
+                    // 末键命中缓存时 request 同步返回、不置 pending，因此没有 worker 写缓存
+                    // 事件；此时直接从按键时刻计时，不能掉进后面 quiet 等待的回退里。
+                    let pending = session
+                        .nova
+                        .as_ref()
+                        .map(|n| n.result_pending())
+                        .unwrap_or(false);
+                    if !pending {
+                        if let Some(t0) = last_key_pressed {
+                            last_key_done_latency = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                        }
+                    }
+                }
                 if !last {
                     // 模拟击键间隔：让 worker 有时间把这个前缀写进缓存。
                     // 不等待结果、不 refresh——旧 job 的结果会被 generation 丢弃。
@@ -272,11 +334,49 @@ fn main() {
                 } else {
                     None
                 };
-                if last && nova_enabled {
+                if last {
                     last_key_pressed = Some(Instant::now());
                 }
                 session.process_key(VirtualKey::Char(*ch));
             }
+        }
+        // 快速重排探针：规则解码 top-K 候选 + Nova 前缀树逐字打分（不做 beam 生成）。
+        let mut rerank_picked: Option<String> = None;
+        if let Some(gen) = rerank_generator.as_ref() {
+            let rule_vm = session.build_view_model();
+            let texts: Vec<String> = rule_vm
+                .visible_candidates
+                .iter()
+                .map(|c| c.text.clone())
+                .filter(|t| !t.trim().is_empty())
+                .take(rerank_top_k)
+                .collect();
+            let t0 = Instant::now();
+            let scores = gen
+                .rerank_candidates(if ctx_on { &case.context } else { "" }, &texts, rerank_len_bonus, 0)
+                .unwrap_or_else(|e| {
+                    eprintln!("[rerank] {}: {e}", case.id);
+                    Vec::new()
+                });
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if rerank_dump {
+                eprintln!("RERANK_CANDS\t{}\t{}", case.id, texts.join("\u{1f}"));
+            }
+            let mut best_idx: Option<usize> = None;
+            let mut best_score = f64::NEG_INFINITY;
+            for (i, s) in scores.iter().enumerate() {
+                if s.is_finite() && *s > best_score {
+                    best_score = *s;
+                    best_idx = Some(i);
+                }
+            }
+            let picked = best_idx
+                .and_then(|i| texts.get(i))
+                .cloned()
+                .or_else(|| texts.first().cloned())
+                .unwrap_or_default();
+            rerank_picked = Some(strip_ws(&picked));
+            let _ = elapsed_ms;
         }
         // 末键按下后的第一帧：模型结果还没回来，用户先看到的是规则首位。
         let pre_top: Option<String> = if report_jitter {
@@ -306,20 +406,26 @@ fn main() {
             let mut last_activity = Instant::now();
             loop {
                 if per_key {
-                    // 逐键模式：worker 可能因 generation 跳过末键 notify，但末键结果一定
-                    // 在「最后成功写入的缓存」里。等队列安静 quiet_ms（无新 notify、无 key
-                    // 变化、pending 稳定），即认为在途 job 全部处理完，候选可取。
+                    if last_key_done_latency.is_some() {
+                        done = true;
+                        break;
+                    }
+                    // 逐键模式：用 last_written_key 变化判定「末键自己的结果已写入缓存」。
+                    // 中间帧的 notify 可能晚到/堆积，不能拿第一条 notify 当末键就绪时间。
                     let cur = session.nova.as_ref().and_then(|n| n.last_written_key());
                     if cur.as_ref() != pre_last_key.as_ref() {
-                        last_activity = Instant::now();
-                        pre_last_key = cur;
-                    }
-                    if nova_notify_rx.try_recv().is_ok() {
-                        if notify_ready_latency.is_none() {
+                        if last_key_done_latency.is_none() {
                             if let Some(t0) = last_key_pressed {
-                                notify_ready_latency = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                                last_key_done_latency =
+                                    Some(t0.elapsed().as_secs_f64() * 1000.0);
                             }
                         }
+                        last_activity = Instant::now();
+                        pre_last_key = cur;
+                        done = true;
+                        break;
+                    }
+                    if nova_notify_rx.try_recv().is_ok() {
                         last_activity = Instant::now();
                     }
                     if last_activity.elapsed().as_millis() >= quiet_ms as u128 {
@@ -349,10 +455,19 @@ fn main() {
             }
         }
         if ai_on {
-            match notify_rx.recv_timeout(Duration::from_secs(3)) {
+            let ai_wait_ms: u64 = env::var("NOVA_EVAL_AI_WAIT_MS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(3000);
+            match notify_rx.recv_timeout(Duration::from_millis(ai_wait_ms)) {
                 Ok(()) => {
                     waited = true;
                     notified += 1;
+                    if let Some(t0) = ai_last_key_pressed {
+                        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        last_key_latencies.push(ms);
+                        case_latency_ms = Some(ms);
+                    }
                 }
                 Err(_) => timeouts += 1,
             }
@@ -362,19 +477,26 @@ fn main() {
         } else {
             session.build_view_model()
         };
-        // 末键延迟：优先用「结果写入缓存 → UI 唤醒」的 notify 时间（产品真实体感），
-        // 没有 notify（被 generation 跳过）时回退到候选就绪时间。必须在下面的重复刷新之前量，
+        // 末键延迟：逐键模式取「末键按下 → 末键自己的结果写入缓存」；冷启动模式优先用
+        // notify 唤醒时间，没有 notify 时回退到候选就绪时间。必须在下面的重复刷新之前量，
         // 否则会把抖动统计的额外重排算进延迟。
-        if let Some(ms) = notify_ready_latency {
+        if let Some(ms) = last_key_done_latency {
             last_key_latencies.push(ms);
+            case_latency_ms = Some(ms);
+        } else if let Some(ms) = notify_ready_latency {
+            last_key_latencies.push(ms);
+            case_latency_ms = Some(ms);
         } else if let Some(t0) = last_key_pressed {
-            last_key_latencies.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            last_key_latencies.push(ms);
+            case_latency_ms = Some(ms);
         }
-        let top = vm
-            .visible_candidates
-            .first()
-            .map(|c| strip_ws(&c.text))
-            .unwrap_or_default();
+        let top = rerank_picked.unwrap_or_else(|| {
+            vm.visible_candidates
+                .first()
+                .map(|c| strip_ws(&c.text))
+                .unwrap_or_default()
+        });
         if report_jitter {
             if let Some(pre) = pre_top.as_deref() {
                 jitter_n += 1;
@@ -424,6 +546,11 @@ fn main() {
         } else {
             writeln!(out, "{}\t{}", case.id, top).expect("write result");
         }
+        if emit_latency {
+            writeln!(out, "#lat\t{}\t{}", case.id, case_latency_ms.unwrap_or(-1.0).round() as i64)
+                .expect("write latency");
+        }
+        case_latency_ms = None;
         nova_scheduler = session.nova.take();
         // 与产品端 finish() 的 reset_tree_async 对齐：tree_lm 前缀节点跨句累积会让
         // flush 越来越慢、长句打分超时。评测换句时同步清树（注释明确支持"评测换句"），

@@ -690,6 +690,17 @@ struct KeyboardTouchTracker {
         return Set(tracked.values.filter { !$0.consumed || specs[$0.keyIndex].action == .backspace || specs[$0.keyIndex].action == .shift || specs[$0.keyIndex].action == .globe }.map(\.keyIndex))
     }
 
+    /// 有手指正按在字母键（或九宫格数字键）上，抬起来就会打出一个字母。上划改打符号时不算
+    var isLetterComing: Bool {
+        tracked.values.contains { state in
+            guard !state.consumed else { return false }
+            switch effectiveAction(for: state) {
+            case .letter, .t9Key: return true
+            default: return false
+            }
+        }
+    }
+
     var swipeUpActivateDistance: CGFloat {
         let keyHeight = frames.first?.frame.height ?? 42
         // 取键高的一半（不小于 20pt）。原来 0.38 太低：快速连打时手指在键帽里往上漂十几点

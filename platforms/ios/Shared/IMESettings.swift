@@ -465,6 +465,8 @@ struct IMESettings: Codable, Equatable {
     var datetimeCandidates = true
     /// 词组输入时把首音节高频单字提前插进第一页（老排版：前 3 个整词 + 2 个单字）。默认关闭，候选完全按分数排序
     var singleCharFirstPage = false
+    /// 短输入走 Nova 快速重排（默认关闭）
+    var novaRerankShortInputs = false
     /// 未打字时在键盘顶栏显示下一词联想条（默认关闭，开启后在直板全键盘/九宫格空闲态也可直接点选续词）
     var portraitIdleNextWordBar = false
     /// 候选栏里显示可互动的小猫（自用趣味功能，默认关闭，不影响输入第一优先级）
@@ -548,6 +550,7 @@ struct IMESettings: Codable, Equatable {
         emojiCandidates = c.value(.emojiCandidates) ?? d.emojiCandidates
         datetimeCandidates = c.value(.datetimeCandidates) ?? d.datetimeCandidates
         singleCharFirstPage = c.value(.singleCharFirstPage) ?? d.singleCharFirstPage
+        novaRerankShortInputs = c.value(.novaRerankShortInputs) ?? d.novaRerankShortInputs
         portraitIdleNextWordBar = c.value(.portraitIdleNextWordBar) ?? d.portraitIdleNextWordBar
         companionEnabled = c.value(.companionEnabled) ?? d.companionEnabled
         companionCoat = c.value(.companionCoat) ?? d.companionCoat

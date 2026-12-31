@@ -21,3 +21,8 @@ EXPORTS
     ime_llm_decode
     ime_llm_logprobs
     ime_llm_phys_footprint
+    ime_llm_n_seq_ids
+    ime_llm_kv_seq_move
+    ime_llm_row_keep
+    ime_llm_row_logprobs
+    ime_llm_generate

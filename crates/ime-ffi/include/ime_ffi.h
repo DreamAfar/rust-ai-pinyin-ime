@@ -40,7 +40,9 @@ extern "C" {
 // 10：新增 ime_engine_list_user_entries（全部个人词条：手动添加 + 打字学来的，键盘词条管理用）
 // 11：ime_engine_configure 新增 "candidate_mode"（traditional / sentence）：iOS 按候选样式下发，
 //     两端因此共用同一份视图模型，sentence 才有 nova_focus_alts / nova_inline_alts
-#define IME_FFI_ABI_VERSION 11
+// 12：新增 ime_engine_hold_ai（按住下一个字母键时暂停进程内 AI 打分，省电且避免算作废的候选）
+// 13：ime_local_llm_generate 新增 fixed_prefix（固定提示词前缀复用）与 draft（预计大段照抄的草稿加速）
+#define IME_FFI_ABI_VERSION 13
 
 typedef struct ime_engine ime_engine;
 
@@ -181,6 +183,10 @@ bool ime_engine_is_english(const ime_engine *engine);
 // 界面用不着它（等 ai_notify 回调即可）；评测和测试用它判断什么时候读结果
 bool ime_engine_ai_pending(const ime_engine *engine);
 
+// 按住下一个字母键（held=true）时暂停在途的进程内 AI 打分；没打出字母传 false 继续，
+// 下一次按键处理时也会自动继续。只影响进程内打分器，不阻塞。engine 为 NULL 时什么也不做。
+void ime_engine_hold_ai(ime_engine *engine, bool held);
+
 // 应用设置。JSON 里的字段都可省略：
 //   {"fuzzy":{"z_zh":true,"c_ch":true,"s_sh":true,"n_l":false,"f_h":false,
 //             "in_ing":true,"en_eng":true,"an_ang":true,"typo_correction":true},
@@ -313,6 +319,10 @@ void ime_trim_local_model_context(void);
 bool ime_is_local_model_cached(const char *model_path);
 
 // 用本地 GGUF 模型执行单序列贪心文本生成（可选临时挂载 LoRA GGUF 适配器），供语音整理等端侧任务使用。
+// - 完整提示词是 fixed_prefix 接 prompt；fixed_prefix 是每次都一样的开头（系统提示词，应在控制符或换行处断开），可为 NULL：
+//   · 给了它：模型、生成上下文、LoRA 和这段算好的开头都留到下次调用接着用；此时 prompt 可以是空串，表示只做准备，返回空串；
+//   · 不给：结束后立即释放生成上下文与 LoRA 并归还空闲堆页。
+// - draft 是预计输出会大段照抄的文字（语音整理时就是还没整理的原话），可为 NULL；给了它，模型会拿它当草稿加速生成，输出仍由模型决定。
 // - 若进程共享缓存 SHARED_LLM 已驻留同一份 model_path，直接复用已 mmap 的模型权重不重复加载；
 //   生成期间先释放原打分上下文以压低峰值内存，结束后立即释放生成上下文与 LoRA 并归还空闲堆页。
 // - 若未命中 SHARED_LLM，则以最小单序列参数临时加载模型并在本次生成结束后立即释放。
@@ -324,7 +334,9 @@ char *ime_local_llm_generate(
     const char *model_path,
     const char *lora_path,
     float lora_scale,
+    const char *fixed_prefix,
     const char *prompt,
+    const char *draft,
     int32_t n_ctx,
     int32_t max_tokens,
     const char *stop_str,

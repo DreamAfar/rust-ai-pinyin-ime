@@ -106,13 +106,15 @@ final class VoicePolisherChainTests: XCTestCase {
         // 1) 无 LoRA：先过规则清洗 + 4-shot 模板
         final class Capture: @unchecked Sendable {
             var lastPrompt = ""
+            var lastDraft = ""
             var lastLora: URL?
         }
         let cap1 = Capture()
         let basePolisher = LocalLLMVoicePolisher(
             resolveModel: { LocalLLMVoicePolisher.ResolvedModel(modelURL: modelURL, loraURL: nil) },
-            generateText: { model, prompt, _ in
-                cap1.lastPrompt = prompt
+            generateText: { model, fixedPrompt, prompt, draft, _ in
+                cap1.lastPrompt = fixedPrompt + prompt
+                cap1.lastDraft = draft
                 cap1.lastLora = model.loraURL
                 return "我后天下午三点到。"
             }
@@ -122,13 +124,14 @@ final class VoicePolisherChainTests: XCTestCase {
         XCTAssertNil(cap1.lastLora)
         XCTAssertTrue(cap1.lastPrompt.contains("原文：我后天下午三点到"), "无 LoRA 时应先经过规则清洗再送给 0.5B 底座")
         XCTAssertTrue(cap1.lastPrompt.contains("周三上午十点开会。"), "无 LoRA 时应附带 4-shot 护栏示例")
+        XCTAssertEqual(cap1.lastDraft, "我后天下午三点到", "草稿应是经过规则预清洗后的输入")
 
         // 2) 有 LoRA：先经 RULE 预清洗，再用精简单轮模板 + LoRA 路径 + 编辑安全护栏
         let cap2 = Capture()
         let loraPolisher = LocalLLMVoicePolisher(
             resolveModel: { LocalLLMVoicePolisher.ResolvedModel(modelURL: modelURL, loraURL: loraURL) },
-            generateText: { model, prompt, _ in
-                cap2.lastPrompt = prompt
+            generateText: { model, fixedPrompt, prompt, _, _ in
+                cap2.lastPrompt = fixedPrompt + prompt
                 cap2.lastLora = model.loraURL
                 return "这个界面的布局有问题。"
             }
@@ -142,7 +145,7 @@ final class VoicePolisherChainTests: XCTestCase {
         // 2b) 有 LoRA 但模型跨音篡改专名：编辑安全护栏应拒收返回 nil，交由回退链落回 RULE
         let badLoraPolisher = LocalLLMVoicePolisher(
             resolveModel: { LocalLLMVoicePolisher.ResolvedModel(modelURL: modelURL, loraURL: loraURL) },
-            generateText: { _, _, _ in "我下周去成都出差。" }
+            generateText: { _, _, _, _, _ in "我下周去成都出差。" }
         )
         let blockedOut = await badLoraPolisher.polish("我下周去杭州出差")
         XCTAssertNil(blockedOut, "跨音替换地名必须被 VoicePolishEditGuard 拒收")
@@ -164,7 +167,7 @@ final class VoicePolisherChainTests: XCTestCase {
             resolveModel: { LocalLLMVoicePolisher.ResolvedModel(modelURL: modelURL) },
             isModelCached: { _ in false },
             availableMemory: { 40 * 1024 * 1024 },
-            generateText: { _, _, _ in
+            generateText: { _, _, _, _, _ in
                 XCTFail("低内存且未缓存时不应调用生成")
                 return nil
             }
@@ -177,7 +180,7 @@ final class VoicePolisherChainTests: XCTestCase {
             resolveModel: { LocalLLMVoicePolisher.ResolvedModel(modelURL: modelURL) },
             isModelCached: { _ in true },
             availableMemory: { 40 * 1024 * 1024 },
-            generateText: { _, _, _ in "明天下午三点开会。" }
+            generateText: { _, _, _, _, _ in "明天下午三点开会。" }
         )
         let resCached = await cachedPolisher.polish("嗯那个明天下午三点开会")
         XCTAssertEqual(resCached, "明天下午三点开会。")
@@ -217,11 +220,13 @@ final class VoicePolisherChainTests: XCTestCase {
             supportsLocalModel: { RustEngine.supportsLocalModel },
             isModelCached: { RustEngine.isLocalModelCached(at: $0) },
             availableMemory: { .max },
-            generateText: { model, prompt, maxTokens in
+            generateText: { model, fixedPrompt, prompt, draft, maxTokens in
                 RustEngine.generateWithLocalModel(
                     modelURL: model.modelURL,
                     loraURL: model.loraURL,
+                    fixedPrefix: fixedPrompt,
                     prompt: prompt,
+                    draft: draft,
                     contextSize: 768,
                     maxTokens: maxTokens,
                     stop: "<|im_end|>"

@@ -55,6 +55,7 @@ dependencies = [
  "ime-ai",
  "ime-core",
  "ime-lexicon",
+ "libc",
  "serde",
  "serde_json",
 ]

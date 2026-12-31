@@ -2488,6 +2488,8 @@ const ID_CHK_PAIRED_SYMBOLS: isize = 1027;
 const ID_CHK_DATETIME: isize = 1028;
 /// 词组输入时把首音节高频单字提前插到第一页（默认关闭：完全按分数排）
 const ID_CHK_SINGLE_CHAR_FIRST_PAGE: isize = 1029;
+/// 短输入走 Nova 快速重排（默认关闭）
+const ID_CHK_NOVA_RERANK_SHORT: isize = 1030;
 /// 输入方案分段按钮：全拼 / 双拼（选双拼后下方方案栏可选）
 const ID_BTN_SCHEME_FULL: isize = 1025;
 const ID_BTN_SCHEME_SP: isize = 1026;
@@ -2655,6 +2657,7 @@ struct SettingsControls {
     chk_paired_symbols: isize,
     chk_datetime: isize,
     chk_single_char_first_page: isize,
+    chk_nova_rerank_short: isize,
     btn_scheme_full: isize,
     btn_scheme_sp: isize,
     /// 双拼方案按钮，顺序同 `ShuangpinScheme::ALL`
@@ -9922,6 +9925,7 @@ fn is_toggle_id(id: isize) -> bool {
             | ID_CHK_PAIRED_SYMBOLS
             | ID_CHK_DATETIME
             | ID_CHK_SINGLE_CHAR_FIRST_PAGE
+            | ID_CHK_NOVA_RERANK_SHORT
             | ID_CHK_SHOW_PREEDIT
             | ID_CHK_NOVA_SHOW_SHARE
             | ID_CHK_SYNC_SETTINGS
@@ -10385,6 +10389,7 @@ unsafe fn populate_settings_controls(ctrls: &SettingsControls, cfg: &ImePersiste
     set_toggle(ctrls.chk_paired_symbols, cfg.paired_symbols);
     set_toggle(ctrls.chk_datetime, cfg.datetime_candidates);
     set_toggle(ctrls.chk_single_char_first_page, cfg.single_char_first_page);
+    set_toggle(ctrls.chk_nova_rerank_short, cfg.nova_rerank_short_inputs);
     apply_scheme_ui(ctrls, cfg.shuangpin);
     // 候选与界面：外观暂存 + 控件回填
     let app = cfg.candidate_appearance.clone();
@@ -10642,6 +10647,7 @@ unsafe fn read_settings_controls_into_cfg(ctrls: &SettingsControls, cfg: &mut Im
     cfg.paired_symbols = get_toggle(ctrls.chk_paired_symbols);
     cfg.datetime_candidates = get_toggle(ctrls.chk_datetime);
     cfg.single_char_first_page = get_toggle(ctrls.chk_single_char_first_page);
+    cfg.nova_rerank_short_inputs = get_toggle(ctrls.chk_nova_rerank_short);
     cfg.shuangpin = get_scheme_from_ctrls(ctrls);
     cfg.candidate_layout = if get_toggle(ctrls.cand.layout_v) {
         CandidateLayout::Vertical
@@ -11068,7 +11074,7 @@ unsafe fn settings_content_height(page: usize, tab: usize) -> i32 {
         }
     }
     let painted = match page as u8 {
-        PAGE_INPUT => 754,
+        PAGE_INPUT => 806,
         PAGE_CAND => {
             if tab == CAND_TAB_NOVA as usize {
                 558
@@ -11648,6 +11654,17 @@ unsafe extern "system" fn wnd_proc_settings(
                 PAGE_INPUT,
             );
 
+            // Nova 快速重排：1 个开关
+            let chk_nova_rerank_short = btn(
+                "短输入启用 Nova 快速重排\n对 2–7 码且规则已解成一个词的短输入，用 Nova 重排规则候选（声母、混打词提升明显）；长句、单音节和跨词组合仍走整句模型。默认关闭",
+                IN_L,
+                746,
+                IN_R - IN_L,
+                44,
+                ID_CHK_NOVA_RERANK_SHORT,
+                PAGE_INPUT,
+            );
+
             // ---- 第 2 页：候选与界面（5 个子页签） ----
             // 子页签条：控件本身永远显示，组内控件按当前页签显隐
             let mut cand = CandCtrls::default();
@@ -12097,6 +12114,7 @@ unsafe extern "system" fn wnd_proc_settings(
                 chk_paired_symbols,
                 chk_datetime,
                 chk_single_char_first_page,
+                chk_nova_rerank_short,
                 chk_typo,
                 btn_scheme_full,
                 btn_scheme_sp,

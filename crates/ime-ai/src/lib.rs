@@ -397,6 +397,13 @@ impl DualModeAiOrchestrator {
         self.inprocess.lookup_or_request(None, &mut |d| Self::dispatch_inprocess(tx, d));
     }
 
+    /// 手指按到下一个字母键上（`true`）：字母要等抬起才打出来，那时在途的打分就作废了，先停下省电。
+    /// 这一下没有打出字母（`false`）就接着算。下一次重排时自动继续，不必另外传 `false`。
+    /// 只影响进程内打分器。
+    pub fn hold_llm_work(&self, held: bool) {
+        self.inprocess.hold(held);
+    }
+
     fn dispatch_inprocess(tx: &mpsc::Sender<AsyncJob>, dispatch: InProcessDispatch) {
         let _ = tx.send(match dispatch {
             InProcessDispatch::Score(job) => AsyncJob::Score(job),
@@ -1726,6 +1733,38 @@ mod tests {
         assert!(
             !seen.lock().unwrap().is_empty(),
             "fuzzy typo input without context should still allow HostChooser disambiguation"
+        );
+    }
+
+    #[test]
+    fn t9_visible_top5_backups_ignore_deep_homophone_sentence_entries() {
+        // 当 [重码整句] 排在 5 位之后时，不应被当作已可见备选整句，必须把高分整句提入前 5 位。
+        let mut cands = Vec::new();
+        let mut top = synthetic_cand("首选整句", 90.0, &["首选", "整句"]);
+        top.consumed_len = 12;
+        top.tag = "[整句]".to_string();
+        cands.push(top);
+        for i in 1..=7 {
+            let mut prefix = synthetic_cand(&format!("前缀{i}"), 85.0 - i as f32, &["前缀"]);
+            prefix.consumed_len = 4;
+            prefix.tag = "[词库]".to_string();
+            cands.push(prefix);
+        }
+        let mut dup1 = synthetic_cand("备选整句甲", 88.5, &["备选", "整句", "甲"]);
+        dup1.consumed_len = 12;
+        dup1.tag = "[重码整句]".to_string();
+        cands.push(dup1);
+        let mut dup2 = synthetic_cand("备选整句乙", 87.5, &["备选", "整句", "乙"]);
+        dup2.consumed_len = 12;
+        dup2.tag = "[重码整句]".to_string();
+        cands.push(dup2);
+        let mut ai = DualModeAiOrchestrator::default();
+        ai.cloud_client.config.enabled = false;
+        let report = ai.rerank("644264664326", "", AppScene::General, cands);
+        let top5: Vec<&str> = report.candidates.iter().take(5).map(|c| c.text.as_str()).collect();
+        assert!(
+            top5.contains(&"备选整句甲"),
+            "第 8 位的 [重码整句] 应被提入可见前 5 位，实际前 5: {top5:?}"
         );
     }
 

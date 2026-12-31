@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// 模型加载选项
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlmOptions {
-    /// 上下文长度（token）。所有并行候选分支共用这些 KV 单元。默认 256。
+    /// 上下文长度（token）。所有候选分支和留给下一次用的 token 共用这些 KV 单元。默认 256，再大也用不上：
+    /// 每个 token 的单元要由一个序列号占住，序列号一共 256 个（见 [`BackendLimits::n_seq_ids`]）。
     /// 比 `max_parallel` 还小时，并行序列数随之降到这个值。llama.cpp 会把实际的上下文长度向上取整
     /// （实测请求 1 ~ 16 时得到的都是 256），生效的值见 [`LlmScorer::limits`]
     pub context_size: u32,
@@ -19,7 +20,7 @@ pub struct LlmOptions {
     /// 放到 GPU 的层数。默认 0（纯 CPU：键盘扩展里加载 Metal 后端本身就要多占约 90 MiB）
     pub gpu_layers: i32,
     /// 并行序列数上限（一批里最多同时展开多少个候选分支）。默认 8。
-    /// 实际生效的值不超过 llama.cpp 的上限，也不超过 `context_size`。它同时是 logits 行数的下限（见 `max_outputs`）
+    /// 实际生效的值不超过 128（llama.cpp 序列号总数的一半），也不超过 `context_size`。它同时是 logits 行数的下限（见 `max_outputs`）
     pub max_parallel: u32,
     /// 单次解码最多读取多少行 logits，超出时引擎自动把一批拆成多次解码。默认 8。
     ///
@@ -122,6 +123,18 @@ impl LlmScorer {
         engine.score(context, candidates)
     }
 
+    /// 单遍同时返回各候选基础对数似然与句末 `"。"` 闭合对数概率增量 `(scores, eos_deltas)`
+    pub fn score_with_eos<S: AsRef<str>>(
+        &self,
+        context: &str,
+        candidates: &[S],
+    ) -> Result<(Vec<f64>, Vec<f64>), LlmError> {
+        let ticket = self.cancel.ticket();
+        let mut engine = self.lock();
+        self.cancel.begin(ticket);
+        engine.score_with_eos(context, candidates)
+    }
+
     /// 参考实现：每个候选都清空缓存、从头单独解码（慢，约为 [`Self::score`] 的三倍耗时）。
     /// 用于校验批量 / 复用路径的数值一致性（实测的误差范围见 crate 文档的「数值一致性」一节）。
     /// 对没有可打分 token 的候选的处理与 [`Self::score`] 相同。
@@ -137,6 +150,17 @@ impl LlmScorer {
     /// 不获取内部锁，可在任意线程随时调用；之后新发起的请求不受影响。
     pub fn cancel(&self) {
         self.cancel.cancel();
+    }
+
+    /// 暂停（`true`）/ 继续（`false`）候选分支的解码，见 [`CancelFlag::hold`]：正在执行的打分停下来不占处理器，
+    /// 之后发起的也停在候选分支之前，最多停 [`crate::backend::HOLD_MAX`]。公共前缀和文本生成不受影响。
+    /// 不获取内部锁，可在任意线程随时调用。
+    pub fn hold(&self, held: bool) {
+        if held {
+            self.cancel.hold();
+        } else {
+            self.cancel.resume();
+        }
     }
 
     /// 丢弃跨调用保留的 KV 缓存（例如切换输入框之后）
@@ -158,8 +182,8 @@ impl LlmScorer {
     }
 
     /// 用当前模型执行单序列贪心文本生成（可选临时挂载 LoRA 适配器）。
-    /// 生成期间与 `score` 互斥并响应 [`Self::cancel`]；结束后立即释放生成上下文与 LoRA，
-    /// 打分 KV 缓存自动失效并在下次打分时按需重建。
+    /// 生成期间与 `score` 互斥并响应 [`Self::cancel`]；结束后立即释放生成上下文与 LoRA
+    /// （给了 [`GenerateOptions::fixed_prefix`] 时留到下次生成），打分 KV 缓存自动失效并在下次打分时按需重建。
     pub fn generate(&self, prompt: &str, options: &GenerateOptions) -> Result<String, LlmError> {
         let ticket = self.cancel.ticket();
         let mut engine = self.lock();
@@ -210,8 +234,25 @@ impl CandidateScorer for LlmScorer {
         })
     }
 
+    fn score_with_eos(
+        &self,
+        context: &str,
+        candidates: &[String],
+    ) -> Result<(Vec<f64>, Option<Vec<f64>>), ScoreError> {
+        LlmScorer::score_with_eos(self, context, candidates)
+            .map(|(scores, eos)| (scores, Some(eos)))
+            .map_err(|e| match e {
+                LlmError::Cancelled => ScoreError::Cancelled,
+                other => ScoreError::Failed(other.to_string()),
+            })
+    }
+
     fn cancel(&self) {
         LlmScorer::cancel(self);
+    }
+
+    fn hold(&self, held: bool) {
+        LlmScorer::hold(self, held);
     }
 }
 
@@ -345,6 +386,11 @@ mod tests {
         let after = scorer.score("他在婚礼上许下了", &cands).unwrap();
         assert_eq!(after, before);
         assert_eq!(scorer.last_stats().reused_tokens, 0);
+
+        // 提示词为空：给了固定开头表示只做准备，没给就是用错了
+        let prepare = GenerateOptions { fixed_prefix: Some("系统提示".to_string()), ..GenerateOptions::default() };
+        assert_eq!(scorer.generate("", &prepare).unwrap(), "");
+        assert!(scorer.generate("", &GenerateOptions::default()).is_err());
 
         // 指向不存在的 LoRA 路径应返回明确错误
         let bad_lora = GenerateOptions {

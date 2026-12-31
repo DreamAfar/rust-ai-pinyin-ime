@@ -1322,6 +1322,12 @@ impl ImeCoreEngine {
         self.mark_user_dict_dirty();
     }
 
+    /// 记住用户敲这些键时改过的整句，不分上文（见 `UserDict::record_sentence_choice`）
+    pub fn learn_sentence_choice(&mut self, keys: &str, text: &str, segments: Vec<(usize, usize, usize)>) {
+        self.user_dict.record_sentence_choice(keys, text, segments);
+        self.mark_user_dict_dirty();
+    }
+
     /// 仅学习「上一个词 -> 本词」的个人搭配习惯（句中单字改选时使用）
     pub fn learn_bigram(&mut self, prev_word: &str, text: &str) {
         self.user_dict.record_bigram(prev_word, text);
@@ -1412,6 +1418,21 @@ impl Drop for ImeCoreEngine {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn test_demonstrative_gai_noun_is_not_split_as_modal_predicate() {
+        let engine = build_test_engine();
+        // 融合词「怎么改」与书面指代词「该 + 名词」（如「该地址」）边界：
+        // 不得把「该地址」误拆成情态词「应该 + 地址」获得虚假间接搭配。
+        let kd = engine.decode("kuaidizenmegaidizhi", AppScene::General, "");
+        assert_eq!(kd.candidates[0].text, "快递怎么改地址");
+        if let Some(gai_dz) = kd.candidates.iter().find(|c| c.text == "快递怎么该地址") {
+            assert_eq!(
+                gai_dz.l1_inferred_colloc_bonus, 0.0,
+                "书面指代词「该地址」不应拆作情态谓词获得间接搭配: {gai_dz:?}"
+            );
+        }
+    }
 
     fn build_test_engine() -> ImeCoreEngine {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

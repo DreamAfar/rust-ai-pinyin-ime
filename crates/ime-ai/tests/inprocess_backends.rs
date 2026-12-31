@@ -113,6 +113,8 @@ struct FakeScorer {
     calls: AtomicUsize,
     cancels: AtomicUsize,
     cancelled_calls: AtomicUsize,
+    /// 依次收到的取消、暂停和继续
+    events: Mutex<Vec<&'static str>>,
     fail: bool,
 }
 
@@ -129,6 +131,7 @@ impl FakeScorer {
             calls: AtomicUsize::new(0),
             cancels: AtomicUsize::new(0),
             cancelled_calls: AtomicUsize::new(0),
+            events: Mutex::default(),
             fail: false,
         });
         (scorer, rx)
@@ -176,8 +179,13 @@ impl CandidateScorer for FakeScorer {
 
     fn cancel(&self) {
         self.cancels.fetch_add(1, Ordering::SeqCst);
+        self.events.lock().unwrap().push("取消");
         self.gate.lock().unwrap().epoch += 1;
         self.gate_cv.notify_all();
+    }
+
+    fn hold(&self, held: bool) {
+        self.events.lock().unwrap().push(if held { "暂停" } else { "继续" });
     }
 }
 
@@ -584,6 +592,35 @@ fn cancel_pending_llm_work_stops_the_scorer() {
     assert_eq!(scorer.cancelled_calls.load(Ordering::SeqCst), 1);
 }
 
+/// 按下下一个键时的暂停传给打分器，并且到下一次击键为止：先取消作废的打分再继续，免得它又算一截
+#[test]
+fn hold_reaches_the_scorer_and_ends_with_the_next_keystroke() {
+    let (mut ai, notified) = enabled_orchestrator();
+    ai.hold_llm_work(true); // 没有打分器时什么也不做
+    let (scorer, started) = FakeScorer::new("誓言", true, true);
+    ai.set_candidate_scorer(Some(scorer.clone()));
+    let events = || std::mem::take(&mut *scorer.events.lock().unwrap());
+
+    rerank(&mut ai, "shiyan", "上文甲");
+    started.recv_timeout(WAIT).unwrap();
+    events();
+    ai.hold_llm_work(true);
+    ai.hold_llm_work(false);
+    ai.hold_llm_work(true);
+    assert_eq!(events(), ["暂停", "继续", "暂停"]);
+
+    rerank(&mut ai, "shiyan", "上文乙");
+    assert_eq!(events(), ["取消", "继续"]);
+    assert_eq!(started.recv_timeout(WAIT).unwrap().0, "上文乙");
+    scorer.release(1);
+    notified.recv_timeout(WAIT).unwrap();
+
+    // 结果已经在缓存里，不用再算，同样解除暂停
+    ai.hold_llm_work(true);
+    assert_eq!(rerank(&mut ai, "shiyan", "上文乙")[0].text, "誓言");
+    assert_eq!(events(), ["暂停", "继续"]);
+}
+
 #[test]
 fn failing_scorer_leaves_rule_result_in_place() {
     let (mut ai, notified) = enabled_orchestrator();
@@ -598,6 +635,7 @@ fn failing_scorer_leaves_rule_result_in_place() {
         calls: AtomicUsize::new(0),
         cancels: AtomicUsize::new(0),
         cancelled_calls: AtomicUsize::new(0),
+        events: Mutex::default(),
         fail: true,
     });
     ai.set_candidate_scorer(Some(scorer.clone()));
@@ -1202,4 +1240,77 @@ fn single_negative_infinity_candidate_never_wins() {
     let after = rerank(&mut ai, "shiyan", CONTEXT);
     assert_eq!(after[0].text, "实验");
     assert!(after[0].ai_boosted);
+}
+#[test]
+fn t9_regressions_dai_bei_kafei_and_qu_qian_stay_in_scoring_pool() {
+    use ime_ai::select_scoring_pool;
+    use ime_core::ImeCoreEngine;
+    use ime_lexicon::CompiledLexicon;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    let lex_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("data/compiled/merged_lexicon.bin");
+    if !lex_path.exists() {
+        return;
+    }
+    let lex = CompiledLexicon::load_mmap(&lex_path).expect("load compiled lexicon");
+    let core = ImeCoreEngine::new(lex);
+    let mut ai = DualModeAiOrchestrator::new(OpenAiCompatibleConfig::default(), AiPolicy::default());
+    let empty_pins = HashMap::new();
+    let empty_locks = HashMap::new();
+
+    // 帮我带杯咖啡 (22649632423452334)
+    let r1_l1 = core.decode_t9_with_pins("22649632423452334", AppScene::General, "", &empty_pins, &empty_locks);
+    let r1_full: Vec<String> = r1_l1
+        .candidates
+        .iter()
+        .filter(|c| c.consumed_len == "22649632423452334".len())
+        .map(|c| c.text.clone())
+        .collect();
+    assert!(
+        r1_full.iter().any(|t| t == "帮我带杯咖啡"),
+        "帮我带杯咖啡 必须留在完整候选列表中: {r1_full:?}"
+    );
+    let r1_report = ai.local_engine.rerank_candidates("", AppScene::General, r1_l1.candidates);
+    let r1_pool: Vec<String> = select_scoring_pool(&r1_report.candidates)
+        .into_iter()
+        .map(|c| c.text.clone())
+        .collect();
+    assert!(
+        r1_pool.iter().any(|t| t == "帮我带杯咖啡"),
+        "帮我带杯咖啡 必须进入前 8 评分池: {r1_pool:?}"
+    );
+
+    // 没带卡怎么取钱 (6343245293663787426)
+    let r2_l1 = core.decode_t9_with_pins("6343245293663787426", AppScene::General, "", &empty_pins, &empty_locks);
+    let r2_full: Vec<String> = r2_l1
+        .candidates
+        .iter()
+        .filter(|c| c.consumed_len == "6343245293663787426".len())
+        .map(|c| c.text.clone())
+        .collect();
+    assert!(
+        r2_full.iter().any(|t| t == "没带卡怎么取钱"),
+        "没带卡怎么取钱 必须留在完整候选列表中: {r2_full:?}"
+    );
+    let r2_report = ai.local_engine.rerank_candidates("", AppScene::General, r2_l1.candidates);
+    let r2_pool: Vec<String> = select_scoring_pool(&r2_report.candidates)
+        .into_iter()
+        .map(|c| c.text.clone())
+        .collect();
+    assert!(
+        r2_pool.iter().any(|t| t == "没带卡怎么取钱"),
+        "没带卡怎么取钱 必须进入前 8 评分池: {r2_pool:?}"
+    );
+    assert!(
+        r2_pool.iter().any(|t| t == "没带卡怎么去敲")
+            || r2_full.iter().take(10).any(|t| t == "没带卡怎么去敲"),
+        "备选 没带卡怎么去敲 仍应保留在评分池或前 10 全长候选中: pool={r2_pool:?} full10={:?}",
+        &r2_full[..r2_full.len().min(10)]
+    );
 }

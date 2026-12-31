@@ -155,6 +155,16 @@ struct InputSettingsView: View {
                 }
                 .accessibilityIdentifier("toggle-singleCharFirstPage")
 
+                Toggle(isOn: settings.binding(\.novaRerankShortInputs)) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("短输入启用 Nova 快速重排")
+                        Text("对 2–7 码且规则已解成一个词的短输入，用 Nova 重排规则候选；声母和混打词提升明显，长句仍走整句模型。默认关闭")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityIdentifier("toggle-novaRerankShortInputs")
+
                 Toggle(isOn: settings.binding(\.portraitIdleNextWordBar)) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("空闲态显示下一词联想")

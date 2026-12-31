@@ -7,8 +7,11 @@
 //     （n_outputs_max 取收敛后的值，不小于并行序列数，见 resolve_limits）
 #include "ime_llm_shim.h"
 
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include "llama.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -17,6 +20,7 @@
 #include <new>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(__APPLE__)
@@ -30,6 +34,21 @@
 #define IME_LLM_USE_ACCELERATE 1
 #endif
 #endif
+
+// 文本生成用的上下文、LoRA，以及已经算进 KV 的固定开头（系统提示词）。
+// 真机上一次 0.7 秒的语音整理有一多半花在重算这段开头上，所以调用方给了固定开头就留着，下次接着用。
+// 和打分上下文绝不同时存在：打分重建上下文、释放上下文、卸载模型之前都先关掉它
+struct generation_session {
+    llama_context *ctx = nullptr;
+    llama_adapter_lora *lora = nullptr;
+    llama_batch batch{};
+    bool batch_ready = false;
+    int32_t n_ctx = 0;
+    int32_t chunk = 0; // 每次最多算多少个 token
+    std::string lora_path;
+    float lora_scale = 0.0f;
+    std::vector<llama_token> prefix; // KV 里位置 [0, prefix.size()) 的内容
+};
 
 struct ime_llm {
     llama_model *model = nullptr;
@@ -47,11 +66,24 @@ struct ime_llm {
     // 最近一次成功 decode 的 want 标记，用于校验 ime_llm_logprobs 的行号
     std::vector<uint8_t> last_want;
     std::vector<float> scratch;
+    // 最近一次 decode 里每个输出 token 在输出层之前的向量（n_embd 个数一行，共 out_rows 行，拿不到时为 0 行），
+    // 以及输出层的权重，由 capture_output 抄下
+    int32_t n_embd = 0;
+    std::vector<float> out_input;
+    int64_t out_rows = 0;
+    const ggml_tensor *out_weight = nullptr;
+    // ime_llm_row_keep 留下的概率分布，每个序列号一格：向量（转成权重点乘时用的类型）和 row_norm 的两个结果
+    // （没留过的，第二个是 NaN）
+    size_t row_bytes = 0;
+    std::vector<uint8_t> rows;
+    std::vector<std::pair<float, double>> row_norms;
+    std::vector<uint8_t> moving; // ime_llm_kv_seq_move 倒手用
     // 中止回调：decode 期间只读；设置发生在两次 decode 之间（同一把 Rust 锁内）
     std::atomic<ime_llm_abort_fn> abort_fn{nullptr};
     std::atomic<void *> abort_user{nullptr};
     // 创建上下文用的参数：ime_llm_release_context 之后按它原样重建
     llama_context_params cparams{};
+    generation_session gen;
 };
 
 namespace {
@@ -165,13 +197,37 @@ void row_norm(const float *row, int32_t n, std::vector<float> &scratch, float &m
 #endif
 }
 
+// 计算图的最后一步是「输出层权重 x 每个输出 token 的向量 = logits」。算完这一步时把那些向量抄下来，
+// ime_llm_row_keep 用它代替整行 logits。只对最后一步感兴趣，所以整张图照样一次算完，也照样能中途中止
+bool capture_output(ggml_tensor *t, bool ask, void *data) {
+    if (ask) {
+        return strcmp(t->name, "result_output") == 0;
+    }
+    ime_llm *h = (ime_llm *)data;
+    const ggml_tensor *weight = t->src[0];
+    const ggml_tensor *input = t->src[1];
+    const auto in_plain_memory = [](const ggml_tensor *x) {
+        const ggml_backend_buffer_t buffer = x->view_src != nullptr ? x->view_src->buffer : x->buffer;
+        return x->data != nullptr && buffer != nullptr && ggml_backend_buffer_is_host(buffer);
+    };
+    if (t->op == GGML_OP_MUL_MAT && weight->ne[0] == h->n_embd && weight->ne[1] == h->n_vocab &&
+        input->type == GGML_TYPE_F32 && ggml_is_contiguous(input) && in_plain_memory(weight) &&
+        in_plain_memory(input) && h->out_rows + ggml_nrows(input) <= h->n_outputs_max) {
+        memcpy(h->out_input.data() + h->out_rows * h->n_embd, input->data, ggml_nbytes(input));
+        h->out_rows += ggml_nrows(input);
+        h->out_weight = weight;
+    }
+    return true;
+}
+
 // 把请求的并行序列数与 logits 行数收敛到 llama.cpp 能接受的组合：
-//   n_seq_max <= min(llama.cpp 的序列数上限, n_ctx)，且 n_seq_max <= n_outputs_max <= n_ctx。
+//   n_seq_max <= min(llama.cpp 序列数上限的一半, n_ctx)，且 n_seq_max <= n_outputs_max <= n_ctx。
+// 序列号的另一半留给引擎占住 KV 单元用，见 ime_llm_n_seq_ids。
 // llama.cpp 创建上下文时按 max(n_outputs_max, n_seq_max) 行预留输出缓冲，并断言它不超过 n_outputs_max；
 // 所以必须先把 n_seq_max 压到 n_ctx 以内，再抬高 n_outputs_max，否则 n_ctx < n_seq_max 时
 // n_outputs_max 被压回 n_ctx 后小于 n_seq_max，断言失败会直接 abort 整个进程。
 void resolve_limits(int32_t n_ctx, int32_t &n_seq_max, int32_t &n_outputs_max) {
-    const int32_t seq_cap = (int32_t)llama_max_parallel_sequences();
+    const int32_t seq_cap = (int32_t)llama_max_parallel_sequences() / 2;
     if (n_seq_max > seq_cap) {
         n_seq_max = seq_cap;
     }
@@ -186,7 +242,27 @@ void resolve_limits(int32_t n_ctx, int32_t &n_seq_max, int32_t &n_outputs_max) {
     }
 }
 
-// 释放推理上下文及其附属缓冲（KV、计算缓冲、logits、批缓冲、打分草稿区），保留模型
+void relieve_malloc_pressure() {
+#if defined(__APPLE__)
+    malloc_zone_pressure_relief(nullptr, 0);
+#endif
+}
+
+void close_generation(ime_llm *h) {
+    generation_session &g = h->gen;
+    if (g.batch_ready) {
+        llama_batch_free(g.batch);
+    }
+    if (g.ctx != nullptr) {
+        llama_free(g.ctx);
+    }
+    if (g.lora != nullptr) {
+        llama_adapter_lora_free(g.lora);
+    }
+    g = generation_session{};
+}
+
+// 释放打分上下文及其附属缓冲（KV、计算缓冲、logits、批缓冲、打分草稿区），保留模型
 void release_context(ime_llm *h) {
     if (h->batch_ready) {
         llama_batch_free(h->batch);
@@ -200,10 +276,16 @@ void release_context(ime_llm *h) {
     h->mem = nullptr;
     std::vector<uint8_t>().swap(h->last_want);
     std::vector<float>().swap(h->scratch);
+    std::vector<float>().swap(h->out_input);
+    std::vector<uint8_t>().swap(h->rows);
+    std::vector<std::pair<float, double>>().swap(h->row_norms);
+    std::vector<uint8_t>().swap(h->moving);
+    h->out_rows = 0;
 }
 
 // 按 h->cparams 创建上下文。失败时不留下半成品，原因写入 why
 bool create_context(ime_llm *h, std::string &why) {
+    close_generation(h);
     take_last_error();
     h->ctx = llama_init_from_model(h->model, h->cparams);
     if (h->ctx == nullptr) {
@@ -222,9 +304,10 @@ bool create_context(ime_llm *h, std::string &why) {
         release_context(h);
         return false;
     }
-    h->batch = llama_batch_init(h->n_batch, 0, 1);
+    h->batch = llama_batch_init(h->n_batch, 0, h->n_seq_max);
     h->batch_ready = true;
     h->scratch.reserve((size_t)h->n_vocab);
+    h->out_input.resize((size_t)h->n_outputs_max * (size_t)h->n_embd);
     return true;
 }
 
@@ -233,6 +316,7 @@ void destroy(ime_llm *h) {
         return;
     }
     release_context(h);
+    close_generation(h);
     if (h->model != nullptr) {
         llama_model_free(h->model);
     }
@@ -283,6 +367,13 @@ ime_llm *ime_llm_load(const char *model_path, int32_t n_ctx, int32_t n_threads, 
             return nullptr;
         }
 
+        // 引擎要按位置把一个序列拆开、拼起来，循环结构的状态拆不开：llama.cpp 不报错，但分数是错的
+        if (llama_model_is_recurrent(h->model) || llama_model_is_hybrid(h->model)) {
+            write_err(err, err_cap, "recurrent and hybrid models are not supported");
+            destroy(h);
+            return nullptr;
+        }
+
         llama_context_params cp = llama_context_default_params();
         cp.n_ctx = (uint32_t)n_ctx;
         cp.n_batch = (uint32_t)n_ctx;
@@ -295,8 +386,11 @@ ime_llm *ime_llm_load(const char *model_path, int32_t n_ctx, int32_t n_threads, 
         cp.no_perf = true;
         cp.abort_callback = abort_trampoline;
         cp.abort_callback_data = h;
+        cp.cb_eval = capture_output;
+        cp.cb_eval_user_data = h;
         h->cparams = cp;
         h->vocab = llama_model_get_vocab(h->model);
+        h->n_embd = llama_model_n_embd(h->model);
         h->n_vocab = llama_vocab_n_tokens(h->vocab);
         h->n_outputs_max = n_outputs_max;
         h->n_threads = n_threads;
@@ -344,24 +438,21 @@ void ime_llm_free(ime_llm *h) {
         destroy(h);
     } catch (...) {
     }
-#if defined(__APPLE__)
     // 词表与上下文缓冲释放后留在 libsystem_malloc 的缓存区里仍计入 phys_footprint，
     // 主动归还空闲页，避免 iOS 键盘扩展（177MB 上限）后续换模型或重连时误判剩余内存不足
-    malloc_zone_pressure_relief(nullptr, 0);
-#endif
+    relieve_malloc_pressure();
 }
 
 void ime_llm_release_context(ime_llm *h) {
-    if (h == nullptr || h->ctx == nullptr) {
+    if (h == nullptr || (h->ctx == nullptr && h->gen.ctx == nullptr)) {
         return;
     }
     try {
         release_context(h);
+        close_generation(h);
     } catch (...) {
     }
-#if defined(__APPLE__)
-    malloc_zone_pressure_relief(nullptr, 0);
-#endif
+    relieve_malloc_pressure();
 }
 
 int32_t ime_llm_restore_context(ime_llm *h, char *err, int32_t err_cap) {
@@ -394,6 +485,7 @@ int32_t ime_llm_n_vocab(const ime_llm *h) { return h ? h->n_vocab : 0; }
 int32_t ime_llm_n_ctx(const ime_llm *h) { return h ? h->n_ctx : 0; }
 int32_t ime_llm_n_batch(const ime_llm *h) { return h ? h->n_batch : 0; }
 int32_t ime_llm_n_seq_max(const ime_llm *h) { return h ? h->n_seq_max : 0; }
+int32_t ime_llm_n_seq_ids(const ime_llm *h) { return h ? (int32_t)llama_max_parallel_sequences() : 0; }
 int32_t ime_llm_n_outputs_max(const ime_llm *h) { return h ? h->n_outputs_max : 0; }
 int32_t ime_llm_n_threads(const ime_llm *h) { return h ? h->n_threads : 0; }
 
@@ -431,7 +523,7 @@ void ime_llm_kv_clear(ime_llm *h) {
 }
 
 int32_t ime_llm_kv_seq_rm(ime_llm *h, int32_t seq, int32_t p0, int32_t p1) {
-    if (h == nullptr || seq < 0 || seq >= h->n_seq_max) {
+    if (h == nullptr || seq < 0 || seq >= ime_llm_n_seq_ids(h)) {
         return 0;
     }
     if (h->mem == nullptr) {
@@ -445,8 +537,8 @@ int32_t ime_llm_kv_seq_rm(ime_llm *h, int32_t seq, int32_t p0, int32_t p1) {
 }
 
 void ime_llm_kv_seq_cp(ime_llm *h, int32_t src, int32_t dst, int32_t p0, int32_t p1) {
-    if (h == nullptr || h->mem == nullptr || src < 0 || dst < 0 || src >= h->n_seq_max || dst >= h->n_seq_max ||
-        src == dst) {
+    const int32_t n_ids = ime_llm_n_seq_ids(h);
+    if (h == nullptr || h->mem == nullptr || src < 0 || dst < 0 || src >= n_ids || dst >= n_ids || src == dst) {
         return;
     }
     try {
@@ -455,9 +547,36 @@ void ime_llm_kv_seq_cp(ime_llm *h, int32_t src, int32_t dst, int32_t p0, int32_t
     }
 }
 
+int32_t ime_llm_kv_seq_move(ime_llm *h, int32_t src, int32_t dst) {
+    const int32_t n_ids = ime_llm_n_seq_ids(h);
+    if (h == nullptr || h->mem == nullptr || src <= 0 || dst <= 0 || src >= n_ids || dst >= n_ids || src == dst) {
+        return IME_LLM_ERR_ARGS;
+    }
+    try {
+        // llama.cpp 保存序列时只认解码用的序列号，所以借序列 0 倒一下手
+        llama_memory_seq_cp(h->mem, src, 0, -1, -1);
+        h->moving.resize(llama_state_seq_get_size(h->ctx, 0));
+        const size_t size = llama_state_seq_get_data(h->ctx, h->moving.data(), h->moving.size(), 0);
+        llama_memory_seq_rm(h->mem, 0, -1, -1);
+        llama_memory_seq_rm(h->mem, src, -1, -1);
+        if (size == 0 || llama_state_seq_set_data(h->ctx, h->moving.data(), size, 0) != size) {
+            return IME_LLM_ERR_STATE;
+        }
+        llama_memory_seq_cp(h->mem, 0, dst, -1, -1);
+        llama_memory_seq_rm(h->mem, 0, -1, -1);
+        if (!h->rows.empty()) {
+            memcpy(h->rows.data() + (size_t)dst * h->row_bytes, h->rows.data() + (size_t)src * h->row_bytes, h->row_bytes);
+            h->row_norms[(size_t)dst] = h->row_norms[(size_t)src];
+        }
+        return 0;
+    } catch (...) {
+        return IME_LLM_ERR_EXCEPTION;
+    }
+}
+
 int32_t ime_llm_decode(ime_llm *h, const int32_t *tokens, const int32_t *pos, const int32_t *seq,
-                       const uint8_t *want, int32_t n) {
-    if (h == nullptr || tokens == nullptr || pos == nullptr || seq == nullptr || want == nullptr) {
+                       const int32_t *n_seq, const uint8_t *want, int32_t n) {
+    if (h == nullptr || tokens == nullptr || pos == nullptr || seq == nullptr || n_seq == nullptr || want == nullptr) {
         return IME_LLM_ERR_ARGS;
     }
     // 上下文被 ime_llm_release_context 释放过：按原参数重建（n_batch 等与释放前相同）
@@ -470,7 +589,8 @@ int32_t ime_llm_decode(ime_llm *h, const int32_t *tokens, const int32_t *pos, co
     }
     int32_t n_want = 0;
     for (int32_t i = 0; i < n; i++) {
-        if (tokens[i] < 0 || tokens[i] >= h->n_vocab || pos[i] < 0 || seq[i] < 0 || seq[i] >= h->n_seq_max) {
+        if (tokens[i] < 0 || tokens[i] >= h->n_vocab || pos[i] < 0 || seq[i] < 0 || n_seq[i] < 1 ||
+            seq[i] > h->n_seq_max - n_seq[i]) {
             return IME_LLM_ERR_ARGS;
         }
         n_want += want[i] != 0;
@@ -480,18 +600,28 @@ int32_t ime_llm_decode(ime_llm *h, const int32_t *tokens, const int32_t *pos, co
     }
     try {
         h->last_want.clear();
+        h->out_rows = 0;
         llama_batch &b = h->batch;
         b.n_tokens = n;
         for (int32_t i = 0; i < n; i++) {
             b.token[i] = tokens[i];
             b.pos[i] = pos[i];
-            b.n_seq_id[i] = 1;
-            b.seq_id[i][0] = seq[i];
+            b.n_seq_id[i] = n_seq[i];
+            for (int32_t k = 0; k < n_seq[i]; k++) {
+                b.seq_id[i][k] = seq[i] + k;
+            }
             b.logits[i] = want[i] != 0;
         }
         int32_t r = llama_decode(h->ctx, b);
         if (r == 0) {
             h->last_want.assign(want, want + n);
+        } else if (r == IME_LLM_DECODE_ABORTED) {
+            // llama.cpp 只替每个 token 的其中一个序列撤掉这一批，几个序列共用的要在这里撤干净
+            for (int32_t i = 0; i < n; i++) {
+                for (int32_t k = 0; k < n_seq[i]; k++) {
+                    llama_memory_seq_rm(h->mem, seq[i] + k, pos[i], -1);
+                }
+            }
         }
         return r;
     } catch (...) {
@@ -526,6 +656,70 @@ int32_t ime_llm_logprobs(ime_llm *h, int32_t batch_index, const int32_t *targets
     } catch (...) {
         return IME_LLM_ERR_EXCEPTION;
     }
+}
+
+int32_t ime_llm_row_keep(ime_llm *h, int32_t batch_index, int32_t seq) {
+    if (h == nullptr || batch_index < 0 || (size_t)batch_index >= h->last_want.size() ||
+        h->last_want[(size_t)batch_index] == 0 || seq < 0 || seq >= ime_llm_n_seq_ids(h)) {
+        return IME_LLM_ERR_ARGS;
+    }
+    const int64_t output = std::count_if(h->last_want.begin(), h->last_want.begin() + batch_index,
+                                         [](uint8_t want) { return want != 0; });
+    if (output >= h->out_rows) {
+        return 0;
+    }
+    try {
+        const ggml_type_traits_cpu *dot = ggml_get_type_traits_cpu(h->out_weight->type);
+        if (dot == nullptr || dot->vec_dot == nullptr) {
+            return 0;
+        }
+        // 转换用的函数在「点乘时另一边的类型」那里，和 llama.cpp 算矩阵乘法时一样
+        const ggml_from_float_t from_float = ggml_get_type_traits_cpu(dot->vec_dot_type)->from_float;
+        if (from_float == nullptr && dot->vec_dot_type != GGML_TYPE_F32) {
+            return 0;
+        }
+        const float *logits = llama_get_logits_ith(h->ctx, batch_index);
+        if (logits == nullptr) {
+            return IME_LLM_ERR_ARGS;
+        }
+        if (h->rows.empty()) {
+            h->row_bytes = ggml_row_size(dot->vec_dot_type, h->n_embd);
+            h->rows.resize(h->row_bytes * (size_t)ime_llm_n_seq_ids(h));
+            h->row_norms.assign((size_t)ime_llm_n_seq_ids(h), {0.0f, std::nan("")});
+        }
+        auto &[mx, lse] = h->row_norms[(size_t)seq];
+        row_norm(logits, h->n_vocab, h->scratch, mx, lse);
+        const float *input = h->out_input.data() + output * h->n_embd;
+        uint8_t *row = h->rows.data() + (size_t)seq * h->row_bytes;
+        if (from_float != nullptr) {
+            from_float(input, row, h->n_embd);
+        } else {
+            memcpy(row, input, h->row_bytes);
+        }
+        return 1;
+    } catch (...) {
+        return IME_LLM_ERR_EXCEPTION;
+    }
+}
+
+int32_t ime_llm_row_logprobs(const ime_llm *h, int32_t seq, const int32_t *targets, int32_t n_targets, double *out) {
+    if (h == nullptr || targets == nullptr || out == nullptr || n_targets < 0 || seq < 0 ||
+        (size_t)seq >= h->row_norms.size() || std::isnan(h->row_norms[(size_t)seq].second)) {
+        return IME_LLM_ERR_ARGS;
+    }
+    const auto &[mx, lse] = h->row_norms[(size_t)seq];
+    const ggml_tensor *w = h->out_weight;
+    const ggml_vec_dot_t vec_dot = ggml_get_type_traits_cpu(w->type)->vec_dot;
+    const uint8_t *row = h->rows.data() + (size_t)seq * h->row_bytes;
+    for (int32_t k = 0; k < n_targets; k++) {
+        if (targets[k] < 0 || targets[k] >= h->n_vocab) {
+            return IME_LLM_ERR_ARGS;
+        }
+        float logit = 0.0f;
+        vec_dot(h->n_embd, &logit, 0, (const char *)w->data + (size_t)targets[k] * w->nb[1], 0, row, 0, 1);
+        out[k] = (double)logit - (double)mx - lse;
+    }
+    return 0;
 }
 
 namespace {
@@ -572,250 +766,343 @@ size_t valid_utf8_prefix_len(const std::string &s, size_t max_len) {
     return n;
 }
 
+// parse_special：识别 <|im_start|> / <|im_end|> 等对话模板控制符
+bool tokenize_into(const ime_llm *h, const char *text, int32_t len, bool parse_special, std::vector<llama_token> &out) {
+    out.resize((size_t)len + 16);
+    int32_t n = llama_tokenize(h->vocab, text, len, out.data(), (int32_t)out.size(), /*add_special*/ false,
+                               parse_special);
+    if (n < 0 && n != INT32_MIN) {
+        out.resize((size_t)(-n));
+        n = llama_tokenize(h->vocab, text, len, out.data(), (int32_t)out.size(), false, parse_special);
+    }
+    if (n < 0) {
+        return false;
+    }
+    out.resize((size_t)n);
+    return true;
+}
+
+// 每一步最多检查草稿的几个 token。iPhone 上 2 个最划算：再多，猜错白算的就超过猜对省下的
+constexpr int32_t DRAFT_TOKENS = 2;
+
+// 准备好生成会话：参数和留着的那个一样就直接用，否则重开。返回 0 或 IME_LLM_GEN_ERR_*
+int32_t open_generation(ime_llm *h, int32_t n_ctx, const char *lora_path, float lora_scale, std::string &why) {
+    generation_session &g = h->gen;
+    const std::string lora = lora_path != nullptr ? lora_path : "";
+    const float scale = lora_scale > 0.0f ? lora_scale : 1.0f;
+    if (g.ctx != nullptr && g.n_ctx == n_ctx && g.lora_path == lora && g.lora_scale == scale) {
+        return 0;
+    }
+    close_generation(h);
+    take_last_error();
+
+    // 与打分器保持 <= 63 token 分块，既避开 Q_TILE_SZ 内核切换也压低计算缓冲峰值
+    const int32_t chunk = n_ctx < 63 ? n_ctx : 63;
+    llama_context_params gp = llama_context_default_params();
+    gp.n_ctx = (uint32_t)n_ctx;
+    gp.n_batch = (uint32_t)chunk;
+    gp.n_ubatch = (uint32_t)chunk;
+    gp.n_seq_max = 1;
+    gp.kv_unified = true;
+    gp.n_outputs_max = DRAFT_TOKENS + 1;
+    gp.n_threads = h->n_threads;
+    gp.n_threads_batch = h->n_threads;
+    gp.no_perf = true;
+    gp.abort_callback = abort_trampoline;
+    gp.abort_callback_data = h;
+    g.ctx = llama_init_from_model(h->model, gp);
+    if (g.ctx == nullptr) {
+        why = take_last_error();
+        if (why.empty()) {
+            why = "llama_init_from_model failed";
+        }
+        return IME_LLM_GEN_ERR_CONTEXT;
+    }
+    if (!lora.empty()) {
+        take_last_error();
+        g.lora = llama_adapter_lora_init(h->model, lora.c_str());
+        llama_adapter_lora *adapters[1] = {g.lora};
+        float scales[1] = {scale};
+        if (g.lora == nullptr || llama_set_adapters_lora(g.ctx, adapters, 1, scales) != 0) {
+            why = take_last_error();
+            if (why.empty()) {
+                why = "failed to load or apply the LoRA adapter";
+            }
+            return IME_LLM_GEN_ERR_LORA;
+        }
+    }
+    g.batch = llama_batch_init(chunk, 0, 1);
+    g.batch_ready = true;
+    g.chunk = chunk;
+    g.n_ctx = n_ctx;
+    g.lora_path = lora;
+    g.lora_scale = scale;
+    return 0;
+}
+
+// 把 tokens 从位置 pos 起分块算进生成会话的 KV，要最后 rows 个 token 的 logits：它们一定落在最后一块里，
+// first_row 返回其中第一个在那一块里的下标。前面的块各要末 token 的 1 行，省得多一种计算图布局、多占计算缓冲。
+// 返回 llama_decode 的返回值
+int32_t decode_for_generation(ime_llm *h, const std::vector<llama_token> &tokens, int32_t pos, int32_t rows,
+                              int32_t &first_row) {
+    generation_session &g = h->gen;
+    const int32_t n = (int32_t)tokens.size();
+    for (int32_t off = 0; off < n;) {
+        if (abort_trampoline(h)) {
+            return IME_LLM_DECODE_ABORTED;
+        }
+        const int32_t left = n - off;
+        const int32_t count = left <= g.chunk ? left : std::min(g.chunk, left - rows);
+        const bool last = count == left;
+        g.batch.n_tokens = count;
+        for (int32_t i = 0; i < count; i++) {
+            g.batch.token[i] = tokens[(size_t)(off + i)];
+            g.batch.pos[i] = pos + off + i;
+            g.batch.n_seq_id[i] = 1;
+            g.batch.seq_id[i][0] = 0;
+            g.batch.logits[i] = i >= count - (last ? rows : 1);
+        }
+        const int32_t r = llama_decode(g.ctx, g.batch);
+        if (r != 0) {
+            return r;
+        }
+        first_row = count - rows;
+        off += count;
+    }
+    return abort_trampoline(h) ? IME_LLM_DECODE_ABORTED : 0;
+}
+
+// 最近一次解码里第 row 个 token 之后，模型最想写的 token；读不到 logits 时返回 LLAMA_TOKEN_NULL
+llama_token greedy_token(ime_llm *h, int32_t row) {
+    const float *logits = llama_get_logits_ith(h->gen.ctx, row);
+    if (logits == nullptr) {
+        return LLAMA_TOKEN_NULL;
+    }
+    return (llama_token)(std::max_element(logits, logits + h->n_vocab) - logits);
+}
+
+void append_piece(const ime_llm *h, llama_token token, std::string &output) {
+    char buf[64];
+    int32_t n = llama_token_to_piece(h->vocab, token, buf, (int32_t)sizeof(buf), 0, /*special*/ false);
+    if (n > 0) {
+        output.append(buf, (size_t)n);
+    } else if (n < 0) {
+        std::vector<char> big((size_t)(-n));
+        n = llama_token_to_piece(h->vocab, token, big.data(), (int32_t)big.size(), 0, /*special*/ false);
+        if (n > 0) {
+            output.append(big.data(), (size_t)n);
+        }
+    }
+}
+
+// token 是否只由标点和空白组成
+bool is_punctuation(const ime_llm *h, llama_token token) {
+    static const std::string MARKS = "，。！？；：、…—“”‘’（）《》,.!?;:\"'() \n";
+    std::string piece;
+    append_piece(h, token, piece);
+    for (size_t i = 0, n = 0; i < piece.size(); i += n) {
+        for (n = 1; i + n < piece.size() && ((uint8_t)piece[i + n] & 0xC0u) == 0x80u; n++) {
+        }
+        if (MARKS.find(piece.substr(i, n)) == std::string::npos) {
+            return false;
+        }
+    }
+    return !piece.empty();
+}
+
 } // namespace
 
-int32_t ime_llm_generate(ime_llm *h, const char *prompt, int32_t prompt_len, int32_t n_ctx, int32_t max_tokens,
+int32_t ime_llm_draft_advance(const int32_t *draft, int32_t n_draft, int32_t at, int32_t token, int32_t is_punct) {
+    if (draft == nullptr || at < 0 || at >= n_draft) {
+        return n_draft;
+    }
+    if (draft[at] == token) {
+        return at + 1;
+    }
+    if (is_punct != 0) {
+        return at;
+    }
+    const int32_t end = n_draft - at > 13 ? at + 13 : n_draft;
+    for (int32_t i = at + 1; i < end; i++) {
+        if (draft[i] == token) {
+            return i + 1;
+        }
+    }
+    return at;
+}
+
+int32_t ime_llm_generate(ime_llm *h, const char *fixed_prefix, int32_t fixed_prefix_len, const char *prompt,
+                         int32_t prompt_len, const char *draft, int32_t draft_len, int32_t n_ctx, int32_t max_tokens,
                          const char *stop_str, const char *lora_path, float lora_scale, char *out_utf8, int32_t out_cap,
                          char *err, int32_t err_cap) {
     if (out_utf8 != nullptr && out_cap > 0) {
         out_utf8[0] = '\0';
     }
-    if (h == nullptr || h->model == nullptr || h->vocab == nullptr || prompt == nullptr || prompt_len <= 0 ||
-        max_tokens <= 0 || out_utf8 == nullptr || out_cap <= 0) {
+    const bool has_prefix = fixed_prefix != nullptr && fixed_prefix_len > 0;
+    const bool has_prompt = prompt != nullptr && prompt_len > 0;
+    if (h == nullptr || h->model == nullptr || h->vocab == nullptr || (!has_prefix && !has_prompt) || max_tokens <= 0 ||
+        out_utf8 == nullptr || out_cap <= 0) {
         write_err(err, err_cap, "invalid arguments");
         return IME_LLM_GEN_ERR_ARGS;
     }
 
-    struct GenGuard {
-        llama_batch batch{};
-        bool batch_ready = false;
-        llama_context *ctx = nullptr;
-        llama_adapter_lora *lora = nullptr;
-        ~GenGuard() {
-            if (batch_ready) {
-                llama_batch_free(batch);
+    // 只有给了固定开头、并且没有出错（被取消不算出错）时才留下会话，其余情况离开函数就关掉
+    struct SessionGuard {
+        ime_llm *h;
+        bool keep = false;
+        ~SessionGuard() {
+            if (!keep) {
+                close_generation(h);
+                relieve_malloc_pressure();
             }
-            if (ctx != nullptr) {
-                llama_free(ctx);
-            }
-            if (lora != nullptr) {
-                llama_adapter_lora_free(lora);
-            }
-#if defined(__APPLE__)
-            malloc_zone_pressure_relief(nullptr, 0);
-#endif
         }
-    };
+    } session{h};
 
     try {
-        // 先释放原打分上下文，避免「打分上下文 + 生成上下文」叠加抬高 iOS 键盘扩展峰值内存
-        release_context(h);
-#if defined(__APPLE__)
-        malloc_zone_pressure_relief(nullptr, 0);
-#endif
-
-        if (abort_trampoline(h)) {
-            write_err(err, err_cap, "aborted");
-            return IME_LLM_GEN_ERR_ABORTED;
+        // 先释放打分上下文，避免「打分上下文 + 生成上下文」叠加抬高 iOS 键盘扩展峰值内存
+        if (h->ctx != nullptr) {
+            release_context(h);
+            relieve_malloc_pressure();
         }
-
-        int32_t gen_n_ctx = n_ctx <= 0 ? 768 : n_ctx;
-        if (gen_n_ctx < 256) {
-            gen_n_ctx = 256;
-        } else if (gen_n_ctx > 2048) {
-            gen_n_ctx = 2048;
-        }
-        // 与打分器保持 <= 63 token 分块，既避开 Q_TILE_SZ 内核切换也压低计算缓冲峰值
-        const int32_t chunk_cap = gen_n_ctx < 63 ? gen_n_ctx : 63;
-
-        // 分词（parse_special = true 以识别 <|im_start|>/<|im_end|> 等对话模板控制符）
-        std::vector<llama_token> prompt_tokens((size_t)prompt_len + 16);
-        int32_t n_prompt = llama_tokenize(h->vocab, prompt, prompt_len, prompt_tokens.data(),
-                                          (int32_t)prompt_tokens.size(), /*add_special*/ false, /*parse_special*/ true);
-        if (n_prompt < 0) {
-            if (n_prompt == INT32_MIN) {
-                write_err(err, err_cap, "llama_tokenize failed");
-                return IME_LLM_GEN_ERR_ARGS;
+        auto fail = [&](int32_t decode_result, const char *what) -> int32_t {
+            if (decode_result == IME_LLM_DECODE_ABORTED) {
+                session.keep = has_prefix;
+                write_err(err, err_cap, "aborted");
+                return IME_LLM_GEN_ERR_ABORTED;
             }
-            prompt_tokens.resize((size_t)(-n_prompt));
-            n_prompt = llama_tokenize(h->vocab, prompt, prompt_len, prompt_tokens.data(), (int32_t)prompt_tokens.size(),
-                                      /*add_special*/ false, /*parse_special*/ true);
+            write_err(err, err_cap, what);
+            return IME_LLM_GEN_ERR_DECODE;
+        };
+        if (abort_trampoline(h)) {
+            return fail(IME_LLM_DECODE_ABORTED, nullptr);
         }
-        if (n_prompt <= 0) {
+
+        std::vector<llama_token> prefix_tokens, prompt_tokens, draft_tokens;
+        if ((has_prefix && !tokenize_into(h, fixed_prefix, fixed_prefix_len, true, prefix_tokens)) ||
+            (has_prompt && !tokenize_into(h, prompt, prompt_len, true, prompt_tokens)) ||
+            (draft != nullptr && draft_len > 0 && !tokenize_into(h, draft, draft_len, false, draft_tokens))) {
+            write_err(err, err_cap, "llama_tokenize failed");
+            return IME_LLM_GEN_ERR_ARGS;
+        }
+        // 草稿抄完以后，接下来该是结束符
+        const llama_token end_of_turn = llama_vocab_eot(h->vocab);
+        if (!draft_tokens.empty() && end_of_turn != LLAMA_TOKEN_NULL) {
+            draft_tokens.push_back(end_of_turn);
+        }
+        const int32_t n_prefix = (int32_t)prefix_tokens.size();
+        const int32_t n_total = n_prefix + (int32_t)prompt_tokens.size();
+        if (n_total <= 0) {
             write_err(err, err_cap, "empty prompt tokens");
             return IME_LLM_GEN_ERR_ARGS;
         }
-        prompt_tokens.resize((size_t)n_prompt);
-        if (n_prompt + 1 >= gen_n_ctx) {
+
+        int32_t gen_n_ctx = n_ctx <= 0 ? 768 : n_ctx;
+        gen_n_ctx = gen_n_ctx < 256 ? 256 : (gen_n_ctx > 2048 ? 2048 : gen_n_ctx);
+        if (n_total + 1 >= gen_n_ctx) {
+            session.keep = has_prefix;
             write_err(err, err_cap, "prompt exceeds generation context window");
             return IME_LLM_GEN_ERR_OVERFLOW;
         }
-
-        GenGuard guard;
-        take_last_error();
-
-        llama_context_params gp = llama_context_default_params();
-        gp.n_ctx = (uint32_t)gen_n_ctx;
-        gp.n_batch = (uint32_t)chunk_cap;
-        gp.n_ubatch = (uint32_t)chunk_cap;
-        gp.n_seq_max = 1;
-        gp.kv_unified = true;
-        gp.n_outputs_max = 1;
-        gp.n_threads = h->n_threads;
-        gp.n_threads_batch = h->n_threads;
-        gp.no_perf = true;
-        gp.abort_callback = abort_trampoline;
-        gp.abort_callback_data = h;
-
-        guard.ctx = llama_init_from_model(h->model, gp);
-        if (guard.ctx == nullptr) {
-            std::string why = take_last_error();
-            write_err(err, err_cap, why.empty() ? std::string("llama_init_from_model failed") : why);
-            return IME_LLM_GEN_ERR_CONTEXT;
+        std::string why;
+        const int32_t opened = open_generation(h, gen_n_ctx, lora_path, lora_scale, why);
+        if (opened != 0) {
+            write_err(err, err_cap, why);
+            return opened;
         }
-        const int32_t effective_ctx = (int32_t)llama_n_ctx(guard.ctx);
-        if (n_prompt + 1 >= effective_ctx) {
+        generation_session &g = h->gen;
+        const int32_t effective_ctx = (int32_t)llama_n_ctx(g.ctx);
+        if (n_total + 1 >= effective_ctx) {
             write_err(err, err_cap, "prompt exceeds effective generation context");
             return IME_LLM_GEN_ERR_OVERFLOW;
         }
 
-        if (lora_path != nullptr && lora_path[0] != '\0') {
-            take_last_error();
-            guard.lora = llama_adapter_lora_init(h->model, lora_path);
-            if (guard.lora == nullptr) {
-                std::string why = take_last_error();
-                write_err(err, err_cap, why.empty() ? std::string("llama_adapter_lora_init failed") : why);
-                return IME_LLM_GEN_ERR_LORA;
-            }
-            float scale = lora_scale > 0.0f ? lora_scale : 1.0f;
-            llama_adapter_lora *adapters[1] = {guard.lora};
-            float scales[1] = {scale};
-            if (llama_set_adapters_lora(guard.ctx, adapters, 1, scales) != 0) {
-                std::string why = take_last_error();
-                write_err(err, err_cap, why.empty() ? std::string("llama_set_adapters_lora failed") : why);
-                return IME_LLM_GEN_ERR_LORA;
-            }
-        }
-
-        guard.batch = llama_batch_init(chunk_cap, 0, 1);
-        guard.batch_ready = true;
-
-        // 1) 分块 prefill prompt
-        int32_t cur_pos = 0;
-        int32_t last_logit_idx = 0;
-        for (int32_t off = 0; off < n_prompt; off += chunk_cap) {
-            if (abort_trampoline(h)) {
-                write_err(err, err_cap, "aborted");
-                return IME_LLM_GEN_ERR_ABORTED;
-            }
-            int32_t n_chunk = (n_prompt - off) < chunk_cap ? (n_prompt - off) : chunk_cap;
-            guard.batch.n_tokens = n_chunk;
-            for (int32_t i = 0; i < n_chunk; i++) {
-                guard.batch.token[i] = prompt_tokens[(size_t)(off + i)];
-                guard.batch.pos[i] = cur_pos + i;
-                guard.batch.n_seq_id[i] = 1;
-                guard.batch.seq_id[i][0] = 0;
-                // 每块末 token 请求 1 行 logits，固定单图布局避免额外计算缓冲脏页
-                guard.batch.logits[i] = (i == n_chunk - 1);
-            }
-            int32_t r = llama_decode(guard.ctx, guard.batch);
-            if (r == 2 || abort_trampoline(h)) {
-                write_err(err, err_cap, "aborted");
-                return IME_LLM_GEN_ERR_ABORTED;
-            }
+        // 1) 固定开头：KV 里已经有就只清掉它后面的内容。
+        //    开头和后面的提示词总是分开算，所以留没留着会话，结果逐位相同
+        int32_t row = 0;
+        llama_memory_t mem = llama_get_memory(g.ctx);
+        if (g.prefix.empty() || g.prefix != prefix_tokens || !llama_memory_seq_rm(mem, 0, n_prefix, -1)) {
+            g.prefix.clear();
+            llama_memory_clear(mem, false);
+            const int32_t r = decode_for_generation(h, prefix_tokens, 0, 1, row);
             if (r != 0) {
-                write_err(err, err_cap, "llama_decode failed during prefill");
-                return IME_LLM_GEN_ERR_DECODE;
+                return fail(r, "llama_decode failed during prefill");
             }
-            cur_pos += n_chunk;
-            last_logit_idx = n_chunk - 1;
+            g.prefix = prefix_tokens;
+        }
+        if (prompt_tokens.empty()) {
+            session.keep = true;
+            return 0;
         }
 
-        // 2) 逐 token 贪心生成
+        // 2) 其余提示词，然后逐步贪心生成。每一步把已经确定的 token（第一步是提示词，以后是上一步选的那个）
+        //    连同几个草稿 token 一起算；草稿和模型自己选的相同就收下、接着看下一行，不同就从那里退回
         const std::string stop = (stop_str != nullptr) ? std::string(stop_str) : std::string();
-        int32_t remaining_ctx = effective_ctx - cur_pos;
-        int32_t limit = max_tokens < remaining_ctx ? max_tokens : remaining_ctx;
+        const int32_t limit = std::min(max_tokens, effective_ctx - n_total);
         std::string output;
         output.reserve((size_t)(limit * 3));
-        char piece_stack[64];
-        std::vector<char> piece_heap;
+        std::vector<llama_token> step = prompt_tokens;
+        int32_t pos = n_prefix;    // step 的第一个 token 的位置
+        int32_t generated = 0;     // 已经选了几个 token
+        int32_t draft_at = 0;      // 草稿里接下来该猜第几个
+        const int32_t n_draft = (int32_t)draft_tokens.size();
 
-        for (int32_t step = 0; step < limit; step++) {
-            if (abort_trampoline(h)) {
-                write_err(err, err_cap, "aborted");
-                return IME_LLM_GEN_ERR_ABORTED;
-            }
-            const float *logits = llama_get_logits_ith(guard.ctx, last_logit_idx);
-            if (logits == nullptr) {
-                write_err(err, err_cap, "llama_get_logits_ith returned null");
-                return IME_LLM_GEN_ERR_DECODE;
-            }
-            int32_t best_tok = 0;
-            float best_val = logits[0];
-            for (int32_t i = 1; i < h->n_vocab; i++) {
-                if (logits[i] > best_val) {
-                    best_val = logits[i];
-                    best_tok = i;
-                }
-            }
-            if (llama_vocab_is_eog(h->vocab, best_tok)) {
-                break;
+        while (true) {
+            const int32_t known = (int32_t)step.size();
+            const int32_t guesses = std::min({DRAFT_TOKENS, limit - generated - 1, n_draft - draft_at});
+            step.insert(step.end(), draft_tokens.begin() + draft_at, draft_tokens.begin() + draft_at + guesses);
+            const int32_t r = decode_for_generation(h, step, pos, guesses + 1, row);
+            if (r != 0) {
+                return fail(r, "llama_decode failed during generation");
             }
 
-            int32_t piece_len = llama_token_to_piece(h->vocab, best_tok, piece_stack, (int32_t)sizeof(piece_stack), 0,
-                                                     /*special*/ false);
-            if (piece_len > 0) {
-                output.append(piece_stack, (size_t)piece_len);
-            } else if (piece_len < 0) {
-                size_t need = (size_t)(-piece_len);
-                if (piece_heap.size() < need) {
-                    piece_heap.resize(need);
+            llama_token token = LLAMA_TOKEN_NULL;
+            int32_t accepted = 0;
+            bool done = false;
+            for (;; accepted++) {
+                token = greedy_token(h, row + accepted);
+                if (token == LLAMA_TOKEN_NULL) {
+                    return fail(IME_LLM_GEN_ERR_DECODE, "llama_get_logits_ith returned null");
                 }
-                int32_t retry = llama_token_to_piece(h->vocab, best_tok, piece_heap.data(), (int32_t)piece_heap.size(),
-                                                     0, /*special*/ false);
-                if (retry > 0) {
-                    output.append(piece_heap.data(), (size_t)retry);
+                if (llama_vocab_is_eog(h->vocab, token)) {
+                    done = true;
+                    break;
                 }
-            }
-
-            if (!stop.empty()) {
-                size_t pos = output.find(stop);
-                if (pos != std::string::npos) {
-                    output.resize(pos);
+                append_piece(h, token, output);
+                generated++;
+                const size_t stop_at = stop.empty() ? std::string::npos : output.find(stop);
+                if (stop_at != std::string::npos) {
+                    output.resize(stop_at);
+                    done = true;
+                    break;
+                }
+                if ((int32_t)output.size() >= out_cap - 1 + (int32_t)stop.size() || generated >= limit) {
+                    done = true;
+                    break;
+                }
+                if (n_draft > 0) {
+                    draft_at = ime_llm_draft_advance(draft_tokens.data(), n_draft, draft_at, token,
+                                                     is_punctuation(h, token));
+                }
+                if (accepted == guesses || step[(size_t)(known + accepted)] != token) {
                     break;
                 }
             }
-            if ((int32_t)output.size() >= out_cap - 1 + (int32_t)stop.size()) {
+            if (done) {
                 break;
             }
-            if (step + 1 >= limit) {
-                break;
+            pos += known + accepted;
+            if (accepted < guesses && !llama_memory_seq_rm(mem, 0, pos, -1)) {
+                return fail(IME_LLM_GEN_ERR_DECODE, "llama_memory_seq_rm failed during generation");
             }
-
-            guard.batch.n_tokens = 1;
-            guard.batch.token[0] = best_tok;
-            guard.batch.pos[0] = cur_pos;
-            guard.batch.n_seq_id[0] = 1;
-            guard.batch.seq_id[0][0] = 0;
-            guard.batch.logits[0] = true;
-            int32_t r = llama_decode(guard.ctx, guard.batch);
-            if (r == 2 || abort_trampoline(h)) {
-                write_err(err, err_cap, "aborted");
-                return IME_LLM_GEN_ERR_ABORTED;
-            }
-            if (r != 0) {
-                write_err(err, err_cap, "llama_decode failed during generation");
-                return IME_LLM_GEN_ERR_DECODE;
-            }
-            cur_pos += 1;
-            last_logit_idx = 0;
+            step.assign(1, token);
         }
 
-        size_t written = valid_utf8_prefix_len(output, (size_t)(out_cap - 1));
+        const size_t written = valid_utf8_prefix_len(output, (size_t)(out_cap - 1));
         if (written > 0) {
             memcpy(out_utf8, output.data(), written);
         }
         out_utf8[written] = '\0';
+        session.keep = has_prefix;
         return (int32_t)written;
     } catch (const std::exception &e) {
         write_err(err, err_cap, std::string("exception: ") + e.what());

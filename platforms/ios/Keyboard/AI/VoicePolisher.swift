@@ -194,7 +194,11 @@ final class LocalLLMVoicePolisher: VoicePolishing {
     }
 
     typealias ModelResolver = @MainActor () -> ResolvedModel?
-    typealias Generator = @Sendable (_ model: ResolvedModel, _ prompt: String, _ maxTokens: Int32) -> String?
+    /// 完整提示词是 `fixedPrompt` 接 `prompt`；`prompt` 为空表示只做准备。
+    /// `draft` 是还没整理的原话：整理好的文字大多照抄它，模型拿它当草稿，一次能写好几个词
+    typealias Generator = @Sendable (
+        _ model: ResolvedModel, _ fixedPrompt: String, _ prompt: String, _ draft: String, _ maxTokens: Int32
+    ) -> String?
 
     private static let timeoutSeconds: TimeInterval = 3.0
     /// 未命中进程共享缓存时临时加载所需的最小可用内存余量（MiB）
@@ -226,11 +230,13 @@ final class LocalLLMVoicePolisher: VoicePolishing {
         supportsLocalModel: @escaping () -> Bool = { RustEngine.supportsLocalModel },
         isModelCached: @escaping @Sendable (URL) -> Bool = { RustEngine.isLocalModelCached(at: $0) },
         availableMemory: @escaping @Sendable () -> UInt64 = { LocalModelLoader.systemAvailableMemory() },
-        generateText: @escaping Generator = { model, prompt, maxTokens in
+        generateText: @escaping Generator = { model, fixedPrompt, prompt, draft, maxTokens in
             RustEngine.generateWithLocalModel(
                 modelURL: model.modelURL,
                 loraURL: model.loraURL,
+                fixedPrefix: fixedPrompt,
                 prompt: prompt,
+                draft: draft,
                 contextSize: 768,
                 maxTokens: maxTokens,
                 stop: "<|im_end|>"
@@ -276,25 +282,35 @@ final class LocalLLMVoicePolisher: VoicePolishing {
         knownAvailability == true
     }
 
-    static func buildPrompt(for text: String, model: ResolvedModel) -> String {
+    /// 完整提示词的固定开头：模型、生成上下文、LoRA 和这段算好的前缀会在下次调用时复用
+    static func fixedPrompt(for model: ResolvedModel) -> String {
         var prompt = ""
         if model.loraURL != nil {
             prompt += "<|im_start|>system\n\(loraSystemPrompt)<|im_end|>\n"
-            prompt += "<|im_start|>user\n待整理文本：\(text)<|im_end|>\n"
         } else {
             prompt += "<|im_start|>system\n\(baseSystemPrompt)<|im_end|>\n"
             for pair in baseFewShot {
                 prompt += "<|im_start|>user\n\(pair.user)<|im_end|>\n"
                 prompt += "<|im_start|>assistant\n\(pair.assistant)<|im_end|>\n"
             }
-            prompt += "<|im_start|>user\n原文：\(text)<|im_end|>\n"
         }
-        prompt += "<|im_start|>assistant\n"
+        return prompt + "<|im_start|>user\n"
+    }
+
+    /// 每段输入变化的后半段提示词
+    static func prompt(for text: String, model: ResolvedModel) -> String {
+        var prompt = (model.loraURL != nil ? "待整理文本：" : "原文：") + text
+        prompt += "<|im_end|>\n<|im_start|>assistant\n"
         if model.isQwen3 {
             // Qwen3 强制跳过思考块，直接输出整理结果
             prompt += "<think>\n\n</think>\n"
         }
         return prompt
+    }
+
+    /// 兼容旧调用：拼接固定前缀与段落提示
+    static func buildPrompt(for text: String, model: ResolvedModel) -> String {
+        fixedPrompt(for: model) + prompt(for: text, model: model)
     }
 
     static func stripThinkBlocks(_ raw: String) -> String {
@@ -316,7 +332,8 @@ final class LocalLLMVoicePolisher: VoicePolishing {
 
         // v2 实测（dev +2、test +1）表明先经过确定性口语规则预清洗再交给本地模型（含 LoRA 与底座）效果更稳、耗时更低
         let inputForModel = VoiceRulePolisher.polish(text)
-        let prompt = Self.buildPrompt(for: inputForModel, model: model)
+        let fixedPrompt = Self.fixedPrompt(for: model)
+        let prompt = Self.prompt(for: inputForModel, model: model)
         let maxTokens = Int32(min(220, max(48, VoicePolishGuard.contentCount(inputForModel) * 2 + 24)))
         let timeoutNs = UInt64(Self.timeoutSeconds * 1_000_000_000)
         let runGen = generateText
@@ -326,7 +343,7 @@ final class LocalLLMVoicePolisher: VoicePolishing {
             group.addTask {
                 await withTaskCancellationHandler {
                     await Task.detached(priority: .userInitiated) {
-                        runGen(model, prompt, maxTokens)
+                        runGen(model, fixedPrompt, prompt, inputForModel, maxTokens)
                     }.value
                 } onCancel: {
                     cancelGen()

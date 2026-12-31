@@ -34,6 +34,24 @@ XINGYU_REPLAY = ROOT / "tools" / "xingyu-replay" / "target" / "release" / "xingy
 RUST_REPLAY = ROOT / "tools" / "rust-replay" / "target" / "release" / "rust-replay.exe"
 
 
+def find_xingyu_install():
+    """定位本机星语安装目录（版本号可能变化）；支持环境变量覆盖。"""
+    dll = os.environ.get("NOVA_XINGYU_DLL")
+    shared = os.environ.get("NOVA_XINGYU_SHARED")
+    if dll and shared:
+        return dll, shared
+    base = Path("C:/Program Files/Nova")
+    candidates = sorted(base.glob("nova-*")) if base.exists() else []
+    for d in reversed(candidates):
+        if (d / "rime.dll").exists() and (d / "data").exists():
+            return str(d / "rime.dll"), str(d / "data")
+    default = base / "nova-1.0.6.99"
+    return str(default / "rime.dll"), str(default / "data")
+
+
+XINGYU_DLL, XINGYU_SHARED = find_xingyu_install()
+
+
 def run(cmd, log_path, env=None):
     e = dict(os.environ)
     if env:
@@ -57,10 +75,14 @@ def score(out_file, score_file, data_file):
 def main():
     print("===== 1/4 星语回放 =====")
     xcmd = [XINGYU_REPLAY, DATA, OUT / "xingyu_out.tsv",
+            "--dll", XINGYU_DLL, "--shared", XINGYU_SHARED,
             "--context-prop", "nova_lm_history", "--wait", "3"]
     if limit > 0:
         xcmd += ["--limit", str(limit)]
-    run(xcmd, OUT / "xingyu.log")
+    # rime.dll 依赖同目录的 ggml*.dll / onnxruntime.dll，Windows 加载 DLL 时
+    # 不会自动搜索被加载 DLL 所在目录，需把星语安装目录加到 PATH。
+    xingyu_env = {"PATH": str(Path(XINGYU_DLL).parent) + os.pathsep + os.environ.get("PATH", "")}
+    run(xcmd, OUT / "xingyu.log", env=xingyu_env)
 
     print("===== 2/4 本引擎回放 =====")
     env = {}

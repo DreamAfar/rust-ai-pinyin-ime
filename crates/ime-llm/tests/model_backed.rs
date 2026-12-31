@@ -15,6 +15,7 @@
 //!   - Qwen2.5-0.5B q4_k_m：ggml 按一次解码的 token 数选不同的矩阵乘法内核，得分随之不同。
 //!     macOS 本机构建下，本文件的用例最大相差 0.32 nat，900 次随机调用最大相差 0.81 nat（所以默认值取 1.0）；
 //!     按 iOS 的编译选项（armv8.4-a，无 i8mm）构建时同样的 900 次调用最大相差 0.000003 nat
+//!   - iOS 版 2026-12-23 起用的 Qwen2.5-0.5B 文件：两种构建都不是逐位一致，本文件的用例最大相差 0.80 nat
 #![cfg(feature = "llama")]
 
 use ime_llm::{phys_footprint_bytes, LlmError, LlmOptions, LlmScorer};
@@ -95,7 +96,7 @@ fn batched_and_reused_scores_match_naive() {
     let scorer = &shared.scorer;
     let tol = tolerance();
     let mut worst_cold = 0.0f64;
-    let mut worst_warm = 0.0f64;
+    let mut worst_typed = 0.0f64;
     for (context, candidates) in CASES {
         let naive = scorer.score_naive(context, candidates).unwrap();
         assert_eq!(naive.len(), candidates.len());
@@ -104,19 +105,29 @@ fn batched_and_reused_scores_match_naive() {
         // 冷缓存：公共前缀从头解码（16 个 token 一块）+ 各候选分支合批
         scorer.clear_cache();
         let cold = scorer.score(context, candidates).unwrap();
-        // 热缓存：上一次调用就是同一上文，公共前缀只重算最后一个 token
-        let warm = scorer.score(context, candidates).unwrap();
+        // 同样的再来一次：全都留着，不用算，得分逐位相同
+        assert_eq!(scorer.score(context, candidates).unwrap(), cold);
+        assert_eq!(scorer.last_stats().decode_calls, 0, "{:?}", scorer.last_stats());
+        // 一个字一个字打出来：每一步都接着上一步留下的算，最后的得分仍和从头算的一样
+        scorer.clear_cache();
+        let longest = candidates.iter().map(|c| c.chars().count()).max().unwrap();
+        let mut warm = false; // 前几个字全都一样时没有要比较的，一个 token 也不用算
+        for typed in 1..longest {
+            let typed: Vec<String> = candidates.iter().map(|c| c.chars().take(typed).collect()).collect();
+            scorer.score(context, &typed).unwrap();
+            warm |= scorer.last_stats().decode_calls > 0;
+        }
+        let typed = scorer.score(context, candidates).unwrap();
         let stats = scorer.last_stats();
-        assert_eq!(stats.prefix_tokens_decoded, 1, "{stats:?}");
-        assert_eq!(stats.reused_tokens + 1, stats.common_prefix_tokens, "{stats:?}");
+        assert!(!warm || stats.prefix_tokens_decoded <= 2, "上文不该重算: {stats:?}");
 
-        let (d_cold, d_warm) = (max_abs_diff(&naive, &cold), max_abs_diff(&naive, &warm));
+        let (d_cold, d_typed) = (max_abs_diff(&naive, &cold), max_abs_diff(&naive, &typed));
         worst_cold = worst_cold.max(d_cold);
-        worst_warm = worst_warm.max(d_warm);
-        assert!(d_cold <= tol, "上文「{context}」冷缓存差值 {d_cold:.4} > {tol}\nnaive {naive:?}\ncold  {cold:?}");
-        assert!(d_warm <= tol, "上文「{context}」热缓存差值 {d_warm:.4} > {tol}\nnaive {naive:?}\nwarm  {warm:?}");
+        worst_typed = worst_typed.max(d_typed);
+        assert!(d_cold <= tol, "上文「{context}」从头算的差值 {d_cold:.4} > {tol}\nnaive {naive:?}\ncold  {cold:?}");
+        assert!(d_typed <= tol, "上文「{context}」逐字打的差值 {d_typed:.4} > {tol}\nnaive {naive:?}\ntyped {typed:?}");
     }
-    println!("[consistency] max |batched - naive|: cold cache {worst_cold:.5} nats, warm cache {worst_warm:.5} nats (tolerance {tol})");
+    println!("[consistency] max |batched - naive|: cold cache {worst_cold:.5} nats, typed {worst_typed:.5} nats (tolerance {tol})");
 }
 
 #[test]
@@ -154,7 +165,9 @@ fn more_candidates_than_parallel_sequences() {
     scorer.clear_cache();
     let batched = scorer.score(context, &candidates).unwrap();
     let stats = scorer.last_stats();
-    assert!(stats.groups >= 2, "{stats:?}");
+    // 公共前缀每块 16 个 token；分支一批放不下这么多条，分几批算
+    assert_eq!(stats.groups, 1, "{stats:?}");
+    assert!(stats.decode_calls >= stats.common_prefix_tokens.div_ceil(PREFIX_CHUNK_TOKENS) + 2, "{stats:?}");
     let d = max_abs_diff(&naive, &batched);
     assert!(d <= tolerance(), "差值 {d:.4}\nnaive   {naive:?}\nbatched {batched:?}");
     // 超长候选：报错而不是崩溃，之后仍可使用
@@ -163,6 +176,42 @@ fn more_candidates_than_parallel_sequences() {
     assert!(matches!(err, LlmError::ContextOverflow { .. }), "{err:?}");
     let again = scorer.score(context, &candidates).unwrap();
     assert!(max_abs_diff(&batched, &again) <= tolerance());
+}
+
+/// 只有一部分候选相同的开头也只解码一次，得分仍和每个候选从头单独算的一样
+#[test]
+fn beginning_shared_by_some_candidates_is_decoded_once() {
+    let Some((_guard, shared)) = shared() else { return };
+    let scorer = &shared.scorer;
+    let context = "周末天气不错，我们";
+    let candidates = [
+        "明天上午去公园玩",
+        "明天上午去公园完",
+        "后天上午去公园玩",
+        "明天上午去工元玩",
+        "明天下午去公园玩",
+        "明天上午",
+    ];
+    let naive = scorer.score_naive(context, &candidates).unwrap();
+    let separately = scorer.last_stats();
+    scorer.clear_cache();
+    let (merged, eos) = scorer.score_with_eos(context, &candidates).unwrap();
+    let stats = scorer.last_stats();
+    let d = max_abs_diff(&naive, &merged);
+    assert!(d <= tolerance(), "差值 {d:.4}\nnaive  {naive:?}\nmerged {merged:?}");
+    // 句末增量 = 在这个候选后面再写「。」的对数概率：单独算一遍来对照
+    for (candidate, delta) in candidates.iter().zip(&eos) {
+        let alone = scorer.score_naive(context, &[candidate.to_string(), format!("{candidate}。")]).unwrap()[1];
+        assert!((alone - delta).abs() <= tolerance(), "「{candidate}」的句末增量 {delta:.4}，单独算是 {alone:.4}");
+    }
+    // 不合并时每个候选在公共前缀之后各算各的；这里还多算了句末那一个 token，仍然少得多
+    scorer.clear_cache();
+    scorer.score(context, &candidates).unwrap();
+    let branches = separately.branch_tokens_decoded - candidates.len() * separately.common_prefix_tokens;
+    let merged_branches = scorer.last_stats().branch_tokens_decoded;
+    println!("[merge] {} 个候选的分支：各算各的 {branches} 个 token，合并后 {merged_branches} 个（带句末 {} 个），差值 {d:.5}",
+        candidates.len(), stats.branch_tokens_decoded);
+    assert!(merged_branches * 4 <= branches * 3, "合并后 {merged_branches} 个，各算各的 {branches} 个");
 }
 
 #[test]
@@ -223,12 +272,17 @@ fn timing_and_footprint_report() {
     };
     let (mut cold, mut warm, mut naive) = (Vec::new(), Vec::new(), Vec::new());
     for (context, candidates) in CASES {
+        // 上一次击键的候选：都少最后一个字
+        let shorter = |c: &&str| c.chars().take(c.chars().count() - 1).collect::<String>();
+        let previous: Vec<String> = candidates.iter().map(shorter).collect();
         let (mut c, mut w, mut n) = (Vec::new(), Vec::new(), Vec::new());
         for _ in 0..3 {
             scorer.clear_cache();
             let t = Instant::now();
             scorer.score(context, candidates).unwrap();
             c.push(t.elapsed().as_secs_f64() * 1000.0);
+            scorer.clear_cache();
+            scorer.score(context, &previous).unwrap();
             let t = Instant::now();
             scorer.score(context, candidates).unwrap();
             w.push(t.elapsed().as_secs_f64() * 1000.0);
@@ -244,7 +298,7 @@ fn timing_and_footprint_report() {
     let max = |v: &[f64]| v.iter().copied().fold(0.0, f64::max);
     println!("[load] {:.1} ms, limits {:?}", shared.load_ms, scorer.limits());
     println!(
-        "[time] {} cases, per-case median of 3: naive mean {:.1} ms (max {:.1}) | batched cold mean {:.1} ms (max {:.1}) | batched same-context mean {:.1} ms (max {:.1})",
+        "[time] {} cases, per-case median of 3: naive mean {:.1} ms (max {:.1}) | batched cold mean {:.1} ms (max {:.1}) | next keystroke mean {:.1} ms (max {:.1})",
         CASES.len(),
         mean(&naive),
         max(&naive),
@@ -260,6 +314,8 @@ fn timing_and_footprint_report() {
         mib(shared.footprint_loaded),
         mib(now),
     );
+    // Windows 没有 phys_footprint 指标，仅在 Apple 平台断言其可用
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     assert!(now.is_some_and(|b| b > 0));
     // 批量路径必须明显快于逐候选参考实现
     assert!(mean(&cold) < mean(&naive), "cold {:.1} ms vs naive {:.1} ms", mean(&cold), mean(&naive));
@@ -357,6 +413,43 @@ fn cancel_during_a_long_cold_prefix_keeps_the_finished_chunks() {
     assert_eq!(stats.reused_tokens, kept, "{stats:?}");
     assert_eq!(stats.prefix_tokens_decoded, full_prefix - kept, "{stats:?}");
     assert!(max_abs_diff(&baseline, &again) <= tolerance(), "{baseline:?} vs {again:?}");
+}
+
+/// 留着的放不下时腾地方：最近用到的搬到最前面留着，不重算；搬过的直接用、接着往下算，得分都对
+#[test]
+fn making_room_keeps_recent_tokens_usable() {
+    let Some((_guard, shared)) = shared() else { return };
+    let scorer = &shared.scorer;
+    let context = "周末天气不错，我们";
+    let candidates = ["明天上午去公园玩", "明天上午去公园完", "后天上午去公园玩"];
+    let longer = ["明天上午去公园玩吧", "明天上午去公园完吧", "后天上午去公园玩吧"];
+    let naive = scorer.score_naive(context, &longer).unwrap();
+    scorer.clear_cache();
+    let first = scorer.score(context, &candidates).unwrap();
+    // 换着上文打字，每隔两段回到这一段；一共要算的 token 比能留下的多得多
+    let fillers = ["这篇论文的", "他在婚礼上许下了", "请把文件发到我的", "车快没油了，赶紧把", "我不知道这是", "公民享有选举的"];
+    let texts = ["实验结果和预期的完全不同", "试验结果和预期的完全不同", "式样结果和预期的完全不同", "实验结果合预期的完全不同"];
+    let mut computed = 0;
+    for round in 0..4 {
+        for (i, filler) in fillers.iter().enumerate() {
+            let texts: Vec<String> = texts.iter().map(|t| format!("第{round}次{t}")).collect();
+            scorer.score(filler, &texts).unwrap();
+            let stats = scorer.last_stats();
+            computed += stats.prefix_tokens_decoded + stats.branch_tokens_decoded;
+            if i % 3 == 2 {
+                assert_eq!(scorer.score(context, &candidates).unwrap(), first, "第 {round} 轮第 {i} 段之后");
+                assert_eq!(scorer.last_stats().decode_calls, 0, "刚用过的应当留着: {:?}", scorer.last_stats());
+            }
+        }
+    }
+    assert!(computed > 2 * scorer.limits().n_ctx, "没有腾过几次地方: {computed}");
+    // 接着往下算
+    let scores = scorer.score(context, &longer).unwrap();
+    let stats = scorer.last_stats();
+    assert!(stats.reused_tokens > stats.common_prefix_tokens && stats.decode_calls == 1, "{stats:?}");
+    let d = max_abs_diff(&naive, &scores);
+    println!("[room] {computed} tokens computed in between, max |moved - naive| {d:.5} nats");
+    assert!(d <= tolerance(), "差值 {d:.4}\nnaive {naive:?}\nmoved {scores:?}");
 }
 
 /// 没有可打分 token 的候选得 `-inf`，而不是会压过所有候选的 0

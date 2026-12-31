@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -93,7 +94,7 @@ struct llama_batch {
     float *embd;
     int32_t *pos;
     int32_t *n_seq_id;
-    int64_t **seq_id;
+    int32_t **seq_id;
     int8_t *logits;
 };
 
@@ -117,6 +118,9 @@ using memory_clear_fn = void (*)(void *, bool);
 using memory_seq_rm_fn = bool (*)(void *, int32_t, int32_t, int32_t);
 using memory_seq_cp_fn = void (*)(void *, int32_t, int32_t, int32_t, int32_t);
 using get_memory_fn = void *(*)(void *);
+using state_get_size_fn = size_t (*)(void *, int32_t);
+using state_get_data_fn = size_t (*)(void *, uint8_t *, size_t, int32_t);
+using state_set_data_fn = size_t (*)(void *, const uint8_t *, size_t, int32_t);
 using n_ctx_fn = int32_t (*)(const void *);
 using n_batch_fn = int32_t (*)(const void *);
 using n_seq_max_fn = int32_t (*)(const void *);
@@ -149,15 +153,15 @@ static memory_clear_fn fn_memory_clear = nullptr;
 static memory_seq_rm_fn fn_memory_seq_rm = nullptr;
 static memory_seq_cp_fn fn_memory_seq_cp = nullptr;
 static get_memory_fn fn_get_memory = nullptr;
+static state_get_size_fn fn_state_get_size = nullptr;
+static state_get_data_fn fn_state_get_data = nullptr;
+static state_set_data_fn fn_state_set_data = nullptr;
 static n_ctx_fn fn_n_ctx = nullptr;
 static n_batch_fn fn_n_batch = nullptr;
 static n_seq_max_fn fn_n_seq_max = nullptr;
 static tokenize_fn fn_tokenize = nullptr;
 static version_fn fn_version = nullptr;
 static ggml_backend_load_fn fn_ggml_backend_load = nullptr;
-
-static std::atomic<ime_llm_abort_fn> g_abort_fn{nullptr};
-static std::atomic<void *> g_abort_user{nullptr};
 
 template <typename T>
 static bool bind_symbol(HMODULE mod, const char *name, T &out) {
@@ -309,6 +313,9 @@ static void ensure_loaded() {
         ok &= bind_symbol(g_llama, "llama_memory_seq_rm", fn_memory_seq_rm);
         ok &= bind_symbol(g_llama, "llama_memory_seq_cp", fn_memory_seq_cp);
         ok &= bind_symbol(g_llama, "llama_get_memory", fn_get_memory);
+        ok &= bind_symbol(g_llama, "llama_state_seq_get_size", fn_state_get_size);
+        ok &= bind_symbol(g_llama, "llama_state_seq_get_data", fn_state_get_data);
+        ok &= bind_symbol(g_llama, "llama_state_seq_set_data", fn_state_set_data);
         ok &= bind_symbol(g_llama, "llama_n_ctx", fn_n_ctx);
         ok &= bind_symbol(g_llama, "llama_n_batch", fn_n_batch);
         ok &= bind_symbol(g_llama, "llama_n_seq_max", fn_n_seq_max);
@@ -370,14 +377,6 @@ int32_t auto_threads() {
     return n;
 }
 
-bool abort_trampoline(void *) {
-    ime_llm_abort_fn fn = g_abort_fn.load(std::memory_order_acquire);
-    if (fn == nullptr) {
-        return false;
-    }
-    return fn(g_abort_user.load(std::memory_order_acquire));
-}
-
 void row_norm(const float *row, int32_t n, float &mx_out, double &lse_out) {
     float mx = row[0];
     for (int32_t i = 1; i < n; i++) {
@@ -395,8 +394,8 @@ void row_norm(const float *row, int32_t n, float &mx_out, double &lse_out) {
 
 void resolve_limits(int32_t n_ctx, int32_t &n_seq_max, int32_t &n_outputs_max) {
     int32_t seq_cap = 256;
-    if (fn_max_parallel != nullptr) {
-        seq_cap = fn_max_parallel();
+    if (fn_max_parallel != nullptr && fn_max_parallel() > 0) {
+        seq_cap = fn_max_parallel() / 2;
     }
     if (n_seq_max > seq_cap) {
         n_seq_max = seq_cap;
@@ -425,13 +424,32 @@ struct ime_llm {
     int32_t n_ctx = 0;
     int32_t n_batch = 0;
     int32_t n_seq_max = 0;
+    int32_t n_seq_ids = 0;
     int32_t n_outputs_max = 0;
     int32_t n_threads = 0;
     std::vector<uint8_t> last_want;
+    std::vector<std::vector<float>> kept_rows;
+    std::vector<float> kept_mx;
+    std::vector<double> kept_lse;
+    std::vector<uint8_t> moving;
+    std::atomic<ime_llm_abort_fn> abort_fn{nullptr};
+    std::atomic<void *> abort_user{nullptr};
     llama_context_params cparams{};
 };
 
 namespace {
+
+bool abort_trampoline(void *data) {
+    auto *h = static_cast<ime_llm *>(data);
+    if (h == nullptr) {
+        return false;
+    }
+    ime_llm_abort_fn fn = h->abort_fn.load(std::memory_order_acquire);
+    if (fn == nullptr) {
+        return false;
+    }
+    return fn(h->abort_user.load(std::memory_order_acquire));
+}
 
 void release_context(ime_llm *h) {
     if (h == nullptr) {
@@ -448,6 +466,19 @@ void release_context(ime_llm *h) {
     }
     h->mem = nullptr;
     std::vector<uint8_t>().swap(h->last_want);
+    std::vector<std::vector<float>>().swap(h->kept_rows);
+    std::vector<float>().swap(h->kept_mx);
+    std::vector<double>().swap(h->kept_lse);
+    std::vector<uint8_t>().swap(h->moving);
+}
+
+void ensure_kept(ime_llm *h) {
+    if ((int32_t)h->kept_lse.size() != h->n_seq_ids) {
+        h->kept_rows.clear();
+        h->kept_rows.resize((size_t)h->n_seq_ids);
+        h->kept_mx.assign((size_t)h->n_seq_ids, 0.0f);
+        h->kept_lse.assign((size_t)h->n_seq_ids, NAN);
+    }
 }
 
 bool create_context(ime_llm *h, std::string &why) {
@@ -460,12 +491,13 @@ bool create_context(ime_llm *h, std::string &why) {
     h->n_ctx = fn_n_ctx(h->ctx);
     h->n_batch = fn_n_batch(h->ctx);
     h->n_seq_max = fn_n_seq_max(h->ctx);
+    h->n_seq_ids = (fn_max_parallel != nullptr && fn_max_parallel() > 0) ? fn_max_parallel() : h->n_seq_max;
     if (h->mem == nullptr || h->n_batch <= 0) {
         why = "model has no usable memory/vocab";
         release_context(h);
         return false;
     }
-    h->batch = fn_batch_init(h->n_batch, 0, 1);
+    h->batch = fn_batch_init(h->n_batch, 0, h->n_seq_max > 0 ? h->n_seq_max : 1);
     h->batch_ready = true;
     return true;
 }
@@ -629,9 +661,10 @@ void ime_llm_set_abort_callback(ime_llm *h, ime_llm_abort_fn cb, void *user) {
     if (h == nullptr) {
         return;
     }
-    g_abort_fn.store(nullptr, std::memory_order_release);
-    g_abort_user.store(user, std::memory_order_release);
-    g_abort_fn.store(cb, std::memory_order_release);
+    // 先撤掉旧回调再换 user，避免旧回调读到新 user
+    h->abort_fn.store(nullptr, std::memory_order_release);
+    h->abort_user.store(user, std::memory_order_release);
+    h->abort_fn.store(cb, std::memory_order_release);
 }
 
 int32_t ime_llm_tokenize(const ime_llm *h, const char *text, int32_t text_len, int32_t *out, int32_t cap) {
@@ -645,6 +678,8 @@ int32_t ime_llm_tokenize(const ime_llm *h, const char *text, int32_t text_len, i
     }
 }
 
+int32_t ime_llm_n_seq_ids(const ime_llm *h) { return h ? h->n_seq_ids : 0; }
+
 void ime_llm_kv_clear(ime_llm *h) {
     if (h == nullptr || h->mem == nullptr) {
         return;
@@ -652,18 +687,22 @@ void ime_llm_kv_clear(ime_llm *h) {
     try {
         fn_memory_clear(h->mem, false);
         h->last_want.clear();
+        for (double &x : h->kept_lse) { x = NAN; }
     } catch (...) {
     }
 }
 
 int32_t ime_llm_kv_seq_rm(ime_llm *h, int32_t seq, int32_t p0, int32_t p1) {
-    if (h == nullptr || seq < 0 || seq >= h->n_seq_max) {
+    if (h == nullptr || seq < 0 || seq >= h->n_seq_ids) {
         return 0;
     }
     if (h->mem == nullptr) {
         return 1;
     }
     try {
+        if (seq < (int32_t)h->kept_lse.size()) {
+            h->kept_lse[(size_t)seq] = NAN;
+        }
         return fn_memory_seq_rm(h->mem, seq, p0, p1) ? 1 : 0;
     } catch (...) {
         return 0;
@@ -671,19 +710,61 @@ int32_t ime_llm_kv_seq_rm(ime_llm *h, int32_t seq, int32_t p0, int32_t p1) {
 }
 
 void ime_llm_kv_seq_cp(ime_llm *h, int32_t src, int32_t dst, int32_t p0, int32_t p1) {
-    if (h == nullptr || h->mem == nullptr || src < 0 || dst < 0 || src >= h->n_seq_max || dst >= h->n_seq_max ||
+    if (h == nullptr || h->mem == nullptr || src < 0 || dst < 0 || src >= h->n_seq_ids || dst >= h->n_seq_ids ||
         src == dst) {
         return;
     }
     try {
         fn_memory_seq_cp(h->mem, src, dst, p0, p1);
+        ensure_kept(h);
+        if (src < (int32_t)h->kept_rows.size() && dst < (int32_t)h->kept_rows.size() &&
+            !h->kept_rows[(size_t)src].empty()) {
+            h->kept_rows[(size_t)dst] = h->kept_rows[(size_t)src];
+            h->kept_mx[(size_t)dst] = h->kept_mx[(size_t)src];
+            h->kept_lse[(size_t)dst] = h->kept_lse[(size_t)src];
+        } else if (dst < (int32_t)h->kept_lse.size()) {
+            h->kept_lse[(size_t)dst] = NAN;
+        }
     } catch (...) {
     }
 }
 
+int32_t ime_llm_kv_seq_move(ime_llm *h, int32_t src, int32_t dst) {
+    if (h == nullptr || h->mem == nullptr || src <= 0 || dst <= 0 || src >= h->n_seq_ids || dst >= h->n_seq_ids ||
+        src == dst) {
+        return IME_LLM_ERR_ARGS;
+    }
+    try {
+        // llama.cpp 保存序列时只认解码用的序列号，所以借序列 0 倒一下手
+        fn_memory_seq_cp(h->mem, src, 0, -1, -1);
+        h->moving.resize(fn_state_get_size(h->ctx, 0));
+        const size_t size = fn_state_get_data(h->ctx, h->moving.data(), h->moving.size(), 0);
+        fn_memory_seq_rm(h->mem, 0, -1, -1);
+        fn_memory_seq_rm(h->mem, src, -1, -1);
+        if (size == 0 || fn_state_set_data(h->ctx, h->moving.data(), size, 0) != size) {
+            return IME_LLM_ERR_STATE;
+        }
+        fn_memory_seq_cp(h->mem, 0, dst, -1, -1);
+        fn_memory_seq_rm(h->mem, 0, -1, -1);
+        ensure_kept(h);
+        if (src < (int32_t)h->kept_rows.size() && dst < (int32_t)h->kept_rows.size() &&
+            !h->kept_rows[(size_t)src].empty()) {
+            h->kept_rows[(size_t)dst] = h->kept_rows[(size_t)src];
+            h->kept_mx[(size_t)dst] = h->kept_mx[(size_t)src];
+            h->kept_lse[(size_t)dst] = h->kept_lse[(size_t)src];
+        }
+        if (src < (int32_t)h->kept_lse.size()) {
+            h->kept_lse[(size_t)src] = NAN;
+        }
+        return 0;
+    } catch (...) {
+        return IME_LLM_ERR_EXCEPTION;
+    }
+}
+
 int32_t ime_llm_decode(ime_llm *h, const int32_t *tokens, const int32_t *pos, const int32_t *seq,
-                       const uint8_t *want, int32_t n) {
-    if (h == nullptr || tokens == nullptr || pos == nullptr || seq == nullptr || want == nullptr) {
+                       const int32_t *n_seq, const uint8_t *want, int32_t n) {
+    if (h == nullptr || tokens == nullptr || pos == nullptr || seq == nullptr || n_seq == nullptr || want == nullptr) {
         return IME_LLM_ERR_ARGS;
     }
     if (h->ctx == nullptr && ime_llm_restore_context(h, nullptr, 0) != 0) {
@@ -694,7 +775,8 @@ int32_t ime_llm_decode(ime_llm *h, const int32_t *tokens, const int32_t *pos, co
     }
     int32_t n_want = 0;
     for (int32_t i = 0; i < n; i++) {
-        if (tokens[i] < 0 || tokens[i] >= h->n_vocab || pos[i] < 0 || seq[i] < 0 || seq[i] >= h->n_seq_max) {
+        if (tokens[i] < 0 || tokens[i] >= h->n_vocab || pos[i] < 0 || seq[i] < 0 || n_seq[i] < 1 ||
+            seq[i] > h->n_seq_max - n_seq[i]) {
             return IME_LLM_ERR_ARGS;
         }
         n_want += want[i] != 0;
@@ -709,13 +791,22 @@ int32_t ime_llm_decode(ime_llm *h, const int32_t *tokens, const int32_t *pos, co
         for (int32_t i = 0; i < n; i++) {
             b.token[i] = tokens[i];
             b.pos[i] = pos[i];
-            b.n_seq_id[i] = 1;
-            b.seq_id[i][0] = seq[i];
+            b.n_seq_id[i] = n_seq[i];
+            for (int32_t k = 0; k < n_seq[i]; k++) {
+                b.seq_id[i][k] = seq[i] + k;
+            }
             b.logits[i] = want[i] != 0;
         }
         int32_t r = fn_decode(h->ctx, b);
         if (r == 0) {
             h->last_want.assign(want, want + n);
+        } else if (r == IME_LLM_DECODE_ABORTED) {
+            // llama.cpp 只替每个 token 的其中一个序列撤掉这一批，几个序列共用的要在这里撤干净
+            for (int32_t i = 0; i < n; i++) {
+                for (int32_t k = 0; k < n_seq[i]; k++) {
+                    fn_memory_seq_rm(h->mem, seq[i] + k, pos[i], -1);
+                }
+            }
         }
         return r;
     } catch (...) {
@@ -751,6 +842,55 @@ int32_t ime_llm_logprobs(ime_llm *h, int32_t batch_index, const int32_t *targets
     } catch (...) {
         return IME_LLM_ERR_EXCEPTION;
     }
+}
+
+int32_t ime_llm_row_keep(ime_llm *h, int32_t batch_index, int32_t seq) {
+    if (h == nullptr || batch_index < 0 || (size_t)batch_index >= h->last_want.size() ||
+        h->last_want[(size_t)batch_index] == 0 || seq < 0 || seq >= h->n_seq_ids) {
+        return IME_LLM_ERR_ARGS;
+    }
+    try {
+        const float *row = fn_get_logits_ith(h->ctx, batch_index);
+        if (row == nullptr) {
+            return IME_LLM_ERR_ARGS;
+        }
+        ensure_kept(h);
+        std::vector<float> &dst = h->kept_rows[(size_t)seq];
+        dst.resize((size_t)h->n_vocab);
+        memcpy(dst.data(), row, sizeof(float) * (size_t)h->n_vocab);
+        float mx = 0.0f;
+        double lse = 0.0;
+        row_norm(dst.data(), h->n_vocab, mx, lse);
+        h->kept_mx[(size_t)seq] = mx;
+        h->kept_lse[(size_t)seq] = lse;
+        return 1;
+    } catch (...) {
+        return IME_LLM_ERR_EXCEPTION;
+    }
+}
+
+int32_t ime_llm_row_logprobs(const ime_llm *h, int32_t seq, const int32_t *targets, int32_t n_targets,
+                             double *out) {
+    if (h == nullptr || targets == nullptr || out == nullptr || n_targets < 0 || seq < 0 ||
+        (size_t)seq >= h->kept_lse.size() || std::isnan(h->kept_lse[(size_t)seq]) ||
+        (size_t)seq >= h->kept_rows.size() || h->kept_rows[(size_t)seq].empty()) {
+        return IME_LLM_ERR_ARGS;
+    }
+    const float *row = h->kept_rows[(size_t)seq].data();
+    const float mx = h->kept_mx[(size_t)seq];
+    const double lse = h->kept_lse[(size_t)seq];
+    for (int32_t k = 0; k < n_targets; k++) {
+        if (targets[k] < 0 || targets[k] >= h->n_vocab) {
+            return IME_LLM_ERR_ARGS;
+        }
+        out[k] = static_cast<double>(row[targets[k]]) - static_cast<double>(mx) - lse;
+    }
+    return 0;
+}
+
+int32_t ime_llm_generate(ime_llm *, const char *, int32_t, const char *, int32_t, const char *, int32_t,
+                         int32_t, int32_t, const char *, const char *, float, char *, int32_t, char *, int32_t) {
+    return IME_LLM_GEN_ERR_ARGS;
 }
 
 uint64_t ime_llm_phys_footprint(void) { return 0; }
