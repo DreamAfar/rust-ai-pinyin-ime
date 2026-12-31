@@ -24,7 +24,7 @@ extern "C" {
 #define NOVA_TREE_API
 #endif
 
-#define NOVA_TREE_ABI_VERSION 4
+#define NOVA_TREE_ABI_VERSION 5
 
 typedef struct nova_tree_model nova_tree_model;
 typedef struct nova_tree_session nova_tree_session;
@@ -80,6 +80,15 @@ NOVA_TREE_API int32_t nova_tree_logprob(nova_tree_session *s, int32_t node, cons
 // Check whether the model carries the entity / segmentation heads.
 NOVA_TREE_API int32_t nova_tree_has_ent(const nova_tree_model *m);
 NOVA_TREE_API int32_t nova_tree_has_seg(const nova_tree_model *m);
+
+// Auxiliary-head probabilities for a sentence already present in the prefix tree.
+// `base_tokens` is the session base prefix, `text_tokens` is one token per character.
+// `ent_out` receives n_text * 5 floats (O,B-PER,I-PER,B-LOC,I-LOC) when bit 0 is set,
+// `seg_out` receives n_text * 2 floats (boundary start chance at index 2*k+1) when bit 1 is set.
+// Returns a bitmask of filled outputs; 0 when heads or cached nodes are unavailable.
+NOVA_TREE_API int32_t nova_tree_head_probs(nova_tree_model *m, const int32_t *base_tokens,
+                                           int32_t n_base, const int32_t *text_tokens,
+                                           int32_t n_text, float *ent_out, float *seg_out);
 
 // Abort flag: the scorer sets it; append checks it and returns NOVA_TREE_ABORTED.
 #define NOVA_TREE_ABORTED (-8)

@@ -18,4 +18,5 @@ EXPORTS
     nova_tree_logprob
     nova_tree_has_ent
     nova_tree_has_seg
+    nova_tree_head_probs
     nova_tree_set_cancel

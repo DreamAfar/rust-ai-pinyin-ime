@@ -9,14 +9,14 @@
 //! 搜索顺序为 `IME_NOVA_TREE_SHIM` 环境变量 → 模型目录 → 可执行文件目录 → 当前目录 →
 //! Windows 的 `LOCALAPPDATA/RustAiPinyinIME`。没装 tree 垫片的旧构建可回退 llama.cpp。
 
-use ime_ai::{NovaScoreSession, NovaScorer, ScoreError};
+use ime_ai::{NovaHeadProbs, NovaScoreSession, NovaScorer, ScoreError};
 use libloading::Library;
 use std::env;
 use std::ffi::{c_char, c_double, c_void, CString};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-const ABI_VERSION: i32 = 4;
+const ABI_VERSION: i32 = 5;
 const NOVA_TREE_ABORTED: i32 = -8;
 
 type FnAbi = unsafe extern "C" fn() -> i32;
@@ -41,6 +41,7 @@ type FnFreeSession = unsafe extern "C" fn(*mut c_void);
 type FnAppend = unsafe extern "C" fn(*mut c_void, *const i32, *const i32, i32, *mut i32) -> i32;
 type FnLogprob = unsafe extern "C" fn(*mut c_void, i32, *const i32, i32, *mut c_double) -> i32;
 type FnSetCancel = unsafe extern "C" fn(*mut c_void, i32);
+type FnHeadProbs = unsafe extern "C" fn(*mut c_void, *const i32, i32, *const i32, i32, *mut f32, *mut f32) -> i32;
 
 struct TreeApi {
     /// 从 bundle 路径 dlopen 的句柄；Apple 上符号若来自已由 Swift 用 RTLD_GLOBAL
@@ -63,6 +64,7 @@ struct TreeApi {
     append: FnAppend,
     logprob: FnLogprob,
     set_cancel: FnSetCancel,
+    head_probs: FnHeadProbs,
 }
 
 // Library 只在本进程内读取导出符号，函数指针不跨线程共享状态；TreeLM 自身的并发由调用层串行化。
@@ -170,6 +172,7 @@ fn build_api<S: SymSource + ?Sized>(src: &S, lib: Option<Library>) -> Result<Tre
             append: src.get(b"nova_tree_append\0")?,
             logprob: src.get(b"nova_tree_logprob\0")?,
             set_cancel: src.get(b"nova_tree_set_cancel\0")?,
+            head_probs: src.get(b"nova_tree_head_probs\0")?,
             _lib: lib,
         };
         if (api.abi_version)() != ABI_VERSION {
@@ -441,6 +444,35 @@ impl NovaScorer for NovaTreeScorer {
 
     fn node_epoch(&self) -> u64 {
         unsafe { (self.model.api.epoch)(self.model.ptr).max(0) as u64 }
+    }
+
+    fn head_probs(&self, base_tokens: &[i64], text_tokens: &[i64]) -> Option<NovaHeadProbs> {
+        if base_tokens.is_empty() || text_tokens.is_empty() {
+            return None;
+        }
+        let base: Vec<i32> = base_tokens.iter().map(|t| *t as i32).collect();
+        let text: Vec<i32> = text_tokens.iter().map(|t| *t as i32).collect();
+        let n = text.len();
+        let mut ent = vec![0.0f32; n * 5];
+        let mut seg = vec![0.0f32; n * 2];
+        let mask = unsafe {
+            (self.model.api.head_probs)(
+                self.model.ptr,
+                base.as_ptr(),
+                base.len() as i32,
+                text.as_ptr(),
+                n as i32,
+                ent.as_mut_ptr(),
+                seg.as_mut_ptr(),
+            )
+        };
+        if mask <= 0 {
+            return None;
+        }
+        Some(NovaHeadProbs {
+            ent: if mask & 1 != 0 { ent } else { Vec::new() },
+            seg: if mask & 2 != 0 { seg } else { Vec::new() },
+        })
     }
 
     fn begin(&self, base_tokens: &[i64]) -> Result<Box<dyn NovaScoreSession>, ScoreError> {

@@ -268,6 +268,51 @@ int32_t nova_tree_logprob(nova_tree_session *s, int32_t node, const int32_t *tar
 
 int32_t nova_tree_has_ent(const nova_tree_model *m) { return m && m->lm.has_ent() ? 1 : 0; }
 int32_t nova_tree_has_seg(const nova_tree_model *m) { return m && m->lm.has_seg() ? 1 : 0; }
+
+int32_t nova_tree_head_probs(nova_tree_model *m, const int32_t *base_tokens, int32_t n_base,
+                             const int32_t *text_tokens, int32_t n_text, float *ent_out,
+                             float *seg_out) {
+    try {
+        if (!m || n_base <= 0 || !base_tokens || n_text <= 0 || !text_tokens) return 0;
+        std::lock_guard<std::recursive_mutex> guard(m->mtx);
+        std::string key;
+        key.reserve((size_t)n_base * sizeof(int32_t));
+        for (int i = 0; i < n_base; ++i) {
+            const char *bytes = reinterpret_cast<const char *>(&base_tokens[i]);
+            key.append(bytes, sizeof(int32_t));
+        }
+        auto bit = m->base_nodes.find(key);
+        if (bit == m->base_nodes.end()) return 0;
+        int parent = bit->second;
+        std::vector<int> chain;
+        chain.reserve((size_t)n_text);
+        for (int i = 0; i < n_text; ++i) {
+            auto cit = m->child_nodes.find(child_key(parent, text_tokens[i]));
+            if (cit == m->child_nodes.end()) return 0;
+            parent = cit->second;
+            if (parent < 0 || parent >= m->lm.size()) return 0;
+            chain.push_back(parent);
+        }
+        int32_t mask = 0;
+        if (ent_out && m->lm.has_ent()) {
+            std::vector<float> pr;
+            if (m->lm.ent_probs(chain, &pr) && pr.size() == (size_t)n_text * 5) {
+                std::memcpy(ent_out, pr.data(), pr.size() * sizeof(float));
+                mask |= 1;
+            }
+        }
+        if (seg_out && m->lm.has_seg()) {
+            std::vector<float> pr;
+            if (m->lm.seg_probs(chain, &pr) && pr.size() == (size_t)n_text * 2) {
+                std::memcpy(seg_out, pr.data(), pr.size() * sizeof(float));
+                mask |= 2;
+            }
+        }
+        return mask;
+    } catch (...) {
+        return 0;
+    }
+}
 void nova_tree_set_cancel(nova_tree_model *m, bool cancel) {
     if (m) m->cancel.store(cancel, std::memory_order_relaxed);
 }

@@ -361,6 +361,18 @@ final class InputController {
         apply(result) { insert(String(letter)) }
     }
 
+    /// L0 原样输入（URL / 路径 / 邮箱 / 快捷键 / 标识符）续写：命中时把字符并进组合缓冲区，
+    /// 不上屏整句、不插入中文标点；返回 true 表示已处理。
+    private func tryContinueL0Literal(_ text: String) -> Bool {
+        guard let engine, engine.isComposing, isChineseMode,
+              text.count == 1, let ch = text.first, ch.isASCII else { return false }
+        let result = engine.continueL0Literal(ch)
+        if case .passThrough = result { return false }
+        pendingRetroactiveDot = false
+        apply(result)
+        return true
+    }
+
     /// 数字或标点（ASCII）。中文模式按光标前上文智能判定全/半角标点
     func typeSymbol(_ ascii: String) {
         if insertsRawText {
@@ -368,6 +380,7 @@ final class InputController {
             notifyChange()
             return
         }
+        if tryContinueL0Literal(ascii) { return }
         let chinese = isChineseMode
         if chinese, PunctuationMap.usesContext(for: ascii), !context.isFresh {
             // 在提交当前组合前先同步宿主上文，避免 insertText 后同帧读 documentContextBeforeInput 出现宿主延迟
@@ -399,6 +412,7 @@ final class InputController {
             notifyChange()
             return
         }
+        if tryContinueL0Literal(text) { return }
         if let engine, engine.isComposing {
             apply(engine.commitFullSentence())
         }

@@ -134,6 +134,48 @@ pub fn win32_vk_to_punct_ascii(vk: u32, shift: bool, composing: bool) -> Option<
     }
 }
 
+/// 将标准 US-QWERTY 虚拟键码按物理键位转为原始 ASCII 字符（不经过中文标点转换）。
+/// 用于组合态下 URL / 路径 / 邮箱等 L0 原样输入继续接收标点；普通标点仍走 `win32_vk_to_punct_ascii`。
+pub fn win32_vk_to_literal_ascii(vk: u32, shift: bool) -> Option<char> {
+    match (vk, shift) {
+        (0x30..=0x39, false) => Some((b'0' + (vk - 0x30) as u8) as char),
+        (0x60..=0x69, false) => Some((b'0' + (vk - 0x60) as u8) as char),
+        (0x30, true) => Some(')'),
+        (0x31, true) => Some('!'),
+        (0x32, true) => Some('@'),
+        (0x33, true) => Some('#'),
+        (0x34, true) => Some('$'),
+        (0x35, true) => Some('%'),
+        (0x36, true) => Some('^'),
+        (0x37, true) => Some('&'),
+        (0x38, true) => Some('*'),
+        (0x39, true) => Some('('),
+        (0xBA, false) => Some(';'),
+        (0xBA, true) => Some(':'),
+        (0xBF, false) => Some('/'),
+        (0xBF, true) => Some('?'),
+        (0xBC, false) => Some(','),
+        (0xBC, true) => Some('<'),
+        (0xBE, false) => Some('.'),
+        (0xBE, true) => Some('>'),
+        (0xBD, false) => Some('-'),
+        (0xBD, true) => Some('_'),
+        (0xBB, false) => Some('='),
+        (0xBB, true) => Some('+'),
+        (0xDE, false) => Some('\''),
+        (0xDE, true) => Some('"'),
+        (0xDB, false) => Some('['),
+        (0xDB, true) => Some('{'),
+        (0xDD, false) => Some(']'),
+        (0xDD, true) => Some('}'),
+        (0xDC, false) => Some('\\'),
+        (0xDC, true) => Some('|'),
+        (0xC0, false) => Some('`'),
+        (0xC0, true) => Some('~'),
+        _ => None,
+    }
+}
+
 /// 将标准 US-QWERTY 虚拟键码转为直通 ASCII 字符（用于上下文滚动追踪）
 pub fn win32_vk_to_ascii(vk: u32, shift: bool, caps_on: bool) -> Option<char> {
     match vk {

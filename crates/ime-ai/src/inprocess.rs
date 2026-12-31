@@ -1507,6 +1507,15 @@ pub trait NovaScoreSession: Send {
     fn release(&mut self, node: usize);
 }
 
+/// 星语 GPT-2 辅助头对一句话逐字的输出（对齐原版 `nova.ent.*` / `nova.seg.*`）。
+#[derive(Clone, Debug, Default)]
+pub struct NovaHeadProbs {
+    /// 每字 5 个实体标签概率：O / B-PER / I-PER / B-LOC / I-LOC。
+    pub ent: Vec<f32>,
+    /// 每字 2 个切分概率；`seg[2 * k + 1]` 是第 k 个字开始新词块的概率（k >= 1）。
+    pub seg: Vec<f32>,
+}
+
 /// Nova 整句生成的打分后端。
 ///
 /// 依赖方向保持 `ime-llm → ime-ai`：`ime-ai` 只定义接口，具体实现由 `ime-llm`（进程内 llama.cpp）
@@ -1538,6 +1547,14 @@ pub trait NovaScorer: Send + Sync {
 
     /// 以 `base_tokens` 为根开启一次前缀树会话（根节点的 KV 在本调用内完成前向）。
     fn begin(&self, base_tokens: &[i64]) -> Result<Box<dyn NovaScoreSession>, ScoreError>;
+
+    /// 对刚生成过的一句话读取实体 / 分词辅助头概率。
+    ///
+    /// `base_tokens` 是 `begin` 的根前缀，`text_tokens` 是逐字 token。实现只需查已经缓存的
+    /// 前缀树节点，不新建节点、不触发重算；模型不带辅助头或节点不存在时返回 `None`。
+    fn head_probs(&self, _base_tokens: &[i64], _text_tokens: &[i64]) -> Option<NovaHeadProbs> {
+        None
+    }
 }
 
 #[cfg(test)]

@@ -25,7 +25,7 @@ pub mod pinyin_mask;
 
 pub use inprocess::{
     choose_by_exact_scores, select_scoring_pool, CandidateScorer, ChooserCallback, ChooserDelivery, ChooserEvent,
-    ChooserHandle, ChooserRequest, HostChooser, NovaScoreSession, NovaScorer, ScoreError, SCORING_POOL_MAX,
+    ChooserHandle, ChooserRequest, HostChooser, NovaHeadProbs, NovaScoreSession, NovaScorer, ScoreError, SCORING_POOL_MAX,
     choose_with_user_priors, USER_PRIOR_WEIGHT, EXPLICIT_CHOICE_PRIOR_FACTOR, UserMemory,
     scores_are_usable,
 };

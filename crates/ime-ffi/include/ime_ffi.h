@@ -42,7 +42,8 @@ extern "C" {
 //     两端因此共用同一份视图模型，sentence 才有 nova_focus_alts / nova_inline_alts
 // 12：新增 ime_engine_hold_ai（按住下一个字母键时暂停进程内 AI 打分，省电且避免算作废的候选）
 // 13：ime_local_llm_generate 新增 fixed_prefix（固定提示词前缀复用）与 draft（预计大段照抄的草稿加速）
-#define IME_FFI_ABI_VERSION 13
+// 14：新增 ime_engine_l0_char（URL / 路径 / 邮箱 / 快捷键 / 标识符输入中途续写标点与数字）
+#define IME_FFI_ABI_VERSION 14
 
 typedef struct ime_engine ime_engine;
 
@@ -89,6 +90,10 @@ ime_engine *ime_engine_new(const char *lexicon_path, const char *user_dict_path,
 void ime_engine_free(ime_engine *engine);
 
 char *ime_engine_key(ime_engine *engine, int32_t kind, uint32_t value);
+// L0 原样输入续写：正在组合且前缀已处于 URL / 路径 / 邮箱 / 快捷键 / 标识符形态时，
+// 把 ASCII 标点或数字（':' '/' '\\' '@' '.' '_' ':' 以及数字等）继续并入组合缓冲区，返回更新后的信封；
+// 否则返回 pass，宿主按原逻辑先提交整句再插入中文标点。避免输入 https://... 到 ':' 就被截断上屏。
+char *ime_engine_l0_char(ime_engine *engine, uint32_t codepoint);
 // 点选候选，global_index 是全部候选里的下标（与 ime_engine_candidates 的下标一致）
 char *ime_engine_select_candidate(ime_engine *engine, uint32_t global_index);
 // 选整句面板里某个词块的备选：visible_index 是当前页内候选下标，start/end 是词块在整句里的字符区间，

@@ -163,7 +163,15 @@ fn uppercase_english_mask(
                 break;
             }
         }
-        let end = chosen.unwrap_or(token_end);
+        let end = chosen.unwrap_or_else(|| {
+            // 单个大写字母（如 `B站`、`E出口`）不在英文词表里时，不能把后面整串可切分的拼音
+            // 都当成同一个未知英文 token 吞掉：只遮住大写字母本身，后续照常走拼音边。
+            if token_end > i + 1 && suffix_fully_coverable(raw_spans_at, n, i + 1) {
+                i + 1
+            } else {
+                token_end
+            }
+        });
         for p in i..end {
             mask[p] = true;
         }
@@ -650,6 +658,65 @@ impl BilingualLattice {
                         });
                     }
                 }
+            }
+        }
+
+        // 3.5 中英混合固定词（如 `B站`）：按当前方案的原始按键编码整词匹配
+        //     （全拼 `bzhan`；双拼如小鹤 `bvj`），避免拆成单字母 `B` + 拼音后选错字
+        let mixed_codes: Vec<(Vec<u8>, &crate::supplement::MixedPhraseEntry)> =
+            crate::supplement::mixed_phrase_entries()
+                .iter()
+                .filter_map(|entry| {
+                    let mut code = entry.literal_prefix.as_bytes().to_vec();
+                    if let Some(scheme) = shuangpin.scheme() {
+                        for syl in entry.syllables {
+                            code.extend_from_slice(&scheme.encode(syl)?);
+                        }
+                    } else {
+                        for syl in entry.syllables {
+                            code.extend_from_slice(syl.as_bytes());
+                        }
+                    }
+                    Some((code, entry))
+                })
+                .collect();
+        for start_pos in 0..n {
+            if !input.is_char_boundary(start_pos) {
+                continue;
+            }
+            let lower_suffix = lower_input.as_bytes().get(start_pos..).unwrap_or_default();
+            for (code, entry) in &mixed_codes {
+                if !lower_suffix.starts_with(code) {
+                    continue;
+                }
+                let end_pos = start_pos + code.len();
+                if !input.is_char_boundary(end_pos) {
+                    continue;
+                }
+                if edges_from[start_pos]
+                    .iter()
+                    .any(|e| e.end == end_pos && e.text == entry.text)
+                {
+                    continue;
+                }
+                let literal = &input[start_pos..start_pos + entry.literal_prefix.len()];
+                let code_key = if entry.syllables.is_empty() {
+                    literal.to_string()
+                } else {
+                    format!("{}'{}", literal, entry.syllables.join("'"))
+                };
+                edges_from[start_pos].push(LatticeEdge {
+                    start: start_pos,
+                    end: end_pos,
+                    text: entry.text.to_string(),
+                    code_key,
+                    kind: EdgeKind::EnglishWord,
+                    base_cost: entry.cost,
+                    domain: entry.domain,
+                    syllable_count: entry.syllables.len().max(1),
+                    is_fuzzy: false,
+                    pronunciation_hint: None,
+                });
             }
         }
 

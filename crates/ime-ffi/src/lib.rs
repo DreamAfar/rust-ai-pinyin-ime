@@ -43,6 +43,7 @@ use ime_lexicon::CompiledLexicon;
 use ime_llm::{GenerateOptions, LlmOptions, LlmScorer, NovaLlmScorer};
 #[cfg(feature = "nova-tree")]
 use ime_llm::NovaTreeScorer;
+use ime_session::l0_guard::should_keep_l0_literal;
 use ime_session::{CandidateMode, CompositionSnapshot, KeyAction, KeySession, LocalModelMode, VirtualKey};
 use serde::Deserialize;
 use std::env;
@@ -69,7 +70,8 @@ use std::time::{Duration, Instant, SystemTime};
 /// 11：`ime_engine_configure` 新增 `candidate_mode`（traditional / sentence）
 /// 12：新增 `ime_engine_hold_ai`（按住下一个字母键时暂停进程内 AI 打分）
 /// 13：`ime_local_llm_generate` 新增 `fixed_prefix` / `draft`（固定提示词前缀复用、草稿加速）
-pub const IME_FFI_ABI_VERSION: i32 = 13;
+/// 14：新增 `ime_engine_l0_char`（URL / 路径 / 邮箱 / 快捷键 / 标识符续写标点与数字）
+pub const IME_FFI_ABI_VERSION: i32 = 14;
 
 pub const IME_KEY_CHAR: i32 = 0;
 pub const IME_KEY_SPACE: i32 = 1;
@@ -552,6 +554,31 @@ impl ImeEngine {
             // 另外两种情况用不到「之后的视图」
             _ => view::action_json(&action, &Default::default()),
         }
+    }
+
+    /// L0 原样输入（URL / 路径 / 邮箱 / 快捷键 / 标识符）续写：
+    /// 仅当正在组合、前缀已处于上述形态且该 ASCII 字符应继续留在缓冲区时，才把它并入拼音串；
+    /// 其余情况返回 pass，调用方继续走「整句上屏再由宿主插标点」的原逻辑。
+    pub fn l0_char(&self, value: u32) -> String {
+        let mut session = self.session();
+        let action = match char::from_u32(value) {
+            Some(ch)
+                if ch.is_ascii()
+                    && session.is_composing()
+                    && !session.t9_mode
+                    && !session.english_passthrough_mode
+                    && (should_keep_l0_literal(&session.input_buffer, ch)
+                        || (ch.is_ascii_digit()
+                            && session
+                                .input_buffer
+                                .bytes()
+                                .all(|b| b.is_ascii()))) =>
+            {
+                Self::extend_composition(&mut session, ch)
+            }
+            _ => KeyAction::PassThrough,
+        };
+        self.finish(&session, action)
     }
 
     /// 处理一次按键，返回信封 JSON
@@ -2125,6 +2152,21 @@ pub unsafe extern "C" fn ime_engine_key(
 ) -> *mut c_char {
     // SAFETY: 调用方保证指针有效
     unsafe { call_json(engine, pass_json, |e| e.key(kind, value)) }
+}
+
+/// L0 原样输入续写（URL / 路径 / 邮箱 / 快捷键 / 标识符中的标点、数字）。
+/// 仅当正在组合且前缀已处于上述形态时把该 ASCII 字符并入组合缓冲区并返回 update；
+/// 否则返回 pass，宿主继续走「整句上屏再插入标点」的原逻辑。
+///
+/// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_l0_char(
+    engine: *mut ime_engine,
+    value: u32,
+) -> *mut c_char {
+    // SAFETY: 调用方保证指针有效
+    unsafe { call_json(engine, pass_json, |e| e.l0_char(value)) }
 }
 
 /// # Safety

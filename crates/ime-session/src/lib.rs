@@ -25,7 +25,8 @@ pub use paired_punctuation::{
     paired_closing, resolve_paired_action, PairedAction, PairedPunctuationStack,
 };
 pub use punctuation::{
-    smart_chinese_punctuation, win32_vk_to_ascii, win32_vk_to_punct_ascii, SmartPunctuationContext,
+    smart_chinese_punctuation, win32_vk_to_ascii, win32_vk_to_literal_ascii,
+    win32_vk_to_punct_ascii, SmartPunctuationContext,
 };
 use ime_core::user_dict::{SentenceChoice, UserWordRecord};
 use ime_core::{
@@ -837,6 +838,9 @@ fn reorder_whole_input_builtin_english(
             && c.text.chars().any(|ch| ch.is_ascii_alphabetic())
             && c.text.eq_ignore_ascii_case(code)
             && c.text.chars().any(|ch| ch.is_ascii_uppercase())
+            // 整串原样英文兜底候选（未知英文串 / 带大写字母开头的混输）不算内置规范英文词，
+            // 否则 `Gtongxunwangluode` 这类输入会把原样字符串提到「G通讯网络的」前面。
+            && c.l1_cost < whole_input_raw_english_cost_limit(total)
     });
     // 全小写的内置英文词（`code`/`bug`/`ok`/`ai` 等）：只用于把常用中文从它下面提到首位，
     // 不用于把未知英文串（`EnglishRaw` 兜底）或已有中文首选顶掉。
@@ -12791,6 +12795,70 @@ mod tests {
             texts.iter().any(|t| !t.is_ascii()),
             "小写 a 仍应有中文候选，确认未误伤: {texts:?}"
         );
+    }
+
+    /// 单个大写字母和中文混输的正常句子：`B站`、`E出口` 不应把后面的拼音吞成英文，
+    /// 首选应是完整中文句子，且单字母前后不插盘古空格。
+    #[test]
+    fn single_letter_mixed_phrases_stay_chinese_without_spaces() {
+        let cases = [
+            (ShuangpinScheme::None, "wozaiBzhankanshipin", "我在B站看视频"),
+            (ShuangpinScheme::None, "wozaiditiezhanEchukoudengni", "我在地铁站E出口等你"),
+            (ShuangpinScheme::None, "wozaibzhankanshipin", "我在B站看视频"),
+            (ShuangpinScheme::Xiaohe, "wozdBvjkjuipb", "我在B站看视频"),
+            (ShuangpinScheme::Xiaohe, "wozdbvjkjuipb", "我在B站看视频"),
+            (ShuangpinScheme::Xiaohe, "wozdditpvjEiukzdgni", "我在地铁站E出口等你"),
+            (ShuangpinScheme::Ziranma, "wozlBvjkjuipn", "我在B站看视频"),
+            (ShuangpinScheme::Ziranma, "wozlbvjkjuipn", "我在B站看视频"),
+            (ShuangpinScheme::Ziranma, "wozlditxvjEiukbdgni", "我在地铁站E出口等你"),
+        ];
+        for (scheme, code, want) in cases {
+            let mut s = session_with(scheme);
+            s.candidate_mode = CandidateMode::Sentence;
+            type_keys(&mut s, code);
+            let vm = s.build_view_model();
+            let top = vm
+                .visible_candidates
+                .first()
+                .map(|c| c.text.clone())
+                .unwrap_or_default();
+            assert_eq!(top, want, "{scheme:?} 输入 {code}");
+            match s.process_key(VirtualKey::Space) {
+                KeyAction::EatAndCommit { committed_text, .. } => {
+                    assert_eq!(committed_text, want, "{scheme:?} 上屏 {code}")
+                }
+                other => panic!("{scheme:?} 输入 {code} 后空格应上屏，实际 {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn digit_letter_tech_phrase_stays_attached_without_spaces() {
+        let cases = [
+            ("wodeshoujizhichi5Gtongxunwangluode", "我的手机支持5G通讯网络的"),
+            ("wodeshoujizhichi5gtongxunwangluode", "我的手机支持5G通讯网络的"),
+            ("5Gtongxunwangluode", "5G通讯网络的"),
+            // 先上屏「我的手机支持」再敲 5 + Shift+G 场景：`G通讯网络的` 不能被原样英文顶掉
+            ("Gtongxunwangluode", "G通讯网络的"),
+        ];
+        for (code, want) in cases {
+            let mut s = session_with(ShuangpinScheme::None);
+            s.candidate_mode = CandidateMode::Sentence;
+            type_keys(&mut s, code);
+            let top = s
+                .build_view_model()
+                .visible_candidates
+                .first()
+                .map(|c| c.text.clone())
+                .unwrap_or_default();
+            assert_eq!(top, want, "输入 {code}");
+            match s.process_key(VirtualKey::Space) {
+                KeyAction::EatAndCommit { committed_text, .. } => {
+                    assert_eq!(committed_text, want, "上屏 {code}")
+                }
+                other => panic!("输入 {code} 后空格应上屏，实际 {other:?}"),
+            }
+        }
     }
 
     /// 小鹤双拼下英文用户词参与中英混输：英文词边界不因双拼 2 键滑动音节被误判为切音节，

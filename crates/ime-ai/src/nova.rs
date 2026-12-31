@@ -11,7 +11,7 @@
 //! 当前实现走 HTTP 原生 `/tokenize` + `/completion`，可以直接复用已下载的 Qwen / Nova GGUF，
 //! 不需要在 Windows 上另编 llama.cpp 静态库。默认关闭；`KeySession::set_nova_generator` 显式安装后才工作。
 
-use crate::inprocess::{NovaScoreSession, NovaScorer};
+use crate::inprocess::{NovaHeadProbs, NovaScoreSession, NovaScorer};
 use crate::openai_client::{
     llama_next_token_top_logprobs_batch, llama_native_root_for, llama_tokenize_text, AiProvider,
 };
@@ -364,14 +364,35 @@ fn read_gguf_tokens(path: &Path) -> Result<Vec<String>, String> {
     tokens.ok_or_else(|| "GGUF 缺少 tokenizer.ggml.tokens".to_string())
 }
 
-fn build_gpt2_vocab(tokens: Vec<String>) -> (HashMap<i64, String>, HashMap<char, Vec<i64>>, Option<i64>) {
+fn build_gpt2_vocab(
+    tokens: Vec<String>,
+) -> (
+    HashMap<i64, String>,
+    HashMap<char, Vec<i64>>,
+    Option<i64>,
+    Vec<i64>,
+) {
     let mut vocab = HashMap::with_capacity(tokens.len());
     let mut char_tokens: HashMap<char, Vec<i64>> = HashMap::new();
     let mut bos_token = None;
+    let mut punct_ids: Vec<i64> = Vec::new();
     for (id, token) in tokens.into_iter().enumerate() {
         let id = id as i64;
         if matches!(token.as_str(), "[CLS]" | "<s>" | "<|startoftext|>") {
             bos_token = Some(id);
+        }
+        // 星语 `punct_ids`：结束符 + 句末常见的单字标点 token。
+        if matches!(token.as_str(), "[SEP]" | "<|endoftext|>") {
+            punct_ids.push(id);
+        }
+        let mut punct_chars = token.chars();
+        if let (Some(pc), None) = (punct_chars.next(), punct_chars.next()) {
+            if matches!(
+                pc,
+                '，' | '。' | '？' | '！' | '；' | '：' | '、' | ',' | '.' | '”' | '）'
+            ) {
+                punct_ids.push(id);
+            }
         }
         let is_word_start = !token.starts_with("##");
         let normalized = token
@@ -396,7 +417,36 @@ fn build_gpt2_vocab(tokens: Vec<String>) -> (HashMap<i64, String>, HashMap<char,
         }
         vocab.insert(id, normalized);
     }
-    (vocab, char_tokens, bos_token)
+    punct_ids.sort_unstable();
+    punct_ids.dedup();
+    (vocab, char_tokens, bos_token, punct_ids)
+}
+
+/// 星语 `EOS_W`（非 Ultra 模型默认 0.275）：句末标点概率与句内 logprob 同尺度加权。
+fn eos_weight() -> f64 {
+    std::env::var("NOVA_EOS_W")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.275)
+}
+
+/// 对标点 token 的 logprob 做 log-sum-exp，得到句末标点概率质量（星语 `eos_lp`）。
+fn logsumexp_logprobs(probs: &[f64]) -> Option<f64> {
+    let mx = probs
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(f64::NEG_INFINITY, f64::max);
+    if !mx.is_finite() {
+        return None;
+    }
+    let sum: f64 = probs
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(|v| (v - mx).exp())
+        .sum();
+    Some(mx + sum.ln())
 }
 
 /// 整句候选池里最多保留多少条词级整句（按词库代价取前 N 条交给模型打分）。
@@ -707,6 +757,120 @@ fn lexicon_supports_span(lexicon: &CompiledLexicon, syllables: &[String], text: 
         })
 }
 
+/// 星语实体头阈值（`nova_lm/entity_threshold` 默认 0.8）与名字最长字数。
+const NOVA_ENTITY_THRESHOLD: f32 = 0.8;
+const NOVA_ENTITY_MAX_CHARS: usize = 6;
+/// 星语分词头：某个字作为新词块起点的概率达到 0.5 就切开。
+const NOVA_SEG_CUT_THRESHOLD: f32 = 0.5;
+
+/// 分词头（`seg.*`）给出一刀切方案；整句没有任何一刀时不采用，避免把整句并成一个巨大词块。
+fn spans_from_seg_head(n: usize, head: &NovaHeadProbs) -> Option<Vec<(usize, usize)>> {
+    if n < 2 || head.seg.len() != 2 * n {
+        return None;
+    }
+    let mut cuts = Vec::new();
+    for k in 1..n {
+        if head.seg[2 * k + 1] >= NOVA_SEG_CUT_THRESHOLD {
+            cuts.push(k);
+        }
+    }
+    if cuts.is_empty() {
+        return None;
+    }
+    let mut spans = Vec::with_capacity(cuts.len() + 1);
+    let mut start = 0usize;
+    for k in cuts {
+        if k > start {
+            spans.push((start, k));
+            start = k;
+        }
+    }
+    if start < n {
+        spans.push((start, n));
+    }
+    Some(spans)
+}
+
+/// 实体头（`ent.*`）把人名 / 地名合成一个词块：5 类标签 O/B-PER/I-PER/B-LOC/I-LOC，
+/// 连续同类 2~6 字且各字置信度都 >= 0.8 才算名字；只改分块不改字，原本已在一个块里的名字不拆。
+fn merge_entity_spans(mut spans: Vec<(usize, usize)>, n: usize, ent: &[f32]) -> Vec<(usize, usize)> {
+    if spans.is_empty() || ent.len() != 5 * n {
+        return spans;
+    }
+    let mut tag = vec![0usize; n];
+    let mut conf = vec![0f32; n];
+    for k in 0..n {
+        let base = 5 * k;
+        let mut t = 0usize;
+        for j in 1..5 {
+            if ent[base + j] > ent[base + t] {
+                t = j;
+            }
+        }
+        tag[k] = t;
+        conf[k] = ent[base + t];
+    }
+    let mut names = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        if tag[i] == 0 {
+            i += 1;
+            continue;
+        }
+        let kind = if tag[i] <= 2 { 1 } else { 3 };
+        let mut j = i + 1;
+        while j < n && tag[j] == kind + 1 {
+            j += 1;
+        }
+        let least = conf[i..j].iter().copied().fold(f32::INFINITY, f32::min);
+        if j - i >= 2 && j - i <= NOVA_ENTITY_MAX_CHARS && least >= NOVA_ENTITY_THRESHOLD {
+            names.push((i, j));
+        }
+        i = j;
+    }
+    for (x, y) in names {
+        let mut p = None;
+        let mut q = None;
+        for (idx, (a, b)) in spans.iter().enumerate() {
+            if *a < y && *b > x {
+                if p.is_none() {
+                    p = Some(idx);
+                }
+                q = Some(idx);
+            }
+        }
+        let (Some(p), Some(q)) = (p, q) else { continue };
+        if p == q {
+            continue;
+        }
+        let left = spans[p].0;
+        let right = spans[q].1;
+        let mut made = Vec::with_capacity(3);
+        if left < x {
+            made.push((left, x));
+        }
+        made.push((x, y));
+        if y < right {
+            made.push((y, right));
+        }
+        spans.splice(p..=q, made);
+    }
+    spans
+}
+
+/// 首选整句优先用星语辅助头：分词头切分替换词库切分，再用实体头合并人名地名。
+fn adjust_spans_with_heads(
+    lex_spans: Vec<(usize, usize)>,
+    n: usize,
+    head: &NovaHeadProbs,
+) -> Vec<(usize, usize)> {
+    let mut spans = spans_from_seg_head(n, head).unwrap_or(lex_spans);
+    if head.ent.len() == 5 * n {
+        spans = merge_entity_spans(spans, n, &head.ent);
+    }
+    spans
+}
+
 /// 照搬星语的颜色来源：GPT-2 对整句解码结果 + beam 句做 softmax，
 /// 每个词块得到「认同该写法的句子份额」；低于 `tau` 标橙，词频首选被推翻标紫。
 /// 展示的百分比统一用词库词频份额（与星语 UI 的 `share` 同口径），模型份额只用于橙块判定。
@@ -715,6 +879,7 @@ fn attach_nova_blocks(
     lexicon: &CompiledLexicon,
     syllables: &[String],
     reading: &HashMap<(String, char), f64>,
+    head: Option<&NovaHeadProbs>,
 ) {
     if candidates.is_empty() || syllables.is_empty() {
         return;
@@ -746,7 +911,12 @@ fn attach_nova_blocks(
         if chars.len() != syllables.len() {
             continue;
         }
-        let spans = segment_nova_sentence(lexicon, syllables, &chars);
+        let mut spans = segment_nova_sentence(lexicon, syllables, &chars);
+        if ci == 0 {
+            if let Some(h) = head {
+                spans = adjust_spans_with_heads(spans, chars.len(), h);
+            }
+        }
         let mut blocks = Vec::with_capacity(spans.len());
         for (start, end) in spans {
             // softmax over sentences：与星语 `nova_lm.cc` 的 `mass[cls] += w` 一致。
@@ -922,6 +1092,8 @@ pub struct NovaGenerator {
     char_tokens: HashMap<char, Vec<i64>>,
     /// `[CLS]` / `<s>` 之类的句首 token id。
     bos_token: Option<i64>,
+    /// 句末标点 token id（`[SEP]` / `<|endoftext|>` + 单字标点），用于 EOS 打分。
+    punct_ids: Vec<i64>,
     /// 进程内打分后端（星语式前缀树）。`Some` 时字对齐 beam 走它，不再经 HTTP；
     /// `None` 时保持原有 HTTP 路径。由宿主显式安装（`with_scorer` / `set_scorer`）。
     scorer: Option<Arc<dyn NovaScorer>>,
@@ -940,24 +1112,25 @@ impl NovaGenerator {
         let root = llama_native_root_for(&config.api_base, AiProvider::LocalQwen)
             .ok_or_else(|| "Nova 只支持本机回环 llama.cpp 服务（如 http://127.0.0.1:18434/v1）".to_string())?;
 
-        let (charmap, vocab, char_tokens, bos_token) = if config.engine == NovaEngine::Gpt2Charmap {
-            let model_path = resolve_nova_model_path(&config)
-                .ok_or_else(|| format!("未找到星语 GPT-2 模型 (model = {})", config.model))?;
-            let tokens = read_gguf_tokens(&model_path)?;
-            let (vocab, char_tokens, bos_token) = build_gpt2_vocab(tokens);
-            if char_tokens.is_empty() {
-                return Err("GPT-2 GGUF 词表没有可用汉字 token".to_string());
-            }
-            let charmap_path = if config.charmap_path.trim().is_empty() {
-                builtin_model_dir().join("nova-gpt2-v1-charmap.tsv")
+        let (charmap, vocab, char_tokens, bos_token, punct_ids) =
+            if config.engine == NovaEngine::Gpt2Charmap {
+                let model_path = resolve_nova_model_path(&config)
+                    .ok_or_else(|| format!("未找到星语 GPT-2 模型 (model = {})", config.model))?;
+                let tokens = read_gguf_tokens(&model_path)?;
+                let (vocab, char_tokens, bos_token, punct_ids) = build_gpt2_vocab(tokens);
+                if char_tokens.is_empty() {
+                    return Err("GPT-2 GGUF 词表没有可用汉字 token".to_string());
+                }
+                let charmap_path = if config.charmap_path.trim().is_empty() {
+                    builtin_model_dir().join("nova-gpt2-v1-charmap.tsv")
+                } else {
+                    PathBuf::from(config.charmap_path.trim())
+                };
+                let charmap = load_charmap(&charmap_path)?;
+                (charmap, vocab, char_tokens, bos_token, punct_ids)
             } else {
-                PathBuf::from(config.charmap_path.trim())
+                (HashMap::new(), HashMap::new(), HashMap::new(), None, Vec::new())
             };
-            let charmap = load_charmap(&charmap_path)?;
-            (charmap, vocab, char_tokens, bos_token)
-        } else {
-            (HashMap::new(), HashMap::new(), HashMap::new(), None)
-        };
 
         Ok(Self {
             config,
@@ -967,6 +1140,7 @@ impl NovaGenerator {
             vocab,
             char_tokens,
             bos_token,
+            punct_ids,
             scorer: None,
             reading: load_reading_prior(),
             beam_reuse: Mutex::new(BeamReuseCache::default()),
@@ -1027,6 +1201,20 @@ impl NovaGenerator {
     /// 是否安装了进程内打分后端。
     pub fn has_scorer(&self) -> bool {
         self.scorer.is_some()
+    }
+
+    /// 句末标点概率质量：`logsumexp(logp(punct | node))`（星语 EOS 打分）。
+    fn eos_logprob(&self, session: &mut dyn NovaScoreSession, node: usize) -> Option<f64> {
+        if self.punct_ids.is_empty() {
+            return None;
+        }
+        match session.logprob(node, &self.punct_ids) {
+            Ok(probs) => logsumexp_logprobs(&probs),
+            Err(e) => {
+                eprintln!("[nova] EOS 标点打分失败: {e}");
+                None
+            }
+        }
     }
 
     pub fn config(&self) -> &NovaConfig {
@@ -1665,13 +1853,30 @@ impl NovaGenerator {
             }
         }
 
+        // 星语 EOS 打分：句末标点概率质量加到整句 logprob 总分（与 `EOS_W * eos_lp` 同尺度）。
+        // 只影响本次候选排序，不写进 next_prefixes，否则续打下一键时会把句末奖励带进前缀分。
+        let eos_w = eos_weight();
+        let eos_bonus: Vec<f64> = if eos_w != 0.0 {
+            beams
+                .iter()
+                .map(|(node, _, _, _)| {
+                    self.eos_logprob(session.as_mut(), *node)
+                        .map(|lp| eos_w * lp)
+                        .unwrap_or(0.0)
+                })
+                .collect()
+        } else {
+            vec![0.0; beams.len()]
+        };
+
         for (node, _, _, _) in &beams {
             session.release(*node);
         }
 
         let mut scored: Vec<(String, f64, f64)> = Vec::with_capacity(beams.len());
-        for (_, pool_index, total, _) in beams {
+        for ((_, pool_index, total, _), bonus) in beams.into_iter().zip(eos_bonus) {
             let (text, cost, char_excess, _) = &pool[pool_index];
+            let total = total + bonus;
             let rank = total
                 - DECODER_PRIOR_WEIGHT * (*cost - min_cost) as f64
                 - CHAR_PRIOR_WEIGHT * char_excess;
@@ -1828,14 +2033,53 @@ impl NovaGenerator {
     /// UI 只能回退到逐字 span：整词候选 1 秒后就被拆成单字块（见回归测试）。
     fn finalize_candidates(
         &self,
+        candidates: Vec<NovaCandidate>,
+        syllables: &[String],
+    ) -> Vec<NovaCandidate> {
+        self.finalize_candidates_with_head(candidates, syllables, None)
+    }
+
+    fn finalize_candidates_with_head(
+        &self,
         mut candidates: Vec<NovaCandidate>,
         syllables: &[String],
+        head: Option<&NovaHeadProbs>,
     ) -> Vec<NovaCandidate> {
         for item in &mut candidates {
             item.syllables = syllables.to_vec();
         }
-        attach_nova_blocks(&mut candidates, &self.lexicon, syllables, &self.reading);
+        attach_nova_blocks(&mut candidates, &self.lexicon, syllables, &self.reading, head);
         candidates
+    }
+
+    /// 对刚生成好的首选整句读取星语辅助头；只查前缀树里已算好的节点，缺头 / 缺节点返回 None。
+    fn nova_head_probs(
+        &self,
+        scorer: &Arc<dyn NovaScorer>,
+        context: &str,
+        text: &str,
+    ) -> Option<NovaHeadProbs> {
+        if std::env::var("NOVA_HEADS").ok().is_some_and(|v| v == "0") {
+            return None;
+        }
+        let base = self.gpt2_prefix_tokens(context);
+        if base.is_empty() {
+            return None;
+        }
+        let mut tokens = Vec::with_capacity(text.chars().count());
+        for ch in text.chars() {
+            let id = self
+                .char_tokens
+                .get(&ch)
+                .and_then(|ids| ids.first())
+                .copied()
+                .or_else(|| {
+                    let lc = ch.to_ascii_lowercase();
+                    self.char_tokens.get(&lc).and_then(|ids| ids.first()).copied()
+                })?;
+            tokens.push(id);
+        }
+        scorer.head_probs(&base, &tokens)
     }
 
     /// 统一字级 beam 与词库整句候选的合并：排序 → 按文本去重 → 截断 → 星语后处理 → 重算词块。
@@ -1845,6 +2089,8 @@ impl NovaGenerator {
         mut char_out: Vec<NovaCandidate>,
         mut word_out: Vec<NovaCandidate>,
         syllables: &[String],
+        context: &str,
+        scorer: Option<&Arc<dyn NovaScorer>>,
     ) -> Vec<NovaCandidate> {
         char_out.append(&mut word_out);
         char_out.sort_by(|a, b| b.score.total_cmp(&a.score));
@@ -1858,7 +2104,11 @@ impl NovaGenerator {
         if nova_de_rule() {
             self.apply_de_rule(&mut char_out, syllables);
         }
-        self.finalize_candidates(char_out, syllables)
+        let head = match (scorer, char_out.first()) {
+            (Some(scorer), Some(top)) => self.nova_head_probs(scorer, context, &top.text),
+            _ => None,
+        };
+        self.finalize_candidates_with_head(char_out, syllables, head.as_ref())
     }
 
     /// 按拼音音节生成整句候选。失败时返回空列表，调用方应回退到规则候选。
@@ -2031,7 +2281,7 @@ impl NovaGenerator {
                     word_candidate_count
                 );
             }
-            return self.merge_gpt2_candidates(char_out, word_out, syllables);
+            return self.merge_gpt2_candidates(char_out, word_out, syllables, context, Some(scorer));
         }
         // 旧 HTTP 后端不支持字面步 beam；混输时安全回退给规则引擎，避免把英文当拼音解。
         if has_literal {
@@ -2049,7 +2299,7 @@ impl NovaGenerator {
             |ids, _text| ids.len() == syllables.len(),
             &mut cache,
         );
-        self.merge_gpt2_candidates(char_out, word_out, syllables)
+        self.merge_gpt2_candidates(char_out, word_out, syllables, context, None)
     }
 
     /// 词库里该音节最高频的一批单字（charmap 缺失时的兜底）。
@@ -2504,18 +2754,36 @@ impl NovaGenerator {
 
         // 词级整句打分紧接着还要用同一后端；先归还字级 beam 的 KV，避免 llama.cpp 的 seq 池被占满。
         // tree_lm 的 release 是空操作，持久节点要留给下一次击键复用。
+        // EOS 只在最终整句候选上打分；缓存的 beam 分保持纯前缀 logprob，续打时不会重复计句末奖励。
+        let eos_w = eos_weight();
+        let eos_bonus: Vec<f64> = if eos_w != 0.0 {
+            beams
+                .iter()
+                .map(|(node, _, _)| {
+                    self.eos_logprob(session.as_mut(), *node)
+                        .map(|lp| eos_w * lp)
+                        .unwrap_or(0.0)
+                })
+                .collect()
+        } else {
+            vec![0.0; beams.len()]
+        };
         for (node, _, _) in &beams {
             session.release(*node);
         }
 
         let mut out: Vec<NovaCandidate> = beams
             .into_iter()
-            .map(|(_, text, score)| NovaCandidate {
-                score: score / syllables.len() as f64,
-                full_score: score,
-                text,
-                syllables: syllables.to_vec(),
-                blocks: Vec::new(),
+            .zip(eos_bonus)
+            .map(|((_, text, score), bonus)| {
+                let score = score + bonus;
+                NovaCandidate {
+                    score: score / syllables.len() as f64,
+                    full_score: score,
+                    text,
+                    syllables: syllables.to_vec(),
+                    blocks: Vec::new(),
+                }
             })
             .collect();
         out.sort_by(|a, b| b.score.total_cmp(&a.score));
@@ -3031,9 +3299,10 @@ mod tests {
         if let Some(path) = std::env::var_os("IME_LLM_NOVA_MODEL") {
             let tokens = read_gguf_tokens(Path::new(&path)).unwrap();
             assert!(tokens.len() > 10_000, "GGUF 词表条数异常: {}", tokens.len());
-            let (_, char_tokens, bos) = build_gpt2_vocab(tokens);
+            let (_, char_tokens, bos, punct_ids) = build_gpt2_vocab(tokens);
             assert!(!char_tokens.is_empty(), "汉字 token 表为空");
             assert!(bos.is_some(), "缺少 BOS token");
+            assert!(!punct_ids.is_empty(), "缺少 EOS / 句末标点 token");
         }
     }
 
@@ -3216,7 +3485,7 @@ mod tests {
                 }
             })
             .collect();
-        attach_nova_blocks(&mut candidates, &lexicon, &syllables, &load_reading_prior());
+        attach_nova_blocks(&mut candidates, &lexicon, &syllables, &load_reading_prior(), None);
         let top = &candidates[0];
         assert!(!top.blocks.is_empty(), "应按词库切出至少一个词块");
         assert!(
@@ -3264,7 +3533,7 @@ mod tests {
                 blocks: Vec::new(),
             })
             .collect();
-        attach_nova_blocks(&mut candidates, &lexicon, &syllables, &load_reading_prior());
+        attach_nova_blocks(&mut candidates, &lexicon, &syllables, &load_reading_prior(), None);
         let block = &candidates[0].blocks[0];
         assert_eq!(block.text, "察看");
         assert!(
@@ -3320,7 +3589,7 @@ mod tests {
                 blocks: Vec::new(),
             })
             .collect();
-        attach_nova_blocks(&mut candidates, &lexicon, &syllables, &load_reading_prior());
+        attach_nova_blocks(&mut candidates, &lexicon, &syllables, &load_reading_prior(), None);
         let top = &candidates[0];
         assert_eq!(
             top.blocks.len(),
@@ -3364,7 +3633,7 @@ mod tests {
                 blocks: Vec::new(),
             })
             .collect();
-        attach_nova_blocks(&mut candidates, &lexicon, &syllables, &load_reading_prior());
+        attach_nova_blocks(&mut candidates, &lexicon, &syllables, &load_reading_prior(), None);
         let top = &candidates[0];
         assert_eq!(
             top.blocks.len(),
@@ -3410,7 +3679,7 @@ mod tests {
                 blocks: Vec::new(),
             })
             .collect();
-        attach_nova_blocks(&mut candidates, &lexicon, &syllables, &load_reading_prior());
+        attach_nova_blocks(&mut candidates, &lexicon, &syllables, &load_reading_prior(), None);
         let alts: Vec<&str> = candidates[0].blocks[0]
             .alternatives
             .iter()
@@ -3562,5 +3831,92 @@ mod tests {
         let blocks: Vec<&str> = out[0].blocks.iter().map(|b| b.text.as_str()).collect();
         assert_eq!(blocks, vec!["显示", "画面"], "整词必须切成词块而不是单字");
         assert_eq!(out[0].syllables, syllables, "音节信息也必须回填");
+    }
+
+    #[test]
+    fn head_segmentation_cuts_and_entity_merges_are_aligned_with_xingyu() {
+        // 「请把文件发给赵敏？」9 字：分词头在 1/2/4/6/8 处切，实体头把「赵敏」(7..9) 标成人名。
+        let n = 9;
+        let mut seg = vec![0.0f32; n * 2];
+        for k in [1usize, 2, 4, 6, 8] {
+            seg[2 * k + 1] = 0.9;
+        }
+        let mut ent = vec![0.0f32; n * 5];
+        for k in 0..n {
+            ent[5 * k] = 0.99; // O
+        }
+        for k in [7usize, 8] {
+            ent[5 * k] = 0.01;
+            ent[5 * k + 1] = if k == 7 { 0.95 } else { 0.05 };
+            ent[5 * k + 2] = if k == 7 { 0.05 } else { 0.95 };
+        }
+        let head = NovaHeadProbs { ent, seg };
+        let spans = adjust_spans_with_heads(vec![(0, 9)], n, &head);
+        let bounds: Vec<usize> = spans.iter().flat_map(|(a, b)| [*a, *b]).collect();
+        assert_eq!(bounds, vec![0, 1, 1, 2, 2, 4, 4, 6, 6, 7, 7, 9], "分词头切开，实体头把 7..9 合成一个词块并保留 6..7 余量");
+    }
+
+    #[test]
+    fn head_segmentation_falls_back_when_no_cut_is_confident() {
+        let n = 5;
+        let seg = vec![0.0f32; n * 2];
+        let head = NovaHeadProbs { ent: Vec::new(), seg };
+        assert!(spans_from_seg_head(n, &head).is_none(), "没有一刀时不把整句并成一个块");
+    }
+
+    #[test]
+    fn entity_merge_keeps_name_inside_one_block_and_splits_boundaries() {
+        let n = 6;
+        let mut ent = vec![0.0f32; n * 5];
+        for k in 0..n {
+            ent[5 * k] = 0.99;
+        }
+        // 1..3 是人名（位于块 (0,4) 内部）：不切出来。
+        for k in [1usize, 2] {
+            ent[5 * k] = 0.01;
+            ent[5 * k + 1] = if k == 1 { 0.95 } else { 0.05 };
+            ent[5 * k + 2] = if k == 1 { 0.05 } else { 0.95 };
+        }
+        assert_eq!(merge_entity_spans(vec![(0, 4), (4, 6)], n, &ent), vec![(0, 4), (4, 6)]);
+        // 3..5 跨两个块：合并 3..5，左右余量各自成块。
+        let mut ent2 = vec![0.0f32; n * 5];
+        for k in 0..n {
+            ent2[5 * k] = 0.99;
+        }
+        for k in [3usize, 4] {
+            ent2[5 * k] = 0.01;
+            ent2[5 * k + 1] = if k == 3 { 0.95 } else { 0.05 };
+            ent2[5 * k + 2] = if k == 3 { 0.05 } else { 0.95 };
+        }
+        assert_eq!(
+            merge_entity_spans(vec![(0, 2), (2, 4), (4, 6)], n, &ent2),
+            vec![(0, 2), (2, 3), (3, 5), (5, 6)]
+        );
+    }
+
+    #[test]
+    fn gpt2_vocab_collects_eos_and_punctuation_tokens() {
+        let tokens = vec![
+            "[CLS]".to_string(),
+            "你".to_string(),
+            "好".to_string(),
+            "[SEP]".to_string(),
+            "，".to_string(),
+            "。".to_string(),
+            ",".to_string(),
+            "abc".to_string(),
+        ];
+        let (_, _, bos, punct) = build_gpt2_vocab(tokens);
+        assert_eq!(bos, Some(0));
+        assert_eq!(punct, vec![3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn eos_logsumexp_matches_star_softmax_over_punctuation() {
+        let lp = logsumexp_logprobs(&[-1.0, -2.0]).unwrap();
+        let expected = -1.0 + (1.0 + (-1.0f64).exp()).ln();
+        assert!((lp - expected).abs() < 1e-12);
+        assert!(logsumexp_logprobs(&[]).is_none());
+        assert!(logsumexp_logprobs(&[f64::NEG_INFINITY]).is_none());
     }
 }

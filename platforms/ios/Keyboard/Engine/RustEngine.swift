@@ -117,6 +117,12 @@ final class RustEngine: IMEEngine {
         }
     }
 
+    func continueL0Literal(_ ch: Character) -> IMEResult {
+        let scalars = ch.unicodeScalars
+        guard scalars.count == 1, let scalar = scalars.first else { return .passThrough }
+        return result(ime_engine_l0_char(handle, scalar.value))
+    }
+
     func selectCandidate(at globalIndex: Int) -> IMEResult {
         guard globalIndex >= 0 else { return .update(currentView()) }
         return result(ime_engine_select_candidate(handle, UInt32(clamping: globalIndex)))

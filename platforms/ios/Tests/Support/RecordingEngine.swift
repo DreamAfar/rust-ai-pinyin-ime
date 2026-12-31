@@ -44,6 +44,7 @@ final class RecordingEngine: IMEEngine {
         set { modelLock.withLock { _failingModels = newValue } }
     }
     var candidateCount = 3
+    var l0ContinuationCharacters: Set<Character> = []
     var pageSize = 10
     var t9Mode = false
     var predictedNextWords: [String] = ["天气", "晚上", "我", "你", "是"]
@@ -147,6 +148,14 @@ final class RecordingEngine: IMEEngine {
     func predictNextWords(limit: Int) -> [String] {
         calls.append(.predictNextWords(limit))
         return Array(predictedNextWords.prefix(limit))
+    }
+
+    func continueL0Literal(_ ch: Character) -> IMEResult {
+        guard isComposing, l0ContinuationCharacters.contains(ch) else { return .passThrough }
+        buffer.append(ch)
+        cursorPos = buffer.utf8.count
+        pageIndex = 0
+        return .update(view())
     }
 
     func commitFullSentence() -> IMEResult {

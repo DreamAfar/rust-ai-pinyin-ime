@@ -130,6 +130,49 @@ fn punctuation_never_joins_the_composition() {
 }
 
 #[test]
+fn l0_literal_continuation_stays_in_composition_only_for_raw_tokens() {
+    let engine = engine();
+    // 普通拼音后跟标点仍由宿主处理；数字留在组合里（iOS 数字键直接并入，`你好5` / `5G` 都靠它）
+    type_letters(&engine, "nihao");
+    assert_eq!(json(&engine.l0_char(',' as u32))["action"], "pass");
+    assert_eq!(json(&engine.l0_char('5' as u32))["action"], "update");
+    let commit = json(&engine.commit_full_sentence());
+    assert_eq!(commit["text"], "你好5");
+
+    // URL / 路径 / 端口数字按 L0 续写留在组合缓冲区
+    for (input, _) in [
+        ("https://github.com/abc/xyz", "url"),
+        ("http://localhost:8080/api/v1", "url"),
+        ("C:\\Users\\test\\file.txt", "path"),
+        ("user@example.com", "email"),
+        ("abcde889@gmail.com", "email"),
+        ("zhangsan889@gmail.com", "email"),
+        ("Ctrl+Shift+P", "hotkey"),
+        ("MAX_RETRY_COUNT", "ident"),
+    ] {
+        engine.reset();
+        for ch in input.chars() {
+            if ch.is_ascii_alphabetic() {
+                assert_eq!(
+                    json(&engine.key(IME_KEY_CHAR, ch as u32))["action"],
+                    "update",
+                    "letter {ch:?} in {input}"
+                );
+            } else {
+                assert_eq!(
+                    json(&engine.l0_char(ch as u32))["action"],
+                    "update",
+                    "L0 char {ch:?} in {input}"
+                );
+            }
+        }
+        let commit = json(&engine.commit_full_sentence());
+        assert_eq!(commit["action"], "commit", "{input}");
+        assert_eq!(commit["text"], input, "{input}");
+    }
+}
+
+#[test]
 fn enter_commits_raw_letters_and_escape_cancels() {
     let engine = engine();
     type_letters(&engine, "nihao");

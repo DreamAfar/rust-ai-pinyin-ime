@@ -103,6 +103,33 @@ final class InputControllerTests: XCTestCase {
         XCTAssertFalse(controller.isComposing)
     }
 
+    func testL0LiteralContinuationStaysInComposition() {
+        engine.l0ContinuationCharacters = [":", "/", ".", "8", "0", "@", "_", "+"]
+        type("https")
+        controller.typeSymbol(":")
+        XCTAssertTrue(controller.isComposing, "URL 的 : 应留在组合缓冲区，不能提前上屏")
+        XCTAssertEqual(engine.count(.commitFullSentence), 0)
+        XCTAssertTrue(output.inserted.isEmpty)
+        controller.typeSymbol("/")
+        controller.typeSymbol("/")
+        type("github")
+        controller.typeSymbol(".")
+        type("com")
+        controller.typeSymbol("/")
+        type("abc")
+        controller.typeSymbol("/")
+        type("xyz")
+        controller.returnKey()
+        XCTAssertEqual(output.inserted, ["https://github.com/abc/xyz"])
+        XCTAssertEqual(engine.count(.commitFullSentence), 0)
+
+        // 普通拼音后标点仍然先提交整句
+        type("ni")
+        controller.typeSymbol(",")
+        XCTAssertEqual(output.inserted.last, "，")
+        XCTAssertEqual(engine.count(.commitFullSentence), 1)
+    }
+
     func testDigitWhileComposingCommitsSentenceFirst() {
         type("hao")
         controller.typeSymbol("1")

@@ -18,6 +18,64 @@ pub struct SupplementEntry {
     pub domain: DomainTag,
 }
 
+/// 中英混合固定词（字母 + 中文），按小写原始编码匹配，例如 `bzhan` -> `B站`。
+/// 这类词不能只拆成单字母英文边 + 拼音边：`B` 会被当成独立 token 隔开，`zhan` 又容易
+/// 在「战 / 站」之间选错，因此作为整词边直接进词图。
+#[derive(Debug, Clone, Copy)]
+pub struct MixedPhraseEntry {
+    /// 开头的原样 ASCII 字母（按大小写不敏感匹配原始输入）
+    pub literal_prefix: &'static str,
+    /// 后续中文部分的完整拼音音节；全拼直接拼，双拼按当前方案逐音节换成两键
+    pub syllables: &'static [&'static str],
+    pub text: &'static str,
+    pub cost: f32,
+    pub domain: DomainTag,
+}
+
+pub static MIXED_PHRASE_ENTRIES: &[MixedPhraseEntry] = &[
+    MixedPhraseEntry {
+        literal_prefix: "b",
+        syllables: &["zhan"],
+        text: "B站",
+        cost: 8.4,
+        domain: DomainTag::Chat,
+    },
+    // 数字开头的技术词：小写 `5g` 不按拼音切成「5 + 光」，统一成 `5G`
+    MixedPhraseEntry {
+        literal_prefix: "5g",
+        syllables: &[],
+        text: "5G",
+        cost: 8.0,
+        domain: DomainTag::Tech,
+    },
+    MixedPhraseEntry {
+        literal_prefix: "4g",
+        syllables: &[],
+        text: "4G",
+        cost: 8.4,
+        domain: DomainTag::Tech,
+    },
+    MixedPhraseEntry {
+        literal_prefix: "4k",
+        syllables: &[],
+        text: "4K",
+        cost: 8.4,
+        domain: DomainTag::Tech,
+    },
+    MixedPhraseEntry {
+        literal_prefix: "3d",
+        syllables: &[],
+        text: "3D",
+        cost: 8.4,
+        domain: DomainTag::Tech,
+    },
+];
+
+#[inline]
+pub fn mixed_phrase_entries() -> &'static [MixedPhraseEntry] {
+    MIXED_PHRASE_ENTRIES
+}
+
 /// 现代高频口语、金融、育儿、职场及常见熟语补充表（`AIMELX03` 代价标尺：`10.0 ~ 12.2`）
 pub static SUPPLEMENT_ENTRIES: &[SupplementEntry] = &[
     // 1. 金融财税 / 银行对公与私行实务

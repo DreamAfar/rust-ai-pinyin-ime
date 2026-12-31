@@ -272,9 +272,13 @@ protocol IMEEngine: AnyObject {
     /// 键盘「词条管理」用它，否则只看得到手动加的英文词、看不到打字学来的中文词
     func listUserEntries(limit: Int) -> IMEUserWordList
     /// 把当前整句预览直接上屏。
-    /// 引擎不处理标点：输入中途按标点时，由键盘先调用它上屏整句，再自己插入对应的中文标点
-    /// （见 Tests/Fixtures/commit_with_punctuation.json：把 "," 当字符送进引擎只会并入拼音串）。
+    /// 一般标点仍由键盘先调用它上屏整句，再自己插入对应的中文标点；但 L0 原样输入
+    /// （URL / 路径 / 邮箱 / 快捷键 / 标识符）里的标点会先经过 continueL0Literal。
     func commitFullSentence() -> IMEResult
+    /// L0 原样输入续写（URL / 路径 / 邮箱 / 快捷键 / 标识符里的标点、数字）：
+    /// 引擎若判定该字符应留在组合缓冲区就返回 update，否则返回 passThrough，键盘再走整句上屏 + 标点。
+    /// 默认实现给 mock / 旧引擎返回 passThrough，保持原有行为。
+    func continueL0Literal(_ ch: Character) -> IMEResult
     func currentView() -> IMEView
     /// AI 结果到达后重排候选并返回新视图
     func refreshAfterAI() -> IMEView
@@ -331,6 +335,7 @@ protocol IMEEngine: AnyObject {
 }
 
 extension IMEEngine {
+    func continueL0Literal(_ ch: Character) -> IMEResult { .passThrough }
     /// 默认返回空池；仅 RustEngine 覆盖为引擎现算的完整备选。
     func novaBlockAltPool(start: Int, end: Int) -> [IMECandidateAlternative] { [] }
     var aiPending: Bool { false }

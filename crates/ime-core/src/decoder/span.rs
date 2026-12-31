@@ -7,6 +7,17 @@ use crate::lattice::{EdgeKind, LatticeEdge};
 pub(super) fn format_segments<T: std::borrow::Borrow<LatticeEdge>>(edges: &[T], auto_space: bool) -> String {
     let mut out = String::new();
     let mut prev_is_ascii: Option<bool> = None;
+    let mut prev_tight_single_letter = false;
+    let is_tight_latin_token = |text: &str| {
+        if !text.is_ascii() || text.is_empty() {
+            return false;
+        }
+        let b = text.as_bytes();
+        // 单字母（`B站` 的 B、`E出口` 的 E）以及数字开头/纯数字 token（`5`、`5G`、`4K`、`123`）
+        // 按中文习惯紧贴前后汉字，不插盘古空格。
+        (b.len() == 1 && b[0].is_ascii_alphabetic())
+            || (b[0].is_ascii_digit() && b.iter().all(|c| c.is_ascii_alphanumeric()))
+    };
 
     for edge in edges {
         let edge = edge.borrow();
@@ -14,10 +25,18 @@ pub(super) fn format_segments<T: std::borrow::Borrow<LatticeEdge>>(edges: &[T], 
             continue;
         }
         let curr_is_ascii = edge.text.is_ascii();
+        let curr_tight_single_letter = is_tight_latin_token(&edge.text);
         if auto_space {
             if let Some(prev_ascii) = prev_is_ascii {
-                // 中英交界或两个独立英文单词之间自动加空格
-                if prev_ascii != curr_is_ascii || (prev_ascii && curr_is_ascii) {
+                // 中英交界或两个独立英文单词之间自动加空格；
+                // 单字母 token（`B站` 的 B、`E出口` 的 E）按中文习惯紧贴前后汉字，不加盘古空格。
+                if prev_ascii != curr_is_ascii {
+                    if !(prev_ascii && prev_tight_single_letter)
+                        && !(curr_is_ascii && curr_tight_single_letter)
+                    {
+                        out.push(' ');
+                    }
+                } else if prev_ascii && curr_is_ascii {
                     out.push(' ');
                 }
             }
@@ -26,6 +45,7 @@ pub(super) fn format_segments<T: std::borrow::Borrow<LatticeEdge>>(edges: &[T], 
         }
         out.push_str(&edge.text);
         prev_is_ascii = Some(curr_is_ascii);
+        prev_tight_single_letter = curr_tight_single_letter;
     }
     out
 }
@@ -85,13 +105,71 @@ pub(crate) fn split_raw_pinyin_to_char_spans(
     (out.len() == k).then_some(out)
 }
 
+/// 中英混合固定词（如 `B站`）：`code_key` 是 `B'zhan` 形式，首字符占 1 个输入字节，
+/// 后续汉字在双拼下各占 2 个按键字节、全拼下占该音节拼音字节数。
+fn split_mixed_phrase_edge_into_syllables(
+    edge: &LatticeEdge,
+    shuangpin: crate::pinyin::ShuangpinScheme,
+) -> Option<Vec<SegmentSpan>> {
+    let chars: Vec<char> = edge.text.chars().collect();
+    if chars.len() < 2
+        || !chars[0].is_ascii_alphabetic()
+        || chars.iter().all(|c| c.is_ascii())
+    {
+        return None;
+    }
+    let syls: Vec<&str> = edge
+        .code_key
+        .split('\'')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if syls.len() != chars.len() || !syls[0].is_ascii() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(chars.len());
+    let mut cur = edge.start;
+    for (idx, ch) in chars.iter().enumerate() {
+        if cur >= edge.end {
+            break;
+        }
+        let code = syls[idx];
+        let step = if ch.is_ascii() {
+            ch.len_utf8()
+        } else if shuangpin != crate::pinyin::ShuangpinScheme::None {
+            2
+        } else {
+            code.len()
+        };
+        let end = (cur + step).min(edge.end);
+        out.push(SegmentSpan {
+            start: cur,
+            end,
+            text: ch.to_string(),
+            code_key: code.to_string(),
+            ..Default::default()
+        });
+        cur = end;
+    }
+    if out.len() != chars.len() {
+        return None;
+    }
+    if let Some(last) = out.last_mut() {
+        last.end = edge.end;
+    }
+    fill_pinyin(&mut out);
+    Some(out)
+}
+
 /// 将单条晶格图边（如多字中文词 `0..9 "wo'shi'yong" -> "我使用"`）拆解为逐个独立音节区间
-/// 这样预编辑音节栏中的每一个拼音音节都有精确对应的 `[start..end]` 字节范围与单字
+/// 这样预编辑音节栏中的每一个拼音音节都有精确对应的 `[start, end)` 字节范围与单字
 pub(super) fn split_edge_into_syllables(
     input: &str,
     edge: &LatticeEdge,
     shuangpin: crate::pinyin::ShuangpinScheme,
 ) -> Vec<SegmentSpan> {
+    if let Some(spans) = split_mixed_phrase_edge_into_syllables(edge, shuangpin) {
+        return spans;
+    }
     if shuangpin != crate::pinyin::ShuangpinScheme::None {
         return split_shuangpin_edge_into_syllables(input, edge);
     }

@@ -19,9 +19,10 @@ use ime_ai::{
 use ime_llm::{NovaLlmScorer, NovaTreeScorer};
 use ime_core::{AppScene, ImeCoreEngine, ShuangpinScheme};
 use ime_lexicon::CompiledLexicon;
+use ime_session::l0_guard::should_keep_l0_literal_with_scheme;
 use ime_session::{
-    resolve_paired_action, smart_chinese_punctuation, win32_vk_to_punct_ascii, PairedAction,
-    PairedPunctuationStack, SmartPunctuationContext,
+    resolve_paired_action, smart_chinese_punctuation, win32_vk_to_literal_ascii,
+    win32_vk_to_punct_ascii, PairedAction, PairedPunctuationStack, SmartPunctuationContext,
 };
 use ime_tsf_win::{
     activate_tsf_profile_for_current_user, cand_ui, ensure_appcontainer_dir_acl,
@@ -2756,6 +2757,9 @@ struct GlobalImeState {
     settings_ctrls: SettingsControls,
     cand_hover: CandHitZone,
     nova_alt_menu: Option<NovaAltMenu>,
+    /// 组合态按主键盘 `\` 进入「下一段数字原样录入」：后续数字键（直到非数字键或上屏）
+    /// 直接并入组合缓冲区，用来连续打 `5G` / 快递单号 / 邮箱用户名中的数字。
+    l0_digit_escape_armed: bool,
     status_hover: StatusHitZone,
     cand_pos: (i32, i32),
     /// 整句面板是否向上生长（光标在屏幕下方/下面放不下时翻到光标上方）。
@@ -3909,7 +3913,9 @@ fn nova_panel_geometry(
         } else {
             span.code_key.clone()
         };
-        let key: String = piece.chars().filter(|c| c.is_ascii_alphabetic()).collect();
+        // 字母行除了拼音按键字母，也要保留引导数字/混合词里的数字（否则 `5G` 的 `5`
+        // 会被过滤掉、只剩 `G`，编码栏与候选词块对不上）；分隔符仍要剔除。
+        let key: String = piece.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
         let n = key.chars().count();
         letters.push_str(&key);
         syllable_key_lens.push(n);
@@ -4743,6 +4749,16 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                             } else {
                                 resp.eaten = false;
                             }
+                        } else if win32_vk_to_literal_ascii(vk, req.shift).is_some_and(|ch| {
+                            should_keep_l0_literal_with_scheme(
+                                &st.session.input_buffer,
+                                ch,
+                                st.session.core.shuangpin,
+                            )
+                        }) || ((0x60..=0x69).contains(&vk) && !req.ctrl && !req.alt)
+                            || (vk == 0xC0 && !req.shift && !req.ctrl && !req.alt)
+                        {
+                            resp.eaten = true;
                         } else if win32_vk_to_punct_ascii(vk, req.shift, true).is_some() {
                             resp.eaten = true;
                         } else {
@@ -4765,6 +4781,9 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                 "key_down" => {
                     let vk = req.vk;
                     st.shift_tap_armed = false;
+                    if st.session.input_buffer.is_empty() {
+                        st.l0_digit_escape_armed = false;
+                    }
 
                     // 用 DLL 在宿主进程内读到的光标前文本刷新 AI 整句打分的上文。
                     // 每次 key_down 都刷新：切换输入框 / 删除文字后能及时跟上，避免用陈旧上文。
@@ -4837,10 +4856,66 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                         }
                     }
 
+                    let l0_literal_char = if st.session.input_buffer.is_empty() {
+                        None
+                    } else {
+                        win32_vk_to_literal_ascii(vk, req.shift).filter(|&ch| {
+                            should_keep_l0_literal_with_scheme(
+                                &st.session.input_buffer,
+                                ch,
+                                st.session.core.shuangpin,
+                            )
+                        })
+                    };
+                    // 反引号 `` ` `` 引导：组合态按主键盘反引号武装「数字原样录入」，不插入反引号本身；
+                    // 不占用顿号（`\`）等中文标点键。
+                    let backtick_digit_escape = !st.session.input_buffer.is_empty()
+                        && !st.session.english_passthrough_mode
+                        && !caps_on
+                        && vk == 0xC0
+                        && !req.shift
+                        && !req.ctrl
+                        && !req.alt
+                        && l0_literal_char.is_none();
+                    // 小键盘数字（VK_NUMPAD0..9）在组合态直接作为字面数字并入缓冲区，主键盘 1–9 仍选候选。
+                    let numpad_digit_char = if !st.session.input_buffer.is_empty()
+                        && !st.session.english_passthrough_mode
+                        && !caps_on
+                        && !req.ctrl
+                        && !req.alt
+                        && (0x60..=0x69).contains(&vk)
+                    {
+                        win32_vk_to_literal_ascii(vk, req.shift)
+                    } else {
+                        None
+                    };
+                    // 主键盘反引号 `` ` `` 后连续按的数字（直到遇到非数字键）原样并入组合。
+                    let main_digit_escape_char = if st.l0_digit_escape_armed
+                        && !st.session.english_passthrough_mode
+                        && !caps_on
+                        && !req.shift
+                        && !req.ctrl
+                        && !req.alt
+                        && (0x31..=0x39).contains(&vk)
+                    {
+                        win32_vk_to_literal_ascii(vk, false)
+                    } else {
+                        None
+                    };
+                    let digit_literal_char = numpad_digit_char.or(main_digit_escape_char);
+                    if st.l0_digit_escape_armed
+                        && main_digit_escape_char.is_none()
+                        && !backtick_digit_escape
+                    {
+                        st.l0_digit_escape_armed = false;
+                    }
+
                     // 整句输入模式：数字键按整句面板显示的备选编号选择（星语 find_choice / choose 语义），
                     // 备选覆盖整段输入时直接上屏；否则只固定该词块。不能再走旧候选列表的同序号上屏。
                     let mut digit_handled = false;
                     if !alt_handled
+                        && l0_literal_char.is_none()
+                        && digit_literal_char.is_none()
                         && !req.ctrl
                         && !req.alt
                         && !req.shift
@@ -4934,6 +5009,27 @@ unsafe fn handle_tsf_ipc_request(req: TsfIpcRequest) -> (TsfIpcResponse, bool) {
                                     resp.eaten = true;
                                     need_ui_sync = true;
                                 }
+                            }
+                        } else if backtick_digit_escape {
+                            st.l0_digit_escape_armed = true;
+                            resp.eaten = true;
+                            need_ui_sync = true;
+                        } else if let Some(ch) = digit_literal_char {
+                            if let KeyAction::EatAndUpdateUi(_) =
+                                st.session.process_key(VirtualKey::Char(ch))
+                            {
+                                resp.eaten = true;
+                                need_ui_sync = true;
+                            }
+                        } else if let Some(ch) = l0_literal_char {
+                            // L0 原样输入（URL / 路径 / 邮箱 / 快捷键 / 标识符）：
+                            // `:`、`/`、`\`、`@`、`_` 等继续进组合缓冲区，不能先上屏再补标点，
+                            // 否则 `https://...` 会在 `:` 处被截成「https」+ 标点。
+                            if let KeyAction::EatAndUpdateUi(_) =
+                                st.session.process_key(VirtualKey::Char(ch))
+                            {
+                                resp.eaten = true;
+                                need_ui_sync = true;
                             }
                         } else if win32_vk_to_punct_ascii(vk, req.shift, true).is_some() {
                             if let KeyAction::EatAndCommit { committed_text, .. } =
@@ -5419,6 +5515,9 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 return CallNextHookEx(0, n_code, w_param, l_param);
             } else {
                 let composing = !st.session.input_buffer.is_empty();
+                if !composing {
+                    st.l0_digit_escape_armed = false;
+                }
 
                 if !composing {
                     // 当前未在拼写拼音：
@@ -5500,8 +5599,58 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     }
                 } else {
                     // 当前正在拼写拼音 (composing == true)：
-                    // 若敲击常用句末标点 (，。？！；：)，自动将首选整句连同标点一并上屏！
-                    if win32_vk_to_punct_ascii(vk, shift, true).is_some() {
+                    // L0 原样输入（URL / 路径 / 邮箱 / 快捷键 / 标识符）时标点和数字继续留在组合缓冲区，
+                    // 不能先上屏再补标点（会把 `https://...` 截成「https」+ 标点）。
+                    let l0_literal_char = win32_vk_to_literal_ascii(vk, shift).filter(|&ch| {
+                        should_keep_l0_literal_with_scheme(
+                            &st.session.input_buffer,
+                            ch,
+                            st.session.core.shuangpin,
+                        )
+                    });
+                    let backtick_digit_escape =
+                        vk == 0xC0 && !shift && !ctrl && !alt && l0_literal_char.is_none();
+                    let numpad_digit_char = if (0x60..=0x69).contains(&vk) && !ctrl && !alt {
+                        win32_vk_to_literal_ascii(vk, shift)
+                    } else {
+                        None
+                    };
+                    let main_digit_escape_char = if st.l0_digit_escape_armed
+                        && (0x31..=0x39).contains(&vk)
+                        && !shift
+                        && !ctrl
+                        && !alt
+                    {
+                        win32_vk_to_literal_ascii(vk, false)
+                    } else {
+                        None
+                    };
+                    let digit_literal_char = numpad_digit_char.or(main_digit_escape_char);
+                    if st.l0_digit_escape_armed
+                        && main_digit_escape_char.is_none()
+                        && !backtick_digit_escape
+                    {
+                        st.l0_digit_escape_armed = false;
+                    }
+                    if backtick_digit_escape {
+                        st.l0_digit_escape_armed = true;
+                        st.eaten_vks[vk as usize] = true;
+                        eat_key = true;
+                    } else if let Some(ch) = digit_literal_char {
+                        if let KeyAction::EatAndUpdateUi(_) =
+                            st.session.process_key(VirtualKey::Char(ch))
+                        {
+                            st.eaten_vks[vk as usize] = true;
+                            eat_key = true;
+                        }
+                    } else if let Some(ch) = l0_literal_char {
+                        if let KeyAction::EatAndUpdateUi(_) =
+                            st.session.process_key(VirtualKey::Char(ch))
+                        {
+                            st.eaten_vks[vk as usize] = true;
+                            eat_key = true;
+                        }
+                    } else if win32_vk_to_punct_ascii(vk, shift, true).is_some() {
                         if let KeyAction::EatAndCommit { committed_text, .. } =
                             st.session.commit_full_sentence()
                         {
@@ -14817,6 +14966,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             settings_ctrls: SettingsControls::default(),
             cand_hover: CandHitZone::None,
             nova_alt_menu: None,
+            l0_digit_escape_armed: false,
             status_hover: StatusHitZone::None,
             cand_pos: init_cand_pos,
             cand_upward: false,
@@ -15395,6 +15545,20 @@ mod tests {
         let (letters, _, _, _) =
             nova_panel_geometry(&full, PreeditMode::RawKeys, ShuangpinScheme::None);
         assert_eq!(letters, "danzhuang");
+
+        // 混合词/数字引导：`5G` 的数字必须留在编码行里，不能只剩 `G`
+        let mixed = CandidateWindowViewModel {
+            raw_input: "wo5G".to_string(),
+            syllable_spans: vec![
+                span(0, 2, "我", "wo"),
+                SegmentSpan::with_pinyin(2, 4, "5G", "5G", "5G"),
+            ],
+            ..Default::default()
+        };
+        let (letters, _, lens, _) =
+            nova_panel_geometry(&mixed, PreeditMode::RawKeys, ShuangpinScheme::Xiaohe);
+        assert_eq!(letters, "wo5G");
+        assert_eq!(lens, vec![2, 2]);
     }
 
     /// 回归：整句模式下 PC 面板翻页箭头应跟随备选页（nova_alt_page/nova_alt_pages），
