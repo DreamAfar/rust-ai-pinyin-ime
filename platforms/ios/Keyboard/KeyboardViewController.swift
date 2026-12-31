@@ -102,6 +102,10 @@ final class KeyboardViewController: UIInputViewController {
     /// 系统剪贴板里有没有可粘贴的文字：工具栏左上角的「粘贴」键按它显隐。
     /// 用 `hasStrings` 判（不读内容、不弹「允许粘贴」）；真正读一次只发生在用户点那颗键时
     private var pasteboardHasText = false
+    /// 用户已经点「粘贴」消费掉的那次剪贴板 `changeCount`。
+    /// 点完粘贴后键要立刻收起，而且同一份剪贴板内容期间不能再冒出来；等用户重新复制
+    /// （`changeCount` 变化）才重新出现。`-1` 表示还没消费过任何内容。
+    private var pasteboardConsumedChangeCount = -1
     /// 上次查剪贴板可用性的时刻：`render()` 一次击键就跑一次，短时间内不重复跨进程问
     private var pasteboardProbeAt: CFTimeInterval = 0
     private static let pasteboardProbeInterval: CFTimeInterval = 0.8
@@ -717,7 +721,7 @@ final class KeyboardViewController: UIInputViewController {
             // 首帧之后、设置也读好之后再查剪贴板（冷启动路径上不查）：常见用法是先在别的应用里
             // 复制、再切回来打字，这里查一次，工具栏的「粘贴」键一呼出就在；放在设置之后是为了
             // 万一要重绘也按用户真实配置（`toolbarClipboard` 等）画，不用默认值闪一下
-            self.probePasteboardAndRefreshToolbar()
+            self.probePasteboardAndRefreshToolbar(alwaysRender: true)
             self.startPasteboardTicker()
             let postureChanged = self.rootView.unfolded != self.isUnfoldedDisplay
             if postureChanged {
@@ -1258,9 +1262,10 @@ final class KeyboardViewController: UIInputViewController {
         }
         rootView.toolbar.setStatus(statusTextVisible ? status : "")
         refreshPasteboardAvailability()
-        // 粘贴键跟「工具栏显示剪贴板按钮」共用一个开关：关掉剪贴板这一组就不再往工具栏塞剪贴板相关的键
+        // 粘贴键独立于「工具栏显示剪贴板按钮」开关：关掉右侧的剪贴板/常用语等工具键后，
+        // 只要系统剪贴板里有新复制的文字，左上角这颗一键粘贴仍然出现。
         rootView.toolbar.setPasteControl(
-            visible: pasteboardHasText && settings.toolbarClipboard && !composing && !voiceActive)
+            visible: pasteboardHasText && !composing && !voiceActive)
         rootView.toolbar.setClipboardControl(
             visible: settings.toolbarClipboard && !composing && !voiceActive,
             active: rootView.toolPanel == .clipboard)
@@ -1975,7 +1980,11 @@ extension KeyboardViewController: KeyboardViewDelegate {
         let now = CACurrentMediaTime()
         if !force, now - pasteboardProbeAt < Self.pasteboardProbeInterval { return }
         pasteboardProbeAt = now
-        pasteboardHasText = UIPasteboard.general.hasStrings
+        let pasteboard = UIPasteboard.general
+        // 同一份内容刚被用户点「粘贴」消费过：即使 hasStrings 仍为真也不再显示按钮，
+        // 直到用户重新复制（changeCount 变化）才重新出现。
+        pasteboardHasText = pasteboard.hasStrings
+            && pasteboard.changeCount != pasteboardConsumedChangeCount
     }
 
     /// 键盘可见期间轻量轮询系统剪贴板有没有文字。
@@ -1991,12 +2000,13 @@ extension KeyboardViewController: KeyboardViewDelegate {
         pasteboardTicker = timer
     }
 
-    /// 强制查一次剪贴板，值变了才重绘工具栏。
+    /// 强制查一次剪贴板，值变了才重绘工具栏；`alwaysRender` 用于键盘重新呼出时
+    /// 兜底刷新可能残留的旧显隐状态（例如上次隐藏前正在组字，粘贴键被 render 藏起过）。
     /// 只在「键盘呼出、回到前台、系统剪贴板发生变化、可见期轮询」这些时点调用，击键路径不走这里。
-    private func probePasteboardAndRefreshToolbar() {
+    private func probePasteboardAndRefreshToolbar(alwaysRender: Bool = false) {
         let before = pasteboardHasText
         refreshPasteboardAvailability(force: true)
-        guard pasteboardHasText != before, isViewLoaded else { return }
+        guard (pasteboardHasText != before || alwaysRender), isViewLoaded else { return }
         render()
     }
 
@@ -2006,19 +2016,21 @@ extension KeyboardViewController: KeyboardViewDelegate {
     /// 这里才是真正读剪贴板内容的地方，iOS 可能因此弹一次「允许粘贴」——系统行为，绕不过去；
     /// 读到的内容同时记进历史，并存下 `changeCount`，紧接着打开面板不会再弹第二次。
     private func pasteFromSystemClipboard() {
-        guard let text = UIPasteboard.general.string, !text.isEmpty else {
-            if pasteboardHasText {
-                pasteboardHasText = false
-                render()
-            }
+        let pasteboard = UIPasteboard.general
+        guard let text = pasteboard.string, !text.isEmpty else {
+            // 读不到不代表剪贴板空了（未开完全访问 / 系统未返回字符串）。不要把
+            // pasteboardHasText 置 false：否则 0.5 秒轮询看到 hasStrings 为真又会把键显示出来，
+            // 点一次藏一下、再冒出来，来回闪。是否还有内容交给下一次探测按 hasStrings 判定。
             showTransientNotice(
                 effectiveHasFullAccess
                     ? "没读到剪贴板里的文字，重新复制一次再点"
                     : "请在系统键盘设置里开启「允许完全访问」")
             return
         }
+        // 先记下这次消费的剪贴板版本：点完粘贴按钮立刻收起，同一份内容不再被轮询重新显示。
+        pasteboardConsumedChangeCount = pasteboard.changeCount
         if clipboardStore.recordUserPaste(text) { markAutoSyncDirty() }
-        pasteboardHasText = true
+        pasteboardHasText = false
         insertPanelText(text)
         showTransientNotice("已粘贴 \(text.count) 个字")
     }
