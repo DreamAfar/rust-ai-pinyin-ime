@@ -22,6 +22,36 @@ struct InputSettingsView: View {
                 Text("也可随时点击键盘左上角齿轮按钮切换全键盘与九宫格。九宫格模式下切换到英文，或进入网址、邮箱、密码输入框时，会自动切回 26 键英文全键盘。")
             }
 
+            if settings.settings.keyboardLayout == .qwerty {
+                Section {
+                    Picker("单手模式", selection: settings.binding(\.oneHandMode)) {
+                        ForEach(IMESettings.OneHandMode.pickerOrder, id: \.self) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityIdentifier("picker-oneHandMode")
+
+                    if settings.settings.oneHandMode != .off {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("键盘宽度")
+                                Spacer()
+                                Text("\(settings.settings.oneHandWidthPercent)%")
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: oneHandWidthBinding, in: 65...85, step: 5)
+                                .accessibilityIdentifier("slider-oneHandWidth")
+                        }
+                    }
+                } header: {
+                    Text("单手打字")
+                } footer: {
+                    Text("竖屏全键盘缩窄并贴靠拇指一侧，空出的另一侧显示切换左右手、语音、剪贴板与收起键盘的拇指托盘；键盘靠空白侧的边缘有拖拽把手，可随时在 65%–85% 之间调宽（每档 5%）。横屏、折叠屏展开与九宫格下自动暂时关闭，转回竖屏自动恢复。")
+                }
+            }
+
             Section {
                 if settings.settings.keyboardLayout == .qwerty {
                     Toggle(isOn: settings.binding(\.splitUnfoldedKeyboard)) {
@@ -227,6 +257,18 @@ struct InputSettingsView: View {
     private var fuzzySummary: String {
         let count = settings.settings.fuzzy.enabledPhoneticCount
         return count > 0 ? "已开启 \(count) 项" : "关闭"
+    }
+
+    /// 单手模式键盘宽度：滑杆用 Double，落盘前吸附到 5% 档
+    private var oneHandWidthBinding: Binding<Double> {
+        Binding(
+            get: { Double(settings.settings.oneHandWidthPercent) },
+            set: { newValue in
+                let snapped = IMESettings.snappedOneHandWidthPercent(Int(newValue.rounded()))
+                guard snapped != settings.settings.oneHandWidthPercent else { return }
+                settings.update { $0.oneHandWidthPercent = snapped }
+            }
+        )
     }
 }
 

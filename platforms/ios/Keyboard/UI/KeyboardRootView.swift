@@ -60,6 +60,21 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     private(set) var phraseEditorIfLoaded: PhraseEditorBar?
     /// 添加词条录入栏：同样长在工具栏上方，键盘整体长高一截，按键区不缩
     private(set) var userWordEditorIfLoaded: UserWordEditorBar?
+    /// 单手模式当前生效的手位与键盘宽度（屏宽百分比）。控制器只在竖屏整排全键盘时下发 left / right，
+    /// 其余姿态（横屏、折叠屏展开、九宫格、分离键盘）下发 off，布局回到整宽。
+    private(set) var oneHandMode: IMESettings.OneHandMode = .off
+    private(set) var oneHandWidthPercent = IMESettings.defaultOneHandWidthPercent
+    /// 单手模式空出侧的拇指托盘：首次启用时才创建，关闭后零开销
+    private(set) var oneHandTrayIfLoaded: OneHandTrayView?
+    var onOneHandToggle: (() -> Void)?
+    var onOneHandTurnOff: (() -> Void)?
+    var onOneHandVoice: (() -> Void)?
+    var onOneHandClipboard: (() -> Void)?
+    var onOneHandDismiss: (() -> Void)?
+    /// 拖动把手时的连续宽度百分比（65–85，未吸附）
+    var onOneHandWidthChanging: ((Int) -> Void)?
+    /// 松手吸附到 5% 档后的最终宽度百分比
+    var onOneHandWidthCommitted: ((Int) -> Void)?
 
     var onCreateStrip: ((CompositionStripView) -> Void)?
     var onCreateBar: ((CandidateBarView) -> Void)?
@@ -434,6 +449,39 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         return created
     }
 
+    var oneHandTray: OneHandTrayView {
+        if let existing = oneHandTrayIfLoaded { return existing }
+        let created = OneHandTrayView()
+        created.onToggleHand = { [weak self] in self?.onOneHandToggle?() }
+        created.onTurnOff = { [weak self] in self?.onOneHandTurnOff?() }
+        created.onVoice = { [weak self] in self?.onOneHandVoice?() }
+        created.onClipboard = { [weak self] in self?.onOneHandClipboard?() }
+        created.onDismiss = { [weak self] in self?.onOneHandDismiss?() }
+        created.onWidthChanging = { [weak self] percent in self?.onOneHandWidthChanging?(percent) }
+        created.onWidthCommitted = { [weak self] percent in self?.onOneHandWidthCommitted?(percent) }
+        oneHandTrayIfLoaded = created
+        insertSubview(created, belowSubview: preview)
+        setNeedsLayout()
+        return created
+    }
+
+    /// 控制器每次 render 下发：mode 为 .off 时回到整宽键盘并收起托盘
+    func setOneHand(mode: IMESettings.OneHandMode, widthPercent: Int) {
+        let clamped = IMESettings.oneHandWidthRange.clamped(widthPercent)
+        guard mode != oneHandMode || clamped != oneHandWidthPercent else { return }
+        oneHandMode = mode
+        oneHandWidthPercent = clamped
+        updateVisibility()
+        setNeedsLayout()
+    }
+
+    /// 单手模式是否参与当前布局：横屏、折叠屏展开（含双区九宫格）与横屏分离三栏都不启用
+    private var oneHandLayoutEnabled: Bool {
+        guard oneHandMode != .off else { return false }
+        if landscape || unfolded || unfoldedNineKey || splitCenterLayout { return false }
+        return true
+    }
+
     /// 撑出键盘高度的隐形视图
     private let heightSpacer = UIView()
     private let heightConstraint: NSLayoutConstraint
@@ -750,6 +798,15 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         // 横屏分离三栏模式：左右键区占满键盘高度，工具栏 / 编码栏 / 竖排候选放进中间列。
         // 同步页、字母滑动设置页仍用原有全宽布局，避免这些特殊面板被挤进窄列。
         let splitCenterActive = splitCenterLayout && !unfoldedNineKey && syncHeight == 0 && !isLetterSwipeConfigMode
+        // 单手模式：竖屏整排布局下把键区与顶部编码 / 候选条一起缩窄并贴靠拇指一侧；编辑栏 / 同步页 / 滑动设置不参与
+        let oneHandDock = oneHandLayoutEnabled && !splitCenterActive && syncHeight == 0 && !isLetterSwipeConfigMode
+        let dockFrame: CGRect = oneHandDock
+            ? KeyboardGeometry.oneHandFrame(in: CGRect(x: 0, y: 0, width: width, height: 1),
+                                            rightHanded: oneHandMode == .right,
+                                            widthFraction: CGFloat(oneHandWidthPercent) / 100)
+            : CGRect(x: 0, y: 0, width: width, height: 1)
+        let dockX = dockFrame.minX
+        let dockWidth = dockFrame.width
 
         if syncHeight > 0 {
             phraseEditorIfLoaded?.frame = .zero
@@ -805,25 +862,25 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             }
             if unfoldedNineKey {
                 // 展开态双区九宫格下左侧常驻多行候选网格，顶栏专注展示宽敞的拼音音节条 + 实时整句预览
-                stripIfLoaded?.frame = CGRect(x: 0, y: editorHeight, width: width, height: top - editorHeight)
+                stripIfLoaded?.frame = CGRect(x: dockX, y: editorHeight, width: dockWidth, height: top - editorHeight)
                 barIfLoaded?.frame = .zero
             } else {
-                stripIfLoaded?.frame = CGRect(x: 0, y: editorHeight + 1, width: width, height: stripHeight)
-                barIfLoaded?.frame = CGRect(x: 0, y: editorHeight + stripHeight + 1, width: width,
+                stripIfLoaded?.frame = CGRect(x: dockX, y: editorHeight + 1, width: dockWidth, height: stripHeight)
+                barIfLoaded?.frame = CGRect(x: dockX, y: editorHeight + stripHeight + 1, width: dockWidth,
                                             height: max(0, top - editorHeight - stripHeight - 1))
                 // 星语词块行与经典候选栏同框同高；备选浮层盖住音节行 + 候选行，但不改变键盘高度
-                let candidateFrame = CGRect(x: 0, y: editorHeight + stripHeight + 1, width: width,
+                let candidateFrame = CGRect(x: dockX, y: editorHeight + stripHeight + 1, width: dockWidth,
                                             height: max(0, top - editorHeight - stripHeight - 1))
                 novaBarIfLoaded?.frame = candidateFrame
-                novaOverlayIfLoaded?.frame = CGRect(x: 0, y: editorHeight, width: width,
+                novaOverlayIfLoaded?.frame = CGRect(x: dockX, y: editorHeight, width: dockWidth,
                                                     height: max(0, top - editorHeight))
                 novaOverlayIfLoaded?.rowHeight = candidateFrame.height
                 // 竖条备选栏从候选行下缘向下覆盖整个按键区（词块行仍可点，用于再次点同块收起）
                 novaVerticalStripIfLoaded?.landscape = landscape
-                novaVerticalStripIfLoaded?.frame = CGRect(x: 0, y: candidateFrame.maxY, width: width,
+                novaVerticalStripIfLoaded?.frame = CGRect(x: dockX, y: candidateFrame.maxY, width: dockWidth,
                                                           height: max(0, bounds.height - candidateFrame.maxY))
             }
-            keysFrame = CGRect(x: 0, y: top, width: width, height: max(0, bounds.height - top))
+            keysFrame = CGRect(x: dockX, y: top, width: dockWidth, height: max(0, bounds.height - top))
             // 扇形菜单的外半径 = 按键区高度 + 顶部工具栏高度，扇面扫到键盘顶边（含候选栏）。
             // 用不含编辑栏的 topHeight：编辑常用语时不会有扇形菜单，且编辑栏会额外长高键盘。
             keyboard.overlayTopInset = currentTopHeight
@@ -841,12 +898,16 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
                 keyboard.frame = keysFrame
             }
         }
-        gridIfLoaded?.frame = keysFrame
-        symbolPanelIfLoaded?.frame = splitCenterActive ? keysFrame : (isComposing ? keysFrame : bounds)
+        // 单手模式下键区收窄贴边，候选网格 / 符号 / 设置面板仍铺满整宽
+        let fullKeysFrame = splitCenterActive
+            ? keysFrame
+            : CGRect(x: 0, y: keysFrame.minY, width: width, height: keysFrame.height)
+        gridIfLoaded?.frame = fullKeysFrame
+        symbolPanelIfLoaded?.frame = splitCenterActive ? keysFrame : (isComposing ? fullKeysFrame : bounds)
         // 设置面板复用顶部紧凑工具栏里的返回/关闭按钮做标题栏，所以要从顶条下方开始，不能盖住工具栏
         settingsPanelIfLoaded?.frame = splitCenterActive
             ? CGRect(x: 0, y: currentTopHeight, width: width, height: max(0, bounds.height - currentTopHeight))
-            : keysFrame
+            : fullKeysFrame
         // 剪贴板 / 常用语 / 词条管理页隐藏工具栏后占满整个键盘高度，内容区顶到键盘顶边
         let fullPanelFrame = CGRect(x: 0, y: 0, width: width, height: bounds.height)
         clipboardPanelIfLoaded?.frame = fullPanelFrame
@@ -912,6 +973,21 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             keyboard.rightSafeInset = safeAreaInsets.right
         }
         layoutArcFanStatus(editorHeight: editorHeight, width: width, barInset: barInset)
+
+        // 单手模式拇指托盘：放在键盘空出的那一侧，宽度随键盘宽度联动
+        if oneHandDock && keyboard.frame.width > 0 && keyboard.frame.width < width {
+            let tray = oneHandTray
+            tray.apply(rightHanded: oneHandMode == .right, widthPercent: oneHandWidthPercent)
+            let freeWidth = max(0, width - keyboard.frame.width)
+            let trayX: CGFloat = oneHandMode == .right ? 0 : keyboard.frame.maxX
+            let trayY = editorHeight + currentTopHeight
+            tray.frame = CGRect(x: trayX, y: trayY, width: freeWidth,
+                                height: max(0, bounds.height - trayY))
+            tray.isHidden = keyboard.isHidden || (isVoiceActive && !isComposing)
+        } else {
+            oneHandTrayIfLoaded?.frame = .zero
+            oneHandTrayIfLoaded?.isHidden = true
+        }
     }
 
     // MARK: - 扇形菜单状态胶囊
@@ -977,6 +1053,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             syncConfigIfLoaded?.isHidden = false
             keyboard.isHidden = false
             keyboard.isUserInteractionEnabled = true
+            oneHandTrayIfLoaded?.isHidden = true
             applyCompanionVisibility()
             setArcFanStatus(nil)
             return
@@ -1002,6 +1079,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             letterSwipeConfigIfLoaded?.isHidden = false
             keyboard.isHidden = false
             keyboard.isUserInteractionEnabled = true
+            oneHandTrayIfLoaded?.isHidden = true
             applyCompanionVisibility()
             setArcFanStatus(nil)
             return
@@ -1077,6 +1155,12 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         if keyboard.isHidden || showVoice { preview.hide() }
         // 键盘被面板盖住时别让扇形状态胶囊悬在面板上面
         if keyboard.isHidden { setArcFanStatus(nil) }
+        // 单手模式拇指托盘与键盘同进退：面板盖住键区 / 语音毛玻璃时一并收起
+        if oneHandLayoutEnabled {
+            oneHandTrayIfLoaded?.isHidden = keyboard.isHidden || showVoice
+        } else {
+            oneHandTrayIfLoaded?.isHidden = true
+        }
         // 候选栏小猫只在空闲工具栏出现，任何盖住顶栏的面板、语音态、展开九宫格都让位
         applyCompanionVisibility()
     }
@@ -1138,6 +1222,10 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         if let existing = syncConfigIfLoaded, existing.isHidden {
             existing.removeFromSuperview()
             syncConfigIfLoaded = nil
+        }
+        if let existing = oneHandTrayIfLoaded, existing.isHidden {
+            existing.removeFromSuperview()
+            oneHandTrayIfLoaded = nil
         }
     }
 }

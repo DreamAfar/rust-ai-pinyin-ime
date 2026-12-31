@@ -509,6 +509,81 @@ final class KeyboardViewController: UIInputViewController {
             self.render()
         }
         rootView.toolbar.onDismiss = { [weak self] in self?.dismissKeyboard() }
+        // 单手模式一键开关（空闲工具栏右侧）：开 → 右手；关 → 保留手位与宽度设置
+        rootView.toolbar.onToggleOneHand = { [weak self] in
+            guard let self else { return }
+            self.ensureSettingsLoaded()
+            self.feedback.keyDown()
+            self.toggleOneHandQuickly()
+        }
+        // 单手模式拇指托盘：切换左右手 / 长按胶囊关闭 / 语音 / 剪贴板 / 收起键盘 / 拖动把手调宽
+        rootView.onOneHandToggle = { [weak self] in
+            guard let self else { return }
+            self.ensureSettingsLoaded()
+            self.feedback.keyDown()
+            self.settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+            guard self.settings.oneHandMode != .off else { return }
+            self.settings.oneHandMode = self.settings.oneHandMode == .right ? .left : .right
+            self.settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+            self.markAutoSyncDirty()
+            self.panelNotice = "单手模式：\(self.settings.oneHandMode.title)"
+            self.render()
+        }
+        rootView.onOneHandTurnOff = { [weak self] in
+            guard let self else { return }
+            self.ensureSettingsLoaded()
+            self.feedback.keyDown()
+            self.settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+            guard self.settings.oneHandMode != .off else { return }
+            self.settings.oneHandMode = .off
+            self.settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+            self.markAutoSyncDirty()
+            self.panelNotice = "单手模式：关闭"
+            self.render()
+        }
+        rootView.onOneHandVoice = { [weak self] in
+            guard let self else { return }
+            self.ensureSettingsLoaded()
+            self.feedback.keyDown()
+            if self.voiceStorage?.isActive == true {
+                self.voiceStorage?.finish()
+            } else {
+                self.setSettingsExpanded(false)
+                self.voiceNotice = nil
+                self.voiceNoticeClearTask?.cancel()
+                self.voice.begin(hasFullAccess: self.effectiveHasFullAccess)
+            }
+            self.render()
+        }
+        rootView.onOneHandClipboard = { [weak self] in
+            guard let self else { return }
+            self.ensureSettingsLoaded()
+            self.feedback.keyDown()
+            self.toggleToolPanel(.clipboard)
+        }
+        rootView.onOneHandDismiss = { [weak self] in self?.dismissKeyboard() }
+        rootView.onOneHandWidthChanging = { [weak self] percent in
+            guard let self else { return }
+            let clamped = IMESettings.oneHandWidthRange.clamped(percent)
+            guard clamped != self.settings.oneHandWidthPercent else { return }
+            // 拖动过程只改内存中的宽度并即时排布，不每帧写盘
+            self.settings.oneHandWidthPercent = clamped
+            self.rootView.setOneHand(mode: self.effectiveOneHandMode(), widthPercent: clamped)
+        }
+        rootView.onOneHandWidthCommitted = { [weak self] percent in
+            guard let self else { return }
+            let snapped = IMESettings.snappedOneHandWidthPercent(percent)
+            let previous = self.settings.oneHandWidthPercent
+            self.settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+            guard self.settings.oneHandWidthPercent != snapped || previous != snapped else {
+                self.render()
+                return
+            }
+            self.settings.oneHandWidthPercent = snapped
+            self.settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+            self.markAutoSyncDirty()
+            self.render()
+        }
         rootView.toolbar.onSelectIdlePrediction = { [weak self] word in
             guard let self else { return }
             self.ensureSettingsLoaded()
@@ -620,6 +695,31 @@ final class KeyboardViewController: UIInputViewController {
         if !hasLoadedSettings {
             reloadSettings()
         }
+    }
+
+    /// 工具栏单手键：一键开 / 关。开启时先给右手（托盘顶部胶囊一键换左手），关闭时保留宽度与手位设置
+    private func toggleOneHandQuickly() {
+        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        if settings.oneHandMode == .off {
+            settings.oneHandMode = .right
+            panelNotice = "单手模式：右手"
+        } else {
+            settings.oneHandMode = .off
+            panelNotice = "单手模式：关闭"
+        }
+        settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        markAutoSyncDirty()
+        render()
+    }
+
+    /// 当前姿态下实际生效的单手模式：仅竖屏整排全键盘启用；横屏、折叠屏展开、九宫格与分离键盘暂时关闭
+    /// （设置本身保留，转回竖屏自动恢复）
+    private func effectiveOneHandMode() -> IMESettings.OneHandMode {
+        guard settings.oneHandActive(unfolded: rootView.unfolded,
+                                     landscape: rootView.landscape,
+                                     nineKey: input.isT9ModeActive) else { return .off }
+        if rootView.splitCenterLayout { return .off }
+        return settings.oneHandMode
     }
 
     private func hostDidBecomeActive() {
@@ -1089,6 +1189,9 @@ final class KeyboardViewController: UIInputViewController {
         config.arcFanBackgroundPercent = settings.spaceArcFanBackgroundPercent
         config.letterSwipeMap = settings.letterSwipeMap.isEmpty ? nil : settings.letterSwipeMap
         config.keyPreviewEnabled = settings.keyPreview
+        // 单手模式：竖屏整排全键盘下把键区与编码 / 候选条缩窄贴靠拇指侧，键帽字号同步略缩
+        let oneHandActive = effectiveOneHandMode() != .off
+        config.oneHand = oneHandActive
         rootView.keyboard.apply(config)
 
         // 候选样式由快捷设置切换：经典候选栏 / 星语整句词块行，两者同框不同时可见。
@@ -1102,6 +1205,9 @@ final class KeyboardViewController: UIInputViewController {
         // 候选概率显示开关：控制星语词块与备选是否显示置信度百分比
         rootView.setShowsCandidateProbability(settings.showCandidateProbability)
         rootView.setCompanionEnabled(settings.companionEnabled, coat: resolvedCompanionCoat())
+        // 单手模式：竖屏整排全键盘下把键区与编码 / 候选条缩窄贴靠拇指侧，另一侧显示拇指托盘
+        rootView.setOneHand(mode: oneHandActive ? settings.oneHandMode : .off,
+                            widthPercent: settings.oneHandWidthPercent)
 
         rootView.isComposing = composing
         if composing {
@@ -1277,6 +1383,12 @@ final class KeyboardViewController: UIInputViewController {
                 && !rootView.isEditingUserWord,
             active: voiceActive)
         rootView.toolbar.setSettingsControl(visible: settings.toolbarQuickSettings)
+        // 单手模式一键开关：竖屏整排全键盘的空闲工具栏显示，组字 / 面板 / 语音 / 编辑栏时让位
+        rootView.toolbar.setOneHandControl(
+            visible: !landscape && !unfolded && !nineKey && !composing && !voiceActive
+                && !rootView.isEditingPhrase && !rootView.isEditingUserWord,
+            active: oneHandActive,
+            rightHanded: settings.oneHandMode != .left)
         // 展开内屏或横屏都提供分离键盘按钮：展开内屏配 Duo，直板机横屏一键切换整排/分离
         let unfoldedAccessory: IdleToolbarView.UnfoldedAccessory
         if nineKey {
@@ -3087,6 +3199,46 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
         markAutoSyncDirty()
         input.apply(settings)
         render()
+    }
+
+    // MARK: - 单手模式（单手打字）
+
+    func quickSettingsPanelDidOpenOneHandSettings(_ panel: QuickSettingsPanelView) {
+        guard panelAcceptsTouches else { return }
+        feedback.keyDown()
+    }
+
+    func quickSettingsPanelDidFinishOneHandSettings(_ panel: QuickSettingsPanelView) {
+        guard panelAcceptsTouches else { return }
+        feedback.keyDown()
+    }
+
+    /// 单手模式子页面选了 关闭 / 右手 / 左手：落盘并立即刷新键盘（面板收起后直接就是新手位）
+    func quickSettingsPanel(_ panel: QuickSettingsPanelView,
+                            didSelectOneHand mode: IMESettings.OneHandMode) {
+        guard panelAcceptsTouches else { return }
+        feedback.keyDown()
+        panelNotice = nil
+        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        guard settings.oneHandMode != mode else { return }
+        settings.oneHandMode = mode
+        settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        markAutoSyncDirty()
+        panelNotice = mode == .off ? "单手模式：关闭" : "单手模式：\(mode.title)"
+        render()
+    }
+
+    /// 单手模式子页面调键盘宽度：即时保存并刷新（范围 65–85，步进 5%）
+    func quickSettingsPanel(_ panel: QuickSettingsPanelView,
+                            didChangeOneHandWidthPercent percent: Int) {
+        panelNotice = nil
+        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        let clamped = IMESettings.oneHandWidthRange.clamped(percent)
+        guard settings.oneHandWidthPercent != clamped else { return }
+        settings.oneHandWidthPercent = clamped
+        settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        markAutoSyncDirty()
+        rootView.setOneHand(mode: effectiveOneHandMode(), widthPercent: clamped)
     }
 }
 

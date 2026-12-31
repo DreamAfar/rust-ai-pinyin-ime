@@ -90,6 +90,8 @@ final class KeyboardView: UIView {
         var letterSwipeMap: [String: IMESettings.LetterSwipe]? = nil
         /// 按键放大气泡总开关（快捷设置「按键气泡」）
         var keyPreviewEnabled = true
+        /// 单手模式（键区缩窄）：键帽字号按比例收一点，窄键下字母不贴边
+        var oneHand = false
     }
 
     weak var delegate: KeyboardViewDelegate?
@@ -536,12 +538,14 @@ final class KeyboardView: UIView {
     }
 
     private func face(for spec: KeySpec) -> KeyView.Face {
-        let small: CGFloat = config.landscape ? 13 : 16
-        let large: CGFloat = config.landscape ? 18 : 23
+        // 单手模式键区收窄到 65%–85% 屏宽，键帽字号同步缩一点，窄键下字母不贴边
+        let handScale: CGFloat = config.oneHand ? 0.86 : 1
+        let small: CGFloat = (config.landscape ? 13 : 16) * handScale
+        let large: CGFloat = (config.landscape ? 18 : 23) * handScale
         // 字母键字号对齐系统键盘（竖屏 26pt、横屏 24pt）；不再因为角标提示而缩小字母
-        let letterFont: CGFloat = config.landscape ? 24 : 26
-        let sub: CGFloat = config.landscape ? 9 : 10.5
-        let icon: CGFloat = config.landscape ? 15 : 18
+        let letterFont: CGFloat = (config.landscape ? 24 : 26) * handScale
+        let sub: CGFloat = (config.landscape ? 9 : 10.5) * handScale
+        let icon: CGFloat = (config.landscape ? 15 : 18) * handScale
         let subTitle = spec.swipeUpAction.flatMap { subLabelTitle(for: $0) ?? downLabelTitle(for: $0) }
         var face = KeyView.Face(title: nil, subTitle: subTitle, symbolName: nil,
                                 fontSize: small, subFontSize: sub, isFunction: spec.isFunctionKey)

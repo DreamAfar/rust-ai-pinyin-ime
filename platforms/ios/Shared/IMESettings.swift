@@ -320,6 +320,27 @@ struct IMESettings: Codable, Equatable {
         }
     }
 
+    /// 单手打字模式：键盘缩窄并贴靠拇指侧，空出的另一侧为拇指托盘
+    enum OneHandMode: String, Codable, CaseIterable {
+        /// 关闭（整排全宽）
+        case off
+        /// 左手：键盘贴左边缘，托盘在右
+        case left
+        /// 右手：键盘贴右边缘，托盘在左
+        case right
+
+        /// 设置界面里的顺序（关闭 → 右手 → 左手）
+        static var pickerOrder: [Self] { [.off, .right, .left] }
+
+        var title: String {
+            switch self {
+            case .off: return "关闭"
+            case .left: return "左手"
+            case .right: return "右手"
+            }
+        }
+    }
+
     /// 拼音输入方案：全拼或双拼（双拼方案与 Rust 侧 `ShuangpinScheme` 一一对应，
     /// `rawValue` 必须与 `ShuangpinScheme::id()` 完全一致，否则引擎按全拼处理）
     enum ShuangpinScheme: String, Codable, CaseIterable {
@@ -428,6 +449,18 @@ struct IMESettings: Codable, Equatable {
     /// 扇形格子底色不透明度可调范围（0 = 全透明，100 = 不透明）
     static let spaceArcFanBackgroundRange = 0...100
     static let defaultSpaceArcFanBackgroundPercent = 80
+    /// 单手模式键盘宽度（屏宽百分比）可调范围：65%–85%，默认 78%；拖动 / 滑杆按 5% 档吸附
+    static let oneHandWidthRange = 65...85
+    static let oneHandWidthSnapStep = 5
+    static let defaultOneHandWidthPercent = 78
+
+    /// 把单手模式宽度夹到可调范围并吸附到 5% 档位（78 → 80，63 → 65）
+    static func snappedOneHandWidthPercent(_ percent: Int) -> Int {
+        let clamped = oneHandWidthRange.clamped(percent)
+        let step = oneHandWidthSnapStep
+        let snapped = Int((Double(clamped) / Double(step)).rounded()) * step
+        return oneHandWidthRange.clamped(snapped)
+    }
 
     var aiMode: AIMode = .apple
     /// 候选样式，默认经典候选栏
@@ -510,8 +543,17 @@ struct IMESettings: Codable, Equatable {
     var toolbarClipboard = true
     /// 工具栏显示常用语按钮
     var toolbarPhrase = true
+    /// 单手打字模式：关闭 / 左手 / 右手（仅竖屏整排全键盘生效，横屏、折叠屏展开与九宫格自动暂时关闭）
+    var oneHandMode: OneHandMode = .off
+    /// 单手模式键盘宽度（屏宽百分比，65–85，默认 78）
+    var oneHandWidthPercent: Int = IMESettings.defaultOneHandWidthPercent
 
     init() {}
+
+    /// 竖屏整排布局下是否启用单手模式：横屏、折叠屏展开、九宫格与分离键盘都不启用（自动暂时关闭）
+    func oneHandActive(unfolded: Bool, landscape: Bool, nineKey: Bool) -> Bool {
+        oneHandMode != .off && !unfolded && !landscape && !nineKey
+    }
 
     /// 当前姿态是否使用两侧分离键盘：展开内屏跟随 `splitUnfoldedKeyboard`；
     /// 直板机 / 合盖外屏横屏跟随 `splitLandscapeKeyboard`。竖屏始终用整排键盘。
@@ -579,6 +621,9 @@ struct IMESettings: Codable, Equatable {
             c.value(.spaceArcFanBackgroundPercent) ?? d.spaceArcFanBackgroundPercent)
         toolbarClipboard = c.value(.toolbarClipboard) ?? d.toolbarClipboard
         toolbarPhrase = c.value(.toolbarPhrase) ?? d.toolbarPhrase
+        oneHandMode = c.value(.oneHandMode) ?? d.oneHandMode
+        oneHandWidthPercent = Self.oneHandWidthRange.clamped(
+            c.value(.oneHandWidthPercent) ?? d.oneHandWidthPercent)
     }
 
     static func load() -> IMESettings {

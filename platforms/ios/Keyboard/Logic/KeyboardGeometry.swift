@@ -100,6 +100,18 @@ enum KeyboardGeometry {
         let keypadFrame: CGRect
     }
 
+    /// 单手模式：把整块键盘（含顶部编码栏 / 候选栏）缩到 `widthFraction`（0.65–0.85）屏宽并贴靠拇指一侧。
+    /// `rightHanded == true` 时贴右边缘、左侧空出拇指托盘；左手反之。高度与纵向位置保持整排布局不变。
+    static func oneHandFrame(in bounds: CGRect,
+                             rightHanded: Bool,
+                             widthFraction: CGFloat) -> CGRect {
+        guard bounds.width > 0, bounds.height > 0 else { return .zero }
+        let clampedFraction = min(0.95, max(0.3, widthFraction))
+        let dockWidth = (bounds.width * clampedFraction).rounded()
+        let x = rightHanded ? bounds.maxX - dockWidth : bounds.minX
+        return CGRect(x: x, y: bounds.minY, width: dockWidth, height: bounds.height)
+    }
+
     /// 折叠屏展开态（iPhone Duo `669–951pt`）九宫格非对称双区排布：
     /// 一侧保留手感与直板机一致的标准九宫格（宽度封顶 460pt，不跨折痕变形），另一侧整块铺开多行候选/联想面板。
     static func layoutUnfoldedNineKey(

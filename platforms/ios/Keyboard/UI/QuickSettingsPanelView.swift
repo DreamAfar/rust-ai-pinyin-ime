@@ -114,6 +114,16 @@ protocol QuickSettingsPanelDelegate: AnyObject {
     func quickSettingsPanelDidOpenSpaceArcFanSettings(_ panel: QuickSettingsPanelView)
     /// 扇形菜单设置子页面点「完成」返回网格
     func quickSettingsPanelDidFinishSpaceArcFanSettings(_ panel: QuickSettingsPanelView)
+    /// 单手模式子页面里选了关闭 / 左手 / 右手（调用方负责保存并刷新键盘）
+    func quickSettingsPanel(_ panel: QuickSettingsPanelView,
+                            didSelectOneHand mode: IMESettings.OneHandMode)
+    /// 单手模式子页面里调了键盘宽度百分比（65–85）
+    func quickSettingsPanel(_ panel: QuickSettingsPanelView,
+                            didChangeOneHandWidthPercent percent: Int)
+    /// 打开单手模式子页面
+    func quickSettingsPanelDidOpenOneHandSettings(_ panel: QuickSettingsPanelView)
+    /// 单手模式子页面点「完成」返回网格
+    func quickSettingsPanelDidFinishOneHandSettings(_ panel: QuickSettingsPanelView)
 }
 
 extension QuickSettingsPanelDelegate {
@@ -141,6 +151,12 @@ extension QuickSettingsPanelDelegate {
     func quickSettingsPanelDidOpenSpaceArcFanSettings(_ panel: QuickSettingsPanelView) {}
     func quickSettingsPanelDidFinishSpaceArcFanSettings(_ panel: QuickSettingsPanelView) {}
     func quickSettingsPanel(_ panel: QuickSettingsPanelView,
+                            didSelectOneHand mode: IMESettings.OneHandMode) {}
+    func quickSettingsPanel(_ panel: QuickSettingsPanelView,
+                            didChangeOneHandWidthPercent percent: Int) {}
+    func quickSettingsPanelDidOpenOneHandSettings(_ panel: QuickSettingsPanelView) {}
+    func quickSettingsPanelDidFinishOneHandSettings(_ panel: QuickSettingsPanelView) {}
+    func quickSettingsPanel(_ panel: QuickSettingsPanelView,
                             didSelectShuangpin scheme: IMESettings.ShuangpinScheme) {}
     func quickSettingsPanel(_ panel: QuickSettingsPanelView,
                             didSelectCompanionCoat coat: IMESettings.CompanionCoat) {}
@@ -158,7 +174,7 @@ extension QuickSettingsPanelDelegate {
 final class QuickSettingsPanelView: UIView,
                                     CandidateSettingsViewDelegate, NovaInlineSettingsViewDelegate,
                                     SpaceArcFanSettingsViewDelegate, InputSchemeSettingsViewDelegate,
-                                    CompanionCoatSettingsViewDelegate {
+                                    CompanionCoatSettingsViewDelegate, OneHandSettingsViewDelegate {
     struct State: Equatable {
         var settings = IMESettings()
         var hasFullAccess = false
@@ -177,6 +193,7 @@ final class QuickSettingsPanelView: UIView,
         case scheme
         case companionCoatSettings
         case keyboardLayout
+        case oneHandSettings
         case toggle(QuickSettingsToggle)
         case restartModel
         case novaTreeCap
@@ -213,12 +230,14 @@ final class QuickSettingsPanelView: UIView,
         case candidateSettings
         case novaInlineSettings
         case spaceArcFanSettings
+        case oneHandSettings
     }
     private let inputSchemeSettingsView = InputSchemeSettingsView()
     private let companionCoatSettingsView = CompanionCoatSettingsView()
     private let candidateSettingsView = CandidateSettingsView()
     private let novaInlineSettingsView = NovaInlineSettingsView()
     private let spaceArcFanSettingsView = SpaceArcFanSettingsView()
+    private let oneHandSettingsView = OneHandSettingsView()
     private var activeSubpage: Subpage?
 
     /// 第一次点「清空记忆」的时刻；3 秒内再点一次才真的清空
@@ -271,6 +290,9 @@ final class QuickSettingsPanelView: UIView,
         spaceArcFanSettingsView.isHidden = true
         spaceArcFanSettingsView.delegate = self
         addSubview(spaceArcFanSettingsView)
+        oneHandSettingsView.isHidden = true
+        oneHandSettingsView.delegate = self
+        addSubview(oneHandSettingsView)
 
         apply(state)
     }
@@ -462,6 +484,12 @@ final class QuickSettingsPanelView: UIView,
         configure(.keyboardLayout, icon: "square.grid.3x3", title: s.keyboardLayout.title,
                   isOn: s.keyboardLayout == .nineKey, dimmed: false, compact: compact)
 
+        // 单手打字模式：进入子页面选 关闭 / 右手 / 左手 并调键盘宽度（65%–85%）
+        configure(.oneHandSettings,
+                  icon: "hand.point.up.left",
+                  title: s.oneHandMode == .off ? "单手模式" : "\(s.oneHandMode.title)单手",
+                  isOn: s.oneHandMode != .off, dimmed: false, compact: compact)
+
         // 空闲联想：九宫格展开态左侧已常驻联想面板，那一格压暗提示重复
         let idleDimmed = newState.isUnfolded && s.keyboardLayout == .nineKey
         configure(.toggle(.idlePrediction), icon: "text.word.spacing", title: "空闲联想",
@@ -570,6 +598,8 @@ final class QuickSettingsPanelView: UIView,
             novaInlineSettingsView.apply(s, landscape: compact)
         case .spaceArcFanSettings:
             spaceArcFanSettingsView.apply(s, landscape: compact)
+        case .oneHandSettings:
+            oneHandSettingsView.apply(s, landscape: compact)
         case nil:
             break
         }
@@ -612,6 +642,7 @@ final class QuickSettingsPanelView: UIView,
         case .scheme: return "scheme"
         case .companionCoatSettings: return "companionCoatSettings"
         case .keyboardLayout: return "keyboardLayout"
+        case .oneHandSettings: return "oneHandSettings"
         case .toggle(let item): return "toggle.\(item)"
         case .restartModel: return "restartModel"
         case .novaTreeCap: return "novaTreeCap"
@@ -668,6 +699,8 @@ final class QuickSettingsPanelView: UIView,
         case .keyboardLayout:
             let next: IMESettings.KeyboardLayoutMode = state.settings.keyboardLayout == .qwerty ? .nineKey : .qwerty
             delegate?.quickSettingsPanel(self, didSelectKeyboardLayout: next)
+        case .oneHandSettings:
+            showSubpage(.oneHandSettings)
         case .toggle(let toggle):
             delegate?.quickSettingsPanel(self, didToggle: toggle)
         case .restartModel:
@@ -754,7 +787,7 @@ final class QuickSettingsPanelView: UIView,
             }
             return items
         case .keyboard:
-            var items: [Item] = [.keyboardLayout, .toggle(.splitKeyboard)]
+            var items: [Item] = [.keyboardLayout, .oneHandSettings, .toggle(.splitKeyboard)]
             // 「输入编码 / 拼音编码」只在双拼下有区别：全拼本来敲的就是完整拼音，放这格只会误导。
             if state.settings.shuangpin != .none {
                 items.append(.toggle(.syllablePinyin))
@@ -859,6 +892,8 @@ final class QuickSettingsPanelView: UIView,
         novaInlineSettingsView.isHidden = activeSubpage != .novaInlineSettings
         spaceArcFanSettingsView.frame = bounds
         spaceArcFanSettingsView.isHidden = activeSubpage != .spaceArcFanSettings
+        oneHandSettingsView.frame = bounds
+        oneHandSettingsView.isHidden = activeSubpage != .oneHandSettings
         layoutLinkHost()
     }
 
@@ -879,6 +914,8 @@ final class QuickSettingsPanelView: UIView,
             novaInlineSettingsView.apply(state.settings, landscape: state.landscape)
         case .spaceArcFanSettings:
             spaceArcFanSettingsView.apply(state.settings, landscape: state.landscape)
+        case .oneHandSettings:
+            oneHandSettingsView.apply(state.settings, landscape: state.landscape)
         }
         categoryBar.isHidden = true
         categoryDivider.isHidden = true
@@ -895,6 +932,8 @@ final class QuickSettingsPanelView: UIView,
             delegate?.quickSettingsPanelDidOpenNovaInlineSettings(self)
         case .spaceArcFanSettings:
             delegate?.quickSettingsPanelDidOpenSpaceArcFanSettings(self)
+        case .oneHandSettings:
+            delegate?.quickSettingsPanelDidOpenOneHandSettings(self)
         }
         setNeedsLayout()
     }
@@ -952,6 +991,24 @@ final class QuickSettingsPanelView: UIView,
 
     func spaceArcFanSettingsViewDidFinish(_ view: SpaceArcFanSettingsView) {
         delegate?.quickSettingsPanelDidFinishSpaceArcFanSettings(self)
+        resetToGrid()
+    }
+
+    // MARK: - 单手模式子页面
+
+    func oneHandSettingsView(_ view: OneHandSettingsView, didSelect mode: IMESettings.OneHandMode) {
+        state.settings.oneHandMode = mode
+        delegate?.quickSettingsPanel(self, didSelectOneHand: mode)
+    }
+
+    func oneHandSettingsView(_ view: OneHandSettingsView, didChangeWidthPercent percent: Int) {
+        let clamped = IMESettings.oneHandWidthRange.clamped(percent)
+        state.settings.oneHandWidthPercent = clamped
+        delegate?.quickSettingsPanel(self, didChangeOneHandWidthPercent: clamped)
+    }
+
+    func oneHandSettingsViewDidFinish(_ view: OneHandSettingsView) {
+        delegate?.quickSettingsPanelDidFinishOneHandSettings(self)
         resetToGrid()
     }
 

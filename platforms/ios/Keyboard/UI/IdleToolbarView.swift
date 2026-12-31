@@ -19,6 +19,8 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
     private let statusLabel = UILabel()
     private let voiceButton = SafeHitButton(type: .system)
     private let splitButton = SafeHitButton(type: .system)
+    /// 单手模式一键开关：竖屏整排全键盘空闲态显示在右侧（靠近拇指）
+    private let oneHandButton = SafeHitButton(type: .system)
     private let dismissButton = UIButton(type: .system)
 
     var onToggleSettings: (() -> Void)?
@@ -27,6 +29,7 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
     var onTogglePhrase: (() -> Void)?
     var onToggleVoice: (() -> Void)?
     var onToggleSplit: (() -> Void)?
+    var onToggleOneHand: (() -> Void)?
     var onDismiss: (() -> Void)?
     var onSelectIdlePrediction: ((String) -> Void)?
     /// 点中工具栏空白区域（没点中任何按钮 / 联想词 / 滚动区）：用于逗猫，坐标是工具栏自身坐标
@@ -44,6 +47,9 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
     /// 左上角快捷设置（齿轮）键是否显示；面板展开时的返回箭头不受影响
     private var showsSettingsButton = true
     private var isVoiceActive = false
+    private var showsOneHandButton = false
+    private var isOneHandActive = false
+    private var oneHandRightHanded = true
     private var unfoldedAccessory: UnfoldedAccessory = .hidden
     private var normalStatus = ""
     private var panelNotice: String?
@@ -72,7 +78,8 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
     }
 
     private var allControlButtons: [UIButton] {
-        [settingsButton, pasteButton, clipboardButton, phraseButton, voiceButton, splitButton, dismissButton]
+        [settingsButton, pasteButton, clipboardButton, phraseButton, voiceButton, splitButton,
+         oneHandButton, dismissButton]
     }
 
     /// 小猫覆盖在紧凑工具条上时，把落在任意可见按钮上的触摸透传回工具栏。
@@ -136,6 +143,13 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
         splitButton.addAction(UIAction { [weak self] _ in self?.onToggleSplit?() }, for: .touchUpInside)
         addSubview(splitButton)
 
+        oneHandButton.tintColor = KeyboardTheme.keyText
+        oneHandButton.setImage(
+            KeyboardSymbolCache.image(named: "hand.point.up.left", pointSize: 15.5), for: .normal)
+        oneHandButton.accessibilityLabel = "开启单手模式"
+        oneHandButton.addAction(UIAction { [weak self] _ in self?.onToggleOneHand?() }, for: .touchUpInside)
+        addSubview(oneHandButton)
+
         dismissButton.tintColor = KeyboardTheme.keyText
         dismissButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
@@ -181,6 +195,16 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
 
     func setSplitControl(visible: Bool, isSplit: Bool) {
         setUnfoldedAccessory(visible ? .splitKeyboard(isSplit: isSplit) : .hidden)
+    }
+
+    /// 单手模式一键开关：空闲工具栏右侧显示（靠近拇指），点一下开 / 关，图标与高亮反映当前状态
+    func setOneHandControl(visible: Bool, active: Bool, rightHanded: Bool = true) {
+        guard visible != showsOneHandButton || active != isOneHandActive
+                || rightHanded != oneHandRightHanded else { return }
+        showsOneHandButton = visible
+        isOneHandActive = active
+        oneHandRightHanded = rightHanded
+        applyAppearance()
     }
 
     func setUnfoldedAccessory(_ accessory: UnfoldedAccessory) {
@@ -328,6 +352,7 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
             phraseButton.isHidden = true
             voiceButton.isHidden = true
             splitButton.isHidden = true
+            oneHandButton.isHidden = true
             pasteButton.isHidden = true
 
             dismissButton.setImage(KeyboardSymbolCache.image(named: "xmark.circle", pointSize: 17), for: .normal)
@@ -387,6 +412,16 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
                 splitButton.accessibilityValue = rightHanded ? "当前九宫格居右" : "当前九宫格居左"
             }
 
+            oneHandButton.isHidden = !showsOneHandButton
+            if showsOneHandButton {
+                oneHandButton.setImage(
+                    KeyboardSymbolCache.image(named: "hand.point.up.left", pointSize: 15.5), for: .normal)
+                oneHandButton.tintColor = isOneHandActive ? KeyboardTheme.pinnedText : KeyboardTheme.keyText
+                oneHandButton.accessibilityLabel = isOneHandActive ? "关闭单手模式" : "开启单手模式"
+                oneHandButton.accessibilityValue = isOneHandActive
+                    ? (oneHandRightHanded ? "当前右手模式" : "当前左手模式") : nil
+            }
+
             dismissButton.setImage(KeyboardSymbolCache.image(named: "keyboard.chevron.compact.down", pointSize: 16), for: .normal)
             dismissButton.accessibilityLabel = "收起键盘"
 
@@ -419,6 +454,7 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
         phraseButton.bottomDeadZone = deadZone
         voiceButton.bottomDeadZone = deadZone
         splitButton.bottomDeadZone = deadZone
+        oneHandButton.bottomDeadZone = deadZone
         settingsButton.frame = CGRect(
             x: horizontalInset + 4,
             y: 0,
@@ -453,6 +489,17 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
             trailingLimitX = splitButton.frame.minX
         } else {
             splitButton.frame = .zero
+        }
+        if !oneHandButton.isHidden {
+            oneHandButton.frame = CGRect(
+                x: trailingLimitX - splitWidth,
+                y: 0,
+                width: splitWidth,
+                height: bounds.height
+            )
+            trailingLimitX = oneHandButton.frame.minX
+        } else {
+            oneHandButton.frame = .zero
         }
         if !voiceButton.isHidden {
             voiceButton.frame = CGRect(
@@ -526,10 +573,10 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
     private func layoutCompact() {
         let deadZone: CGFloat = isPanelOpen ? 0 : (bounds.height >= 46 ? 6 : 3)
         let safeButtons: [SafeHitButton] = [settingsButton, pasteButton, clipboardButton,
-                                            phraseButton, voiceButton, splitButton]
+                                            phraseButton, voiceButton, splitButton, oneHandButton]
         for button in safeButtons { button.bottomDeadZone = deadZone }
         let allControls: [UIButton] = [settingsButton, pasteButton, clipboardButton,
-                                       phraseButton, voiceButton, splitButton, dismissButton]
+                                       phraseButton, voiceButton, splitButton, oneHandButton, dismissButton]
         let controls = allControls.filter { !$0.isHidden }
         let available = max(0, bounds.width - 2 * horizontalInset)
         guard !controls.isEmpty, available > 0 else {
@@ -542,7 +589,7 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
         let leadingPad: CGFloat = 4
         let slot = min(42, max(1, floor((available - leadingPad) / CGFloat(controls.count))))
         let leftControls: [UIButton] = [settingsButton, pasteButton]
-        let rightControls: [UIButton] = [dismissButton, splitButton, voiceButton,
+        let rightControls: [UIButton] = [dismissButton, splitButton, oneHandButton, voiceButton,
                                          phraseButton, clipboardButton]
         var leftX = horizontalInset + leadingPad
         for control in leftControls where !control.isHidden {
