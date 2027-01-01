@@ -509,14 +509,11 @@ final class KeyboardViewController: UIInputViewController {
             self.render()
         }
         rootView.toolbar.onDismiss = { [weak self] in self?.dismissKeyboard() }
-        // 单手模式一键开关（空闲工具栏右侧）：开 → 右手；关 → 保留手位与宽度设置
-        rootView.toolbar.onToggleOneHand = { [weak self] in
-            guard let self else { return }
-            self.ensureSettingsLoaded()
-            self.feedback.keyDown()
-            self.toggleOneHandQuickly()
+        // 顶部工具栏横扫手势开启单手模式：往右滑（往右手边）→ 右手单手键盘；往左滑 → 左手单手键盘
+        rootView.toolbar.onSwipeOneHand = { [weak self] mode in
+            self?.activateOneHandFromToolbarSwipe(mode)
         }
-        // 单手模式拇指托盘：切换左右手 / 长按胶囊关闭 / 语音 / 剪贴板 / 收起键盘 / 拖动把手调宽
+        // 单手模式拇指托盘：切换左右手 / 长按手形或点「全尺寸」退出 / 语音 / 剪贴板 / 拖动把手调宽
         rootView.onOneHandToggle = { [weak self] in
             guard let self else { return }
             self.ensureSettingsLoaded()
@@ -561,7 +558,6 @@ final class KeyboardViewController: UIInputViewController {
             self.feedback.keyDown()
             self.toggleToolPanel(.clipboard)
         }
-        rootView.onOneHandDismiss = { [weak self] in self?.dismissKeyboard() }
         rootView.onOneHandWidthChanging = { [weak self] percent in
             guard let self else { return }
             let clamped = IMESettings.oneHandWidthRange.clamped(percent)
@@ -697,18 +693,20 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    /// 工具栏单手键：一键开 / 关。开启时先给右手（托盘顶部胶囊一键换左手），关闭时保留宽度与手位设置
-    private func toggleOneHandQuickly() {
+    /// 顶部工具栏横扫手势：往右滑开启右手单手键盘，往左滑开启左手单手键盘。
+    /// 只在竖屏整排全键盘下生效（横屏 / 折叠屏展开 / 九宫格 / 分离键盘不支持单手模式）；已开启时横扫可换手位
+    private func activateOneHandFromToolbarSwipe(_ mode: IMESettings.OneHandMode) {
+        guard mode != .off, isViewLoaded else { return }
+        guard !rootView.landscape, !rootView.unfolded, !input.isT9ModeActive,
+              !rootView.splitCenterLayout else { return }
+        ensureSettingsLoaded()
+        feedback.keyDown()
         settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
-        if settings.oneHandMode == .off {
-            settings.oneHandMode = .right
-            panelNotice = "单手模式：右手"
-        } else {
-            settings.oneHandMode = .off
-            panelNotice = "单手模式：关闭"
-        }
+        guard settings.oneHandMode != mode else { return }
+        settings.oneHandMode = mode
         settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
         markAutoSyncDirty()
+        panelNotice = "单手模式：\(mode.title)"
         render()
     }
 
@@ -1383,12 +1381,11 @@ final class KeyboardViewController: UIInputViewController {
                 && !rootView.isEditingUserWord,
             active: voiceActive)
         rootView.toolbar.setSettingsControl(visible: settings.toolbarQuickSettings)
-        // 单手模式一键开关：竖屏整排全键盘的空闲工具栏显示，组字 / 面板 / 语音 / 编辑栏时让位
-        rootView.toolbar.setOneHandControl(
-            visible: !landscape && !unfolded && !nineKey && !composing && !voiceActive
-                && !rootView.isEditingPhrase && !rootView.isEditingUserWord,
-            active: oneHandActive,
-            rightHanded: settings.oneHandMode != .left)
+        // 单手模式不再放工具栏按钮，改成在顶部工具栏横向滑动（约 2/3 宽度）触发：
+        // 竖屏整排全键盘的空闲态才允许，横屏 / 展开 / 九宫格 / 组字 / 语音 / 编辑栏时关掉手势
+        rootView.toolbar.setOneHandSwipeEnabled(
+            !landscape && !unfolded && !nineKey && !composing && !voiceActive
+                && !rootView.isEditingPhrase && !rootView.isEditingUserWord)
         // 展开内屏或横屏都提供分离键盘按钮：展开内屏配 Duo，直板机横屏一键切换整排/分离
         let unfoldedAccessory: IdleToolbarView.UnfoldedAccessory
         if nineKey {

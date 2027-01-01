@@ -162,69 +162,81 @@ final class OneHandModeTests: XCTestCase {
         tray.onToggleHand = { counts[0] += 1 }
         tray.onVoice = { counts[1] += 1 }
         tray.onClipboard = { counts[2] += 1 }
-        tray.onDismiss = { counts[3] += 1 }
-        for label in ["切换左手", "语音输入", "剪贴板", "收起键盘"] {
+        tray.onTurnOff = { counts[3] += 1 }
+        for label in ["切换左手", "语音输入", "剪贴板", "全尺寸"] {
             findControl(label, in: tray)?.sendActions(for: .touchUpInside)
         }
+        // 底部不再是收起键盘（和工具栏重复），而是退出单手模式的「全尺寸」按钮
+        XCTAssertNil(findControl("收起键盘", in: tray))
         XCTAssertEqual(counts, [1, 1, 1, 1])
 
-        // 三颗圆钮竖排在托盘内、直径封顶 46pt；语音在最上、收起在最下
+        // 四颗按钮竖排在托盘内：切换左右手 → 语音 → 剪贴板 → 全尺寸；全部无底框
+        let hand = findControl("切换左手", in: tray)
         let mic = findControl("语音输入", in: tray)
         let clipboard = findControl("剪贴板", in: tray)
-        let dismiss = findControl("收起键盘", in: tray)
+        let fullSize = findControl("全尺寸", in: tray)
+        XCTAssertNotNil(hand)
         XCTAssertNotNil(mic)
         XCTAssertNotNil(clipboard)
-        XCTAssertNotNil(dismiss)
-        if let mic, let clipboard, let dismiss {
+        XCTAssertNotNil(fullSize)
+        if let hand, let mic, let clipboard, let fullSize {
+            XCTAssertLessThan(hand.frame.midY, mic.frame.midY)
             XCTAssertLessThan(mic.frame.midY, clipboard.frame.midY)
-            XCTAssertLessThan(clipboard.frame.midY, dismiss.frame.midY)
-            for button in [mic, clipboard, dismiss] {
-                XCTAssertLessThanOrEqual(button.frame.width, 46.5)
+            XCTAssertLessThan(clipboard.frame.midY, fullSize.frame.midY)
+            for button in [hand, mic, clipboard, fullSize] {
+                XCTAssertLessThanOrEqual(button.frame.height, 54.5)
                 XCTAssertGreaterThanOrEqual(button.frame.minX, 0)
                 XCTAssertLessThanOrEqual(button.frame.maxX, tray.bounds.width)
+                // 去掉圆形 / 胶囊底框：透明底、无圆角
+                XCTAssertTrue(button.backgroundColor == nil || button.backgroundColor == .clear)
+                XCTAssertEqual(button.layer.cornerRadius, 0, accuracy: 0.01)
             }
-            XCTAssertLessThanOrEqual(dismiss.frame.maxY, tray.bounds.height)
+            XCTAssertLessThanOrEqual(fullSize.frame.maxY, tray.bounds.height)
         }
 
-        // 切到左手：胶囊标题改为「切换右手」
+        // 切到左手：手形切换按钮的读屏标签改为「切换右手」
         tray.apply(rightHanded: false, widthPercent: 70)
         tray.setNeedsLayout()
         tray.layoutIfNeeded()
         XCTAssertNotNil(findControl("切换右手", in: tray))
     }
 
-    // MARK: - 工具栏一键开关
+    // MARK: - 工具栏横扫手势
 
-    func testToolbarOneHandButtonTogglesAndReflectsHand() {
+    func testToolbarSwipeGestureOpensOneHandModeByDirection() {
         let bar = IdleToolbarView(frame: CGRect(x: 0, y: 0, width: 390, height: 44))
-        var taps = 0
-        bar.onToggleOneHand = { taps += 1 }
-        bar.setOneHandControl(visible: true, active: false, rightHanded: true)
+        var modes: [IMESettings.OneHandMode] = []
+        bar.onSwipeOneHand = { modes.append($0) }
         bar.layoutIfNeeded()
-        guard let offButton = findControl("开启单手模式", in: bar) else {
-            return XCTFail("工具栏缺少单手模式一键开关")
-        }
-        // 放在右侧靠近拇指（收起 / 分离键左边），不跑出屏幕
-        XCTAssertGreaterThan(offButton.frame.minX, bar.bounds.midX)
-        XCTAssertLessThan(offButton.frame.maxX, bar.bounds.width)
-        XCTAssertGreaterThan(offButton.frame.width, 20)
-        offButton.sendActions(for: .touchUpInside)
-        XCTAssertEqual(taps, 1)
 
-        // 开启后点亮：读屏标签变为「关闭单手模式」并报当前手位
-        bar.setOneHandControl(visible: true, active: true, rightHanded: false)
-        bar.layoutIfNeeded()
-        guard let onButton = findControl("关闭单手模式", in: bar) else {
-            return XCTFail("开启后工具栏开关应变为关闭单手模式")
-        }
-        XCTAssertEqual(onButton.accessibilityValue, "当前左手模式")
+        // 工具栏不再有单手模式按钮，但挂上了横扫手势
         XCTAssertNil(findControl("开启单手模式", in: bar))
-
-        // 隐藏（组字 / 横屏 / 九宫格）时不占位、不可点
-        bar.setOneHandControl(visible: false, active: false, rightHanded: true)
-        bar.layoutIfNeeded()
         XCTAssertNil(findControl("关闭单手模式", in: bar))
-        XCTAssertNil(findControl("开启单手模式", in: bar))
+        XCTAssertTrue(bar.gestureRecognizers?.contains { $0 is UIPanGestureRecognizer } ?? false)
+
+        // 位移需达到工具栏宽度约 2/3（390 × 2/3 = 260）：向右 → 右手，向左 → 左手
+        XCTAssertNil(IdleToolbarView.oneHandSwipeMode(translationX: 259, toolbarWidth: 390))
+        XCTAssertNil(IdleToolbarView.oneHandSwipeMode(translationX: -259, toolbarWidth: 390))
+        XCTAssertEqual(IdleToolbarView.oneHandSwipeMode(translationX: 260, toolbarWidth: 390), .right)
+        XCTAssertEqual(IdleToolbarView.oneHandSwipeMode(translationX: -270, toolbarWidth: 390), .left)
+        XCTAssertNil(IdleToolbarView.oneHandSwipeMode(translationX: 300, toolbarWidth: 0))
+
+        // 允许状态下：不到 2/3 不触发；以竖向为主不触发；一次手势只触发一次
+        bar.setOneHandSwipeEnabled(true)
+        XCTAssertNil(bar.evaluateOneHandSwipe(translationX: 200))
+        XCTAssertNil(bar.evaluateOneHandSwipe(translationX: 270, translationY: 300))
+        XCTAssertEqual(bar.evaluateOneHandSwipe(translationX: 270), .right)
+        XCTAssertNil(bar.evaluateOneHandSwipe(translationX: 300))
+        bar.resetOneHandSwipeState()
+        XCTAssertEqual(bar.evaluateOneHandSwipe(translationX: -270), .left)
+        XCTAssertEqual(modes, [.right, .left])
+
+        // 横屏 / 组字等不允许的状态下不触发
+        bar.resetOneHandSwipeState()
+        bar.setOneHandSwipeEnabled(false)
+        XCTAssertNil(bar.evaluateOneHandSwipe(translationX: 390))
+        XCTAssertNil(bar.evaluateOneHandSwipe(translationX: -390))
+        XCTAssertEqual(modes, [.right, .left])
     }
 
     // MARK: - 快捷设置子页面

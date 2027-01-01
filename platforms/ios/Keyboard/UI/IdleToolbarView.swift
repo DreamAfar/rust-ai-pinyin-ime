@@ -19,8 +19,6 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
     private let statusLabel = UILabel()
     private let voiceButton = SafeHitButton(type: .system)
     private let splitButton = SafeHitButton(type: .system)
-    /// 单手模式一键开关：竖屏整排全键盘空闲态显示在右侧（靠近拇指）
-    private let oneHandButton = SafeHitButton(type: .system)
     private let dismissButton = UIButton(type: .system)
 
     var onToggleSettings: (() -> Void)?
@@ -29,7 +27,8 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
     var onTogglePhrase: (() -> Void)?
     var onToggleVoice: (() -> Void)?
     var onToggleSplit: (() -> Void)?
-    var onToggleOneHand: (() -> Void)?
+    /// 顶部工具栏横扫手势开启单手模式：右滑 → 右手，左滑 → 左手（滑动距离需达到工具栏宽度的约 2/3）
+    var onSwipeOneHand: ((IMESettings.OneHandMode) -> Void)?
     var onDismiss: (() -> Void)?
     var onSelectIdlePrediction: ((String) -> Void)?
     /// 点中工具栏空白区域（没点中任何按钮 / 联想词 / 滚动区）：用于逗猫，坐标是工具栏自身坐标
@@ -47,9 +46,11 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
     /// 左上角快捷设置（齿轮）键是否显示；面板展开时的返回箭头不受影响
     private var showsSettingsButton = true
     private var isVoiceActive = false
-    private var showsOneHandButton = false
-    private var isOneHandActive = false
-    private var oneHandRightHanded = true
+    /// 当前姿态是否允许工具栏横扫开启单手模式（竖屏整排全键盘的空闲态才开启，由控制器下发）
+    private var oneHandSwipeEnabled = false
+    /// 一次横扫手势只触发一次单手模式切换
+    private var oneHandSwipeTriggered = false
+    private var oneHandSwipeRecognizer: UIPanGestureRecognizer?
     private var unfoldedAccessory: UnfoldedAccessory = .hidden
     private var normalStatus = ""
     private var panelNotice: String?
@@ -79,7 +80,7 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
 
     private var allControlButtons: [UIButton] {
         [settingsButton, pasteButton, clipboardButton, phraseButton, voiceButton, splitButton,
-         oneHandButton, dismissButton]
+         dismissButton]
     }
 
     /// 小猫覆盖在紧凑工具条上时，把落在任意可见按钮上的触摸透传回工具栏。
@@ -143,12 +144,13 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
         splitButton.addAction(UIAction { [weak self] _ in self?.onToggleSplit?() }, for: .touchUpInside)
         addSubview(splitButton)
 
-        oneHandButton.tintColor = KeyboardTheme.keyText
-        oneHandButton.setImage(
-            KeyboardSymbolCache.image(named: "hand.point.up.left", pointSize: 15.5), for: .normal)
-        oneHandButton.accessibilityLabel = "开启单手模式"
-        oneHandButton.addAction(UIAction { [weak self] _ in self?.onToggleOneHand?() }, for: .touchUpInside)
-        addSubview(oneHandButton)
+        // 顶部工具栏横扫手势：滑动约 2/3 工具栏宽度即触发单手模式（右滑右手、左滑左手）
+        let swipe = UIPanGestureRecognizer(target: self, action: #selector(handleOneHandSwipe(_:)))
+        swipe.maximumNumberOfTouches = 1
+        swipe.cancelsTouchesInView = false
+        swipe.delegate = self
+        addGestureRecognizer(swipe)
+        oneHandSwipeRecognizer = swipe
 
         dismissButton.tintColor = KeyboardTheme.keyText
         dismissButton.addAction(UIAction { [weak self] _ in
@@ -177,13 +179,71 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldReceive touch: UITouch) -> Bool {
+        // 横扫手势可以落在工具栏任意位置（包括状态文字、联想词和按钮上）
+        if gestureRecognizer === oneHandSwipeRecognizer { return true }
         guard let view = touch.view else { return false }
         // 按钮 / 联想词等控件正常响应，不当作逗猫点击
         return !(view is UIControl) && !(view is UIScrollView)
     }
 
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        gestureRecognizer === oneHandSwipeRecognizer || otherGestureRecognizer === oneHandSwipeRecognizer
+    }
+
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    /// 横扫位移判定：位移达到工具栏宽度的 2/3 才触发；右滑（translationX > 0）开启右手模式，左滑开启左手模式
+    static func oneHandSwipeMode(translationX: CGFloat, toolbarWidth: CGFloat) -> IMESettings.OneHandMode? {
+        guard toolbarWidth > 0 else { return nil }
+        let threshold = toolbarWidth * 2 / 3
+        if translationX >= threshold { return .right }
+        if translationX <= -threshold { return .left }
+        return nil
+    }
+
+    /// 控制器每次 render 下发：只有竖屏整排全键盘的空闲态才允许横扫开启单手模式
+    func setOneHandSwipeEnabled(_ enabled: Bool) {
+        oneHandSwipeEnabled = enabled
+    }
+
+    /// 手势归零：每次新触摸开始时调用，也供单元测试在两次模拟滑动之间复位
+    func resetOneHandSwipeState() {
+        oneHandSwipeTriggered = false
+    }
+
+    /// 供手势回调与单元测试复用：横向位移达到阈值且允许时触发一次回调
+    @discardableResult
+    func evaluateOneHandSwipe(translationX: CGFloat, translationY: CGFloat = 0) -> IMESettings.OneHandMode? {
+        guard oneHandSwipeEnabled, !isPanelOpen, !compact, !oneHandSwipeTriggered else { return nil }
+        // 以横向为主才算横扫，避免上下划动误触
+        guard abs(translationX) >= abs(translationY) else { return nil }
+        guard let mode = Self.oneHandSwipeMode(translationX: translationX, toolbarWidth: bounds.width) else {
+            return nil
+        }
+        oneHandSwipeTriggered = true
+        onSwipeOneHand?(mode)
+        return mode
+    }
+
+    @objc private func handleOneHandSwipe(_ gesture: UIPanGestureRecognizer) {
+        switch gesture.state {
+        case .began:
+            resetOneHandSwipeState()
+        case .changed:
+            let translation = gesture.translation(in: self)
+            evaluateOneHandSwipe(translationX: translation.x, translationY: translation.y)
+        case .ended:
+            let translation = gesture.translation(in: self)
+            evaluateOneHandSwipe(translationX: translation.x, translationY: translation.y)
+            resetOneHandSwipeState()
+        case .cancelled, .failed:
+            resetOneHandSwipeState()
+        default:
+            break
+        }
     }
 
     func setStatus(_ text: String) {
@@ -195,16 +255,6 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
 
     func setSplitControl(visible: Bool, isSplit: Bool) {
         setUnfoldedAccessory(visible ? .splitKeyboard(isSplit: isSplit) : .hidden)
-    }
-
-    /// 单手模式一键开关：空闲工具栏右侧显示（靠近拇指），点一下开 / 关，图标与高亮反映当前状态
-    func setOneHandControl(visible: Bool, active: Bool, rightHanded: Bool = true) {
-        guard visible != showsOneHandButton || active != isOneHandActive
-                || rightHanded != oneHandRightHanded else { return }
-        showsOneHandButton = visible
-        isOneHandActive = active
-        oneHandRightHanded = rightHanded
-        applyAppearance()
     }
 
     func setUnfoldedAccessory(_ accessory: UnfoldedAccessory) {
@@ -352,7 +402,6 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
             phraseButton.isHidden = true
             voiceButton.isHidden = true
             splitButton.isHidden = true
-            oneHandButton.isHidden = true
             pasteButton.isHidden = true
 
             dismissButton.setImage(KeyboardSymbolCache.image(named: "xmark.circle", pointSize: 17), for: .normal)
@@ -412,16 +461,6 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
                 splitButton.accessibilityValue = rightHanded ? "当前九宫格居右" : "当前九宫格居左"
             }
 
-            oneHandButton.isHidden = !showsOneHandButton
-            if showsOneHandButton {
-                oneHandButton.setImage(
-                    KeyboardSymbolCache.image(named: "hand.point.up.left", pointSize: 15.5), for: .normal)
-                oneHandButton.tintColor = isOneHandActive ? KeyboardTheme.pinnedText : KeyboardTheme.keyText
-                oneHandButton.accessibilityLabel = isOneHandActive ? "关闭单手模式" : "开启单手模式"
-                oneHandButton.accessibilityValue = isOneHandActive
-                    ? (oneHandRightHanded ? "当前右手模式" : "当前左手模式") : nil
-            }
-
             dismissButton.setImage(KeyboardSymbolCache.image(named: "keyboard.chevron.compact.down", pointSize: 16), for: .normal)
             dismissButton.accessibilityLabel = "收起键盘"
 
@@ -454,7 +493,6 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
         phraseButton.bottomDeadZone = deadZone
         voiceButton.bottomDeadZone = deadZone
         splitButton.bottomDeadZone = deadZone
-        oneHandButton.bottomDeadZone = deadZone
         settingsButton.frame = CGRect(
             x: horizontalInset + 4,
             y: 0,
@@ -489,17 +527,6 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
             trailingLimitX = splitButton.frame.minX
         } else {
             splitButton.frame = .zero
-        }
-        if !oneHandButton.isHidden {
-            oneHandButton.frame = CGRect(
-                x: trailingLimitX - splitWidth,
-                y: 0,
-                width: splitWidth,
-                height: bounds.height
-            )
-            trailingLimitX = oneHandButton.frame.minX
-        } else {
-            oneHandButton.frame = .zero
         }
         if !voiceButton.isHidden {
             voiceButton.frame = CGRect(
@@ -573,10 +600,10 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
     private func layoutCompact() {
         let deadZone: CGFloat = isPanelOpen ? 0 : (bounds.height >= 46 ? 6 : 3)
         let safeButtons: [SafeHitButton] = [settingsButton, pasteButton, clipboardButton,
-                                            phraseButton, voiceButton, splitButton, oneHandButton]
+                                            phraseButton, voiceButton, splitButton]
         for button in safeButtons { button.bottomDeadZone = deadZone }
         let allControls: [UIButton] = [settingsButton, pasteButton, clipboardButton,
-                                       phraseButton, voiceButton, splitButton, oneHandButton, dismissButton]
+                                       phraseButton, voiceButton, splitButton, dismissButton]
         let controls = allControls.filter { !$0.isHidden }
         let available = max(0, bounds.width - 2 * horizontalInset)
         guard !controls.isEmpty, available > 0 else {
@@ -589,7 +616,7 @@ final class IdleToolbarView: UIView, UIGestureRecognizerDelegate {
         let leadingPad: CGFloat = 4
         let slot = min(42, max(1, floor((available - leadingPad) / CGFloat(controls.count))))
         let leftControls: [UIButton] = [settingsButton, pasteButton]
-        let rightControls: [UIButton] = [dismissButton, splitButton, oneHandButton, voiceButton,
+        let rightControls: [UIButton] = [dismissButton, splitButton, voiceButton,
                                          phraseButton, clipboardButton]
         var leftX = horizontalInset + leadingPad
         for control in leftControls where !control.isHidden {

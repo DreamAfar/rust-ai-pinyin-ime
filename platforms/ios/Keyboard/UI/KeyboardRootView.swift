@@ -67,10 +67,10 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     /// 单手模式空出侧的拇指托盘：首次启用时才创建，关闭后零开销
     private(set) var oneHandTrayIfLoaded: OneHandTrayView?
     var onOneHandToggle: (() -> Void)?
+    /// 退出单手模式（长按手形图标 / 点按底部「全尺寸」）
     var onOneHandTurnOff: (() -> Void)?
     var onOneHandVoice: (() -> Void)?
     var onOneHandClipboard: (() -> Void)?
-    var onOneHandDismiss: (() -> Void)?
     /// 拖动把手时的连续宽度百分比（65–85，未吸附）
     var onOneHandWidthChanging: ((Int) -> Void)?
     /// 松手吸附到 5% 档后的最终宽度百分比
@@ -456,7 +456,6 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         created.onTurnOff = { [weak self] in self?.onOneHandTurnOff?() }
         created.onVoice = { [weak self] in self?.onOneHandVoice?() }
         created.onClipboard = { [weak self] in self?.onOneHandClipboard?() }
-        created.onDismiss = { [weak self] in self?.onOneHandDismiss?() }
         created.onWidthChanging = { [weak self] percent in self?.onOneHandWidthChanging?(percent) }
         created.onWidthCommitted = { [weak self] percent in self?.onOneHandWidthCommitted?(percent) }
         oneHandTrayIfLoaded = created
